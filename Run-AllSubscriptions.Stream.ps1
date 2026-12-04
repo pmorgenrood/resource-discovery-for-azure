@@ -364,7 +364,8 @@ $RunReports = @()
 # are in the retry list, and the summary names them so the parent also takes
 # them off the unified completed list.
 $IncompleteSubs = @()
-# Subs this stream did not collect because it could not save its write-ahead count.
+# Subs this stream did not collect because write-ahead state could not be
+# saved or network loss stopped the stream.
 $NotAttemptedSubs = @()
 
 # The inner script's $Global:ConsumptionRecordCount / $Global:ConsumptionFailedSubs
@@ -377,12 +378,21 @@ $NotAttemptedSubs = @()
 $Global:ConsumptionRecordCount = 0
 $Global:ConsumptionFailedSubs = @()
 
+# This process is one stream of a parallel run: a network pause stops only
+# this stream (Wait-RdaNetworkRecovery says so in its log line).
+$Global:RdaStreamProcess = $true
+
 # Per-subscription metrics-phase auth health. ResourceInventory.ps1 appends to
 # $Global:MetricsFailedSubs (in this worker's scope, since it is invoked via `&`)
 # for each sub whose metrics phase was skipped because no usable Azure
 # context/token could be established. Reset up-front so a stale value cannot leak
 # in; read once after the slice loop and reported in the summary JSON.
 $Global:MetricsFailedSubs = @()
+
+# VM sizes read this run, and the holds and wait budget of the VM size lookup
+# (Get-RdaVmSizeSkus). Reset up-front so a hold from an earlier run in the same
+# session cannot skip this run's lookups.
+$Global:RdaVmSizeSkuCache = @{}
 
 # Per-subscription collector failures (#22). ResourceInventory.ps1 appends to
 # $Global:CollectorFailures (in this worker's scope, since it is invoked via `&`)
@@ -400,6 +410,16 @@ for ($i = 0; $i -lt $PairCount; $i++)
     {
         Write-Stream ("skipping (already completed): {0} ({1})" -f $SubName, $SubId) 'DarkGray'
         $SkippedSubs += [pscustomobject]@{ Id = $SubId; Name = $SubName }
+        continue
+    }
+
+    # Azure could not be reached for the whole wait (Wait-RdaNetworkRecovery):
+    # the rest of the slice is not started, so each does not wait 10 minutes
+    # more. Like a sub whose state could not be saved, it is named and nothing is
+    # counted for it; -Resume collects it.
+    if ($Global:RdaNetworkDown)
+    {
+        $NotAttemptedSubs += [pscustomobject]@{ Id = $SubId; Name = $SubName; Reason = 'not collected: Azure could not be reached for 10 minutes, so this stream stopped; to go on, run the command the run prints at its end'; Network = $true }
         continue
     }
 
@@ -495,8 +515,20 @@ for ($i = 0; $i -lt $PairCount; $i++)
             $RunReports = @(@($RunReports) + $NewReport)
         }
         $IncompleteReason = Get-IncompleteDataReason -MetricsEntries $Global:MetricsFailedSubs -MetricsBefore $MetricsGapsBefore -ConsumptionEntries $Global:ConsumptionFailedSubs -ConsumptionBefore $ConsumptionGapsBefore
+        # A run whose network wait gave up while it was collected, and that still wrote
+        # its report, is incomplete, with the same rule as the sequential run
+        # (Get-NetworkStopIncompleteReason).
+        $IncompleteReason = Get-NetworkStopIncompleteReason -IncompleteReason $IncompleteReason -ReportWritten ($null -ne $NewReport)
 
-        if ($null -eq $NewReport)
+        if ($null -eq $NewReport -and (Test-RdaNetworkDown))
+        {
+            # Stopped by network loss before it wrote a report: not collected, as the
+            # rest of the slice is, so its outcome row is a NotAttempted one, not a
+            # count (its write-ahead count is set back below).
+            $ResourceCounts = @($ResourceCounts | Where-Object { $null -ne $_ -and [string]$_.Id -ne $SubId })
+            $NotAttemptedSubs += [pscustomobject]@{ Id = $SubId; Name = $SubName; Reason = 'not collected: Azure could not be reached for 10 minutes while it was collected, so this stream stopped; to go on, run the command the run prints at its end'; Network = $true }
+        }
+        elseif ($null -eq $NewReport)
         {
             # The run left no zip, so there is no report a later -Resume could
             # carry: the sub is not completed. Named in the summary so the parent
@@ -571,7 +603,17 @@ for ($i = 0; $i -lt $PairCount; $i++)
         try { $DiagLines | Out-File -LiteralPath $StreamFailuresPath -Append -Encoding utf8 }
         catch { Write-Stream ("could not write to stream failures log {0}: {1}" -f $StreamFailuresPath, $_.Exception.Message) 'Yellow' }
 
-        $FailedSubs += [pscustomobject]@{ Id = $SubId; Name = $SubName; Reason = $ErrRecord.Exception.Message }
+        # Stopped because Azure could not be reached for the whole network wait:
+        # named as not collected, as the rest of the slice is, so the parent does
+        # not count a failed run for it either (its count is set back below).
+        if ($Global:RdaNetworkDown)
+        {
+            $NotAttemptedSubs += [pscustomobject]@{ Id = $SubId; Name = $SubName; Reason = 'not collected: Azure could not be reached for 10 minutes while it was collected, so this stream stopped; to go on, run the command the run prints at its end'; Network = $true }
+        }
+        else
+        {
+            $FailedSubs += [pscustomobject]@{ Id = $SubId; Name = $SubName; Reason = $ErrRecord.Exception.Message }
+        }
         # Persist the failure to the per-stream state file. The parent
         # wrapper will fold these entries into the unified FailedAttempts
         # list when it merges per-stream state at run end. Persisting on
@@ -583,6 +625,19 @@ for ($i = 0; $i -lt $PairCount; $i++)
             -Id $SubId -Name $SubName -Reason $ErrRecord.Exception.Message
         # The write-ahead step already took any earlier completion of it out,
         # so the file and the summary do not list it as both.
+        Write-StreamState -Path $StreamStateFile -Completed @($Completed) -FailedAttempts $FailedAttempts -Reports $Reports
+    }
+
+    # Azure could not be reached for the whole network wait while this sub was
+    # collected: the network stopped it, not the sub, so the write-ahead count
+    # is taken back (Wait-RdaNetworkRecovery says no attempt is counted). It
+    # stays on the retry list with its reason.
+    if ($Global:RdaNetworkDown -and $Completed -notcontains $SubId)
+    {
+        # Its incomplete row says so, so the parent does not count the run again
+        # as a failure this file does not hold.
+        foreach ($Row in @($IncompleteSubs | Where-Object { $null -ne $_ -and [string]$_.Id -eq $SubId })) { $Row | Add-Member -NotePropertyName Network -NotePropertyValue $true -Force }
+        $FailedAttempts = Restore-FailedAttemptCount -Existing $FailedAttempts -Before $Undo.Failed -Id $SubId
         Write-StreamState -Path $StreamStateFile -Completed @($Completed) -FailedAttempts $FailedAttempts -Reports $Reports
     }
 }
@@ -636,11 +691,12 @@ try
 catch
 {
     Write-Stream ("FATAL: could not write stream summary to {0}: {1}" -f $StreamSummaryPath, $_.Exception.Message) 'Red'
-    exit 1
+    Exit-RdaProcess -Code 1
 }
 
 # Count only this slice's subscriptions, as the resume line above does: on
 # -Resume the state file can list completions of earlier slices too.
 $SucceededInSlice = @($Completed | Where-Object { $SubscriptionIds -contains $_ }).Count
 Write-Stream ("complete: {0}/{1} succeeded, {2} failed" -f $SucceededInSlice, $PairCount, $FailedSubs.Count) 'Green'
-exit 0
+# Not a plain exit: a given-up Azure call can keep this process open (see Exit-RdaProcess).
+Exit-RdaProcess -Code 0

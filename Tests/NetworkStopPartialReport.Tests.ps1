@@ -1,0 +1,120 @@
+# Requires -Modules Pester
+# =============================================================================
+# NetworkStopPartialReport.Tests.ps1
+#
+# How Run-AllSubscriptions.ps1 names the subscription it was collecting when
+# the network wait gave up, in a sequential run and in a parallel stream.
+#
+# WHY THIS TEST EXISTS
+# --------------------
+# When the network wait gives up while a subscription is collected,
+# ResourceInventory.ps1 can still write that subscription's report and return,
+# or return without one. The failure shape: the two modes naming the same run
+# differently (incomplete in one, Not Collected or a run with no zip in the
+# other), or a kept report read as complete. These tests prove one rule in both
+# modes: a run whose network wait gave up and that kept its report is
+# incomplete (its report is kept and it stays on the retry list), one that kept
+# none is Not Collected, the failed-run count stays as it was, and both modes
+# end with the same exit code for the same case. A wait that gives up during the
+# sign-in, the subscription list or the up-front checks stops the run with
+# exit 1 and the network wording, with no sign-in started.
+#
+# The seam: Run-AllSubscriptions.ps1 as its own pwsh process against stand-in
+# Azure and a stand-in ResourceInventory.ps1 (Tests/Helpers/WrapperProcessHarness.ps1).
+# Subscriptions A, B and C: with two streams, stream 0 holds A and C and stream
+# 1 holds B. The wrapper writes to C:\InventoryReports on Windows, so these tests
+# do not run there.
+#
+# Run with:
+#   Invoke-Pester ./Tests/NetworkStopPartialReport.Tests.ps1 -Output Detailed
+# =============================================================================
+
+BeforeAll {
+    $script:RepoRoot = Split-Path $PSScriptRoot -Parent
+    $TmpBase = if ($env:TMPDIR) { $env:TMPDIR } elseif ($env:TEMP) { $env:TEMP } else { '/tmp' }
+    $script:TestBase = Join-Path $TmpBase ('NetworkStopPartialReport_' + [guid]::NewGuid().ToString().Substring(0, 8))
+    New-Item -ItemType Directory -Path $script:TestBase -Force | Out-Null
+    $script:Tenant = '12345678-1234-1234-1234-123456789012'
+    . (Join-Path $PSScriptRoot 'Helpers/WrapperProcessHarness.ps1')
+    $script:Tool = New-RdaWrapperProcessTool -TestBase $script:TestBase
+    . (Join-Path (Split-Path $PSScriptRoot -Parent) 'Functions/Common.Functions.ps1')
+    . (Join-Path (Split-Path $PSScriptRoot -Parent) 'Functions/RunAllSubscriptions.Functions.ps1')
+
+    # One run in a fresh home, with sub-a stopped by the network as the scenario
+    # says and two failed runs of sub-a recorded before it. Returns the run, the
+    # Not Collected line, the lines that keep sub-a on the retry list as
+    # incomplete, sub-a's failed-run count and whether a report of sub-a is kept.
+    function script:Invoke-Case
+    {
+        param([hashtable]$Scenario, [int]$Streams)
+        $CaseHome = Join-Path $script:TestBase ([guid]::NewGuid().ToString().Substring(0, 8))
+        New-Item -ItemType Directory -Path $CaseHome -Force | Out-Null
+        $File = Join-Path $CaseHome 'scenario.json'
+        # The scenario's own keys win (a case may name its own subscriptions).
+        $Body = @{ Tenant = $script:Tenant; Subscriptions = @('A', 'B', 'C' | ForEach-Object { [pscustomobject]@{ Id = ('sub-' + $_.ToLowerInvariant()); Name = ('Sub ' + $_) } }) }
+        foreach ($Key in $Scenario.Keys) { $Body[$Key] = $Scenario[$Key] }
+        Set-Content -LiteralPath $File -Value ([string]([pscustomobject]$Body | ConvertTo-Json -Depth 4)) -Encoding utf8
+        $Root = Join-Path $CaseHome 'InventoryReports'
+        New-Item -ItemType Directory -Path $Root -Force | Out-Null
+        $State = Get-ResumeStatePath -InventoryRoot $Root -Tenant $script:Tenant
+        Save-CompletedSubscriptionIds -Path $State -Tenant $script:Tenant -Ids @() -FailedAttempts @([pscustomobject]@{ Id = 'sub-a'; Name = 'Sub A'; LastFailedAt = (Get-Date).ToString('o'); Reason = 'an earlier failure'; Attempts = 2 })
+        $Run = Invoke-RdaWrapperProcess -Tool $script:Tool -CaseHome $CaseHome -Scenario $File -Tenant $script:Tenant -Streams $Streams -TimeoutSeconds 180
+        if (-not $Run.Ended) { throw 'The wrapper run did not end within 180 seconds.' }
+        $Entry = @(Get-FailedAttempts -Path $State -Tenant $script:Tenant | Where-Object { $null -ne $_ -and $_.Id -eq 'sub-a' })
+        [pscustomobject]@{
+            Run          = $Run
+            NotCollected = @($Run.Text | Where-Object { ([string]$_).StartsWith('Not Collected:', [System.StringComparison]::OrdinalIgnoreCase) })
+            Incomplete   = @($Run.Text | Where-Object { ([string]$_) -cmatch "It stays in the retry list.*'Sub A'" })
+            Attempts     = if ($Entry.Count -eq 1) { [int]$Entry[0].Attempts } else { -1 }
+            ZipOfA       = @(Get-ChildItem -LiteralPath $Root -Recurse -File -Filter 'ResourcesReport_*sub-a.zip').Count
+            Failed       = @($Run.Text | Where-Object { ([string]$_).StartsWith('Subscriptions Failed:', [System.StringComparison]::OrdinalIgnoreCase) })
+        }
+    }
+}
+
+AfterAll {
+    if ($script:TestBase -and (Test-Path -LiteralPath $script:TestBase)) { Remove-Item -LiteralPath $script:TestBase -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Describe 'A subscription whose network wait gave up while it was collected, with its report written' -Skip:$IsWindows {
+
+    It 'is incomplete, not Not Collected, with its count kept, in a <Mode> run (<Gap>)' -ForEach @(
+        @{ Mode = 'sequential'; Streams = 1; Gap = 'a consumption gap recorded'; NoGap = $false }
+        @{ Mode = 'parallel'; Streams = 2; Gap = 'a consumption gap recorded'; NoGap = $false }
+        @{ Mode = 'sequential'; Streams = 1; Gap = 'no gap recorded'; NoGap = $true }
+        @{ Mode = 'parallel'; Streams = 2; Gap = 'no gap recorded'; NoGap = $true }
+    ) {
+        $Scenario = @{ NetDownAfterZipIds = @('sub-a'); NoGapIds = @(if ($NoGap) { 'sub-a' }) }
+        $Case = script:Invoke-Case -Scenario $Scenario -Streams $Streams
+        $Why = [string[]]$Case.Run.Text -join "`n"
+        $Case.Incomplete | Should -HaveCount 1 -Because $Why
+        $Case.ZipOfA | Should -Be 1 -Because $Why
+        $Case.Attempts | Should -Be 2 -Because $Why
+        $Case.Failed | Should -HaveCount 0 -Because $Why
+        # Sub C (after it in the same stream, or in the sequential run) is not collected; Sub A is not named there.
+        $Case.NotCollected | Should -HaveCount 1 -Because $Why
+        $Case.NotCollected[0] | Should -MatchExactly 'Sub\ C'
+        $Case.NotCollected[0] | Should -Not -MatchExactly 'Sub\ A'
+        $Case.Run.ExitCode | Should -Be 2 -Because $Why
+    }
+}
+
+Describe 'A subscription the network stopped before it wrote a report, and whose run returned' -Skip:$IsWindows {
+
+    It 'is Not Collected, with its count kept and no count or report of its own, in a <Mode> run' -ForEach @(
+        @{ Mode = 'sequential'; Streams = 1 }
+        @{ Mode = 'parallel'; Streams = 2 }
+    ) {
+        $Case = script:Invoke-Case -Scenario @{ NetDownNoZipIds = @('sub-a') } -Streams $Streams
+        $Why = [string[]]$Case.Run.Text -join "`n"
+        $Case.NotCollected | Should -HaveCount 1 -Because $Why
+        $Case.NotCollected[0] | Should -MatchExactly 'Sub\ A'
+        $Case.NotCollected[0] | Should -MatchExactly 'Sub\ C'
+        $Case.Attempts | Should -Be 2 -Because $Why
+        $Case.Failed | Should -HaveCount 0 -Because $Why
+        $Case.ZipOfA | Should -Be 0
+        # Not named as a run that left no report zip.
+        @($Case.Run.Text | Where-Object { $_ -cmatch 'Sub A' -and [regex]::IsMatch([string]$_, 'no (report )?zip', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant') }) | Should -HaveCount 0 -Because $Why
+        $Case.Run.ExitCode | Should -Be 2 -Because $Why
+    }
+}

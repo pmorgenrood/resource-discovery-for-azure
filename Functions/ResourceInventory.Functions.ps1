@@ -22,6 +22,17 @@
 # Write-InventoryJson moved to Functions/InventoryJson.Functions.ps1, so
 # Functions/RecoveryMerge.Functions.ps1 can load it without this file.
 
+# The network helpers Invoke-AzGraphPage uses (Invoke-RdaBoundedCommand,
+# Test-RdaNetworkFailure, Wait-RdaNetworkRecovery) live in Common.Functions.ps1,
+# which ResourceInventory.ps1 loads next; a caller that loads only this file
+# (a test) gets them here, as Extension/Metrics.ps1 does. This guard is the one
+# statement in this file that is not a definition; it defines functions only.
+if (-not (Get-Command -Name 'Test-RdaNetworkFailure' -ErrorAction SilentlyContinue))
+{
+    $CommonFunctionsFile = Join-Path $PSScriptRoot 'Common.Functions.ps1'
+    if (Test-Path -LiteralPath $CommonFunctionsFile -PathType Leaf) { . $CommonFunctionsFile }
+}
+
 function GetLocalVersion()
 {
     # Version.json sits next to ResourceInventory.ps1, one level above this file,
@@ -376,6 +387,8 @@ function Invoke-AzGraphPage
 
     $GraphPath = '/providers/Microsoft.ResourceGraph/resources?api-version=2021-03-01'
     $Transient = 0
+    $NetworkWaits = 0
+    $TimeoutWaits = 0
     $Requests = 0
     $LastError = $null
     # Every transient attempt plus every halving of the page size down to one row.
@@ -390,8 +403,28 @@ function Invoke-AzGraphPage
         $Requests++
         $Response = $null
         $Thrown = $null
-        try { $Response = Invoke-AzRestMethod -Method POST -Path $GraphPath -Payload $Body -ErrorAction Stop }
+        try { $Response = Invoke-RdaBoundedCommand -CommandName 'Invoke-AzRestMethod' -Parameters @{ Method = 'POST'; Path = $GraphPath; Payload = $Body } -TimeoutSeconds (Get-RdaCallTimeoutSeconds -Kind Graph) }
         catch { $Thrown = $_.Exception }
+
+        # A network failure (DNS, a dropped connection, no answer in time) waits for
+        # Azure and asks for the same page again; it uses up no attempt. Capped so a
+        # page that keeps timing out while Azure answers health checks still ends; a
+        # page that only ran out of its time limit is repeated so once.
+        $OwnTimeout = $null -ne $Thrown -and (Test-RdaBoundedTimeout -Exception $Thrown)
+        if ($null -ne $Thrown -and $NetworkWaits -lt 5 -and -not ($OwnTimeout -and $TimeoutWaits -ge 1) -and (Test-RdaNetworkFailure -Exception $Thrown) -and (Wait-RdaNetworkRecovery -Activity 'a Resource Graph query'))
+        {
+            $NetworkWaits++
+            if ($OwnTimeout) { $TimeoutWaits++ }
+            $Requests--
+            $Try--
+            continue
+        }
+        # Azure was not reachable for the whole wait: more tries would each wait out
+        # their time limit on the same lost network.
+        if ($null -ne $Thrown -and (Test-RdaNetworkDown) -and (Test-RdaNetworkFailure -Exception $Thrown))
+        {
+            return [pscustomobject]@{ Ok = $false; Content = $null; PageSize = $PageSize; Attempts = $Requests; Error = ('request failed: {0}; Azure could not be reached for the whole network wait' -f $Thrown.Message) }
+        }
 
         $RetryAfter = $null
         $Throttled = $false
@@ -479,86 +512,8 @@ function Get-AzGraphErrorInfo
     return $Info
 }
 
-# Best-effort extraction of a SERVER-DIRECTED retry delay (seconds) from a failed Azure cmdlet's error (consumption-retry-after header, else the standard Retry-After) so a throttled caller waits exactly as long as the service asks.
-# Handles both RFC 7231 forms (delta-seconds and HTTP-date, parsed invariant/AssumeUniversal); returns >= 0, else 0 so the caller uses its own backoff. NEVER throws - a diagnostics aid must not break the retry loop.
-function Get-RdaRetryAfterSeconds
-{
-    param(
-        [Parameter(Mandatory = $true)]$ErrorRecord
-    )
-
-    # Priority order: the consumption/billing-specific header first (that is what
-    # the Cost Management throttle emits), then the standard HTTP Retry-After.
-    $HeaderNames = @('x-ms-ratelimit-microsoft.consumption-retry-after', 'Retry-After')
-
-    try
-    {
-        # PowerShell may surface the CloudException directly as .Exception or nested
-        # under one or more .InnerException levels; walk the chain (bounded).
-        $Ex = if ($ErrorRecord -is [System.Management.Automation.ErrorRecord]) { $ErrorRecord.Exception } else { $ErrorRecord }
-        $Depth = 0
-        while ($null -ne $Ex -and $Depth -lt 5)
-        {
-            $Headers = $null
-            $ResponseProp = $Ex.PSObject.Properties['Response']
-            if ($ResponseProp -and $null -ne $ResponseProp.Value)
-            {
-                $HeadersProp = $ResponseProp.Value.PSObject.Properties['Headers']
-                if ($HeadersProp) { $Headers = $HeadersProp.Value }
-            }
-
-            if ($null -ne $Headers -and $Headers.Keys)
-            {
-                foreach ($Name in $HeaderNames)
-                {
-                    # Case-insensitive lookup: HTTP header names are
-                    # case-insensitive, but the underlying dictionary is ordinal.
-                    $Raw = $null
-                    foreach ($Key in $Headers.Keys)
-                    {
-                        if ($Key -and $Key.Equals($Name, [System.StringComparison]::OrdinalIgnoreCase))
-                        {
-                            $Raw = @($Headers[$Key])[0]
-                            break
-                        }
-                    }
-                    if ([string]::IsNullOrWhiteSpace($Raw)) { continue }
-
-                    $Raw = ([string]$Raw).Trim()
-
-                    # delta-seconds form (what the consumption header uses).
-                    $Seconds = 0
-                    if ([int]::TryParse($Raw, [ref]$Seconds))
-                    {
-                        if ($Seconds -lt 0) { $Seconds = 0 }
-                        return $Seconds
-                    }
-
-                    # HTTP-date form: wait until that instant. Parse with the
-                    # invariant culture and AssumeUniversal - RFC 7231 HTTP-dates are
-                    # English/GMT, so a non-English-culture host must not fail to parse
-                    # them (which would silently degrade to blind backoff).
-                    $When = [datetimeoffset]::MinValue
-                    if ([datetimeoffset]::TryParse($Raw, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref]$When))
-                    {
-                        $Delta = [int][math]::Ceiling(($When - [datetimeoffset]::UtcNow).TotalSeconds)
-                        if ($Delta -lt 0) { $Delta = 0 }
-                        return $Delta
-                    }
-                }
-            }
-
-            $Ex = $Ex.InnerException
-            $Depth++
-        }
-    }
-    catch
-    {
-        # Best-effort only - fall through to 0 so the caller uses its own backoff.
-    }
-
-    return 0
-}
+# Get-RdaRetryAfterSeconds moved to Functions/Common.Functions.ps1 (Global:), so
+# the VM size lookup the collectors call can read Retry-After too.
 
 # Seconds Azure asks to wait before a retry, from Retry-After (seconds or an
 # HTTP date) or Resource Graph's x-ms-user-quota-resets-after (hh:mm:ss);
@@ -1032,7 +987,9 @@ function Write-RdaShareableDiagnosticsLog
         # Metrics skipped for the sign-in, and metrics left incomplete because Azure
         # Monitor kept failing (Complete = $false), each with its own count.
         $MetricsSkips = @(@($Global:MetricsFailedSubs) | Where-Object { $null -ne $_ -and -not (Test-MetricsIncompleteEntry -Entry $_) })
-        $MetricsIncomplete = @(Get-MetricsIncompleteEntries -Entries $Global:MetricsFailedSubs)
+        # VM size lookups that still failed (Source = 'VmSizes') get their own section.
+        $MetricsIncomplete = @(Get-MetricsIncompleteEntries -Entries @(@($Global:MetricsFailedSubs) | Where-Object { -not (Test-VmSizesIncompleteEntry -Entry $_) }))
+        $SizesIncomplete = @(Get-MetricsIncompleteEntries -Entries @(@($Global:MetricsFailedSubs) | Where-Object { Test-VmSizesIncompleteEntry -Entry $_ }))
         $ConsumpSkips = @(@($Global:ConsumptionFailedSubs) | Where-Object { $null -ne $_ })
 
         $DiagLines = [System.Collections.Generic.List[string]]::new()
@@ -1085,6 +1042,14 @@ function Write-RdaShareableDiagnosticsLog
         foreach ($csItem in $ConsumpSkips)
         {
             $DiagLines.Add(('  [sub {0}] {1}' -f (Get-RdaDiagnosticSubLabel ([string]$csItem.Id) $DiagSubMap), (Get-RdaDiagnosticMessage $csItem)))
+        }
+        # Last, so the five sections before it keep the places a reader of earlier
+        # logs expects (ConvertFrom-RdaDiagnosticsText reads both).
+        $DiagLines.Add('')
+        $DiagLines.Add(('VM sizes incomplete subscriptions: {0}' -f $SizesIncomplete.Count))
+        foreach ($siItem in $SizesIncomplete)
+        {
+            $DiagLines.Add(('  [sub {0}] {1}' -f (Get-RdaDiagnosticSubLabel ([string]$siItem.Id) $DiagSubMap), (Get-RdaDiagnosticMessage $siItem)))
         }
 
         $DiagnosticsFile = ($DefaultPath + "Diagnostics_" + $ReportName + "_" + $RunDateTime + ".log")

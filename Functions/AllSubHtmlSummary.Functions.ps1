@@ -471,8 +471,8 @@ function New-RdaAllSubHtmlSummary
         # Optional run-health collections passed through from the wrapper. Each is an
         # array; when empty the corresponding banner is omitted. A consumption or
         # metrics entry whose ReportFolder names a report folder of this run also
-        # marks that folder's row "consumption incomplete" or "metrics incomplete"
-        # ("consumption and metrics incomplete" for both).
+        # marks that folder's row "consumption incomplete", "metrics incomplete" or,
+        # for a VM size lookup's entry, "VM sizes incomplete" (joined with "and").
         $FailedSubscriptions = @(),
         $ConsumptionFailedSubs = @(),
         $MetricsFailedSubs = @(),
@@ -703,7 +703,10 @@ function New-RdaAllSubHtmlSummary
     # not needed, as for Build-MainSummaryFromZip.ps1.
     $MetricsEntries = @(@($MetricsFailedSubs) | Where-Object { $_ })
     $MetricsList = @($MetricsEntries | Where-Object { -not (Test-MetricsIncompleteEntry -Entry $_) })
-    $MetricsIncompleteList = @(if ($MetricsEntries.Count -gt 0) { Get-MetricsIncompleteEntries -Entries $MetricsEntries })
+    # VM size lookups (Source = 'VmSizes') are filed with the incomplete metrics so
+    # -Resume collects them again, but get their own banner: they are not Azure Monitor.
+    $SizesIncompleteList = @(if ($MetricsEntries.Count -gt 0) { Get-MetricsIncompleteEntries -Entries @($MetricsEntries | Where-Object { Test-VmSizesIncompleteEntry -Entry $_ }) })
+    $MetricsIncompleteList = @(if ($MetricsEntries.Count -gt 0) { Get-MetricsIncompleteEntries -Entries @($MetricsEntries | Where-Object { -not (Test-VmSizesIncompleteEntry -Entry $_) }) })
     $CollectorList = @(@($CollectorFailures) | Where-Object { $_ })
 
     $Banners = New-Object System.Text.StringBuilder
@@ -784,6 +787,17 @@ function New-RdaAllSubHtmlSummary
             [void]$Banners.AppendFormat('<div class="banner warn"><b>Metrics incomplete: {0} subscription(s).</b> Azure Monitor requests still failed after their retries (throttling, timeout or server error) for: {1}</div>', $MetricsIncompleteList.Count, (ConvertTo-HtmlSafe (($MetricsIncompleteList | ForEach-Object { [string]$_.Name }) -join ', ')))
         }
     }
+    if ($SizesIncompleteList.Count -gt 0)
+    {
+        if ($IsObfuscated)
+        {
+            [void]$Banners.AppendFormat('<div class="banner warn"><b>VM sizes incomplete: {0} subscription(s).</b> Compute VM size lookups still failed after their retries for those subscriptions.</div>', $SizesIncompleteList.Count)
+        }
+        else
+        {
+            [void]$Banners.AppendFormat('<div class="banner warn"><b>VM sizes incomplete: {0} subscription(s).</b> Compute VM size lookups still failed after their retries for: {1}</div>', $SizesIncompleteList.Count, (ConvertTo-HtmlSafe (($SizesIncompleteList | ForEach-Object { [string]$_.Name }) -join ', ')))
+        }
+    }
     if ($CollectorList.Count -gt 0)
     {
         [void]$Banners.AppendFormat('<div class="banner warn"><b>{0} collector failure(s)</b> across the run (individual resource types that threw during collection).</div>', $CollectorList.Count)
@@ -808,7 +822,9 @@ function New-RdaAllSubHtmlSummary
     # An entry without a ReportFolder (an older caller) ties to no row, also
     # under strict mode.
     # The same for metrics skipped because the sign-in could not be refreshed.
-    $MetricsFolders = @(@($MetricsFailedSubs) | Where-Object { $_ -and $_.PSObject.Properties['ReportFolder'] } | ForEach-Object { [string]$_.ReportFolder } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    # A VM size lookup's entry marks its row 'VM sizes', not 'metrics'.
+    $MetricsFolders = @($MetricsEntries | Where-Object { $_.PSObject.Properties['ReportFolder'] -and -not (Test-VmSizesIncompleteEntry -Entry $_) } | ForEach-Object { [string]$_.ReportFolder } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $SizesFolders = @($MetricsEntries | Where-Object { $_.PSObject.Properties['ReportFolder'] -and (Test-VmSizesIncompleteEntry -Entry $_) } | ForEach-Object { [string]$_.ReportFolder } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 
     # Per-subscription table.
     $Rows = New-Object System.Text.StringBuilder
@@ -816,7 +832,7 @@ function New-RdaAllSubHtmlSummary
     {
         $NameSafe = ConvertTo-HtmlSafe $Sr.Name
         $CountText = '{0:N0}' -f $Sr.Total
-        $Incomplete = @(if ($ConsumpFolders -contains $Sr.Folder) { 'consumption' }; if ($MetricsFolders -contains $Sr.Folder) { 'metrics' })
+        $Incomplete = @(if ($ConsumpFolders -contains $Sr.Folder) { 'consumption' }; if ($MetricsFolders -contains $Sr.Folder) { 'metrics' }; if ($SizesFolders -contains $Sr.Folder) { 'VM sizes' })
         $HealthCell = if ($Incomplete.Count -gt 0) { '<span class="tag warn">{0} incomplete</span>' -f ($Incomplete -join ' and ') } elseif ($Sr.Total -eq 0) { '<span class="tag warn">0 resources</span>' } else { '<span class="tag ok">ok</span>' }
         $LinkCell = if ($Sr.Link) { ('<a href="{0}">open &#8599;</a>' -f (ConvertTo-HtmlSafe $Sr.Link)) } else { '<span class="muted">no report</span>' }
         # Every row comes from a folder on disk, so FolderLink is always set; the

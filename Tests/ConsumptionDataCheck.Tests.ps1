@@ -222,6 +222,40 @@ Describe 'Consumption phase (GetResorceConsumption in ResourceInventory.ps1)' {
         . (Join-Path $script:RepoRoot 'Functions/ResourceInventory.Functions.ps1')
         function Test-DataPlaneAuthReady { param($Phase) $true }
 
+        # The real helper's marked timeout, made once and shared by the cases below.
+        # Wait-Event is a slow cmdlet that honours stop requests; a 5 s wait given
+        # 0.3 s is only a way to get the helper's real timeout exception. The compiled
+        # cmdlet in NetworkResilience.Tests.ps1 is the test that models a call that
+        # ignores a stop request. The wait below lets the given-up call end before any
+        # case runs, so it cannot hold a runspace during them.
+        $StuckBefore = Get-RdaStuckCallCount -Kind Runspace
+        $SavedBoundedCalls = $env:RDA_BOUNDED_CALLS
+        $script:OwnTimeout = $null
+        try
+        {
+            # The kill switch would run Wait-Event inline, and it would then not time out.
+            $env:RDA_BOUNDED_CALLS = $null
+            try
+            {
+                Invoke-RdaBoundedCommand -CommandName 'Wait-Event' -Parameters @{ SourceIdentifier = 'rda-test-never-raised'; Timeout = 5 } -TimeoutSeconds 0.3
+            }
+            catch
+            {
+                $script:OwnTimeout = $_.Exception
+            }
+        }
+        finally
+        {
+            $env:RDA_BOUNDED_CALLS = $SavedBoundedCalls
+        }
+        # Thread.Sleep, because Start-Sleep may be mocked here.
+        $Deadline = [datetime]::UtcNow.AddSeconds(20)
+        while ((Get-RdaStuckCallCount -Kind Runspace) -gt $StuckBefore -and [datetime]::UtcNow -lt $Deadline)
+        {
+            [System.Threading.Thread]::Sleep(100)
+        }
+        Get-RdaStuckCallCount -Kind Runspace | Should -Be $StuckBefore
+
         function New-UsageRow
         {
             param([string]$ResourceUri, $Quantity = 1)
@@ -442,6 +476,87 @@ Describe 'Consumption phase (GetResorceConsumption in ResourceInventory.ps1)' {
         GetResorceConsumption
         Should -Invoke Get-UsageAggregates -Times 4 -Exactly
         @($Global:ConsumptionFailedSubs).Count | Should -Be 1
+    }
+
+    It 'waits for the network and asks for the same page with the same token, writing it once and counting no attempt' {
+        $script:ConsumptionWindow = Get-ConsumptionWindow -Now ([datetime]'2026-10-27T10:00:00')
+        $Global:RdaNetworkDown = $false
+        $script:Calls = 0
+        $script:Tokens = [System.Collections.Generic.List[object]]::new()
+        Mock Start-Sleep { }
+        Mock Test-RdaAzureEndpoint { [pscustomobject]@{ Ok = $true; Status = 400; Failure = $null } }
+        Mock Get-UsageAggregates {
+            $script:Calls++
+            $script:Tokens.Add($ContinuationToken)
+            if ($script:Calls -eq 1) { return [pscustomobject]@{ UsageAggregations = @(New-UsageRow -ResourceUri '/subscriptions/sub-a/resourceGroups/rg-one/providers/Microsoft.Network/networkSecurityGroups/nsg-1'); ContinuationToken = 'page-2' } }
+            if ($script:Calls -eq 2) { throw [System.Net.Http.HttpRequestException]::new('nodename nor servname provided, or not known (management.azure.com:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound)) }
+            [pscustomobject]@{ UsageAggregations = @(New-UsageRow -ResourceUri '/subscriptions/sub-a/resourceGroups/rg-one/providers/Microsoft.Network/networkSecurityGroups/nsg-2'); ContinuationToken = $null }
+        }
+        GetResorceConsumption
+        Should -Invoke Get-UsageAggregates -Times 3 -Exactly
+        $script:Tokens[1] | Should -Be 'page-2'
+        $script:Tokens[2] | Should -Be 'page-2'
+        @(Import-Csv -LiteralPath $Global:ConsumptionFileCsv).Count | Should -Be 2
+        @($Global:ConsumptionFailedSubs).Count | Should -Be 0
+        # The network wait (15 s), not the retry backoff (2 s): no attempt was used.
+        Should -Invoke Start-Sleep -Times 1 -Exactly -ParameterFilter { $Seconds -eq 15 }
+        Should -Invoke Start-Sleep -Times 0 -Exactly -ParameterFilter { $Seconds -eq 2 }
+    }
+
+    It 'waits once for a page that ran out of its own time limit, then <Outcome>' -ForEach @(
+        @{ Outcome = 'reads the same page once with the same token'; Timeouts = 1; Calls = 3; Rows = 2; Failed = 0 }
+        @{ Outcome = 'uses its retries instead of waiting again'; Timeouts = 99; Calls = 6; Rows = 1; Failed = 1 }
+    ) {
+        # A frozen page (no exception, no answer) is what the time limit is for.
+        Test-RdaBoundedTimeout -Exception $script:OwnTimeout | Should -BeTrue
+        $script:Timeouts = $Timeouts
+        $script:ConsumptionWindow = Get-ConsumptionWindow -Now ([datetime]'2026-10-27T10:00:00')
+        $Global:RdaNetworkDown = $false
+        $script:Calls = 0
+        $script:Tokens = [System.Collections.Generic.List[object]]::new()
+        Mock Start-Sleep { }
+        Mock Test-RdaAzureEndpoint { [pscustomobject]@{ Ok = $true; Status = 400; Failure = $null } }
+        Mock Get-UsageAggregates {
+            $script:Calls++
+            $script:Tokens.Add($ContinuationToken)
+            if ($script:Calls -eq 1)
+            {
+                return [pscustomobject]@{ UsageAggregations = @(New-UsageRow -ResourceUri '/subscriptions/sub-a/resourceGroups/rg-one/providers/Microsoft.Network/networkSecurityGroups/nsg-1'); ContinuationToken = 'page-2' }
+            }
+            if ($script:Calls -le 1 + $script:Timeouts)
+            {
+                throw $script:OwnTimeout
+            }
+            [pscustomobject]@{ UsageAggregations = @(New-UsageRow -ResourceUri '/subscriptions/sub-a/resourceGroups/rg-one/providers/Microsoft.Network/networkSecurityGroups/nsg-2'); ContinuationToken = $null }
+        }
+        GetResorceConsumption
+        Should -Invoke Get-UsageAggregates -Times $Calls -Exactly
+        @($script:Tokens | Select-Object -Skip 1 | Where-Object { $_ -ne 'page-2' }).Count | Should -Be 0
+        # One network wait only: a slow answer is not proof the network is down.
+        Should -Invoke Test-RdaAzureEndpoint -Times 1 -Exactly
+        @(Import-Csv -LiteralPath $Global:ConsumptionFileCsv).Count | Should -Be $Rows
+        @($Global:ConsumptionFailedSubs).Count | Should -Be $Failed
+    }
+
+    It 'stops waiting for the network after 10 minutes, reports the subscription incomplete and does not wait again' {
+        $script:ConsumptionWindow = Get-ConsumptionWindow -Now ([datetime]'2026-10-27T10:00:00')
+        $Global:RdaNetworkDown = $false
+        try
+        {
+            Mock Start-Sleep { }
+            Mock Test-RdaAzureEndpoint { [pscustomobject]@{ Ok = $false; Status = $null; Failure = 'DNS failed' } }
+            Mock Get-UsageAggregates { throw [System.Net.Http.HttpRequestException]::new('Name or service not known (management.azure.com:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound)) }
+            GetResorceConsumption
+            $Global:RdaNetworkDown | Should -BeTrue
+            @($Global:ConsumptionFailedSubs).Count | Should -Be 1
+            # One 10-minute wait (7 health checks), then no more tries of the page on the lost network.
+            Should -Invoke Test-RdaAzureEndpoint -Times 7 -Exactly
+            Should -Invoke Get-UsageAggregates -Times 1 -Exactly
+        }
+        finally
+        {
+            $Global:RdaNetworkDown = $false
+        }
     }
 
     It 'retries a billing call that fails with an error it does not recognise (<Case>), and collects the subscription' -ForEach @(

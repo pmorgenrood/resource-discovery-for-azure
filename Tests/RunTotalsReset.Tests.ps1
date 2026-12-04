@@ -249,11 +249,18 @@ Describe 'ResourceInventory.ps1 run directly starts each run with zero run-wide 
         } | Select-Object -First 1
         if (-not $DirectBlock) { throw 'The direct-run block (if (-not $RunAllSubs.IsPresent)) was not found ahead of the run start in ResourceInventory.ps1.' }
 
-        $script:DirectResets = @($DirectBlock.Clauses[0].Item2.Statements | Where-Object {
-                $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and
-                $_.Operator -eq 'Equals' -and
-                $_.Left.Extent.Text -match '^\$Global:\w+$'
-            })
+        # The resets in the block, and the ones the script makes at its top level
+        # ahead of the block for every run (the VM size lists), which a direct run
+        # makes too.
+        function Test-IsReset
+        {
+            param($S)
+            $S -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+            $S.Operator -eq 'Equals' -and
+            $S.Left.Extent.Text -match '^\$Global:\w+$'
+        }
+        $script:DirectResets = @(@($InventoryTop | Where-Object { $_.Extent.EndOffset -le $DirectBlock.Extent.StartOffset -and (Test-IsReset $_) }) +
+            @($DirectBlock.Clauses[0].Item2.Statements | Where-Object { Test-IsReset $_ }))
         # The resets under the block's own condition, as written.
         $script:DirectResetText = ("if ({0})`n{{`n{1}`n}}" -f $DirectBlock.Clauses[0].Item1.Extent.Text, (@($script:DirectResets | ForEach-Object { $_.Extent.Text }) -join "`n"))
 

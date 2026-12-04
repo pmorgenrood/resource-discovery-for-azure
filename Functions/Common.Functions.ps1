@@ -1333,7 +1333,7 @@ function Test-ConsumptionRowsHavePositiveQuantity
 # Pure: the HTTP status carried by an exception or any inner exception
 # (Hyak/Rest exceptions expose .Response.StatusCode, HttpRequestException
 # exposes .StatusCode). Returns an [int] or $null when none is present.
-function Get-ConsumptionErrorStatusCode
+function Global:Get-ConsumptionErrorStatusCode
 {
     param([object]$Exception)
     $Current = $Exception
@@ -1365,6 +1365,87 @@ function Get-ConsumptionErrorStatusCode
         $Depth++
     }
     return $null
+}
+
+# Best-effort extraction of a SERVER-DIRECTED retry delay (seconds) from a failed Azure cmdlet's error (consumption-retry-after header, else the standard Retry-After) so a throttled caller waits exactly as long as the service asks.
+# Handles both RFC 7231 forms (delta-seconds and HTTP-date, parsed invariant/AssumeUniversal); returns >= 0, else 0 so the caller uses its own backoff. NEVER throws - a diagnostics aid must not break the retry loop.
+function Global:Get-RdaRetryAfterSeconds
+{
+    param(
+        [Parameter(Mandatory = $true)]$ErrorRecord
+    )
+
+    # Priority order: the consumption/billing-specific header first (that is what
+    # the Cost Management throttle emits), then the standard HTTP Retry-After.
+    $HeaderNames = @('x-ms-ratelimit-microsoft.consumption-retry-after', 'Retry-After')
+
+    try
+    {
+        # PowerShell may surface the CloudException directly as .Exception or nested
+        # under one or more .InnerException levels; walk the chain (bounded).
+        $Ex = if ($ErrorRecord -is [System.Management.Automation.ErrorRecord]) { $ErrorRecord.Exception } else { $ErrorRecord }
+        $Depth = 0
+        while ($null -ne $Ex -and $Depth -lt 5)
+        {
+            $Headers = $null
+            $ResponseProp = $Ex.PSObject.Properties['Response']
+            if ($ResponseProp -and $null -ne $ResponseProp.Value)
+            {
+                $HeadersProp = $ResponseProp.Value.PSObject.Properties['Headers']
+                if ($HeadersProp) { $Headers = $HeadersProp.Value }
+            }
+
+            if ($null -ne $Headers -and $Headers.Keys)
+            {
+                foreach ($Name in $HeaderNames)
+                {
+                    # Case-insensitive lookup: HTTP header names are
+                    # case-insensitive, but the underlying dictionary is ordinal.
+                    $Raw = $null
+                    foreach ($Key in $Headers.Keys)
+                    {
+                        if ($Key -and $Key.Equals($Name, [System.StringComparison]::OrdinalIgnoreCase))
+                        {
+                            $Raw = @($Headers[$Key])[0]
+                            break
+                        }
+                    }
+                    if ([string]::IsNullOrWhiteSpace($Raw)) { continue }
+
+                    $Raw = ([string]$Raw).Trim()
+
+                    # delta-seconds form (what the consumption header uses).
+                    $Seconds = 0
+                    if ([int]::TryParse($Raw, [ref]$Seconds))
+                    {
+                        if ($Seconds -lt 0) { $Seconds = 0 }
+                        return $Seconds
+                    }
+
+                    # HTTP-date form: wait until that instant. Parse with the
+                    # invariant culture and AssumeUniversal - RFC 7231 HTTP-dates are
+                    # English/GMT, so a non-English-culture host must not fail to parse
+                    # them (which would silently degrade to blind backoff).
+                    $When = [datetimeoffset]::MinValue
+                    if ([datetimeoffset]::TryParse($Raw, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref]$When))
+                    {
+                        $Delta = [int][math]::Ceiling(($When - [datetimeoffset]::UtcNow).TotalSeconds)
+                        if ($Delta -lt 0) { $Delta = 0 }
+                        return $Delta
+                    }
+                }
+            }
+
+            $Ex = $Ex.InnerException
+            $Depth++
+        }
+    }
+    catch
+    {
+        # Best-effort only - fall through to 0 so the caller uses its own backoff.
+    }
+
+    return 0
 }
 
 # Pure: 'Permanent' for the failures a retry cannot change: 400 (malformed
@@ -2127,6 +2208,29 @@ function Test-MetricsIncompleteEntry
     $null -ne $Entry -and $null -ne $Entry.PSObject.Properties['Complete'] -and $Entry.Complete -eq $false
 }
 
+# True for an incomplete entry from a VM size lookup (Get-RdaVmSizeSkus,
+# Source = 'VmSizes'), which the banners name apart from Azure Monitor. An entry
+# without Source (older stream files, offline obfuscation) is a metrics one.
+function Test-VmSizesIncompleteEntry
+{
+    param([object]$Entry)
+    $null -ne $Entry -and $null -ne $Entry.PSObject.Properties['Source'] -and [string]$Entry.Source -eq 'VmSizes'
+}
+
+# 'metrics', 'VM sizes' or 'metrics and VM sizes': which kinds of incomplete
+# entry $Entries holds, for the FAILED (...) banner and the exit-code line that
+# points at it. 'metrics' when it holds neither.
+function Get-MetricsIncompleteHeading
+{
+    param([object[]]$Entries)
+    $Incomplete = @(@($Entries) | Where-Object { Test-MetricsIncompleteEntry -Entry $_ })
+    $HasSizes = @($Incomplete | Where-Object { Test-VmSizesIncompleteEntry -Entry $_ }).Count -gt 0
+    $HasMetrics = @($Incomplete | Where-Object { -not (Test-VmSizesIncompleteEntry -Entry $_) }).Count -gt 0
+    if ($HasSizes -and $HasMetrics) { return 'metrics and VM sizes' }
+    if ($HasSizes) { return 'VM sizes' }
+    return 'metrics'
+}
+
 # The last lines of a run in which the metrics of one or more subscriptions are
 # incomplete because Azure Monitor kept failing: each subscription, then $Advice
 # (the command that collects them again). Run-AllSubscriptions.ps1 and direct
@@ -2135,14 +2239,27 @@ function Test-MetricsIncompleteEntry
 function Write-MetricsIncompleteBanner
 {
     param([object[]]$Entries, [string[]]$Advice)
-    $List = @(Get-MetricsIncompleteEntries -Entries $Entries)
-    if ($List.Count -eq 0) { return }
+    # VM size lookups (Source = 'VmSizes', Get-RdaVmSizeSkus) share this list so
+    # -Resume collects them again, but are named apart: they are not Azure Monitor.
+    # Split by Source before the dedupe by name and id, so a subscription that
+    # failed both keeps both lines.
+    $Incomplete = @(@($Entries) | Where-Object { Test-MetricsIncompleteEntry -Entry $_ })
+    $Sizes = @(Get-MetricsIncompleteEntries -Entries @($Incomplete | Where-Object { Test-VmSizesIncompleteEntry -Entry $_ }))
+    $Metrics = @(Get-MetricsIncompleteEntries -Entries @($Incomplete | Where-Object { -not (Test-VmSizesIncompleteEntry -Entry $_) }))
+    if ($Sizes.Count -eq 0 -and $Metrics.Count -eq 0) { return }
     Write-Host ''
-    Write-Host '=================== FAILED (metrics) ===================' -ForegroundColor Red
-    Write-Host ('Metrics are incomplete for {0} subscription(s): Azure Monitor requests still failed after their retries (throttling, timeout or server error):' -f $List.Count) -ForegroundColor Red
-    foreach ($Entry in $List)
+    Write-Host ('=================== FAILED ({0}) ===================' -f (Get-MetricsIncompleteHeading -Entries $Incomplete)) -ForegroundColor Red
+    if ($Metrics.Count -gt 0)
+    {
+        Write-Host ('Metrics are incomplete for {0} subscription(s): Azure Monitor requests still failed after their retries (throttling, timeout or server error):' -f $Metrics.Count) -ForegroundColor Red
+    }
+    foreach ($Entry in $Metrics)
     {
         Write-Host ('  - {0} ({1})' -f $Entry.Name, $Entry.Id) -ForegroundColor Red
+    }
+    if ($Sizes.Count -gt 0)
+    {
+        Write-Host ('VM sizes incomplete: {0} subscription(s). Compute VM size lookups still failed after their retries for: {1}' -f $Sizes.Count, (($Sizes | ForEach-Object { '{0} ({1})' -f $_.Name, $_.Id }) -join ', ')) -ForegroundColor Red
     }
     foreach ($Line in @($Advice)) { Write-Host $Line -ForegroundColor Red }
     Write-Host '========================================================' -ForegroundColor Red
@@ -2622,4 +2739,870 @@ function Invoke-RdaInsightsProviderPreflight
         $Result.NotRegistered.Add($Id)
     }
     return $Result
+}
+
+# =============================================================================
+# Network resilience: time limits, network-failure detection and one wait for
+# Azure to come back.
+#
+# A dropped connection (a laptop that sleeps, a VPN that reconnects, a DNS
+# outage) fails a call in two ways. A call made while the network is gone fails
+# in seconds, and short retries, spent within about 10 s, would fail every
+# subscription a stream reaches during an outage of about a minute. A call in
+# flight when the connection dies may never return and never throw, so no retry
+# runs at all. The helpers below give a call a time limit, tell a network
+# failure from an Azure answer, and wait for Azure to answer again before the
+# same call is made once more, without using up any of its attempts.
+# =============================================================================
+
+# The seconds one call of each kind may take before it is given up. Each is
+# well above the slowest healthy call seen in run logs (a consumption page took
+# about 3 s, a Resource Graph page well under a minute).
+function Global:Get-RdaCallTimeoutSeconds
+{
+    param([Parameter(Mandatory = $true)][ValidateSet('Graph', 'Consumption', 'Collector', 'Probe')][string]$Kind)
+    switch ($Kind)
+    {
+        'Graph' { return 120 }
+        'Consumption' { return 180 }
+        'Collector' { return 300 }
+        'Probe' { return 15 }
+    }
+}
+
+# The virtual machine sizes Azure offers in $Location to $SubscriptionId
+# (Get-AzComputeResourceSku, resource type virtualMachines), for the
+# VirtualMachines and VMSS collectors, which call it once per subscription and
+# region of their rows. Bounded; a network failure waits for Azure
+# (Wait-RdaNetworkRecovery) and asks again. Kept per subscription and region for
+# the run of ResourceInventory.ps1, so the second collector asks no second time.
+# Throttling, server errors and failures with no HTTP status are retried,
+# waiting the full Retry-After, within one wait budget per subscription of
+# about 10 minutes. Each item keeps only what the collectors read: Name,
+# ResourceType and the vCPUs and MemoryGB capabilities. $null when the sizes
+# could not be read: the collector writes its rows with blank sizes,
+# and the subscription is marked incomplete, once, so -Resume collects it
+# again; with the network marked down no call is made and the subscription is
+# marked the same way. Throws when there is no Azure context.
+function Global:Get-RdaVmSizeSkus
+{
+    param(
+        # '|' joins the parts of the cache keys; no Azure region name holds it.
+        [Parameter(Mandatory = $true)][ValidateScript({ $_ -notmatch '\|' })][string]$Location,
+        # The subscription the collector's rows belong to. Without it, the one
+        # of the Azure context (as a caller that knows no subscription runs it).
+        [ValidateScript({ $_ -notmatch '\|' })][string]$SubscriptionId
+    )
+    # No context throws: the collector then fails and its failure marks the
+    # subscription for -Resume, which a blank answer here could not (no id to mark).
+    $Context = Get-AzContext -ErrorAction Stop
+    $ContextSub = if ($null -ne $Context -and $null -ne $Context.PSObject.Properties['Subscription'] -and $null -ne $Context.Subscription) { [string]$Context.Subscription.Id } else { '' }
+    $SubKey = if (-not [string]::IsNullOrWhiteSpace($SubscriptionId)) { $SubscriptionId } else { $ContextSub }
+    if ($null -eq $Context -or [string]::IsNullOrWhiteSpace($SubKey))
+    {
+        # Stop, so the production SilentlyContinue cannot swallow this throw.
+        $ErrorActionPreference = [System.Management.Automation.ActionPreference]::Stop
+        throw [System.InvalidOperationException]::new(('VM size lookup for {0} requires an Azure subscription context.' -f $Location))
+    }
+    # Subscription ids are GUIDs, so one subscription is one key whatever the case.
+    $SubKey = $SubKey.ToLowerInvariant()
+    # The list is asked for in the context of the subscription it is filed under
+    # (it holds that subscription's restrictions): the current context when it is
+    # that subscription, else a context the same sign-in holds for it
+    # (Get-AzContext -ListAvailable). With neither, the current context is asked:
+    # the vCPUs and memory of a size name are the same in every subscription,
+    # and the answer is still filed under $SubKey.
+    $QueryContext = $Context
+    if (-not [string]::Equals($ContextSub, $SubKey, [System.StringComparison]::OrdinalIgnoreCase))
+    {
+        $AccountId = if ($null -ne $Context.PSObject.Properties['Account'] -and $null -ne $Context.Account) { [string]$Context.Account.Id } else { '' }
+        $Listed = $null
+        try
+        {
+            $Listed = @(Get-AzContext -ListAvailable -ErrorAction Stop | Where-Object {
+                    $null -ne $_ -and $null -ne $_.PSObject.Properties['Subscription'] -and $null -ne $_.Subscription -and [string]$_.Subscription.Id -eq $SubKey -and
+                    ($null -eq $_.PSObject.Properties['Account'] -or $null -eq $_.Account -or [string]$_.Account.Id -eq $AccountId)
+                }) | Select-Object -First 1
+        }
+        catch
+        {
+            Write-Log -Message ('VM size lookup: no saved Azure context could be listed for subscription {0}; asking in the current context. {1}' -f $SubKey, $_.Exception.Message) -Severity 'Info' -NoConsole -ToDebugLog
+        }
+        if ($null -ne $Listed) { $QueryContext = $Listed }
+    }
+    $Cache = Get-Variable -Name 'RdaVmSizeSkuCache' -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+    if ($null -eq $Cache) { $Global:RdaVmSizeSkuCache = @{} }
+    $Key = '{0}|{1}' -f $SubKey, $Location.ToLowerInvariant()
+    # Failures are kept too ($null), so the second collector does not ask again.
+    # Checked first, so a region already read keeps its sizes after a later refusal.
+    if ($Global:RdaVmSizeSkuCache.ContainsKey($Key)) { return $Global:RdaVmSizeSkuCache[$Key] }
+    # A subscription whose lookup was refused (401, 403, 404) asks for no further
+    # region: each would fail the same way.
+    if ($Global:RdaVmSizeSkuCache.ContainsKey($SubKey + '|unavailable')) { return $null }
+    # A Retry-After not waited out, a network lost twice, or a spent wait budget
+    # (for the rest of the run) holds every region of the subscription until the hold ends (Azure answers an earlier request with a
+    # new throttle). The region asked meanwhile is not cached, so a later collector
+    # asks it once the hold is over.
+    $NotBeforeKey = $SubKey + '|retry-not-before'
+    $Deferred = $Global:RdaVmSizeSkuCache.ContainsKey($NotBeforeKey) -and [datetime]::UtcNow -lt $Global:RdaVmSizeSkuCache[$NotBeforeKey]
+    if (-not $Deferred) { $Global:RdaVmSizeSkuCache.Remove($NotBeforeKey) }
+    $Skus = $null
+    $Attempt = 1
+    $NetworkRetried = $false
+    while (-not $Deferred -and -not (Test-RdaNetworkDown))
+    {
+        try
+        {
+            # Only what the collectors read is kept, so the run does not hold every
+            # region's full SKU list (zones, restrictions, every capability).
+            $Skus = @(Invoke-RdaBoundedCommand -CommandName 'Get-AzComputeResourceSku' -Parameters @{ Location = $Location; DefaultProfile = $QueryContext } -TimeoutSeconds (Get-RdaCallTimeoutSeconds -Kind Collector) |
+                    Where-Object { $_.ResourceType -eq 'virtualMachines' } |
+                    ForEach-Object {
+                        $Capabilities = if ($null -ne $_.PSObject.Properties['Capabilities']) { @($_.Capabilities) } else { @() }
+                        [pscustomobject]@{
+                            Name         = $_.Name
+                            ResourceType = $_.ResourceType
+                            Capabilities = @($Capabilities | Where-Object { $null -ne $_ -and @('vCPUs', 'MemoryGB') -contains [string]$_.Name } | ForEach-Object { [pscustomobject]@{ Name = [string]$_.Name; Value = $_.Value } })
+                        }
+                    })
+            # The collectors ask only for regions that hold VMs or scale sets, so no
+            # size at all is an unusable answer: kept as a failure of this region.
+            if ($Skus.Count -eq 0)
+            {
+                Write-Log -Message ('VM size lookup returned no virtual machine size for {0}.' -f $Location) -Severity 'Warning' -NoConsole -ToDebugLog
+                $Skus = $null
+            }
+            break
+        }
+        catch
+        {
+            $Failure = $_
+            Write-Log -Message ('VM size lookup failed for {0}: {1}' -f $Location, $Failure.Exception.Message) -Severity 'Warning' -NoConsole -ToDebugLog
+            $Skus = $null
+            # A network failure is retried once, after the network is back, without
+            # using an attempt. A second one holds the other regions of the subscription
+            # for a while (each would cost up to 300 s more for blank sizes), but only for
+            # a while: the network is temporary, so a later collector asks them again.
+            if (Test-RdaNetworkFailure -Exception $Failure.Exception)
+            {
+                if (-not $NetworkRetried -and (Wait-RdaNetworkRecovery -Activity ('the VM size lookup for {0}' -f $Location)))
+                {
+                    $NetworkRetried = $true
+                    continue
+                }
+                # shortcut: a fixed 5-minute hold; change AddMinutes(5) if regions stay
+                # blank after short outages (shorter) or keep timing out (longer).
+                $Global:RdaVmSizeSkuCache[$NotBeforeKey] = [datetime]::UtcNow.AddMinutes(5)
+                break
+            }
+            # 408, 429 and 5xx are temporary: retried with backoff, at most 4 attempts.
+            # A Retry-After is waited out in full: Azure does not process a request sent
+            # before it ends, and giving up sends the whole subscription to -Resume,
+            # which costs far more than one pause in one stream.
+            $Status = Get-ConsumptionErrorStatusCode -Exception $Failure.Exception
+            # A failure with no HTTP status that is not network loss (a proxy that refused
+            # the tunnel, as .NET 8 reports it, or another failure with no answer) gets
+            # the same short retries, as Resource Graph and usage pages do.
+            $Temporary = $null -eq $Status -or $Status -eq 408 -or $Status -eq 429 -or ($Status -ge 500 -and $Status -le 599)
+            $RetryAfter = if ($Temporary) { [double](Get-RdaRetryAfterSeconds -ErrorRecord $Failure) } else { 0 }
+            if ($Temporary -and $Attempt -lt 4)
+            {
+                $WaitSeconds = if ($RetryAfter -gt 0) { $RetryAfter } else { [math]::Pow(2, $Attempt) }
+                # All lookups of the subscription share one wait budget, counted in
+                # planned seconds (jitter left out), so a stream never waits more than
+                # about that long for one subscription. Once spent, its remaining
+                # regions are skipped until the next run.
+                # shortcut: 600 s is Wait-RdaNetworkRecovery's 10-minute budget, written
+                # again here; change both together if either moves.
+                $WaitBudgetSeconds = 600
+                $WaitKey = $SubKey + '|wait-seconds'
+                $Waited = if ($Global:RdaVmSizeSkuCache.ContainsKey($WaitKey)) { [double]$Global:RdaVmSizeSkuCache[$WaitKey] } else { 0 }
+                if ($Waited + $WaitSeconds -le $WaitBudgetSeconds)
+                {
+                    $Global:RdaVmSizeSkuCache[$WaitKey] = $Waited + $WaitSeconds
+                    Start-Sleep -Seconds ($WaitSeconds + (Get-Random -Maximum 1000) / 1000.0)
+                    $Attempt++
+                    continue
+                }
+                $Global:RdaVmSizeSkuCache[$NotBeforeKey] = [datetime]::MaxValue
+                break
+            }
+            if ($RetryAfter -gt 0) { $Global:RdaVmSizeSkuCache[$NotBeforeKey] = [datetime]::UtcNow.AddSeconds($RetryAfter) }
+            # Only 401, 403 and 404 are of the subscription's whole SKU list, so no
+            # further region is asked. Location is a server-side filter, so any other
+            # failure (400, no status, a temporary one that lasted) stays with this region.
+            if ($Status -in 401, 403, 404) { $Global:RdaVmSizeSkuCache[$SubKey + '|unavailable'] = $true }
+            break
+        }
+    }
+    # Sizes that could not be read leave those rows blank, so the subscription is
+    # marked incomplete, once, the way a metrics gap is (Complete = $false): the
+    # wrappers keep it on the retry list (Get-IncompleteDataReason) and -Resume
+    # collects it again; a direct run exits 3. Source = 'VmSizes' makes the end
+    # banners name VM sizes instead of Azure Monitor.
+    if ($null -eq $Skus -and -not $Global:RdaVmSizeSkuCache.ContainsKey($SubKey + '|incomplete'))
+    {
+        $Global:RdaVmSizeSkuCache[$SubKey + '|incomplete'] = $true
+        if ($null -eq $Global:MetricsFailedSubs) { $Global:MetricsFailedSubs = @() }
+        # The name of the subscription filed: from the run's subscription list, or
+        # from the context when the context is that subscription.
+        $RunSubscriptions = Get-Variable -Name 'Subscriptions' -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+        $RunSub = @(@($RunSubscriptions) | Where-Object { $null -ne $_ -and $null -ne $_.PSObject.Properties['Id'] -and [string]$_.Id -eq $SubKey }) | Select-Object -First 1
+        $SubName = if ($null -ne $RunSub -and $null -ne $RunSub.PSObject.Properties['Name'] -and -not [string]::IsNullOrEmpty([string]$RunSub.Name)) { [string]$RunSub.Name }
+        elseif ([string]::Equals($ContextSub, $SubKey, [System.StringComparison]::OrdinalIgnoreCase) -and -not [string]::IsNullOrEmpty([string]$Context.Subscription.Name)) { [string]$Context.Subscription.Name }
+        else { '(subscription)' }
+        $ReportFolder = if ($Global:DefaultPath) { Split-Path -Path ($Global:DefaultPath.TrimEnd([IO.Path]::DirectorySeparatorChar, '/', '\')) -Leaf } else { $null }
+        $Global:MetricsFailedSubs += [pscustomobject]@{ Name = $SubName; Id = $SubKey; Message = 'VM sizes (CPU and memory) could not be read for one or more regions; those virtual machines and scale sets have blank sizes.'; ReportFolder = $ReportFolder; Complete = $false; Source = 'VmSizes' }
+    }
+    # A region is cached only when its answer is final: one that set a hold is
+    # asked again once the hold ends.
+    if (-not $Deferred -and -not $Global:RdaVmSizeSkuCache.ContainsKey($NotBeforeKey)) { $Global:RdaVmSizeSkuCache[$Key] = $Skus }
+    # Not `return , $Skus`: the collectors wrap the answer in @(), which would make
+    # the whole list one item.
+    return $Skus
+}
+
+# The runspace pool a bounded call of $Command runs in, one per module, with the
+# Az.Accounts and command module this session has loaded (not the newest ones
+# installed: a second version of an Az assembly cannot load into this process).
+# The pools are kept in the AppDomain (Get-RdaBoundedCallState), so every runspace
+# of this process, the ones of ForEach-Object -Parallel included, uses the same
+# pool; a RunspacePool runs many PowerShell instances at once.
+# shortcut: a given-up call keeps its runspace busy until its call ends; after 8
+# of them the pools are replaced (the old ones are left, not disposed, since
+# disposing waits for those calls). Upgrade to a child process per call if long
+# outages leave many runspaces behind.
+function Global:Get-RdaBoundedCallPool
+{
+    param([Parameter(Mandatory = $true)][System.Management.Automation.CommandInfo]$Command)
+    $State = Get-RdaBoundedCallState
+    [System.Threading.Monitor]::Enter($State)
+    try
+    {
+        if ($State.Abandoned -ge 8)
+        {
+            $State.Pools = @{}
+            $State.Abandoned = 0
+        }
+        $Key = [string]$Command.ModuleName
+        if (-not $State.Pools.ContainsKey($Key))
+        {
+            $Session = [initialsessionstate]::CreateDefault2()
+            # Each path once, in order, compared as Ordinal text (Select-Object -Unique
+            # compares with the culture).
+            $SeenPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+            $ModulePaths = @(@(Get-Module -Name 'Az.Accounts') + @($Command.Module) | Where-Object { $null -ne $_ -and $_.Path } | ForEach-Object { [string]$_.Path } | Where-Object { $SeenPaths.Add($_) })
+            if ($ModulePaths.Count -gt 0) { $Session.ImportPSModule([string[]]$ModulePaths) }
+            $Pool = [runspacefactory]::CreateRunspacePool(1, 16, $Session, $Host)
+            $Pool.Open()
+            $State.Pools[$Key] = $Pool
+        }
+        return $State.Pools[$Key]
+    }
+    finally
+    {
+        [System.Threading.Monitor]::Exit($State)
+    }
+}
+
+# The pools of this process and how many bounded calls were given up since they
+# were made: one hashtable { Pools; Abandoned }, kept in the AppDomain, made once
+# under a lock that every runspace of the process shares (an interned string).
+# Change it only while holding a lock on it (System.Threading.Monitor).
+function Global:Get-RdaBoundedCallState
+{
+    $Key = [string]::Intern('Rda.BoundedCallPools')
+    $State = [AppDomain]::CurrentDomain.GetData($Key)
+    if ($null -ne $State) { return $State }
+    [System.Threading.Monitor]::Enter($Key)
+    try
+    {
+        $State = [AppDomain]::CurrentDomain.GetData($Key)
+        if ($null -eq $State)
+        {
+            $State = @{ Pools = @{}; Abandoned = 0 }
+            [AppDomain]::CurrentDomain.SetData($Key, $State)
+        }
+        return $State
+    }
+    finally
+    {
+        [System.Threading.Monitor]::Exit($Key)
+    }
+}
+
+# Runs one cmdlet with a time limit. It returns what the cmdlet returns and
+# throws what it throws (as with -ErrorAction Stop), or throws a
+# TimeoutException when it has not answered after $TimeoutSeconds. A call that
+# runs out of time is told to stop and left behind: Stop-Job, Remove-Job -Force
+# and PowerShell.Stop() wait for the stuck call to return, which on a dead
+# connection is never, so they would hang the caller in its place.
+# The cmdlet runs in another runspace of this process, so it sees the same Azure
+# sign-in; its context is passed in as -DefaultProfile so it also reads the same
+# subscription. A command that is not a cmdlet (a function: a test stand-in or a
+# Pester mock, which exist only in this runspace) runs here, without a limit.
+# -ChangesProcessContext is for a cmdlet that sets the process's Azure context
+# (Set-AzContext -Scope Process): it is not given -DefaultProfile, since it would
+# then change that copy and not the context this runspace reads. The Az profile
+# is one per process, so the switch made in the other runspace is the one this
+# runspace reads after it (Tests/BoundedContextSwitch.Tests.ps1).
+function Global:Invoke-RdaBoundedCommand
+{
+    param(
+        [Parameter(Mandatory = $true)][string]$CommandName,
+        [hashtable]$Parameters = @{},
+        [Parameter(Mandatory = $true)][double]$TimeoutSeconds,
+        [switch]$ChangesProcessContext
+    )
+    $Command = Get-Command -Name $CommandName -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -ne $Command -and $Command.CommandType -eq 'Alias') { $Command = $Command.ResolvedCommand }
+    # RDA_BOUNDED_CALLS=0 runs every call here, without a limit, in the caller's
+    # runspace: a way back if the other runspace misbehaves on some host.
+    if ($env:RDA_BOUNDED_CALLS -eq '0') { $TimeoutSeconds = 0 }
+    if ($null -eq $Command -or $Command.CommandType -ne 'Cmdlet' -or $TimeoutSeconds -le 0)
+    {
+        $InlineParameters = @{} + $Parameters
+        if ($null -ne $Command -and $Command.Parameters -and $Command.Parameters.ContainsKey('ErrorAction')) { $InlineParameters['ErrorAction'] = 'Stop' }
+        return (& $CommandName @InlineParameters)
+    }
+
+    $CallParameters = @{} + $Parameters
+    $CallParameters['ErrorAction'] = 'Stop'
+    if (-not $ChangesProcessContext -and $Command.Parameters.ContainsKey('DefaultProfile') -and -not $CallParameters.ContainsKey('DefaultProfile'))
+    {
+        # Fails closed: without this session's context the other runspace could read
+        # another subscription (its own saved default) and file its data under this one.
+        $Context = try { Get-AzContext -ErrorAction Stop } catch { $null }
+        if ($null -eq $Context) { throw [System.InvalidOperationException]::new(('{0} was not run: no Azure context to pass to it.' -f $Command.Name)) }
+        $CallParameters['DefaultProfile'] = $Context
+    }
+
+    $Shell = [powershell]::Create()
+    $Shell.RunspacePool = Get-RdaBoundedCallPool -Command $Command
+    $null = $Shell.AddCommand($Command).AddParameters($CallParameters)
+    $Handle = $Shell.BeginInvoke()
+    if (-not $Handle.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($TimeoutSeconds)))
+    {
+        $null = $Shell.BeginStop($null, $null)
+        $State = Get-RdaBoundedCallState
+        [System.Threading.Monitor]::Enter($State)
+        try { $State.Abandoned++ } finally { [System.Threading.Monitor]::Exit($State) }
+        (Get-RdaAbandonedCallQueue -Kind Runspace).Enqueue($Shell)
+        $Timeout = [System.TimeoutException]::new(('{0} did not answer within {1} s' -f $Command.Name, $TimeoutSeconds))
+        # Marked as this helper's own limit: a slow answer is not proof the network was down
+        # (Test-RdaBoundedTimeout), so callers repeat such a call only once without counting it.
+        $Timeout.Data['RdaBoundedTimeout'] = $true
+        throw $Timeout
+    }
+    try
+    {
+        return $Shell.EndInvoke($Handle)
+    }
+    catch
+    {
+        # EndInvoke wraps the cmdlet's own error; the caller reads that one.
+        $Failure = $_.Exception
+        for ($Depth = 0; $Depth -lt 4; $Depth++)
+        {
+            if ($Failure -is [System.Management.Automation.MethodInvocationException] -and $null -ne $Failure.InnerException) { $Failure = $Failure.InnerException; continue }
+            if ($Failure -is [System.Management.Automation.ActionPreferenceStopException] -and $null -ne $Failure.ErrorRecord -and -not [object]::ReferenceEquals($Failure.ErrorRecord.Exception, $Failure)) { $Failure = $Failure.ErrorRecord.Exception; continue }
+            break
+        }
+        throw $Failure
+    }
+    finally
+    {
+        $Shell.Dispose()
+    }
+}
+
+# The calls of this process given up while still running, kept in the
+# AppDomain so the runspaces of ForEach-Object -Parallel and thread jobs add to
+# the same lists. 'Runspace' holds the PowerShell instances Invoke-RdaBoundedCommand
+# left; 'ThreadJob' holds the metrics requests left, which keep their
+# Start-ThreadJob slot until they return. Only those still running count
+# (Get-RdaStuckCallCount): one that returns later frees its slot again.
+function Global:Get-RdaAbandonedCallQueue
+{
+    param([ValidateSet('Runspace', 'ThreadJob')][string]$Kind = 'Runspace')
+    $Key = 'Rda.Abandoned.' + $Kind
+    $Queue = [AppDomain]::CurrentDomain.GetData($Key)
+    if ($null -eq $Queue)
+    {
+        $Queue = [System.Collections.Concurrent.ConcurrentQueue[object]]::new()
+        [AppDomain]::CurrentDomain.SetData($Key, $Queue)
+    }
+    return , $Queue
+}
+
+# How many left calls of $Kind are still running (a thread job's State, or a
+# PowerShell instance's invocation state, not yet Completed, Failed or Stopped).
+# -EarlierRuns counts only the calls left before this top-level run started
+# (Reset-RdaNetworkState notes how many each list held then; the lists only
+# grow, in order), so a run can tell its own given-up calls from those of an
+# earlier run in the same PowerShell session.
+function Global:Get-RdaStuckCallCount
+{
+    param([ValidateSet('Runspace', 'ThreadJob')][string]$Kind = 'Runspace', [switch]$EarlierRuns)
+    $Done = @('Completed', 'Failed', 'Stopped')
+    $Limit = [int]::MaxValue
+    if ($EarlierRuns)
+    {
+        $Baseline = Get-Variable -Name 'RdaAbandonedBaseline' -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+        $Limit = if ($Baseline -is [hashtable] -and $Baseline.ContainsKey($Kind)) { [int]$Baseline[$Kind] } else { 0 }
+    }
+    $Count = 0
+    $Index = 0
+    foreach ($Call in (Get-RdaAbandonedCallQueue -Kind $Kind))
+    {
+        if ($Index -ge $Limit) { break }
+        $Index++
+        $State = if ($Call -is [powershell]) { [string]$Call.InvocationStateInfo.State } else { [string]$Call.State }
+        if ($Done -notcontains $State) { $Count++ }
+    }
+    return $Count
+}
+
+# Whether a top-level run (the wrapper, or a direct ResourceInventory.ps1 run)
+# owns its pwsh process: it may set the process's exit code after a Ctrl+C
+# (a plain `exit 130` is not enough under `pwsh -File`, which exits 0 after a
+# Ctrl+C for an advanced script) and may end the process at once when a
+# given-up Azure call would keep it open (Exit-RdaProcess). Either would close
+# a session, so this is true only when the script is the process's startup
+# script (-File, or the script path as pwsh's first value, which pwsh takes as
+# -File) and pwsh was not given -NoExit. -NoExit counts in every form pwsh
+# might take, so anything that could be it keeps the run as in a session: any
+# argument before the script path that starts with 'noe' once leading '-', '/'
+# and dash characters are removed, in any case (pwsh documents -NoExit and
+# -noe). On Linux and macOS pwsh turns '\' in a -File path into '/' before it
+# runs the script (CommandLineParameterParser.NormalizeFilePath), so the same
+# is done here before the comparison; otherwise `pwsh -File '.\script.ps1'`
+# would not be recognised. The arguments are read here only; they are never
+# printed or logged. Returns $false for anything it cannot read, and when the
+# script path is not among the arguments (for example under Start-Job
+# -FilePath, whose job process is started without it).
+function Global:Test-RdaOwnsProcessExit
+{
+    param([bool]$IsStartupScript, [string]$ScriptPath, [object]$ProcessArguments)
+    if (-not $IsStartupScript -or [string]::IsNullOrWhiteSpace($ScriptPath)) { return $false }
+    try
+    {
+        $Arguments = @($ProcessArguments)
+        foreach ($Argument in @($Arguments | Select-Object -Skip 1))
+        {
+            $Text = [string]$Argument
+            if (-not [string]::IsNullOrWhiteSpace($Text))
+            {
+                $Candidate = if ($IsWindows) { $Text } else { $Text.Replace([char]'\', [char]'/') }
+                $IsScript = $false
+                try { $IsScript = [string]::Equals([System.IO.Path]::GetFullPath($Candidate), $ScriptPath, [System.StringComparison]::OrdinalIgnoreCase) }
+                catch { $IsScript = $false }
+                # Everything after the script path is the script's own.
+                if ($IsScript) { return $true }
+            }
+            $Key = $Text.Trim().TrimStart([char]'-', [char]'/', [char]0x2013, [char]0x2014, [char]0x2015)
+            if ($Key.StartsWith('noe', [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+        }
+        return $false
+    }
+    catch
+    {
+        return $false
+    }
+}
+
+# Ends this process with $Code. A call given up while it still waits on a dead
+# connection keeps a thread that `exit` waits for, so the process would never
+# end and the wrapper would wait on it for good. With any such call left, the
+# process is ended at once instead; call this only after every result is saved.
+# -OwnsProcess $false (a run started inside a PowerShell session): the process
+# is the operator's session, so it is not ended; the script ends and the
+# session goes back to its prompt.
+# shortcut: a stream job ended this way shows as Failed in the wrapper about 60
+# s later (its summary file is still read); upgrade to closing the stuck
+# connections if that line confuses runs.
+function Global:Exit-RdaProcess
+{
+    param([int]$Code, [bool]$OwnsProcess = $true)
+    # Every call still stuck keeps the process open, whichever run gave it up;
+    # the line names those of an earlier run in this session apart.
+    $Abandoned = (Get-RdaStuckCallCount -Kind Runspace) + (Get-RdaStuckCallCount -Kind ThreadJob)
+    $Earlier = (Get-RdaStuckCallCount -Kind Runspace -EarlierRuns) + (Get-RdaStuckCallCount -Kind ThreadJob -EarlierRuns)
+    $Count = if ($Earlier -gt 0) { '{0} Azure call(s) ({1} of them given up by an earlier run in this PowerShell session)' -f $Abandoned, $Earlier } else { '{0} Azure call(s)' -f $Abandoned }
+    if ($Abandoned -gt 0 -and $OwnsProcess)
+    {
+        Write-Host ('{0} were given up while still waiting; ending this process directly so they cannot keep it open.' -f $Count) -ForegroundColor DarkYellow
+        [Console]::Out.Flush()
+        [Environment]::Exit($Code)
+    }
+    if ($Abandoned -gt 0)
+    {
+        # A session at a prompt goes back to it; a pwsh started with a command that
+        # does more after this script ends only when that command is done.
+        $Advice = if ((Get-RdaCommandLineKind -ProcessArguments ([Environment]::GetCommandLineArgs())) -eq 'Session') { 'this PowerShell session may not close on its own, so close its window once you are done with it.' }
+        else { 'this pwsh process may not end on its own once its command is done; for unattended runs, start the tool with pwsh -File.' }
+        Write-Host ('{0} were given up while still waiting; {1}' -f $Count, $Advice) -ForegroundColor DarkYellow
+    }
+    exit $Code
+}
+
+# How this pwsh process was started, read from its arguments ($ProcessArguments,
+# [Environment]::GetCommandLineArgs()) only; they are never printed or logged.
+#   'ScriptOnly'  -Command (or -c, -EncodedCommand, -CommandWithArgs) whose text
+#                 runs $ScriptPath and nothing else, optionally followed by
+#                 `exit` or `exit $LASTEXITCODE`, and no -NoExit: the process ends
+#                 when the script does, so a run may end it at once (Exit-RdaProcess)
+#                 without cutting anything short. pwsh documents that -Command runs
+#                 its text and exits unless -NoExit is given.
+#   'Command'     any other -Command, -File or startup argument: the process ends
+#                 once its own command is done, not at a prompt.
+#   'Session'     no command: an interactive session, which stays at its prompt.
+# Anything that cannot be read is 'Command', so a run never ends a process it
+# cannot be sure is its own.
+function Global:Get-RdaCommandLineKind
+{
+    param([string]$ScriptPath, [object]$ProcessArguments)
+    try
+    {
+        $Arguments = @(@($ProcessArguments) | Select-Object -Skip 1 | ForEach-Object { [string]$_ })
+        $CommandText = $null
+        $Started = $false
+        for ($I = 0; $I -lt $Arguments.Count; $I++)
+        {
+            $Key = $Arguments[$I].Trim().TrimStart([char]'-', [char]'/', [char]0x2013, [char]0x2014, [char]0x2015).ToLowerInvariant()
+            if ($Key.StartsWith('noe', [System.StringComparison]::Ordinal)) { return 'Command' }
+            $IsCommand = $Key -eq 'c' -or $Key -eq 'cwa' -or ($Key.Length -ge 2 -and ('command'.StartsWith($Key, [System.StringComparison]::Ordinal) -or 'commandwithargs'.StartsWith($Key, [System.StringComparison]::Ordinal)))
+            $IsEncoded = $Key -eq 'e' -or $Key -eq 'ec' -or ($Key.Length -ge 2 -and 'encodedcommand'.StartsWith($Key, [System.StringComparison]::Ordinal))
+            if ($IsCommand)
+            {
+                $CommandText = (@($Arguments | Select-Object -Skip ($I + 1)) -join ' ')
+                $Started = $true
+                break
+            }
+            if ($IsEncoded)
+            {
+                if ($I + 1 -lt $Arguments.Count) { $CommandText = [System.Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($Arguments[$I + 1])) }
+                $Started = $true
+                break
+            }
+            # -File, or a script path as pwsh's first value: started with a command.
+            if ($Key -eq 'f' -or ($Key.Length -ge 2 -and 'file'.StartsWith($Key, [System.StringComparison]::Ordinal)) -or -not $Arguments[$I].StartsWith('-', [System.StringComparison]::Ordinal)) { return 'Command' }
+            # The pwsh options that take a value (about_Pwsh): the value is skipped.
+            if (@('ex', 'ep', 'executionpolicy', 'if', 'inp', 'inputformat', 'o', 'of', 'outputformat', 'config', 'configurationname', 'configurationfile', 'settings', 'settingsfile', 'wd', 'wo', 'workingdirectory', 'w', 'windowstyle', 'custompipename') -contains $Key) { $I++ }
+        }
+        if (-not $Started) { return 'Session' }
+        if ([string]::IsNullOrWhiteSpace($CommandText) -or [string]::IsNullOrWhiteSpace($ScriptPath)) { return 'Command' }
+        $Errors = $null
+        $Ast = [System.Management.Automation.Language.Parser]::ParseInput($CommandText, [ref]$null, [ref]$Errors)
+        if (@($Errors).Count -gt 0 -or $null -ne $Ast.BeginBlock -or $null -ne $Ast.ProcessBlock) { return 'Command' }
+        $Statements = @($Ast.EndBlock.Statements)
+        if ($Statements.Count -lt 1 -or $Statements.Count -gt 2) { return 'Command' }
+        # The first statement: one command, the script itself (by path, with & or .).
+        $Pipe = $Statements[0]
+        if ($Pipe -isnot [System.Management.Automation.Language.PipelineAst] -or $Pipe.PipelineElements.Count -ne 1) { return 'Command' }
+        $Call = $Pipe.PipelineElements[0]
+        if ($Call -isnot [System.Management.Automation.Language.CommandAst]) { return 'Command' }
+        $Name = $Call.CommandElements[0]
+        $Path = if ($Name -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $Name.Value } else { $null }
+        if ([string]::IsNullOrWhiteSpace($Path)) { return 'Command' }
+        if (-not $IsWindows) { $Path = $Path.Replace([char]'\', [char]'/') }
+        if (-not [string]::Equals([System.IO.Path]::GetFullPath($Path), $ScriptPath, [System.StringComparison]::OrdinalIgnoreCase)) { return 'Command' }
+        # Its arguments are plain values (no subexpression that could run more).
+        foreach ($Element in @($Call.CommandElements | Select-Object -Skip 1))
+        {
+            if ($Element -isnot [System.Management.Automation.Language.CommandParameterAst] -and $Element -isnot [System.Management.Automation.Language.ConstantExpressionAst] -and $Element -isnot [System.Management.Automation.Language.StringConstantExpressionAst]) { return 'Command' }
+        }
+        if ($Statements.Count -eq 2)
+        {
+            $Last = $Statements[1]
+            if ($Last -isnot [System.Management.Automation.Language.ExitStatementAst]) { return 'Command' }
+            # A variable name is read without regard to case, as PowerShell reads it.
+            if ($null -ne $Last.Pipeline -and -not [string]::Equals($Last.Pipeline.Extent.Text, '$LASTEXITCODE', [System.StringComparison]::OrdinalIgnoreCase)) { return 'Command' }
+        }
+        return 'ScriptOnly'
+    }
+    catch
+    {
+        return 'Command'
+    }
+}
+
+# Starts a top-level run (the wrapper, or a direct ResourceInventory.ps1 run)
+# with no network state of an earlier run in the same session: a network
+# marked down would stop every call of this run at once, and the VM size lists
+# cached (or marked unavailable) for a subscription would be reused. It also
+# clears the stream marker, so a strict-mode caller can read it and the log
+# says "this run"; a stream process sets it again after this reset.
+function Global:Reset-RdaNetworkState
+{
+    $Global:RdaNetworkDown = $false
+    $Global:RdaVmSizeSkuCache = @{}
+    $Global:RdaStreamProcess = $false
+    # A direct ResourceInventory.ps1 run sets it again after this reset.
+    $Global:RdaDirectRun = $false
+    # How many given-up calls each list holds as this run starts: the ones before
+    # are an earlier run's (Get-RdaStuckCallCount -EarlierRuns).
+    $Global:RdaAbandonedBaseline = @{
+        Runspace  = (Get-RdaAbandonedCallQueue -Kind Runspace).Count
+        ThreadJob = (Get-RdaAbandonedCallQueue -Kind ThreadJob).Count
+    }
+}
+
+# True once Wait-RdaNetworkRecovery has given up in this process
+# ($Global:RdaNetworkDown). Read with Get-Variable, so a caller under
+# Set-StrictMode that never ran Reset-RdaNetworkState reads $false.
+function Global:Test-RdaNetworkDown
+{
+    [bool](Get-Variable -Name 'RdaNetworkDown' -Scope Global -ValueOnly -ErrorAction SilentlyContinue)
+}
+
+# Every exception in $Exception's chain: inner exceptions, each inner exception
+# of an AggregateException, and an ErrorRecord's exception (at most 20).
+function Global:Get-RdaExceptionChain
+{
+    param([object]$Exception)
+    $Chain = [System.Collections.Generic.List[object]]::new()
+    $Pending = [System.Collections.Generic.Queue[object]]::new()
+    $Pending.Enqueue($Exception)
+    while ($Pending.Count -gt 0 -and $Chain.Count -lt 20)
+    {
+        $Ex = $Pending.Dequeue()
+        if ($null -eq $Ex -or $Chain.Contains($Ex)) { continue }
+        $Chain.Add($Ex)
+        if ($Ex -is [System.AggregateException]) { foreach ($Inner in $Ex.InnerExceptions) { $Pending.Enqueue($Inner) } }
+        if ($null -ne $Ex.PSObject.Properties['InnerException']) { $Pending.Enqueue($Ex.InnerException) }
+        if ($null -ne $Ex.PSObject.Properties['ErrorRecord'] -and $null -ne $Ex.ErrorRecord) { $Pending.Enqueue($Ex.ErrorRecord.Exception) }
+    }
+    return , $Chain
+}
+
+# True when $Exception is (or wraps) the time limit of Invoke-RdaBoundedCommand.
+function Global:Test-RdaBoundedTimeout
+{
+    param([object]$Exception)
+    foreach ($Ex in (Get-RdaExceptionChain -Exception $Exception))
+    {
+        if ($Ex -is [System.Exception] -and $Ex.Data.Contains('RdaBoundedTimeout')) { return $true }
+    }
+    return $false
+}
+
+# True when the call failed because the network did not carry it (DNS,
+# connection refused, reset or unreachable, a TLS handshake cut off, an answer
+# cut off before its end, or no answer in time). A TLS handshake that failed on
+# a certificate, trust or protocol rule is not one.
+# False when the exception carries an HTTP status (401, 403, 429, 5xx: the API
+# retry code handles those) or for any other failure. Read from the exception types and their
+# codes, which are the same on every OS; the message, which is not (macOS:
+# "nodename nor servname provided", Linux: "Name or service not known",
+# Windows: "No such host is known"), is read only when no exception in the
+# chain carries a code.
+function Global:Test-RdaNetworkFailure
+{
+    param([object]$Exception)
+    $Chain = Get-RdaExceptionChain -Exception $Exception
+    foreach ($Ex in $Chain)
+    {
+        $Props = $Ex.PSObject.Properties
+        if ($null -ne $Props['StatusCode'] -and $null -ne $Ex.StatusCode) { return $false }
+        if ($null -ne $Props['Response'] -and $null -ne $Ex.Response -and $null -ne $Ex.Response.PSObject.Properties['StatusCode'] -and $null -ne $Ex.Response.StatusCode) { return $false }
+    }
+    $SocketCodes = @('HostNotFound', 'TryAgain', 'NoData', 'NetworkDown', 'NetworkUnreachable', 'NetworkReset', 'HostDown', 'HostUnreachable', 'ConnectionAborted', 'ConnectionReset', 'ConnectionRefused', 'TimedOut', 'NotConnected', 'Shutdown')
+    $HasCode = $false
+    $TlsFailed = $false
+    foreach ($Ex in $Chain)
+    {
+        if ($Ex -is [System.Net.Sockets.SocketException])
+        {
+            $HasCode = $true
+            if ($SocketCodes -contains [string]$Ex.SocketErrorCode) { return $true }
+        }
+        if ($null -ne $Ex.PSObject.Properties['HttpRequestError'] -and [string]$Ex.HttpRequestError -ne 'Unknown')
+        {
+            $HasCode = $true
+            # ProxyTunnelError is left out: from an HTTP proxy it is a refusal (an HTTP
+            # answer); a lost link inside a SOCKS failure is still found further down the chain.
+            if (@('NameResolutionError', 'ConnectionError', 'ResponseEnded') -contains [string]$Ex.HttpRequestError) { return $true }
+            # Decided after the whole chain is read (below).
+            if ([string]$Ex.HttpRequestError -eq 'SecureConnectionError') { $TlsFailed = $true }
+        }
+        if ($Ex -is [System.TimeoutException] -or $Ex -is [System.Threading.Tasks.TaskCanceledException]) { return $true }
+    }
+    # A TLS handshake that failed. SecureConnectionError says only that the
+    # handshake failed, not why. SslStream reports a certificate, trust or protocol
+    # failure as an AuthenticationException, which waiting cannot cure. A handshake
+    # cut off by a lost link carries an I/O error (IOException) or a socket error
+    # (found above), and only that waits for the network. With neither, it fails
+    # as any other error.
+    if ($TlsFailed)
+    {
+        $Auth = @($Chain | Where-Object { $_ -is [System.Security.Authentication.AuthenticationException] }).Count -gt 0
+        $Io = @($Chain | Where-Object { $_ -is [System.IO.IOException] }).Count -gt 0
+        return ($Io -and -not $Auth)
+    }
+    if ($HasCode) { return $false }
+    foreach ($Ex in $Chain)
+    {
+        # An answer cut off before its end on .NET Core 3.1 to .NET 7 (PowerShell
+        # 7.0 to 7.3), which have no HttpRequestError code: a plain IOException
+        # that the HTTP client itself threw (its Source is the System.Net.Http
+        # assembly), with no inner error. Read from the type and the source, not
+        # from the message, which can be translated. .NET 8 throws HttpIOException,
+        # with the code ResponseEnded (above).
+        if ($Ex.GetType() -eq [System.IO.IOException] -and [string]$Ex.Source -eq 'System.Net.Http' -and $null -eq $Ex.InnerException) { return $true }
+        if ([regex]::IsMatch([string]$Ex.Message, 'nodename nor servname|name or service not known|no such host is known|remote name could not be resolved|temporary failure in name resolution|network is unreachable|no route to host|connection (was )?reset|connection refused', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant')) { return $true }
+    }
+    return $false
+}
+
+# Asks Azure Resource Manager for its root page, without signing in, through
+# .NET only (no OS tool), so it works the same on Windows, Linux and macOS.
+# Returns Ok, Status and, on failure, which step failed (the rule for Ok is in
+# the body). With no -Uri it asks the Resource Manager of the signed-in cloud (Azure China and
+# Azure Government have their own), and management.azure.com when there is none.
+function Global:Test-RdaAzureEndpoint
+{
+    param(
+        [string]$Uri,
+        [double]$TimeoutSeconds = (Get-RdaCallTimeoutSeconds -Kind Probe),
+        # Tests: talk to a local listener even where HTTP_PROXY is set.
+        [switch]$NoProxy
+    )
+    if ([string]::IsNullOrEmpty($Uri))
+    {
+        $Uri = 'https://management.azure.com/'
+        $Context = if (Get-Command -Name 'Get-AzContext' -ErrorAction SilentlyContinue) { try { Get-AzContext -ErrorAction Stop } catch { $null } }
+        if ($null -ne $Context -and $null -ne $Context.PSObject.Properties['Environment'] -and $null -ne $Context.Environment -and -not [string]::IsNullOrEmpty([string]$Context.Environment.ResourceManagerUrl))
+        {
+            $Uri = [string]$Context.Environment.ResourceManagerUrl
+        }
+    }
+    # No redirects: a captive portal answers with one, and the page it leads to is not Azure.
+    $Handler = [System.Net.Http.HttpClientHandler]::new()
+    $Handler.AllowAutoRedirect = $false
+    if ($NoProxy) { $Handler.UseProxy = $false }
+    $Client = [System.Net.Http.HttpClient]::new($Handler)
+    $Client.Timeout = [TimeSpan]::FromSeconds($TimeoutSeconds)
+    try
+    {
+        $Response = $Client.GetAsync($Uri).GetAwaiter().GetResult()
+        $Status = [int]$Response.StatusCode
+        $FromArm = $Response.Headers.Contains('x-ms-request-id') -or $Response.Headers.Contains('x-ms-routing-request-id')
+        # Without those headers (a cloud or proxy that does not send or keep them),
+        # the body is read: Azure Resource Manager answers a failed request with its
+        # error response, a JSON object whose "error" holds a "code" string. A proxy,
+        # gateway or captive portal page is not that.
+        if (-not $FromArm)
+        {
+            $Body = try { $Response.Content.ReadAsStringAsync().GetAwaiter().GetResult() } catch { '' }
+            $Parsed = try { $Body | ConvertFrom-Json -ErrorAction Stop } catch { $null }
+            $FromArm = $null -ne $Parsed -and $null -ne $Parsed.PSObject.Properties['error'] -and $null -ne $Parsed.error -and $null -ne $Parsed.error.PSObject.Properties['code'] -and $Parsed.error.code -is [string] -and -not [string]::IsNullOrWhiteSpace($Parsed.error.code)
+        }
+        $Response.Dispose()
+        # The rule: Ok only when the answer is ARM's (its request id, or its error
+        # response) and is not a redirect (3xx), 407 or 408. With certificate checks on,
+        # an answer at all proves DNS, TCP 443 and TLS to the Resource Manager host work;
+        # it says nothing about access. An ARM 5xx counts as Ok: the network is back and
+        # the API retry code handles the 5xx. Any other answer is never Ok, whatever its
+        # status.
+        if (-not $FromArm -or $Status -eq 407 -or $Status -eq 408 -or ($Status -ge 300 -and $Status -lt 400))
+        {
+            $Reason = if ($FromArm) { 'Azure answered, but a redirect, 407 or 408 does not prove the network is back' } else { 'no ARM request id or error response, so this response does not prove Azure answered' }
+            return [pscustomobject]@{ Ok = $false; Status = $Status; Failure = ('HTTP {0} ({1})' -f $Status, $Reason) }
+        }
+        return [pscustomobject]@{ Ok = $true; Status = $Status; Failure = $null }
+    }
+    catch
+    {
+        $Step = 'HTTPS failed'
+        foreach ($Ex in (Get-RdaExceptionChain -Exception $_.Exception))
+        {
+            if ($Ex -is [System.Threading.Tasks.TaskCanceledException] -or $Ex -is [System.TimeoutException]) { $Step = ('no answer within {0} s' -f $TimeoutSeconds); break }
+            if ($null -ne $Ex.PSObject.Properties['HttpRequestError'])
+            {
+                $Code = [string]$Ex.HttpRequestError
+                if ($Code -eq 'NameResolutionError') { $Step = 'DNS failed'; break }
+                if ($Code -eq 'ConnectionError') { $Step = 'TCP 443 failed'; break }
+                if ($Code -eq 'SecureConnectionError') { $Step = 'TLS failed'; break }
+            }
+            if ($Ex -is [System.Net.Sockets.SocketException] -and [string]$Ex.SocketErrorCode -in 'HostNotFound', 'TryAgain', 'NoData') { $Step = 'DNS failed'; break }
+        }
+        return [pscustomobject]@{ Ok = $false; Status = $null; Failure = $Step }
+    }
+    finally
+    {
+        $Client.Dispose()
+    }
+}
+
+# After a network failure: checks Azure on a growing schedule (15, 30, 60,
+# then every 120 s) for at most $BudgetSeconds (10 minutes), so an outage of a
+# few minutes costs a pause and not a failed subscription. True when Azure
+# answers again: the caller makes the same call once more, counting no attempt.
+# False when it does not: $Global:RdaNetworkDown is set, so every later call in
+# this process stops waiting at once and the run (a stream, or the sequential
+# loop of Run-AllSubscriptions.ps1) stops after the current subscription, which
+# is not counted toward its retry limit, leaving the rest for -Resume.
+# shortcut: each stream waits and checks on its own, so one outage logs once per
+# stream; upgrade to a shared pause file in the inventory folder if one report
+# per run is needed.
+function Global:Wait-RdaNetworkRecovery
+{
+    param(
+        [string]$Activity = 'an Azure call',
+        [int[]]$ScheduleSeconds = @(15, 30, 60, 120),
+        [int]$BudgetSeconds = 600
+    )
+    if (Test-RdaNetworkDown) { return $false }
+    # A schedule with no wait, or a wait under 1 s, would let the loop run without end.
+    $ScheduleSeconds = @($ScheduleSeconds | Where-Object { $_ -ge 1 })
+    if ($ScheduleSeconds.Count -eq 0) { $ScheduleSeconds = @(15, 30, 60, 120) }
+    $Planned = 0
+    $Clock = [System.Diagnostics.Stopwatch]::StartNew()
+    # In a parallel run only this stream pauses and the others go on; a
+    # sequential or direct run pauses as a whole.
+    $Paused = if ([bool](Get-Variable -Name 'RdaStreamProcess' -Scope Global -ValueOnly -ErrorAction SilentlyContinue)) { 'this stream' } else { 'this run' }
+    Write-Log -Message ('[network] Azure could not be reached during {0}; pausing {1}. No subscription attempt is counted.' -f $Activity, $Paused) -Severity 'Warning'
+    # Each check has a fixed time after the wait began, the sum of the schedule so
+    # far: with the default schedule 15 s, 45 s, 105 s, then every 120 s up to
+    # 585 s, all before the 600 s deadline. A slow failed check does not move the
+    # ones after it: the sleep before a check is only what is left until its time.
+    # No check starts at or after the deadline, and a check's own time limit ends
+    # at the deadline. The clock read here is the wall clock, or the sum of the
+    # sleeps asked for when that is later (a test mocks Start-Sleep, so its clock
+    # does not move).
+    $At = 0
+    for ($Check = 1; $true; $Check++)
+    {
+        $At += $ScheduleSeconds[[math]::Min($Check, $ScheduleSeconds.Count) - 1]
+        if ($At -ge $BudgetSeconds) { break }
+        # Whole seconds, so the sleeps are the schedule's own numbers when nothing
+        # else took time; a check starts at most 1 s after its time.
+        $Now = [math]::Max([math]::Floor($Clock.Elapsed.TotalSeconds), $Planned)
+        $Wait = $At - $Now
+        Write-Log -Message ('[network] health check {0} at {1} s' -f $Check, $At) -Severity 'Info'
+        if ($Wait -gt 0)
+        {
+            Start-Sleep -Seconds $Wait
+            $Planned = $Now + $Wait
+        }
+        $Left = $BudgetSeconds - [math]::Max($Clock.Elapsed.TotalSeconds, $Planned)
+        if ($Left -le 0) { break }
+        $Probe = Test-RdaAzureEndpoint -TimeoutSeconds ([math]::Min((Get-RdaCallTimeoutSeconds -Kind Probe), $Left))
+        if ($Probe.Ok)
+        {
+            Write-Log -Message ('[network] Azure answered again (HTTP {0}) after {1}; repeating the same call' -f $Probe.Status, $Clock.Elapsed.ToString('mm\:ss', [cultureinfo]::InvariantCulture)) -Severity 'Info'
+            return $true
+        }
+        Write-Log -Message ('[network] health check {0}: {1}' -f $Check, $Probe.Failure) -Severity 'Warning'
+    }
+    $Global:RdaNetworkDown = $true
+    # A wrapper or stream run names no switch: the command to go on depends on
+    # where the run stopped (none is saved before collection) and on its own
+    # switches (-Fresh with -Resume is refused), and the run prints it at its end.
+    # ResourceInventory.ps1 has no -Resume, so a direct run is told to run its own
+    # command again.
+    $Advice = if ([bool](Get-Variable -Name 'RdaDirectRun' -Scope Global -ValueOnly -ErrorAction SilentlyContinue)) { 'Once Azure can be reached, run the same ResourceInventory.ps1 command again.' } else { 'Once Azure can be reached, run the command this run prints at its end to go on.' }
+    Write-Log -Message ('[network] Azure could not be reached for {0}; stopping safely. {1}' -f $Clock.Elapsed.ToString('mm\:ss', [cultureinfo]::InvariantCulture), $Advice) -Severity 'Error'
+    return $false
 }

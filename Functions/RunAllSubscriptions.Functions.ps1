@@ -84,57 +84,20 @@ function Exit-Wrapper
         try { Stop-Transcript | Out-Null }
         catch { Write-Verbose ("Stop-Transcript on Exit-Wrapper failed: {0}" -f $_.Exception.Message) }
     }
+    # Not a plain exit: a given-up Azure call can keep this process open (see
+    # Exit-RdaProcess, in Common.Functions.ps1, which a test may not load).
+    if (Get-Command -Name 'Exit-RdaProcess' -ErrorAction SilentlyContinue)
+    {
+        Exit-RdaProcess -Code $Code -OwnsProcess ([bool](Get-Variable -Name 'WrapperEndsProcess' -Scope Script -ValueOnly -ErrorAction SilentlyContinue))
+    }
     exit $Code
-}
-
-# Whether a run stopped by Ctrl+C may set the exit code of its pwsh process,
-# which ends that process once the script returns. A plain `exit 130` is not
-# enough under `pwsh -File`: after a Ctrl+C, PowerShell exits 0 for an advanced
-# script (this one has [Parameter()] attributes). Setting the process's code
-# would close a session, so it is done only when the wrapper is the process's
-# startup script (-File, or the script path as pwsh's first value, which pwsh
-# takes as -File) and pwsh was not given -NoExit. -NoExit counts in every form
-# pwsh might take, so anything that could be it keeps the run as in a session:
-# any argument before the script path that starts with 'noe' once leading '-',
-# '/' and dash characters are removed, in any case (pwsh documents -NoExit and
-# -noe). The arguments are read here only; they are never printed or logged.
-# Returns $false for anything it cannot read, and when the script path is not
-# among the arguments (for example under Start-Job -FilePath, whose job process
-# is started without it).
-function Test-WrapperOwnsProcessExit
-{
-    param([bool]$IsStartupScript, [string]$ScriptPath, [object]$ProcessArguments)
-    if (-not $IsStartupScript -or [string]::IsNullOrWhiteSpace($ScriptPath)) { return $false }
-    try
-    {
-        $Arguments = @($ProcessArguments)
-        foreach ($Argument in @($Arguments | Select-Object -Skip 1))
-        {
-            $Text = [string]$Argument
-            if (-not [string]::IsNullOrWhiteSpace($Text))
-            {
-                $IsScript = $false
-                try { $IsScript = [string]::Equals([System.IO.Path]::GetFullPath($Text), $ScriptPath, [System.StringComparison]::OrdinalIgnoreCase) }
-                catch { $IsScript = $false }
-                # Everything after the script path is the script's own.
-                if ($IsScript) { return $true }
-            }
-            $Key = $Text.Trim().TrimStart([char]'-', [char]'/', [char]0x2013, [char]0x2014, [char]0x2015)
-            if ($Key -like 'noe*') { return $false }
-        }
-        return $false
-    }
-    catch
-    {
-        return $false
-    }
 }
 
 # Ends a run stopped by Ctrl+C before every subscription was processed: one
 # line, then exit 130 (128 + SIGINT, the code a shell reports for a command
 # stopped by Ctrl+C), so a scheduler or a script does not read the stop as a
 # clean run. A run started with `pwsh -File` (without -NoExit) gets 130 as the
-# process's exit code (Test-WrapperOwnsProcessExit). A run started inside a
+# process's exit code (Test-RdaOwnsProcessExit). A run started inside a
 # PowerShell session, or by `pwsh -NoExit -File`, goes back to the prompt with
 # $LASTEXITCODE 130 and the session stays open. A `pwsh -Command` run ends
 # with PowerShell's own code for a stopped command, 1. The caller runs this
@@ -1334,6 +1297,37 @@ function Remove-FailedAttempt
     return @($Existing | Where-Object { $_ -and $_.Id -ne $Id })
 }
 
+# The retry list with $Id's count of failed runs set back to its count in
+# $Before, the list before the write-ahead step (0 when it had no entry there).
+# Used when Azure could not be reached for the whole network wait while the sub
+# was collected: the network stopped that run, not the sub, so it does not
+# count toward the retry limit. The entry and its reason stay, so a
+# -ResumeFailedOnly run collects it again.
+function Restore-FailedAttemptCount
+{
+    # [object]: same single-element collapse as Add-FailedAttempt.
+    param([object]$Existing, [object]$Before, [string]$Id)
+    $Prior = @($Before | Where-Object { $_ -and [string]$_.Id -eq $Id }) | Select-Object -First 1
+    $Count = if ($null -ne $Prior) { Get-FailedAttemptCount -Entry $Prior } else { 0 }
+    $List = @($Existing | Where-Object { $_ })
+    foreach ($Entry in @($List | Where-Object { [string]$_.Id -eq $Id })) { $Entry.Attempts = $Count }
+    return $List
+}
+
+# The retry-list reason for a subscription whose collection Azure's network
+# loss stopped (Test-RdaNetworkDown), with one rule for the sequential run and
+# for a stream: a run that wrote its report keeps it and is incomplete, with
+# $IncompleteReason or, when none of its parts recorded a gap, this text; a run
+# that wrote none is named Not Collected by its caller, so $null here.
+# $IncompleteReason as it is when the network is not marked down.
+function Get-NetworkStopIncompleteReason
+{
+    param([AllowNull()][string]$IncompleteReason, [bool]$ReportWritten)
+    $NetworkDown = if (Get-Command -Name 'Test-RdaNetworkDown' -ErrorAction SilentlyContinue) { Test-RdaNetworkDown } else { $false }
+    if (-not $NetworkDown -or -not $ReportWritten -or -not [string]::IsNullOrEmpty($IncompleteReason)) { return $(if ([string]::IsNullOrEmpty($IncompleteReason)) { $null } else { $IncompleteReason }) }
+    return 'Its report was written, but Azure could not be reached for the whole network wait while it was collected, so it is collected again.'
+}
+
 # The retry-list reason for a subscription whose report was written but whose
 # metrics or consumption were skipped or left incomplete, or $null when they
 # were not. ResourceInventory.ps1 appends one entry to $Global:MetricsFailedSubs
@@ -1350,13 +1344,22 @@ function Get-IncompleteDataReason
         [object]$ConsumptionEntries,
         [int]$ConsumptionBefore = 0
     )
-    $NewMetrics = @(@($MetricsEntries | Where-Object { $null -ne $_ }) | Select-Object -Skip ([Math]::Max($MetricsBefore, 0)))
+    $NewEntries = @(@($MetricsEntries | Where-Object { $null -ne $_ }) | Select-Object -Skip ([Math]::Max($MetricsBefore, 0)))
+    # A VM size lookup's entry (Source = 'VmSizes') shares the metrics list but is
+    # named as VM sizes: no metric is missing for it.
+    $NewSizes = @($NewEntries | Where-Object { Test-VmSizesIncompleteEntry -Entry $_ })
+    $NewMetrics = @($NewEntries | Where-Object { -not (Test-VmSizesIncompleteEntry -Entry $_) })
     $NewConsumption = @(@($ConsumptionEntries | Where-Object { $null -ne $_ }) | Select-Object -Skip ([Math]::Max($ConsumptionBefore, 0)))
     $Phases = @()
     if ($NewMetrics.Count -gt 0) { $Phases += 'Metrics' }
+    if ($NewSizes.Count -gt 0) { $Phases += 'VM sizes' }
     if ($NewConsumption.Count -gt 0) { $Phases += 'Consumption' }
     if ($Phases.Count -eq 0) { return $null }
-    $Messages = @(@($NewMetrics) + @($NewConsumption) | ForEach-Object { [string]$_.Message } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+    # Each message once, in order, compared as Ordinal text: Select-Object -Unique
+    # compares with the culture, and th-TH reads two messages that differ only in
+    # punctuation as one.
+    $SeenMessages = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $Messages = @(@($NewMetrics) + @($NewSizes) + @($NewConsumption) | ForEach-Object { [string]$_.Message } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and $SeenMessages.Add($_) })
     if ($Messages.Count -eq 0) { return ('{0} incomplete.' -f ($Phases -join ' and ')) }
     return ('{0} incomplete: {1}' -f ($Phases -join ' and '), ($Messages -join ' '))
 }
@@ -3928,14 +3931,21 @@ function Get-WrapperExitCodeSummary
         # A billing download that failed or stopped part-way, and metrics left
         # incomplete: 3 (5 with a collector failure), as Get-WrapperExitCode.
         [bool]$ConsumptionFailed = $false,
-        [bool]$MetricsIncomplete = $false
+        [bool]$MetricsIncomplete = $false,
+        # The metrics list ($Global:MetricsFailedSubs), so the line names the same
+        # banner as Write-MetricsIncompleteBanner (metrics, VM sizes or both).
+        [object[]]$MetricsEntries = @()
     )
     $CollectorText = 'one or more collectors failed'
     # The causes of 3, each with its banner, in the order the banners print.
     $DataCauses = @(
         if ($AuthSkipped) { [pscustomobject]@{ Text = 'Metrics and/or Consumption were skipped for a sign-in problem'; Banner = 'FAILED (auth)' } }
         if ($ConsumptionFailed) { [pscustomobject]@{ Text = 'the billing download of one or more subscriptions failed or stopped part-way'; Banner = 'FAILED (consumption)' } }
-        if ($MetricsIncomplete) { [pscustomobject]@{ Text = 'the metrics of one or more subscriptions are incomplete'; Banner = 'FAILED (metrics)' } }
+        if ($MetricsIncomplete)
+        {
+            $MetricsHeading = Get-MetricsIncompleteHeading -Entries $MetricsEntries
+            [pscustomobject]@{ Text = ('the {0} of one or more subscriptions are incomplete' -f $MetricsHeading); Banner = ('FAILED ({0})' -f $MetricsHeading) }
+        }
     )
     $AuthText = (@($DataCauses | ForEach-Object Text) -join ' and ')
     $AuthBanner = (@($DataCauses | ForEach-Object Banner) -join ' and ')
@@ -5504,7 +5514,9 @@ function Write-StreamState
 #   NotAttempted           absent, or a list of rows as above, with a Reason:
 #                          the subscriptions the stream did not collect
 #                          because it could not save their write-ahead
-#                          count first (an outcome row: nothing is counted)
+#                          count first, or because Azure could not be
+#                          reached (Network $true when present) (an outcome
+#                          row: nothing is counted)
 #   RunReports             absent, or a list of report records
 #                          (New-CompletedReportRecord): Id text, Name text or
 #                          empty, Zip a path relative to the inventory folder
@@ -5710,11 +5722,21 @@ function Resolve-StreamSummary
                 $Ok = $null -ne $Id -and (& $IsText $Id.Value) -and $Id.Value -ne '' -and ($null -eq $RowName -or (& $IsTextOrEmpty $RowName.Value)) -and ($null -eq $Reason -or (& $IsTextOrEmpty $Reason.Value))
             }
             if (-not $Ok) { $BadRows++; continue }
-            $Rows += [pscustomobject]@{
+            $Checked = [pscustomobject]@{
                 Id     = [string]$Id.Value
                 Name   = if ($null -eq $RowName) { '' } else { [string]$RowName.Value }
                 Reason = if ($null -eq $Reason) { '' } else { [string]$Reason.Value }
             }
+            # A NotAttempted row stopped by network loss (Network $true) is
+            # named as not collected, not as failed; an Incomplete row with it
+            # had its run's count taken back by its stream, so the parent does
+            # not count it again. Any other value is $false.
+            if ($Name -eq 'NotAttempted' -or $Name -eq 'Incomplete')
+            {
+                $Network = $Row.PSObject.Properties['Network']
+                $Checked | Add-Member -NotePropertyName Network -NotePropertyValue ($null -ne $Network -and $Network.Value -is [bool] -and $Network.Value)
+            }
+            $Rows += $Checked
         }
         if ($BadRows -gt 0) { return (& $NotConfirmed ('{0} of its {1} row(s) have no Id, or a Name or Reason that is not text' -f $BadRows, $Name)) }
         $Lists[$Name] = $Rows
@@ -6308,9 +6330,11 @@ function Get-RunSummaryLogContent
     $Failed = @(@($FailedSubscriptions) | Where-Object { $null -ne $_ })
     $Collector = @(@($CollectorFailures) | Where-Object { $null -ne $_ })
     # Metrics skipped for the sign-in, and metrics left incomplete because Azure
-    # Monitor kept failing (Complete = $false), each with its own count.
+    # Monitor kept failing (Complete = $false), each with its own count. VM size
+    # lookups that still failed (Source = 'VmSizes') get their own count too.
     $Metrics = @(@($MetricsFailedSubs) | Where-Object { $null -ne $_ -and -not (Test-MetricsIncompleteEntry -Entry $_) })
-    $MetricsIncomplete = @(Get-MetricsIncompleteEntries -Entries $MetricsFailedSubs)
+    $MetricsIncomplete = @(Get-MetricsIncompleteEntries -Entries @(@($MetricsFailedSubs) | Where-Object { -not (Test-VmSizesIncompleteEntry -Entry $_) }))
+    $SizesIncomplete = @(Get-MetricsIncompleteEntries -Entries @(@($MetricsFailedSubs) | Where-Object { Test-VmSizesIncompleteEntry -Entry $_ }))
     # Consumption by the console's rule (Get-ConsumptionFailureView).
     $ConsumptionView = Get-ConsumptionFailureView -ConsumptionFailedSubs $ConsumptionFailedSubs
     $Consumption = @($ConsumptionView.Subscriptions)
@@ -6457,6 +6481,9 @@ function Get-RunSummaryLogContent
     $Lines.Add(('  Collector failures            : {0}' -f $Collector.Count))
     $Lines.Add(('  Metrics auth-skipped subs     : {0}' -f $Metrics.Count))
     $Lines.Add(('  Metrics incomplete subs       : {0}' -f $MetricsIncomplete.Count))
+    # Written only when there is one, so a log of a run with none reads as the
+    # logs of earlier versions, which have no such line.
+    if ($SizesIncomplete.Count -gt 0) { $Lines.Add(('  VM sizes incomplete subs      : {0}' -f $SizesIncomplete.Count)) }
     $Lines.Add(('  Consumption failed subs       : {0}' -f $Consumption.Count))
     $Lines.Add(('  Consumption sign-in skipped   : {0} subscription(s)' -f $ConsumptionView.SignInSkipped))
 
@@ -6472,7 +6499,7 @@ function Get-RunSummaryLogContent
     # on, with the command the wrapper prints (Get-WrapperRunCommand, this run's
     # switches). The tenant and the subscription stay placeholders: this log
     # never records the target (see $ExcludedParamNames), in either mode.
-    $NotComplete = $WorkLeft -or ($Failed.Count + $Limited.Count + $Metrics.Count + $MetricsIncomplete.Count + $Consumption.Count + $ConsumptionView.SignInSkipped + $MissingTotal + $MissingAtLimit.Count) -gt 0
+    $NotComplete = $WorkLeft -or ($Failed.Count + $Limited.Count + $Metrics.Count + $MetricsIncomplete.Count + $SizesIncomplete.Count + $Consumption.Count + $ConsumptionView.SignInSkipped + $MissingTotal + $MissingAtLimit.Count) -gt 0
     if ($NotComplete)
     {
         $GuideSettings = [ordered]@{}
@@ -6559,6 +6586,12 @@ function Get-RunSummaryLogContent
             $Lines.Add('')
             $Lines.Add('Metrics incomplete subscriptions (detail):')
             foreach ($MetricSub in $MetricsIncomplete) { $Lines.Add(('  - {0} ({1}): {2}' -f [string]$MetricSub.Name, [string]$MetricSub.Id, [string]$MetricSub.Message)) }
+        }
+        if ($SizesIncomplete.Count -gt 0)
+        {
+            $Lines.Add('')
+            $Lines.Add('VM sizes incomplete subscriptions (detail):')
+            foreach ($SizesSub in $SizesIncomplete) { $Lines.Add(('  - {0} ({1}): {2}' -f [string]$SizesSub.Name, [string]$SizesSub.Id, [string]$SizesSub.Message)) }
         }
         if ($Consumption.Count -gt 0)
         {

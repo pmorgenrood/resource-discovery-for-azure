@@ -7,6 +7,8 @@
 #   - RunSummary.log (Get-RunSummaryLogContent);
 #   - each report's Diagnostics log (Write-RdaShareableDiagnosticsLog);
 #   - the main summary (New-RdaAllSubHtmlSummary).
+# An incomplete entry from a VM size lookup (Source = 'VmSizes') is named as VM
+# sizes, not Azure Monitor, in the console banner and the main summary.
 #
 # The wrapper needs Azure to run end to end, so its metrics blocks are lifted
 # from its AST and run as written, as Tests/FailureListSameName.Tests.ps1 does.
@@ -83,7 +85,7 @@ Describe 'Run-AllSubscriptions.ps1 console summary: metrics incomplete apart fro
     It 'counts and lists the subscriptions with incomplete metrics apart from those skipped for the sign-in' {
         $Global:MetricsFailedSubs = $script:Mixed
         $Lines = Invoke-Block $script:ConsoleText
-        $Text = $Lines -join "`n"
+        $Text = [string[]]$Lines -join "`n"
 
         $Text | Should -Match 'Metrics Auth Failures:\s+1 subscription\(s\)'
         $Text | Should -Match 'Metrics Incomplete:\s+2 subscription\(s\)'
@@ -112,7 +114,7 @@ Describe 'RunSummary.log: metrics incomplete apart from metrics auth-skipped' {
 
     It 'gives each its own count and detail section' {
         $Lines = @(Get-RunSummaryLogContent -Visible 3 -Excluded 0 -Eligible 3 -Processed 3 -Skipped 0 -MetricsFailedSubs $script:Mixed)
-        $Text = $Lines -join "`n"
+        $Text = [string[]]$Lines -join "`n"
 
         $Text | Should -Match '(?m)^  Metrics auth-skipped subs\s+:\s+1\s*$'
         $Text | Should -Match '(?m)^  Metrics incomplete subs\s+:\s+2\s*$'
@@ -186,5 +188,76 @@ Describe 'Main summary: metrics incomplete apart from metrics auth-skipped' {
         $Html | Should -Match '<b>Metrics auth-skipped: 1 subscription\(s\)\.</b>'
         $Html | Should -Match '<b>Metrics incomplete: 2 subscription\(s\)\.</b>'
         $Html | Should -Not -Match 'sub-[abc]'
+    }
+}
+
+# A VM size lookup that still failed (Get-RdaVmSizeSkus) is filed with the metrics
+# entries so -Resume collects the subscription again, but with Source = 'VmSizes':
+# the banners must name VM sizes, not Azure Monitor, or the operator looks at the
+# wrong Azure service.
+Describe 'End banners: a VM size entry is named as VM sizes, a metrics entry keeps its text' {
+
+    BeforeAll {
+        $script:SizesMessage = 'VM sizes (CPU and memory) could not be read for one or more regions; those virtual machines and scale sets have blank sizes.'
+        $script:SizesOnly = @([pscustomobject]@{ Name = 'sub-d'; Id = 'sub-d'; Message = $script:SizesMessage; ReportFolder = 'ResourcesReport_d'; Complete = $false; Source = 'VmSizes' })
+        $script:WithSizes = @($script:Mixed) + $script:SizesOnly
+    }
+
+    It 'names VM sizes in the console banner, not Azure Monitor' {
+        $Lines = @(Write-MetricsIncompleteBanner -Entries $script:SizesOnly -Advice @('advice') 6>&1 | ForEach-Object { [string]$_ })
+        $Text = [string[]]$Lines -join "`n"
+        $Text | Should -MatchExactly 'VM sizes incomplete: 1 subscription\(s\)\. Compute VM size lookups still failed after their retries for: sub-d'
+        $Text | Should -Not -MatchExactly 'Azure Monitor'
+        $Lines | Should -Contain '=================== FAILED (VM sizes) ==================='
+        $Text | Should -Not -MatchExactly 'FAILED \(metrics\)'
+        # The wrapper's exit-code line points at the same banner.
+        $Exit = @(Get-WrapperExitCodeSummary -AuthSkipped $false -CollectorsFailed $false -MetricsIncomplete $true -MetricsEntries $script:SizesOnly)
+        $Exit[0] | Should -BeExactly 'Exit code 3: the VM sizes of one or more subscriptions are incomplete (see FAILED (VM sizes)); the rest of the report was made.'
+    }
+
+    It 'keeps the Azure Monitor line in the console banner for metrics entries' {
+        $Lines = @(Write-MetricsIncompleteBanner -Entries $script:WithSizes -Advice @('advice') 6>&1 | ForEach-Object { [string]$_ })
+        $Lines | Should -Contain 'Metrics are incomplete for 2 subscription(s): Azure Monitor requests still failed after their retries (throttling, timeout or server error):'
+        $Lines | Should -Contain 'VM sizes incomplete: 1 subscription(s). Compute VM size lookups still failed after their retries for: sub-d (sub-d)'
+    }
+
+    # One subscription can fail both Azure Monitor and the VM size lookup. The two
+    # entries share Name and Id, so a dedupe before splitting by Source drops one.
+    It 'lists both failure types for one subscription in the console banner (<Order>)' -ForEach @(
+        @{ Order = 'metrics first'; SizesFirst = $false }
+        @{ Order = 'VM sizes first'; SizesFirst = $true }
+    ) {
+        $MetricsEntry = [pscustomobject]@{ Name = 'sub-e'; Id = 'sub-e'; Message = 'm'; ReportFolder = 'ResourcesReport_e'; Complete = $false }
+        $SizesEntry = [pscustomobject]@{ Name = 'sub-e'; Id = 'sub-e'; Message = $script:SizesMessage; ReportFolder = 'ResourcesReport_e'; Complete = $false; Source = 'VmSizes' }
+        $Entries = if ($SizesFirst) { @($SizesEntry, $MetricsEntry) } else { @($MetricsEntry, $SizesEntry) }
+        $Lines = @(Write-MetricsIncompleteBanner -Entries $Entries -Advice @('advice') 6>&1 | ForEach-Object { [string]$_ })
+        $Lines | Should -Contain 'Metrics are incomplete for 1 subscription(s): Azure Monitor requests still failed after their retries (throttling, timeout or server error):'
+        $Lines | Should -Contain 'VM sizes incomplete: 1 subscription(s). Compute VM size lookups still failed after their retries for: sub-e (sub-e)'
+        $Lines | Should -Contain '=================== FAILED (metrics and VM sizes) ==================='
+    }
+
+    It 'names VM sizes in the main summary, with and without names' -ForEach @(
+        @{ Obfuscated = $false; Names = ' for: sub-d</div>' }
+        @{ Obfuscated = $true; Names = ' for those subscriptions.</div>' }
+    ) {
+        $Run = Join-Path $TestDrive ('sizes-' + $Obfuscated)
+        New-Item -ItemType Directory -Path $Run -Force | Out-Null
+        $Out = Join-Path $Run 'main.html'
+        New-RdaAllSubHtmlSummary -RunOutputDirectory $Run -HtmlFile $Out -Obfuscated:$Obfuscated -MetricsFailedSubs $script:SizesOnly | Out-Null
+        $Html = Get-Content -LiteralPath $Out -Raw
+        $Html.Contains('<b>VM sizes incomplete: 1 subscription(s).</b> Compute VM size lookups still failed after their retries' + $Names) | Should -BeTrue
+        if ($Obfuscated) { $Html | Should -Not -Match 'sub-d' }
+        $Html | Should -Not -MatchExactly 'Azure Monitor'
+        $Html | Should -Not -MatchExactly 'Metrics incomplete'
+    }
+
+    It 'keeps the metrics banner for metrics entries next to a VM size entry' {
+        $Run = Join-Path $TestDrive 'sizes-mixed'
+        New-Item -ItemType Directory -Path $Run -Force | Out-Null
+        $Out = Join-Path $Run 'main.html'
+        New-RdaAllSubHtmlSummary -RunOutputDirectory $Run -HtmlFile $Out -MetricsFailedSubs $script:WithSizes | Out-Null
+        $Html = Get-Content -LiteralPath $Out -Raw
+        $Html | Should -MatchExactly '<b>Metrics incomplete: 2 subscription\(s\)\.</b> Azure Monitor requests still failed after their retries \(throttling, timeout or server error\) for: sub-b, sub-c</div>'
+        $Html | Should -MatchExactly '<b>VM sizes incomplete: 1 subscription\(s\)\.</b>[^<]*: sub-d</div>'
     }
 }

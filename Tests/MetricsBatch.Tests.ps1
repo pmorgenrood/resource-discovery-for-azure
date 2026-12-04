@@ -895,6 +895,27 @@ $null = & (Join-Path $RepoRoot 'Extension/Metrics.ps1') -Subscriptions @([pscust
         @($Run.DebugLines | Where-Object { $_ -match 'Batch request failed after 4 attempt\(s\) \(Timed out after 2s\)' }).Count | Should -Be 1
     }
 
+    It 'waits for a batch answer whose body stalls until it ends when RDA_BOUNDED_CALLS is 0' {
+        # The switch turns every time limit off, the batch request's too: the stalled
+        # answer is read in full, not given up after the 2 s limit.
+        $Saved = $env:RDA_BOUNDED_CALLS
+        try
+        {
+            $env:RDA_BOUNDED_CALLS = '0'
+            $Run = Invoke-MetricsRun -Resources @($script:Mixed[2]) -RunName 'batch-stall-unbounded' -Batch -Control @{ StallBodySeconds = 4 } -CallTimeout 2
+        }
+        finally
+        {
+            $env:RDA_BOUNDED_CALLS = $Saved
+        }
+        $Run.Posts.Count | Should -Be 1
+        $Run.Calls.Count | Should -Be 0
+        $Run.Records.Count | Should -Be 4
+        @($Run.Records | Where-Object { $_.MetricError }).Count | Should -Be 0
+        @($Run.DebugLines | Where-Object { $_ -cmatch 'Timed out after' }).Count | Should -Be 0
+        $Run.Seconds | Should -BeGreaterOrEqual 4
+    }
+
     It 'does not retry a request Azure rejects (400) and does not turn batch off' {
         $Disks = @(1..60 | ForEach-Object { New-TestDisk -Name ('disk-{0:d3}' -f $_) })
         $Expected = Invoke-MetricsRun -Resources $Disks -RunName 'per-400'

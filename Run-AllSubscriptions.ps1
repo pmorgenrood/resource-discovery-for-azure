@@ -477,9 +477,6 @@ if (-not (Test-Path -LiteralPath $FunctionsFile -PathType Leaf))
     exit 1
 }
 . $FunctionsFile
-# Read while this is still the top of the call stack: whether a Ctrl+C stop may
-# set the exit code of this pwsh process (see Test-WrapperOwnsProcessExit).
-$WrapperOwnsProcessExit = Test-WrapperOwnsProcessExit -IsStartupScript (@(Get-PSCallStack).Count -eq 1) -ScriptPath $PSCommandPath -ProcessArguments ([Environment]::GetCommandLineArgs())
 
 # Shared cross-cutting helpers (Write-RdaProgress). Same dot-source pattern.
 $CommonFunctionsFile = Join-Path $PSScriptRoot 'Functions/Common.Functions.ps1'
@@ -490,6 +487,20 @@ if (-not (Test-Path -LiteralPath $CommonFunctionsFile -PathType Leaf))
     exit 1
 }
 . $CommonFunctionsFile
+# Read while this is still the top of the call stack: whether a Ctrl+C stop, or
+# a given-up Azure call, may set the exit code of (or end) this pwsh process
+# (see Test-RdaOwnsProcessExit).
+$WrapperOwnsProcessExit = Test-RdaOwnsProcessExit -IsStartupScript (@(Get-PSCallStack).Count -eq 1) -ScriptPath $PSCommandPath -ProcessArguments ([Environment]::GetCommandLineArgs())
+# Whether the end of the run may end this pwsh process at once when a given-up
+# Azure call would keep it open (Exit-RdaProcess): as its startup script, or
+# under a `pwsh -Command` that runs only this script (Get-RdaCommandLineKind),
+# which would end the process right after it anyway.
+$WrapperEndsProcess = $WrapperOwnsProcessExit -or ((Get-RdaCommandLineKind -ScriptPath $PSCommandPath -ProcessArguments ([Environment]::GetCommandLineArgs())) -eq 'ScriptOnly')
+# A run in a session that ran the tool before must not start with that run's
+# network marked down or its VM size lists.
+Reset-RdaNetworkState
+# Nor with the stream marker of an earlier stream run: this is no stream process.
+$Global:RdaStreamProcess = $false
 
 # Turn off the Windows console QuickEdit mode as early as possible so a stray
 # click in the window cannot suspend the run mid-output (the "stuck until I
@@ -519,6 +530,12 @@ $Global:ConsumptionRecordCount = 0
 $Global:ConsumptionFailedSubs = @()
 # The same failures for RunSummary.log: { Name; Id } for each subscription.
 $FailedSubscriptionDetail = @()
+# The subscriptions a sequential run did not collect because Azure could not be
+# reached for the whole network wait ({ Id; Name; Reason }, as a stream's
+# NotAttempted): the one being collected and every one after it. Not failed:
+# no failed run is counted for them, and -Resume collects them.
+$NotAttemptedSubscriptions = @()
+$NetworkStopReason = 'not collected: Azure could not be reached for 10 minutes, so the run stopped; to go on, run the command this run prints at its end'
 # The checked Failed rows of the stream summaries ({ Id; Name; Reason }), for
 # the resume state when a stream could not write its own.
 $StreamSummaryFailed = @()
@@ -544,6 +561,11 @@ $UnreadableStreamSummaries = @()
 # The final summary reads this list to print which subscriptions had metrics
 # skipped, and to set the non-zero wrapper exit code. Empty list = no problem.
 $Global:MetricsFailedSubs = @()
+
+# The VM size lookup's sizes, holds and wait budget (Get-RdaVmSizeSkus). The
+# sequential path runs in this session, so a hold left by an earlier run here
+# (a -Resume after a throttled run) must not skip this run's lookups.
+$Global:RdaVmSizeSkuCache = @{}
 
 # Per-subscription collector failures (#22), aggregated across the whole run.
 # Same pattern and lifecycle as $Global:MetricsFailedSubs above: a list of
@@ -2071,10 +2093,22 @@ if ($ParallelStreams -le 1)
             continue
         }
 
+        # Azure could not be reached for the whole network wait
+        # (Wait-RdaNetworkRecovery): the rest is not started, as in a parallel
+        # stream, so none of it waits 10 minutes more or has a failed run
+        # counted. Named as not collected; -Resume collects them.
+        if ($Global:RdaNetworkDown)
+        {
+            $NotAttemptedSubscriptions += [pscustomobject]@{ Id = $Sub.Id; Name = $Sub.Name; Reason = $NetworkStopReason }
+            continue
+        }
+
         # Write-ahead count (fail-safe rule): one more failed run is saved and
         # read back before the sub is collected (Save-WriteAheadAttempt); only a
         # good result takes it away (Remove-FailedAttempt below) and a failure
         # only sets the reason. A count that cannot be saved stops the run here.
+        # The list before it, for a run the network stops (below).
+        $FailedBeforeWriteAhead = $FailedAttempts
         $WriteAhead = Save-WriteAheadAttempt -Path $ResumeStateFile -Tenant $TenantID -Id $Sub.Id -Name $Sub.Name -CompletedIds $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports
         if (-not $WriteAhead.Saved)
         {
@@ -2090,6 +2124,9 @@ if ($ParallelStreams -le 1)
         # Set at the end of the try and at the start of the catch. When the
         # finally finds it unset, the try was stopped by Ctrl+C.
         $SubscriptionHandled = $false
+        # Whether this sub's run kept a report, for a stop by network loss (below).
+        $NewReport = $null
+        $SubThrew = $false
         try
         {
             # ResourceInventory.ps1 ends without `exit` when it succeeds, and
@@ -2174,7 +2211,18 @@ if ($ParallelStreams -le 1)
             $NewReport = New-CompletedReportRecord -InventoryRoot $InventoryRoot -Id $Sub.Id -Name $Sub.Name -ZipPath $Global:ZipOutputFile -Obfuscated ([bool]$Obfuscate)
             if ($null -ne $NewReport) { $RunReports = @(@($RunReports) + $NewReport) }
             $IncompleteReason = Get-IncompleteDataReason -MetricsEntries $Global:MetricsFailedSubs -MetricsBefore $MetricsGapsBefore -ConsumptionEntries $Global:ConsumptionFailedSubs -ConsumptionBefore $ConsumptionGapsBefore
-            if ($null -eq $NewReport)
+            # A run whose network wait gave up while it was collected, and that still wrote its
+            # report, is incomplete, as a stream names it.
+            $IncompleteReason = Get-NetworkStopIncompleteReason -IncompleteReason $IncompleteReason -ReportWritten ($null -ne $NewReport)
+            if ($null -eq $NewReport -and (Test-RdaNetworkDown))
+            {
+                # No report and the network lost: named Not Collected below, as a
+                # stream names it, and not a run that left no zip. Its count row
+                # goes, as in a stream, so the output check does not look for its zip.
+                $SubResourceCounts = @($SubResourceCounts | Where-Object { $null -ne $_ -and [string]$_.Id -ne $Sub.Id })
+                $StateChanged = $false
+            }
+            elseif ($null -eq $NewReport)
             {
                 # The run left no zip, so there is no report a later -Resume could
                 # carry: the sub is not completed (the write-ahead step already
@@ -2214,6 +2262,7 @@ if ($ParallelStreams -le 1)
         catch
         {
             $SubscriptionHandled = $true
+            $SubThrew = $true
             # Surface the full exception chain so failures (e.g. report/JSON write
             # errors, OOM in long CloudShell runs, file-handle leaks) are
             # diagnosable instead of being summarised to a single line. See #16.
@@ -2290,10 +2339,14 @@ if ($ParallelStreams -le 1)
             try { $DiagLines | Out-File -LiteralPath $DiagFile -Append -Encoding utf8 }
             catch { Write-Verbose ("DiagFile write failed at {0}: {1}" -f $DiagFile, $_.Exception.Message) }
 
-            $FailedSubscriptions += $Sub.Name
             # The write-ahead step already took any earlier completion of this
-            # sub out, so a later -Resume collects it again.
-            $FailedSubscriptionDetail += [pscustomobject]@{ Name = $Sub.Name; Id = $Sub.Id }
+            # sub out, so a later -Resume collects it again. Stopped by the
+            # network: named as not collected below instead.
+            if (-not $Global:RdaNetworkDown)
+            {
+                $FailedSubscriptions += $Sub.Name
+                $FailedSubscriptionDetail += [pscustomobject]@{ Name = $Sub.Name; Id = $Sub.Id }
+            }
             # Persist the failure to the resume-state file so a future run with
             # -ResumeFailedOnly can target it. Use the exception message as the
             # Reason so the operator can see at a glance why each sub failed
@@ -2307,6 +2360,19 @@ if ($ParallelStreams -le 1)
         finally
         {
             if (-not $SubscriptionHandled) { Exit-WrapperInterrupted -InventoryRoot $InventoryRoot -OwnsProcessExit $WrapperOwnsProcessExit }
+        }
+
+        # Azure could not be reached for the whole network wait while this sub
+        # was collected: the network stopped it, not the sub, so the write-ahead
+        # count is taken back (Wait-RdaNetworkRecovery says no attempt is
+        # counted). It stays on the retry list with its reason. A run that
+        # kept its report is incomplete (above); one that kept none, or
+        # failed, is named as not collected, as a stream names them.
+        if ((Test-RdaNetworkDown) -and $CompletedIds -notcontains $Sub.Id)
+        {
+            if ($SubThrew -or $null -eq $NewReport) { $NotAttemptedSubscriptions += [pscustomobject]@{ Id = $Sub.Id; Name = $Sub.Name; Reason = $NetworkStopReason } }
+            $FailedAttempts = Restore-FailedAttemptCount -Existing $FailedAttempts -Before $FailedBeforeWriteAhead -Id $Sub.Id
+            Save-CompletedSubscriptionIds -Path $ResumeStateFile -Tenant $ResumeScope -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports
         }
 
         Write-Host "-----------------------------------" -ForegroundColor Gray
@@ -2399,6 +2465,7 @@ else
         {
             $Sub = $PendingSubscriptions[0]
             # Write-ahead count, as in the sequential branch.
+            $FailedBeforeWriteAhead = $FailedAttempts
             $WriteAhead = Save-WriteAheadAttempt -Path $ResumeStateFile -Tenant $ResumeScope -Id $Sub.Id -Name $Sub.Name -CompletedIds $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports
             if (-not $WriteAhead.Saved)
             {
@@ -2411,6 +2478,8 @@ else
             Write-Host "Processing subscription: $($Sub.Name) ($($Sub.Id))" -ForegroundColor Cyan
             # Same Ctrl+C check as the sequential branch above.
             $SubscriptionHandled = $false
+            $NewReport = $null
+            $SubThrew = $false
             try
             {
                 # Cleared first, as in the sequential branch above.
@@ -2452,8 +2521,16 @@ else
                 }
                 $NewReport = New-CompletedReportRecord -InventoryRoot $InventoryRoot -Id $Sub.Id -Name $Sub.Name -ZipPath $Global:ZipOutputFile -Obfuscated ([bool]$Obfuscate)
                 $IncompleteReason = Get-IncompleteDataReason -MetricsEntries $Global:MetricsFailedSubs -MetricsBefore $MetricsGapsBefore -ConsumptionEntries $Global:ConsumptionFailedSubs -ConsumptionBefore $ConsumptionGapsBefore
+                # The same rule for a run the network stopped as the sequential branch.
+                $IncompleteReason = Get-NetworkStopIncompleteReason -IncompleteReason $IncompleteReason -ReportWritten ($null -ne $NewReport)
                 if ($null -ne $NewReport) { $CompletedReports = @(@($CompletedReports) + $NewReport); $RunReports = @(@($RunReports) + $NewReport) }
-                if ($null -eq $NewReport)
+                if ($null -eq $NewReport -and (Test-RdaNetworkDown))
+                {
+                    # No report and the network lost: named Not Collected below, as
+                    # in the sequential branch; only its count row goes.
+                    $SubResourceCounts = @($SubResourceCounts | Where-Object { $null -ne $_ -and [string]$_.Id -ne $Sub.Id })
+                }
+                elseif ($null -eq $NewReport)
                 {
                     # Same as the sequential branch: a run that left no zip does not
                     # complete the sub (counted by the write-ahead step).
@@ -2482,6 +2559,7 @@ else
             catch
             {
                 $SubscriptionHandled = $true
+                $SubThrew = $true
                 # Match the sequential branch's diagnostic detail so users do not
                 # get a degraded error report when -ParallelStreams collapses to a
                 # single subscription. Mirrors the catch handler around line 615.
@@ -2501,10 +2579,13 @@ else
                 }
                 try { $DiagLines | Out-File -LiteralPath $DiagFile -Append -Encoding utf8 }
                 catch { Write-Verbose ("DiagFile write failed at {0}: {1}" -f $DiagFile, $_.Exception.Message) }
-                $FailedSubscriptions += $Sub.Name
                 # Same as the sequential branch: the write-ahead step already took
-                # any earlier completion out.
-                $FailedSubscriptionDetail += [pscustomobject]@{ Name = $Sub.Name; Id = $Sub.Id }
+                # any earlier completion out, and a network stop is named below.
+                if (-not $Global:RdaNetworkDown)
+                {
+                    $FailedSubscriptions += $Sub.Name
+                    $FailedSubscriptionDetail += [pscustomobject]@{ Name = $Sub.Name; Id = $Sub.Id }
+                }
                 # Mirror the sequential branch: persist failure to the
                 # resume-state file so -ResumeFailedOnly works even for the
                 # single-sub-collapses-to-inline corner case.
@@ -2516,6 +2597,14 @@ else
             finally
             {
                 if (-not $SubscriptionHandled) { Exit-WrapperInterrupted -InventoryRoot $InventoryRoot -OwnsProcessExit $WrapperOwnsProcessExit }
+            }
+            # As in the sequential branch: a run the network stopped is not counted,
+            # and is named as not collected only when it kept no report or failed.
+            if ((Test-RdaNetworkDown) -and $CompletedIds -notcontains $Sub.Id)
+            {
+                if ($SubThrew -or $null -eq $NewReport) { $NotAttemptedSubscriptions += [pscustomobject]@{ Id = $Sub.Id; Name = $Sub.Name; Reason = $NetworkStopReason } }
+                $FailedAttempts = Restore-FailedAttemptCount -Existing $FailedAttempts -Before $FailedBeforeWriteAhead -Id $Sub.Id
+                Save-CompletedSubscriptionIds -Path $ResumeStateFile -Tenant $ResumeScope -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports
             }
         }
         # Skip the parallel orchestration entirely; fall through to the
@@ -2896,12 +2985,20 @@ else
                         $StreamNotStarted += @($Read.Failed | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.Id) -and [string]$_.Id -ne '<unknown>' } |
                                 ForEach-Object { [pscustomobject]@{ Id = [string]$_.Id; Name = [string]$_.Name; Reason = [string]$_.Reason; NotCounted = $NotCounted } })
                     }
-                    # The subs this stream did not collect: it could not save their
-                    # write-ahead count first. Named as failed; nothing is counted
-                    # for them (they keep the entry they had).
+                    # The subs this stream did not collect; nothing is counted for
+                    # them (they keep the entry they had). Stopped by network loss
+                    # (Network): nothing went wrong with the subscription, so it
+                    # is named under Not Collected, as in a sequential run, and
+                    # -Resume collects it. Not saved before collection: the stream
+                    # itself failed, so it is named as failed.
                     foreach ($n in @($Read.NotAttempted))
                     {
                         $StreamNotAttemptedIds += [string]$n.Id
+                        if ($n.Network -eq $true)
+                        {
+                            $NotAttemptedSubscriptions += [pscustomobject]@{ Id = [string]$n.Id; Name = [string]$n.Name; Reason = [string]$n.Reason }
+                            continue
+                        }
                         $FailedSubscriptions += ("{0} (stream-{1}: {2})" -f $n.Name, $S.StreamId, $n.Reason)
                         $FailedSubscriptionDetail += [pscustomobject]@{ Name = $n.Name; Id = $n.Id }
                     }
@@ -3215,7 +3312,9 @@ else
             # holds only the parent's entry because a save did not reach the disk)
             # goes on the retry list here as one more failed run, so
             # -ResumeFailedOnly retries it and the count stays right.
-            foreach ($FailedEntry in @($StreamFailedEntries | Where-Object { $null -ne $_ -and $FailedThisRunIds -notcontains [string]$_.Id }))
+            # An incomplete row of a run the network stopped (Network) is not counted:
+            # its stream took its write-ahead count back on purpose.
+            foreach ($FailedEntry in @($StreamFailedEntries | Where-Object { $null -ne $_ -and $FailedThisRunIds -notcontains [string]$_.Id -and -not ($_.PSObject.Properties['Network'] -and $_.Network -eq $true) }))
             {
                 $EntryName = if ($FailedEntry.PSObject.Properties['Name']) { [string]$FailedEntry.Name } else { '' }
                 $EntryReason = if ($FailedEntry.PSObject.Properties['Reason']) { [string]$FailedEntry.Reason } else { '' }
@@ -3669,7 +3768,7 @@ if ($ExpectedZipCount -gt 0)
         Write-Host ""
         $GapConsumptionIncomplete = @(Get-ConsumptionIncompleteEntries -Entries $Global:ConsumptionFailedSubs).Count -gt 0
         $GapMetricsIncomplete = @(Get-MetricsIncompleteEntries -Entries $Global:MetricsFailedSubs).Count -gt 0
-        foreach ($ExitLine in @(Get-WrapperExitCodeSummary -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -SubscriptionsFailed $GapSubscriptionsFailed -UnreadableStreams $UnreadableStreamSummaries -VerificationGap $true -ReportMade $false -ConsumptionFailed $GapConsumptionIncomplete -MetricsIncomplete $GapMetricsIncomplete))
+        foreach ($ExitLine in @(Get-WrapperExitCodeSummary -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -SubscriptionsFailed $GapSubscriptionsFailed -UnreadableStreams $UnreadableStreamSummaries -VerificationGap $true -ReportMade $false -ConsumptionFailed $GapConsumptionIncomplete -MetricsIncomplete $GapMetricsIncomplete -MetricsEntries $Global:MetricsFailedSubs))
         {
             Write-Host $ExitLine -ForegroundColor Yellow
         }
@@ -3715,7 +3814,7 @@ if (@($UncarriedSkipped).Count -gt 0)
     Write-Host ""
     $GapConsumptionIncomplete = @(Get-ConsumptionIncompleteEntries -Entries $Global:ConsumptionFailedSubs).Count -gt 0
     $GapMetricsIncomplete = @(Get-MetricsIncompleteEntries -Entries $Global:MetricsFailedSubs).Count -gt 0
-    foreach ($ExitLine in @(Get-WrapperExitCodeSummary -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -SubscriptionsFailed $GapSubscriptionsFailed -UnreadableStreams $UnreadableStreamSummaries -VerificationGap $true -ReportMade $false -ConsumptionFailed $GapConsumptionIncomplete -MetricsIncomplete $GapMetricsIncomplete))
+    foreach ($ExitLine in @(Get-WrapperExitCodeSummary -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -SubscriptionsFailed $GapSubscriptionsFailed -UnreadableStreams $UnreadableStreamSummaries -VerificationGap $true -ReportMade $false -ConsumptionFailed $GapConsumptionIncomplete -MetricsIncomplete $GapMetricsIncomplete -MetricsEntries $Global:MetricsFailedSubs))
     {
         Write-Host $ExitLine -ForegroundColor Yellow
     }
@@ -4170,8 +4269,11 @@ if ($MetricsFailures.Count -gt 0)
 }
 
 # Metrics left incomplete because Azure Monitor kept failing (Complete = $false),
-# with their own count, apart from the sign-in skips above.
-$MetricsIncompleteList = @(Get-MetricsIncompleteEntries -Entries $Global:MetricsFailedSubs)
+# with their own count, apart from the sign-in skips above. VM size lookups that
+# still failed (Source = 'VmSizes') share that list, but get their own lines: no
+# metric row is missing for them.
+$MetricsIncompleteList = @(Get-MetricsIncompleteEntries -Entries @(@($Global:MetricsFailedSubs) | Where-Object { -not (Test-VmSizesIncompleteEntry -Entry $_) }))
+$SizesIncompleteList = @(Get-MetricsIncompleteEntries -Entries @(@($Global:MetricsFailedSubs) | Where-Object { Test-VmSizesIncompleteEntry -Entry $_ }))
 if ($MetricsIncompleteList.Count -gt 0)
 {
     Write-Host ""
@@ -4181,6 +4283,17 @@ if ($MetricsIncompleteList.Count -gt 0)
         Write-Host ("  - {0} ({1}): {2}" -f $m.Name, $m.Id, $m.Message) -ForegroundColor Yellow
     }
     Write-Host "  Note: the failed metrics are in the output report with MetricError set." -ForegroundColor Yellow
+    Write-Host ""
+}
+if ($SizesIncompleteList.Count -gt 0)
+{
+    Write-Host ""
+    Write-Host ("VM Sizes Incomplete:     {0} subscription(s)" -f $SizesIncompleteList.Count) -ForegroundColor Yellow
+    foreach ($s in $SizesIncompleteList)
+    {
+        Write-Host ("  - {0} ({1}): {2}" -f $s.Name, $s.Id, $s.Message) -ForegroundColor Yellow
+    }
+    Write-Host "  Note: their virtual machines and scale sets have blank CPU and memory in the output report." -ForegroundColor Yellow
     Write-Host ""
 }
 
@@ -4266,6 +4379,12 @@ elseif ($PendingRetryCount -gt 0)
         Write-Host ("Until their role check passes, every later run that continues this run checks them again. A run without -Resume continues it until it started more than {0} days ago (-ResumeMaxAgeDays), then starts a new run, which keeps them on the retry list; once one has failed 3 runs in a row it is no longer retried without -RetryLimitReached. To start over instead, {1}." -f $ResumeMaxAgeDays, (Get-RunGoOnCommand -StateKept $true -ResumeFailedOnly ([bool]$ResumeFailedOnly))) -ForegroundColor Yellow
     }
 }
+if ($NotAttemptedSubscriptions.Count -gt 0)
+{
+    Write-Host ("Not Collected:           {0} ({1}) - Azure could not be reached for 10 minutes, so the run stopped before it collected them; no failed run is counted for them" -f $NotAttemptedSubscriptions.Count, (@($NotAttemptedSubscriptions | ForEach-Object { $_.Name }) -join ', ')) -ForegroundColor Yellow
+    Write-Host "Once Azure can be reached, continue the run to collect them:" -ForegroundColor Yellow
+    Write-Host ('  ' + (Get-WrapperRunCommand -TenantID $TenantID -Mode '-Resume' -Settings $RetryCommandSettings)) -ForegroundColor Yellow
+}
 if ($UnreadableStreamSummaries.Count -gt 0)
 {
     # Not failed subscriptions: the stream's reports may well be in the
@@ -4321,11 +4440,12 @@ if ($null -ne $BundleBuildError -or $InventoryFolderGone) { $ExitTwoReasons += '
 # -ResumeFailedOnly run left out of it, give 2 too; a failed billing download
 # or incomplete metrics give 3 (5 with a collector failure).
 if ($MissingReportCount -gt 0) { $ExitTwoReasons += 'a report of this run is missing from the consolidated zip (see FAILED (report missing) below)' }
+if ($NotAttemptedSubscriptions.Count -gt 0) { $ExitTwoReasons += 'a subscription was not collected because Azure could not be reached (see Not Collected)' }
 if ($ZipOwedIds.Count -gt 0) { $ExitTwoReasons += 'the reports of subscriptions completed earlier in the run are not in this -ResumeFailedOnly zip (see Not finished above)' }
 $ConsumptionIncomplete = @(Get-ConsumptionIncompleteEntries -Entries $Global:ConsumptionFailedSubs).Count -gt 0
 $MetricsIncompleteRun = @(Get-MetricsIncompleteEntries -Entries $Global:MetricsFailedSubs).Count -gt 0
 $WrapperExitCode = Get-WrapperExitCode -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -SubscriptionsFailed ($SubscriptionsFailed -or $UnreadableStreamSummaries.Count -gt 0) -ReportsMissing ($ExitTwoReasons.Count -gt 0) -ConsumptionFailed $ConsumptionIncomplete -MetricsIncomplete $MetricsIncompleteRun
-$ExitCodeLines = @(Get-WrapperExitCodeSummary -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -SubscriptionsFailed $SubscriptionsFailed -UnreadableStreams $UnreadableStreamSummaries -ReportMade ($null -ne $OuterZipFile -and (Test-Path -LiteralPath $OuterZipFile)) -OtherReasons $ExitTwoReasons -ConsumptionFailed $ConsumptionIncomplete -MetricsIncomplete $MetricsIncompleteRun)
+$ExitCodeLines = @(Get-WrapperExitCodeSummary -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -SubscriptionsFailed $SubscriptionsFailed -UnreadableStreams $UnreadableStreamSummaries -ReportMade ($null -ne $OuterZipFile -and (Test-Path -LiteralPath $OuterZipFile)) -OtherReasons $ExitTwoReasons -ConsumptionFailed $ConsumptionIncomplete -MetricsIncomplete $MetricsIncompleteRun -MetricsEntries $Global:MetricsFailedSubs)
 
 # --- Fold run-level extras into the consolidated bundle --------------
 # Make the single AllSubscriptions zip the customer receives self-contained.
@@ -4378,7 +4498,7 @@ if ($null -ne $OuterZipFile -and (Test-Path -LiteralPath $OuterZipFile))
             -Streams $ParallelStreams -StreamsSource $StreamsSrc `
             -Concurrency $ConcurrencyLimit -ConcurrencySource $ConcurrencySrc `
             -CommandSettings $RetryCommandSettings `
-            -WorkLeft:(($FailedSubscriptions.Count -gt 0) -or ($RetryOwedCount -gt 0) -or ($NotCollected.Count -gt 0) -or ($ZipOwedIds.Count -gt 0) -or ($MissingReportCount -gt 0)) `
+            -WorkLeft:(($FailedSubscriptions.Count -gt 0) -or ($NotAttemptedSubscriptions.Count -gt 0) -or ($RetryOwedCount -gt 0) -or ($NotCollected.Count -gt 0) -or ($ZipOwedIds.Count -gt 0) -or ($MissingReportCount -gt 0)) `
             -ExitCodeLines $ExitCodeLines `
             -Obfuscated:$Obfuscate
         $RunSummaryLines | Out-File -LiteralPath (Join-Path $BundleStage 'RunSummary.log') -Encoding utf8
@@ -4510,7 +4630,7 @@ $CleanRun = $false
 # keeps it too: that file may hold a failure, so the run is not known to be
 # fully successful.
 $ResumeStateClearTried = $false
-if ($FailedSubscriptions.Count -eq 0 -and $RetryOwedCount -eq 0 -and $NotCollected.Count -eq 0 -and $ZipOwedIds.Count -eq 0 -and $null -eq $BundleBuildError -and -not ($MissingReportCount -gt 0) -and $UnreadableStreamSummaries.Count -eq 0 -and $LeftStreamFiles.Count -eq 0 -and -not $RunEndUnreadable -and (Test-Path -LiteralPath $ResumeStateFile -PathType Leaf))
+if ($FailedSubscriptions.Count -eq 0 -and $RetryOwedCount -eq 0 -and $NotCollected.Count -eq 0 -and $ZipOwedIds.Count -eq 0 -and $null -eq $BundleBuildError -and -not ($MissingReportCount -gt 0) -and $UnreadableStreamSummaries.Count -eq 0 -and $LeftStreamFiles.Count -eq 0 -and -not $RunEndUnreadable -and $NotAttemptedSubscriptions.Count -eq 0 -and (Test-Path -LiteralPath $ResumeStateFile -PathType Leaf))
 {
     $ResumeStateClearTried = $true
     try
@@ -4717,10 +4837,17 @@ if ($WrapperTranscriptStarted)
     catch { Write-Verbose ("Stop-Transcript on normal completion failed: {0}" -f $_.Exception.Message) }
 }
 
+# Everything is saved by now. Each exit below goes through Exit-RdaProcess
+# (Common.Functions.ps1), since a given-up Azure call can keep this process
+# open after a plain exit. The plain exit after it is for a copy of these
+# lines run without that helper.
+$EndThroughExitRdaProcess = [bool](Get-Command -Name 'Exit-RdaProcess' -ErrorAction SilentlyContinue)
+
 # No consolidated zip means no report of this run is in it: exit 2, as for the
 # per-subscription verification gap, ahead of codes 3-5.
 if ($null -ne $BundleBuildError -or $InventoryFolderGone)
 {
+    if ($EndThroughExitRdaProcess) { Exit-RdaProcess -Code 2 -OwnsProcess $WrapperEndsProcess }
     exit 2
 }
 
@@ -4729,14 +4856,17 @@ if ($null -ne $BundleBuildError -or $InventoryFolderGone)
 # keeps its code; the stop above names the file either way.
 if ($StreamStateNotMoved.Count -gt 0 -and $WrapperExitCode -ne 2)
 {
+    if ($EndThroughExitRdaProcess) { Exit-RdaProcess -Code 1 -OwnsProcess $WrapperEndsProcess }
     exit 1
 }
 if ($WrapperExitCode -ne 0)
 {
+    if ($EndThroughExitRdaProcess) { Exit-RdaProcess -Code $WrapperExitCode -OwnsProcess $WrapperEndsProcess }
     exit $WrapperExitCode
 }
 # A clean run sets its exit code too. Without it, a PowerShell session that
 # starts the run (Cloud Shell, a calling script) reads $LASTEXITCODE as it was
 # before the run, for example 130 or 2 from an earlier run.
+if ($EndThroughExitRdaProcess) { Exit-RdaProcess -Code 0 -OwnsProcess $WrapperEndsProcess }
 exit 0
 

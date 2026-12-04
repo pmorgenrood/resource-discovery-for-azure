@@ -139,6 +139,42 @@ Describe 'Invoke-AzGraphQuerySafe retry behavior' {
 
     Context 'Other transient statuses (500, 502, 504, 408) and a request that throws are retried' {
 
+        BeforeAll {
+            # The real helper's marked timeout, made once and shared by the cases below.
+            # Wait-Event is a slow cmdlet that honours stop requests; a 5 s wait given
+            # 0.3 s is only a way to get the helper's real timeout exception. The compiled
+            # cmdlet in NetworkResilience.Tests.ps1 is the test that models a call that
+            # ignores a stop request. The wait below lets the given-up call end before any
+            # case runs, so it cannot hold a runspace during them.
+            $StuckBefore = Get-RdaStuckCallCount -Kind Runspace
+            $SavedBoundedCalls = $env:RDA_BOUNDED_CALLS
+            $script:OwnTimeout = $null
+            try
+            {
+                # The kill switch would run Wait-Event inline, and it would then not time out.
+                $env:RDA_BOUNDED_CALLS = $null
+                try
+                {
+                    Invoke-RdaBoundedCommand -CommandName 'Wait-Event' -Parameters @{ SourceIdentifier = 'rda-test-never-raised'; Timeout = 5 } -TimeoutSeconds 0.3
+                }
+                catch
+                {
+                    $script:OwnTimeout = $_.Exception
+                }
+            }
+            finally
+            {
+                $env:RDA_BOUNDED_CALLS = $SavedBoundedCalls
+            }
+            # Thread.Sleep, because Start-Sleep may be mocked here.
+            $Deadline = [datetime]::UtcNow.AddSeconds(20)
+            while ((Get-RdaStuckCallCount -Kind Runspace) -gt $StuckBefore -and [datetime]::UtcNow -lt $Deadline)
+            {
+                [System.Threading.Thread]::Sleep(100)
+            }
+            Get-RdaStuckCallCount -Kind Runspace | Should -Be $StuckBefore
+        }
+
         It 'retries HTTP <Status>' -TestCases @(@{ Status = 500 }, @{ Status = 502 }, @{ Status = 504 }, @{ Status = 408 }) {
             param($Status)
             $script:Answers = [System.Collections.Generic.Queue[object]]::new()
@@ -152,12 +188,90 @@ Describe 'Invoke-AzGraphQuerySafe retry behavior' {
         }
 
         It 'retries when Invoke-AzRestMethod itself throws (network failure)' {
+            # The request is repeated after the network wait, which uses no attempt.
+            $Global:RdaNetworkDown = $false
             $script:Calls = 0
+            Mock -CommandName Test-RdaAzureEndpoint -MockWith { [pscustomobject]@{ Ok = $true; Status = 400; Failure = $null } }
+            Mock -CommandName Write-Log -MockWith { }
             Mock -CommandName Invoke-AzRestMethod -MockWith { $script:Calls++; if ($script:Calls -eq 1) { throw 'No such host is known.' }; New-GraphResponse -Rows @(@{ count_ = 5 }) }
 
             $Result = Invoke-AzGraphQuerySafe -Query 'resources | summarize count()' -SubscriptionId $script:Sub
             $Result.data.count_ | Should -Be 5
             Should -Invoke -CommandName Invoke-AzRestMethod -Exactly -Times 2
+            # The network wait (15 s) instead of a backoff that would use up an attempt.
+            Should -Invoke -CommandName Test-RdaAzureEndpoint -Exactly -Times 1
+            Should -Invoke -CommandName Start-Sleep -Exactly -Times 1 -ParameterFilter { $Seconds -eq 15 }
+        }
+
+        # HttpRequestError and this constructor are .NET 8 (PowerShell 7.4) and later.
+        It 'retries a failed proxy tunnel with backoff, without the network wait' -Skip:($null -eq ('System.Net.Http.HttpRequestError' -as [type])) {
+            # A SOCKS handshake that ended early: ProxyTunnelError around a plain
+            # IOException. It is not proof the network is down, so the normal
+            # transient retry handles it.
+            $Global:RdaNetworkDown = $false
+            $script:Calls = 0
+            Mock -CommandName Test-RdaAzureEndpoint -MockWith { [pscustomobject]@{ Ok = $true; Status = 400; Failure = $null } }
+            Mock -CommandName Write-Log -MockWith { }
+            Mock -CommandName Invoke-AzRestMethod -MockWith {
+                $script:Calls++
+                if ($script:Calls -eq 1)
+                {
+                    throw [System.Net.Http.HttpRequestException]::new([System.Net.Http.HttpRequestError]::ProxyTunnelError, 'request failed', [System.IO.IOException]::new('handshake ended early'), $null)
+                }
+                New-GraphResponse -Rows @(@{ count_ = 6 })
+            }
+
+            $Result = Invoke-AzGraphQuerySafe -Query 'resources | summarize count()' -SubscriptionId $script:Sub
+            $Result.data.count_ | Should -Be 6
+            Should -Invoke -CommandName Invoke-AzRestMethod -Exactly -Times 2
+            Should -Invoke -CommandName Test-RdaAzureEndpoint -Exactly -Times 0
+            Should -Invoke -CommandName Start-Sleep -Exactly -Times 1 -Scope It
+            Should -Invoke -CommandName Start-Sleep -Exactly -Times 0 -Scope It -ParameterFilter { $Seconds -eq 15 }
+        }
+
+        It 'waits once for a request that ran out of its own time limit, then <Outcome>' -TestCases @(
+            @{ Outcome = 'recovers on the next request'; Timeouts = 1; Requests = 2 }
+            @{ Outcome = 'gives up after its attempts instead of waiting again'; Timeouts = 99; Requests = 5 }
+        ) {
+            param($Timeouts, $Requests)
+            # A frozen call (no exception, no answer) is what the time limit is for.
+            Test-RdaBoundedTimeout -Exception $script:OwnTimeout | Should -BeTrue
+            $script:Timeouts = $Timeouts
+            $Global:RdaNetworkDown = $false
+            $script:Calls = 0
+            Mock -CommandName Test-RdaAzureEndpoint -MockWith { [pscustomobject]@{ Ok = $true; Status = 400; Failure = $null } }
+            Mock -CommandName Write-Log -MockWith { }
+            Mock -CommandName Invoke-AzRestMethod -MockWith {
+                $script:Calls++
+                if ($script:Calls -le $script:Timeouts)
+                {
+                    throw $script:OwnTimeout
+                }
+                New-GraphResponse -Rows @(@{ count_ = 5 })
+            }
+
+            $Msg = $null
+            $Result = $null
+            try
+            {
+                $Result = Invoke-AzGraphQuerySafe -Query 'resources | summarize count()' -SubscriptionId $script:Sub
+            }
+            catch
+            {
+                $Msg = $_.Exception.Message
+            }
+            Should -Invoke -CommandName Invoke-AzRestMethod -Exactly -Times $Requests
+            # One network wait only: a slow answer is not proof the network is down.
+            Should -Invoke -CommandName Test-RdaAzureEndpoint -Exactly -Times 1
+            if ($Timeouts -eq 1)
+            {
+                $Result.data.count_ | Should -Be 5
+            }
+            else
+            {
+                $Msg | Should -MatchExactly 'did not answer within'
+                $Msg | Should -Match 'after 4 attempt\(s\)'
+            }
         }
     }
 

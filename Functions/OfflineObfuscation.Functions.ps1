@@ -1220,24 +1220,39 @@ function ConvertFrom-RdaDiagnosticsText
     if ($Lines.Count -eq 0 -or $Headers -cnotcontains $Lines[0]) { throw 'the diagnostics log does not start as the run writes it' }
 
     # The writer's fixed shape: the head (to Tool version), then five sections in this
-    # order, each after a blank line; the four failure sections state their entry count.
+    # order, each after a blank line; each failure section states its entry count.
     # A failure message is printed as given, so it can hold a blank line and a line that
     # reads like a section header. The sections are therefore found as the one way of
     # placing the five headers (each after a blank line, in order) under which every
     # failure section holds exactly the entries it states; none or more than one is refused.
-    $Patterns = @('^Phase timings:$', '^Collector failures: (\d+)$', '^Metrics auth-skipped subscriptions: (\d+)$', '^Metrics incomplete subscriptions: (\d+)$', '^Consumption failed/incomplete subscriptions: (\d+)$')
+    # A sixth section, VM size lookups that still failed, comes last. The writer
+    # that adds it writes no failure text: each of its entries is one line that ends
+    # in '(message not kept)' or '(message not kept: <facts>)'. So the six sections
+    # are read only when every line from the first line that reads like the sixth
+    # header on is blank, a section header or an entry in that form; text there (a
+    # failure message that holds a line like the sixth header) makes the log read
+    # with the five, whatever its text holds.
+    $Patterns = @('^Phase timings:$', '^Collector failures: (\d+)$', '^Metrics auth-skipped subscriptions: (\d+)$', '^Metrics incomplete subscriptions: (\d+)$', '^Consumption failed/incomplete subscriptions: (\d+)$', '^VM sizes incomplete subscriptions: (\d+)$')
     $Candidates = @(foreach ($P in $Patterns) { , @(for ($i = 1; $i -lt $Lines.Count; $i++) { if ($Lines[$i] -cmatch $P -and $Lines[$i - 1] -eq '') { $i } }) })
+    $KeptForm = '^  \[sub [^\]]*\] (?:[^:]+: )?\(message not kept(?:: [^\r\n]+)?\)\z'
+    $FailureHeader = '^(?:Collector failures|Metrics auth-skipped subscriptions|Metrics incomplete subscriptions|Consumption failed/incomplete subscriptions|VM sizes incomplete subscriptions): \d+$'
+    # From the first line that reads like the sixth header on, any line that is not
+    # blank, not a header and not an entry in that form is failure text.
+    $FailureFrom = if ($Candidates[5].Count -gt 0) { $Candidates[5][0] } else { $Lines.Count }
+    $HasText = @(for ($i = $FailureFrom; $i -lt $Lines.Count; $i++) { if ($Lines[$i] -ne '' -and -not [regex]::IsMatch($Lines[$i], $FailureHeader, [System.Text.RegularExpressions.RegexOptions]::CultureInvariant) -and -not [regex]::IsMatch($Lines[$i], $KeptForm, [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)) { $i } }).Count -gt 0
+    if ($Candidates[5].Count -eq 0 -or $HasText) { $Patterns = @($Patterns[0..4]); $Candidates = @($Candidates[0..4]) }
+    $LastSi = $Patterns.Count - 1
     $EntryStart = '^  \[sub (.*?)\] '
     # The lines of a section: from its header to the blank line before the next one.
     $Block = { param([int]$From, [int]$To) if ($To -lt $From) { , @() } else { , @($Lines[$From..$To]) } }
     $Fits = { param([int[]]$At)
-        for ($Si = 1; $Si -lt 5; $Si++)
+        for ($Si = 1; $Si -le $LastSi; $Si++)
         {
             $Stated = [int]([regex]::Match($Lines[$At[$Si]], '(\d+)$').Value)
-            $End = if ($Si -lt 4) { $At[$Si + 1] - 2 } else { $Lines.Count - 1 }
-            if ($Si -lt 4 -and $Lines[$At[$Si + 1] - 1] -ne '') { return $false }
+            $End = if ($Si -lt $LastSi) { $At[$Si + 1] - 2 } else { $Lines.Count - 1 }
+            if ($Si -lt $LastSi -and $Lines[$At[$Si + 1] - 1] -ne '') { return $false }
             $Body = & $Block ($At[$Si] + 1) $End
-            if ($Si -eq 4) { while ($Body.Count -gt 0 -and $Body[-1] -eq '') { $Body = @($Body | Select-Object -SkipLast 1) } }
+            if ($Si -eq $LastSi) { while ($Body.Count -gt 0 -and $Body[-1] -eq '') { $Body = @($Body | Select-Object -SkipLast 1) } }
             $Starts = @($Body | Where-Object { $_ -cmatch $EntryStart }).Count
             if ($Starts -ne $Stated -or ($Body.Count -gt 0 -and $Body[0] -cnotmatch $EntryStart)) { return $false }
         }
@@ -1289,9 +1304,9 @@ function ConvertFrom-RdaDiagnosticsText
         if ($Text -cmatch '^\(message not kept: ([^\r\n]+)\)\z' -and (Test-RdaDiagnosticFacts $Matches[1]) -and ($Section -eq 4 -or $Matches[1] -cnotmatch 'page=')) { return $Matches[1] }
         return ''
     }
-    for ($Si = 1; $Si -lt 5; $Si++)
+    for ($Si = 1; $Si -le $LastSi; $Si++)
     {
-        $End = if ($Si -lt 4) { $At[$Si + 1] - 2 } else { $Lines.Count - 1 }
+        $End = if ($Si -lt $LastSi) { $At[$Si + 1] - 2 } else { $Lines.Count - 1 }
         $Last = $null
         foreach ($Line in (& $Block ($At[$Si] + 1) $End))
         {
@@ -1303,7 +1318,7 @@ function ConvertFrom-RdaDiagnosticsText
                 # Per section, the labels its writers give: a collector or metrics-incomplete
                 # entry its subscription; a metrics sign-in skip '(unknown)' when the run had none
                 # (ResourceInventory.ps1); a consumption sign-in skip '(auth)'.
-                $Labels = switch ($Si) { 1 { '<guid>', '' } 2 { '<guid>', '(unknown)' } 3 { '<guid>', '' } 4 { '<guid>', '(auth)', '' } }
+                $Labels = switch ($Si) { 1 { '<guid>', '' } 2 { '<guid>', '(unknown)' } 3 { '<guid>', '' } 4 { '<guid>', '(auth)', '' } 5 { '<guid>', '' } }
                 if ($Id -cnotin $Labels) { throw 'a failure entry of the diagnostics log names a subscription as a run does not' }
                 $Rest = $Line.Substring($Matches[0].Length)
                 if ($Si -eq 1)
@@ -1317,13 +1332,14 @@ function ConvertFrom-RdaDiagnosticsText
                 {
                     $Last = [pscustomobject]@{ Id = $Id; Name = $null; Message = $Rest; ReportFolder = $ReportFolder }
                     $Last | Add-Member -NotePropertyName Facts -NotePropertyValue (& $ReadFacts $Rest $Si)
-                    if ($Si -eq 3) { $Last | Add-Member -NotePropertyName Complete -NotePropertyValue $false }
+                    if ($Si -eq 3 -or $Si -eq 5) { $Last | Add-Member -NotePropertyName Complete -NotePropertyValue $false }
+                    if ($Si -eq 5) { $Last | Add-Member -NotePropertyName Source -NotePropertyValue 'VmSizes' }
                     if ($Si -eq 4) { $Out.ConsumptionFailedSubs.Add($Last) } else { $Out.MetricsFailedSubs.Add($Last) }
                 }
             }
             else { $Last.Message += "`n" + $Line }
         }
-        if ($Si -eq 4 -and $null -ne $Last) { $Last.Message = $Last.Message.TrimEnd("`n") }
+        if ($Si -eq $LastSi -and $null -ne $Last) { $Last.Message = $Last.Message.TrimEnd("`n") }
     }
     return $Out
 }
@@ -1342,11 +1358,18 @@ function Get-RdaExitCodeLineSet
             [string]$Value.Value
         })
     $Set = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $MetricsKind = [pscustomobject]@{ Name = 'entry'; Id = 'm'; Complete = $false }
+    $SizesKind = [pscustomobject]@{ Name = 'entry'; Id = 's'; Complete = $false; Source = 'VmSizes' }
+    $EntryKinds = @(, @($MetricsKind)) + @(, @($SizesKind)) + @(, @($MetricsKind, $SizesKind))
     for ($Bits = 0; $Bits -lt 256; $Bits++)
     {
-        $On = { param($n) ($Bits -band (1 -shl $n)) -ne 0 }
-        $Other = if (& $On 7) { $Reasons } else { @() }
-        foreach ($L in @(Get-WrapperExitCodeSummary -AuthSkipped (& $On 0) -CollectorsFailed (& $On 1) -SubscriptionsFailed (& $On 2) -VerificationGap (& $On 3) -ReportMade (& $On 4) -ConsumptionFailed (& $On 5) -MetricsIncomplete (& $On 6) -OtherReasons $Other)) { [void]$Set.Add([string]$L) }
+        $On = @(for ($Bit = 0; $Bit -lt 9; $Bit++) { ($Bits -band (1 -shl $Bit)) -ne 0 })
+        $Other = if ($On[7]) { $Reasons } else { @() }
+        # The metrics cause names its banner by the kinds of entry: metrics, VM sizes or both.
+        foreach ($Kinds in $EntryKinds)
+        {
+            foreach ($L in @(Get-WrapperExitCodeSummary -AuthSkipped (& $On 0) -CollectorsFailed (& $On 1) -SubscriptionsFailed (& $On 2) -VerificationGap (& $On 3) -ReportMade (& $On 4) -ConsumptionFailed (& $On 5) -MetricsIncomplete (& $On 6) -OtherReasons $Other -MetricsEntries $Kinds)) { [void]$Set.Add([string]$L) }
+        }
     }
     $script:RdaExitCodeLineSet = $Set
     return $Set
@@ -1393,6 +1416,7 @@ function ConvertFrom-RdaRunSummaryText
         'Collector failures (detail):'                                                                                   = 'Health Collector failures'
         'Metrics auth-skipped subscriptions (detail):'                                                                   = 'Health Metrics auth-skipped subs'
         'Metrics incomplete subscriptions (detail):'                                                                     = 'Health Metrics incomplete subs'
+        'VM sizes incomplete subscriptions (detail):'                                                                    = 'Health VM sizes incomplete subs'
         'Consumption failed subscriptions (detail):'                                                                     = 'Health Consumption failed subs'
     }
     # The wrapper's own parameter names, from its param block.
@@ -1695,7 +1719,10 @@ function ConvertFrom-RdaRunSummaryText
     $A.MissingReportCount = [int]$Counts['Report missing'] + $AtLimitMissing
     $A.ConsumptionRecordCount = [int]$Counts['Health Consumption records collected']
     $A.CollectorFailures = & $Count $Counts['Health Collector failures'] $Plain
+    # The VM sizes count is written only when above 0 (a log without it has none).
     $A.MetricsFailedSubs = @(& $Count $Counts['Health Metrics auth-skipped subs'] $Plain) + @(& $Count $Counts['Health Metrics incomplete subs'] { param($i) [pscustomobject]@{ Name = 'entry'; Id = ('m-{0}' -f $i); Complete = $false } })
+    # The VM size entries share the metrics list (Source = 'VmSizes').
+    $A.MetricsFailedSubs += @(for ($i = 0; $i -lt [int]$Counts['Health VM sizes incomplete subs']; $i++) { [pscustomobject]@{ Name = 'entry'; Id = "s-$i"; Complete = $false; Source = 'VmSizes' } })
     # A sign-in skip is an '(auth)' row, one per subscription (Get-ConsumptionFailureView).
     $A.ConsumptionFailedSubs = @(& $Count $Counts['Health Consumption failed subs'] $Plain) + @(& $Count $Counts['Health Consumption sign-in skipped'] { param($i) [pscustomobject]@{ Name = 'entry'; Id = '(auth)'; SubscriptionId = ('auth-{0}' -f $i) } })
     # The sections whose every line the read-back holds (parameters, host, counts, health) are
@@ -1945,8 +1972,8 @@ function Get-RdaPageFailedCollector
 
 # The metrics and consumption failure entries a plain main summary (New-RdaAllSubHtmlSummary)
 # was built with, read back from what it shows: the banner counts (consumption issues,
-# metrics auth-skipped, metrics incomplete) and the report folders whose row it marks
-# 'consumption' or 'metrics incomplete'. Entries carry no name: under -Obfuscate the
+# metrics auth-skipped, metrics incomplete, VM sizes incomplete) and the report folders
+# whose row it marks 'consumption', 'metrics' or 'VM sizes' incomplete. Entries carry no name: under -Obfuscate the
 # summary prints counts and marks only. Throws when the page is cut off (the writer
 # always ends it the same way, with at least one table row), or (with -RunSummary, the
 # run summary's Health counts) when its counts do not fit the run summary's.
@@ -1960,18 +1987,22 @@ function ConvertFrom-RdaMainSummaryMark
     $ConsumpN = & $Count '<b>(\d+) subscription\(s\) had consumption \(billing\) issues\.</b>'
     $AuthN = & $Count '<b>Metrics auth-skipped: (\d+) subscription\(s\)\.</b>'
     $IncompleteN = & $Count '<b>Metrics incomplete: (\d+) subscription\(s\)\.</b>'
+    # -cmatch: the page is this tool's own text, so case is exact (a case-blind match uses the culture).
+    $SizesN = if ($Html -cmatch '<b>VM sizes incomplete: (\d+) subscription\(s\)\.</b>') { [int]$Matches[1] } else { 0 }
     $ConsumpFolders = [System.Collections.Generic.List[string]]::new()
     $MetricsFolders = [System.Collections.Generic.List[string]]::new()
+    $SizesFolders = [System.Collections.Generic.List[string]]::new()
     foreach ($Row in [regex]::Matches($Html, '<tr><td>.*?</tr>'))
     {
         # The link is Join-Path's, so it holds a '\' on Windows.
         if ($Row.Value -notmatch 'href="(?:HTML|ResourcesReport)([^/\\"]+)[/\\]') { continue }
         $Folder = 'ResourcesReport' + $Matches[1]
-        if ($Row.Value -match '<span class="tag warn">([a-z ]+) incomplete</span>')
+        if ($Row.Value -cmatch '<span class="tag warn">((?:consumption|metrics|VM sizes)(?: and (?:metrics|VM sizes))*) incomplete</span>')
         {
             $What = $Matches[1]
-            if ($What -match 'consumption') { $ConsumpFolders.Add($Folder) }
-            if ($What -match 'metrics') { $MetricsFolders.Add($Folder) }
+            if ($What -cmatch 'consumption') { $ConsumpFolders.Add($Folder) }
+            if ($What -cmatch 'metrics') { $MetricsFolders.Add($Folder) }
+            if ($What -cmatch 'VM sizes') { $SizesFolders.Add($Folder) }
         }
     }
     if ($null -ne $RunSummary)
@@ -1982,9 +2013,11 @@ function ConvertFrom-RdaMainSummaryMark
         # only be lower. A count of 0 is read back as $null, which @() would count as one.
         $RsConsump = @(@($RunSummary.ConsumptionFailedSubs) | Where-Object { $null -ne $_ }).Count
         $RsMetrics = @(@($RunSummary.MetricsFailedSubs) | Where-Object { $null -ne $_ })
-        $RsIncomplete = @($RsMetrics | Where-Object { $null -ne $_.PSObject.Properties['Complete'] -and $_.Complete -eq $false }).Count
-        $RsAuth = $RsMetrics.Count - $RsIncomplete
-        if ($ConsumpN -gt $RsConsump -or $AuthN -ne $RsAuth -or $IncompleteN -ne $RsIncomplete) { throw 'the main summary does not show the failures the run summary counts' }
+        $RsAllIncomplete = @($RsMetrics | Where-Object { $null -ne $_.PSObject.Properties['Complete'] -and $_.Complete -eq $false })
+        $RsSizes = @($RsAllIncomplete | Where-Object { $null -ne $_.PSObject.Properties['Source'] -and [string]$_.Source -eq 'VmSizes' }).Count
+        $RsIncomplete = $RsAllIncomplete.Count - $RsSizes
+        $RsAuth = $RsMetrics.Count - $RsAllIncomplete.Count
+        if ($ConsumpN -gt $RsConsump -or $AuthN -ne $RsAuth -or $IncompleteN -ne $RsIncomplete -or $SizesN -ne $RsSizes) { throw 'the main summary does not show the failures the run summary counts' }
     }
     # The banner counts entries; a sign-in skip ('(auth)') marks its row without counting.
     $Consumption = @(for ($i = 0; $i -lt [math]::Max($ConsumpN, $ConsumpFolders.Count); $i++) { [pscustomobject]@{ Id = $(if ($i -lt $ConsumpN) { 'c-{0}' -f $i } else { '(auth)' }); Name = $null; Message = ''; ReportFolder = $(if ($i -lt $ConsumpFolders.Count) { $ConsumpFolders[$i] } else { '' }) } })
@@ -2000,6 +2033,13 @@ function ConvertFrom-RdaMainSummaryMark
         $Entry = [pscustomobject]@{ Id = $Id; Name = $null; Message = ''; ReportFolder = $(if ($i -lt $MetricsFolders.Count) { $MetricsFolders[$i] } else { '' }) }
         if ($i -ge $AuthN) { $Entry | Add-Member -NotePropertyName Complete -NotePropertyValue $false }
         $Metrics.Add($Entry)
+    }
+    # VM size lookups the same way, with their own banner count and row marks.
+    if ($SizesFolders.Count -gt $SizesN -and $SizesN -eq 0) { throw 'the main summary marks more VM sizes rows than it counts' }
+    for ($i = 0; $i -lt [math]::Max($SizesN, $SizesFolders.Count); $i++)
+    {
+        $Id = if ($i -lt $SizesN) { 's-{0}' -f $i } else { 's-0' }
+        $Metrics.Add([pscustomobject]@{ Id = $Id; Name = $null; Message = ''; ReportFolder = $(if ($i -lt $SizesFolders.Count) { $SizesFolders[$i] } else { '' }); Complete = $false; Source = 'VmSizes' })
     }
     return [pscustomobject]@{ ConsumptionFailedSubs = $Consumption; MetricsFailedSubs = $Metrics.ToArray() }
 }

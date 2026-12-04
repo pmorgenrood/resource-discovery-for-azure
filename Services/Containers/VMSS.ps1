@@ -9,11 +9,28 @@ if ($Task -eq 'Processing')
 
     $Vmsizemap = @{}
 
-    foreach ($location in ($Vmss | Select-Object -ExpandProperty location -Unique))
+    # One size lookup per subscription and region of the rows, so a gap is filed
+    # under the subscription whose rows it leaves blank.
+    $SizeLookups = [ordered]@{}
+    foreach ($Row in $Vmss)
     {
+        $LookupKey = '{0}|{1}' -f ([string]$Row.subscriptionId).ToLowerInvariant(), ([string]$Row.location).ToLowerInvariant()
+        if (-not $SizeLookups.Contains($LookupKey)) { $SizeLookups[$LookupKey] = $Row }
+    }
+
+    foreach ($LookupRow in $SizeLookups.Values)
+    {
+        $Location = $LookupRow.location
         $SavedDebugPref = $DebugPreference
         $DebugPreference = 'SilentlyContinue'
-        $Skus = Get-AzComputeResourceSku -Location $location | Where-Object { $_.ResourceType -eq 'virtualMachines' }
+        # Bounded, waits out a network loss, and read once per subscription and region
+        # for both size collectors (Get-RdaVmSizeSkus); unread sizes are left blank,
+        # and the subscription is marked incomplete. A caller that has not
+        # loaded Common.Functions.ps1 (a collector test) asks directly, and asks
+        # nothing once the network is marked down.
+        if (Get-Command -Name 'Get-RdaVmSizeSkus' -ErrorAction SilentlyContinue) { $Skus = @(Get-RdaVmSizeSkus -Location $Location -SubscriptionId ([string]$LookupRow.subscriptionId)) }
+        elseif ($Global:RdaNetworkDown) { $Skus = @() }
+        else { $Skus = Get-AzComputeResourceSku -Location $Location | Where-Object { $_.ResourceType -eq 'virtualMachines' } }
         $DebugPreference = $SavedDebugPref
 
         foreach ($vmsize in $Skus)

@@ -728,16 +728,25 @@ if ($Task -eq 'Processing')
     }
 
     $MetricTimeoutSeconds = $MetricsCallTimeoutSeconds
+    # RDA_BOUNDED_CALLS=0 turns off these time limits too, as it does in
+    # Invoke-RdaBoundedCommand: 0 here means wait until each request ends
+    # (Invoke-WebRequest -TimeoutSec 0, and Wait-Job -Timeout -1 below).
+    if ($env:RDA_BOUNDED_CALLS -eq '0')
+    {
+        $MetricTimeoutSeconds = 0
+    }
     $MetricMaxRetries = 3
     # Throttling (429) has its OWN retry budget and honours the server's Retry-After: a throttle wave used to exhaust
     # the 3 generic retries in ~28s and record the metric as failed, when waiting the directed few seconds would have succeeded.
     $MetricMaxThrottleRetries = 6
     $MetricMaxRetryAfterSeconds = 120
-    # Get-RdaRetryAfterSeconds (Functions/ResourceInventory.Functions.ps1) is not visible inside -Parallel runspaces; ship its definition.
+    # Get-RdaRetryAfterSeconds (Functions/Common.Functions.ps1) is not visible inside -Parallel runspaces; ship its definition.
     $MetricRetryAfterFnDef = if (Get-Command Get-RdaRetryAfterSeconds -CommandType Function -ErrorAction SilentlyContinue) { ${function:Get-RdaRetryAfterSeconds}.ToString() } else { $null }
 
 
     $MetricDiagnostics = [System.Collections.Concurrent.ConcurrentBag[psobject]]::new()
+    # The process-wide list of given-up requests (Exit-RdaProcess reads it), for the workers below.
+    $RdaAbandonedQueue = if (Get-Command -Name 'Get-RdaAbandonedCallQueue' -ErrorAction SilentlyContinue) { Get-RdaAbandonedCallQueue -Kind ThreadJob } else { [System.Collections.Concurrent.ConcurrentQueue[object]]::new() }
 
     # Running state for the phase summary. Each batch's call records are folded in
     # here and then dropped, so retained memory does not grow with the call count.
@@ -765,6 +774,36 @@ if ($Task -eq 'Processing')
     }
     else
     {
+        $MetricGroups = [System.Collections.Generic.List[object]]::new()
+    }
+
+    # Requests an earlier run in this PowerShell session gave up while they still
+    # waited keep their Start-ThreadJob slots (the throttle is process-wide) until
+    # they return. With every slot held, no request of this phase could start, and
+    # each would be recorded as a failed Azure Monitor request although Azure was
+    # never asked. So the phase sends nothing and says why: each subscription with
+    # metrics is marked incomplete with that reason, and a run in a new PowerShell
+    # window collects them.
+    $HeldSlots = @($RdaAbandonedQueue | Where-Object { $null -ne $_ -and @('Completed', 'Failed', 'Stopped') -notcontains [string]$_.State }).Count
+    if ($MetricGroups.Count -gt 0 -and [int]$ConcurrencyLimit -gt 0 -and $HeldSlots -ge [int]$ConcurrencyLimit)
+    {
+        $HeldMsg = ('Metrics not collected: {0} Azure Monitor request(s) given up earlier in this PowerShell session are still stuck and hold every request slot, so no request was sent. Run the tool again in a new PowerShell window.' -f $HeldSlots)
+        $MetricsReportFolder = if ($Global:DefaultPath) { Split-Path -Path ($Global:DefaultPath.TrimEnd([IO.Path]::DirectorySeparatorChar, '/', '\')) -Leaf } else { $null }
+        if ($null -eq $Global:MetricsFailedSubs) { $Global:MetricsFailedSubs = @() }
+        # The subscriptions of the resources that have metric definitions.
+        $DefIds = [System.Collections.Generic.HashSet[string]]::new([string[]]@($MetricDefs | ForEach-Object { [string]$_.Id }), [System.StringComparer]::OrdinalIgnoreCase)
+        # Each subscription once, in order, compared as Ordinal text (Select-Object
+        # -Unique compares with the culture).
+        $HeldSeen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        $HeldSubIds = @($Resources | Where-Object { $null -ne $_ -and -not [string]::IsNullOrEmpty([string]$_.subscriptionId) -and $DefIds.Contains([string]$_.Id) } | ForEach-Object { [string]$_.subscriptionId } | Where-Object { $HeldSeen.Add($_) })
+        foreach ($HeldSubId in $HeldSubIds)
+        {
+            $HeldSub = $SubLookup[$HeldSubId]
+            $HeldSubName = if ($null -ne $HeldSub -and -not [string]::IsNullOrEmpty([string]$HeldSub.Name)) { [string]$HeldSub.Name } else { '(subscription)' }
+            $Global:MetricsFailedSubs += [pscustomobject]@{ Name = $HeldSubName; Id = $HeldSubId; Message = $HeldMsg; ReportFolder = $MetricsReportFolder; Complete = $false }
+        }
+        Write-MetricsDiag $HeldMsg
+        Write-Log -Message $HeldMsg -Severity 'Warning'
         $MetricGroups = [System.Collections.Generic.List[object]]::new()
     }
 
@@ -1125,6 +1164,7 @@ function Add-MetricRecord
                         $CallMaxRetries = $using:MetricMaxRetries
                         $ThreadJobLimit = $using:ConcurrencyLimit
                         $DiagBag = $using:MetricDiagnostics
+                        $AbandonedCalls = $using:RdaAbandonedQueue
                         $MetricBag = ($using:Tmp).Metrics
                         # Add-MetricRecord, defined by the source text below, reads these two.
                         $null = $DiagBag, $MetricBag
@@ -1304,16 +1344,32 @@ function Add-MetricRecord
                         $Kind = $null
                         $RetryAfter = 0
                         # Same rules as one Get-AzMetric request: at most 1 + $CallMaxRetries
-                        # attempts, each bounded by $CallTimeoutSeconds; 401, 403, 400 and 404 end
-                        # at once (the same request is refused the same way again).
+                        # attempts. When $CallTimeoutSeconds is positive, each attempt is bounded by
+                        # it; 401, 403, 400 and 404 end at once (the same request is refused the
+                        # same way again).
                         while ($Attempt -le $CallMaxRetries)
                         {
+                            # Stuck requests left behind keep their Start-ThreadJob slot until they return, so with
+                            # -ConcurrencyLimit of them a new job would never start and every request would wait
+                            # out its time limit: fail it at once instead (the per-resource path does the same).
+                            if (@($AbandonedCalls | Where-Object { @('Completed', 'Failed', 'Stopped') -notcontains [string]$_.State }).Count -ge $ThreadJobLimit)
+                            {
+                                $Kind = 'Error'
+                                $LastError = ('Not sent: {0} earlier request(s) are still stuck and hold every request slot' -f $ThreadJobLimit)
+                                break
+                            }
                             Add-BatchCount 1 1
-                            # The whole request, body included, runs in a thread job bounded by Wait-Job, as
-                            # one Get-AzMetric request is: -TimeoutSec alone does not cover reading the body.
+                            # The whole request, body included, runs in a thread job, as one Get-AzMetric
+                            # request does: -TimeoutSec alone does not cover reading the body. Wait-Job
+                            # bounds it when $CallTimeoutSeconds is positive; zero waits until it ends.
                             $Failure = $null
                             $Job = Start-ThreadJob -ScriptBlock { param($RequestArgs) Invoke-WebRequest @RequestArgs } -ArgumentList @{ Method = 'Post'; Uri = $Uri; Headers = @{ Authorization = 'Bearer ' + $Token }; ContentType = 'application/json'; Body = $Body; TimeoutSec = $CallTimeoutSeconds; ErrorAction = 'Stop' } -ThrottleLimit $ThreadJobLimit
-                            if (Wait-Job -Job $Job -Timeout $CallTimeoutSeconds)
+                            $WaitTimeoutSeconds = -1
+                            if ($CallTimeoutSeconds -gt 0)
+                            {
+                                $WaitTimeoutSeconds = $CallTimeoutSeconds
+                            }
+                            if (Wait-Job -Job $Job -Timeout $WaitTimeoutSeconds)
                             {
                                 try { $Response = Receive-Job -Job $Job -ErrorAction Stop } catch { $Failure = $_ }
                                 Remove-Job -Job $Job -Force -ErrorAction SilentlyContinue
@@ -1334,8 +1390,10 @@ function Add-MetricRecord
                             }
                             else
                             {
-                                Stop-Job -Job $Job -ErrorAction SilentlyContinue
-                                Remove-Job -Job $Job -Force -ErrorAction SilentlyContinue
+                                # Not Stop-Job / Remove-Job -Force: they wait for the stuck request to
+                                # return, which on a dead connection is never. Told to stop and left.
+                                $null = $Job.StopJobAsync()
+                                $AbandonedCalls.Enqueue($Job)
                                 $Kind = 'Error'
                                 $LastError = ('Timed out after {0}s' -f $CallTimeoutSeconds)
                             }
@@ -1506,6 +1564,7 @@ function Add-MetricRecord
                 $RetryAfterFnDef = $using:MetricRetryAfterFnDef
                 if ($RetryAfterFnDef) { Set-Item -Path function:Get-RdaRetryAfterSeconds -Value ([scriptblock]::Create($RetryAfterFnDef)) }
                 $DiagBag = $using:MetricDiagnostics
+                $AbandonedCalls = $using:RdaAbandonedQueue
                 $MetricBag = ($using:Tmp).Metrics
                 $RequestCounts = $using:MetricRequestCounts
                 $FailedGroupIds = $using:MetricFailedGroupIds
@@ -1690,12 +1749,25 @@ function Add-MetricRecord
                             $BadRequest = $false
                             $NotFound = $false
 
+                            # As in the batch path: with every slot held by a stuck request, a new job never starts.
+                            if (@($AbandonedCalls | Where-Object { @('Completed', 'Failed', 'Stopped') -notcontains [string]$_.State }).Count -ge $ThreadJobLimit)
+                            {
+                                $LastError = ('Not sent: {0} earlier request(s) are still stuck and hold every request slot' -f $ThreadJobLimit)
+                                $CallOutcome = 'Error'
+                                break
+                            }
                             $Job = Start-ThreadJob -ScriptBlock {
                                 param($mArgs)
                                 Get-AzMetric @mArgs
                             } -ArgumentList $MetricArgs -ThrottleLimit $ThreadJobLimit
 
-                            if (Wait-Job -Job $Job -Timeout $CallTimeoutSeconds)
+                            # Wait-Job -Timeout -1 waits until the job ends (RDA_BOUNDED_CALLS=0).
+                            $WaitTimeoutSeconds = -1
+                            if ($CallTimeoutSeconds -gt 0)
+                            {
+                                $WaitTimeoutSeconds = $CallTimeoutSeconds
+                            }
+                            if (Wait-Job -Job $Job -Timeout $WaitTimeoutSeconds)
                             {
                                 try
                                 {
@@ -1735,11 +1807,16 @@ function Add-MetricRecord
                             }
                             else
                             {
-                                # Timed out: stop the hung job and treat as a failed attempt.
+                                # Timed out: treat as a failed attempt.
                                 $TimedOut = $true
                                 $LastError = ("Timed out after {0}s" -f $CallTimeoutSeconds)
-                                Stop-Job -Job $Job -ErrorAction SilentlyContinue
-                                Remove-Job -Job $Job -Force -ErrorAction SilentlyContinue
+                                # Not Stop-Job / Remove-Job -Force: they wait for the stuck call to
+                                # return, which on a dead connection is never. Told to stop and left.
+                                # shortcut: a left job keeps its Start-ThreadJob slot until its call ends, and
+                                # once -ConcurrencyLimit are left the rest of the process sends no metrics
+                                # request; upgrade to a replaceable runspace pool if that cuts metrics short.
+                                $null = $Job.StopJobAsync()
+                                $AbandonedCalls.Enqueue($Job)
                             }
 
                             $AttemptStopwatch.Stop()

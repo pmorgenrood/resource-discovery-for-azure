@@ -88,6 +88,14 @@ if (-not (Test-Path -LiteralPath $InventoryJsonFunctionsFile -PathType Leaf))
 . $InventoryJsonFunctionsFile
 # -Debug:$false is bound too, so read the value, not only whether it was passed.
 $DebugMode = $PSBoundParameters.ContainsKey('Debug') -and [bool]$PSBoundParameters['Debug']
+# Whether a direct run may end its pwsh process when a given-up Azure call
+# would keep it open (Exit-RdaProcess): only as the process's startup script
+# without -NoExit (Test-RdaOwnsProcessExit, the wrapper's own test); in a
+# session it goes back to the prompt. Read here, at the top of the call stack.
+$DirectRunOwnsProcess = Test-RdaOwnsProcessExit -IsStartupScript (@(Get-PSCallStack).Count -eq 1) -ScriptPath $PSCommandPath -ProcessArguments ([Environment]::GetCommandLineArgs())
+# A `pwsh -Command` that runs only this script ends its process right after it,
+# so the run may end that process too (Get-RdaCommandLineKind).
+if (-not $DirectRunOwnsProcess) { $DirectRunOwnsProcess = (Get-RdaCommandLineKind -ScriptPath $PSCommandPath -ProcessArguments ([Environment]::GetCommandLineArgs())) -eq 'ScriptOnly' }
 
 if ($DebugMode) { $DebugPreference = 'Continue' }
 
@@ -1398,7 +1406,9 @@ Function RunInventorySetup()
             if ($RunAllSubs.IsPresent) { throw }
 
             Write-Log -Message ("Resource discovery failed, so the inventory would be incomplete. No report was written; fix the cause below and re-run. {0}" -f $_.Exception.Message) -Severity 'Error'
-            exit 1
+            # Not a plain exit: a Resource Graph call given up after the network wait
+            # can keep this process open (see Exit-RdaProcess).
+            Exit-RdaProcess -Code 1 -OwnsProcess ([bool]$DirectRunOwnsProcess)
         }
     }
 
@@ -1507,7 +1517,7 @@ Function RunInventorySetup()
                 $TokenFailure = 'Resource Graph gave no answer to the id query for the skipped network types, so their masked ids cannot be made.'
                 if ($RunAllSubs.IsPresent) { throw $TokenFailure }
                 Write-Log -Message ("Resource discovery failed, so the inventory would be incomplete. No report was written; fix the cause below and re-run. {0}" -f $TokenFailure) -Severity 'Error'
-                exit 1
+                Exit-RdaProcess -Code 1 -OwnsProcess ([bool]$DirectRunOwnsProcess)
             }
             $script:NetworkTokenRows = @($TokenResult.data)
             $TokenResult = $null
@@ -1660,7 +1670,9 @@ Function RunInventorySetup()
             Write-AccessPreflightReport -Decision $AccessDecision -ScopeCount @($ConsumptionCheckScope).Count -ResourceGroup $ResourceGroup
             if ($AccessDecision.ShouldBlock)
             {
-                exit 1
+                # Not a plain exit: a call given up earlier in the run can still wait
+                # and keep this process open (see Exit-RdaProcess).
+                Exit-RdaProcess -Code 1 -OwnsProcess ([bool]$DirectRunOwnsProcess)
             }
             if ($AccessDecision.Inaccessible.Count -gt 0)
             {
@@ -1677,7 +1689,7 @@ Function RunInventorySetup()
             Write-UsageRoleReport -ConsumptionResult $ConsumptionCheck -RoleCheck $AccessProbed
             if ($ConsumptionCheck.ShouldBlock)
             {
-                exit 1
+                Exit-RdaProcess -Code 1 -OwnsProcess ([bool]$DirectRunOwnsProcess)
             }
             $script:ConsumptionCheckResult = $ConsumptionCheck
         }
@@ -2474,6 +2486,29 @@ function ExecuteInventoryProcessing()
                 continue
             }
 
+            # Azure could not be reached for the whole network wait (Wait-RdaNetworkRecovery)
+            # earlier in this run: no context switch or usage page is sent for this
+            # subscription, since each would wait out its time limit on the same lost
+            # network. It is recorded as incomplete with nothing read, so the end banner
+            # names it and the run does not end as complete.
+            if (Test-RdaNetworkDown)
+            {
+                $NetworkMessage = 'Consumption not collected: Azure could not be reached for the whole network wait earlier in this run, so no usage page was asked for.'
+                Write-Log -Message ("Consumption: {0} - {1}" -f $sub.Name, $NetworkMessage) -Severity 'Error'
+                if ($null -eq $Global:ConsumptionRecordCount) { $Global:ConsumptionRecordCount = 0 }
+                if ($null -eq $Global:ConsumptionFailedSubs) { $Global:ConsumptionFailedSubs = @() }
+                $Global:ConsumptionFailedSubs += [pscustomobject]@{
+                    Name             = $sub.Name
+                    Id               = $sub.Id
+                    Message          = $NetworkMessage
+                    Complete         = $false
+                    PageAtFailure    = 0
+                    RecordsCollected = 0
+                    ReportFolder     = $ConsumptionReportFolder
+                }
+                continue
+            }
+
             $ContextOk = $false
             $ContextSwitchError = $null
             try
@@ -2540,15 +2575,35 @@ function ExecuteInventoryProcessing()
 
                     $ConsumptionMaxRetries = 3
                     $ConsumptionAttempt = 0
+                    # Waits for the network that ended well, for this page; capped so a page that
+                    # times out while Azure answers health checks still ends in the retries below.
+                    $ConsumptionNetworkWaits = 0
+                    $ConsumptionTimeoutWaits = 0
                     while ($true)
                     {
                         try
                         {
-                            $UsageData = Get-UsageAggregates @Params -ErrorAction Stop
+                            $UsageData = Invoke-RdaBoundedCommand -CommandName 'Get-UsageAggregates' -Parameters $Params -TimeoutSeconds (Get-RdaCallTimeoutSeconds -Kind Consumption)
                             break
                         }
                         catch
                         {
+                            # A network failure (DNS, a dropped connection, a page that did not answer in
+                            # time) waits for Azure and asks for the same page with the same token again:
+                            # it uses up no attempt, and the page is written once, after it is read.
+                            # A page that only ran out of its time limit (no DNS or connection error) is
+                            # repeated so once: a slow answer does not prove the network was down.
+                            $OwnTimeout = Test-RdaBoundedTimeout -Exception $_.Exception
+                            $NetworkFailure = Test-RdaNetworkFailure -Exception $_.Exception
+                            if ($ConsumptionNetworkWaits -lt 5 -and -not ($OwnTimeout -and $ConsumptionTimeoutWaits -ge 1) -and $NetworkFailure -and (Wait-RdaNetworkRecovery -Activity ('consumption page {0} of {1}' -f $ConsumptionPageIndex, $sub.Name)))
+                            {
+                                $ConsumptionNetworkWaits++
+                                if ($OwnTimeout) { $ConsumptionTimeoutWaits++ }
+                                continue
+                            }
+                            # Azure was not reachable for the whole wait: more tries of this page would
+                            # each wait out their time limit on the same lost network.
+                            if ($NetworkFailure -and (Test-RdaNetworkDown)) { throw }
                             $ConsumptionAttempt++
                             # Retried unless a retry cannot change the outcome, as the up-front
                             # check retries (Invoke-ConsumptionCallWithRetry): a refusal (401, 403,
@@ -2853,6 +2908,12 @@ function FinalizeOutputs
     ProcessSummary
 }
 
+# The VM size lookup's sizes, holds and wait budget (Get-RdaVmSizeSkus) belong to
+# this run of the script, in every mode: under -RunAllSubs the wrapper or a stream
+# runs it once per subscription, so the lists and flags of the subscription before
+# are dropped here and do not stay in memory for the rest of the run.
+$Global:RdaVmSizeSkuCache = @{}
+
 if (-not $RunAllSubs.IsPresent)
 {
     # Run-wide health totals. The phases below only ever add to them, and a PowerShell
@@ -2863,6 +2924,14 @@ if (-not $RunAllSubs.IsPresent)
     $Global:ConsumptionFailedSubs = @()
     $Global:MetricsFailedSubs = @()
     $Global:CollectorFailures = @()
+    # The network state: an earlier run must not leave the network
+    # marked down or its VM size lists behind, and this is no stream process.
+    # Under -RunAllSubs a network loss must stop the subscriptions after this one.
+    Reset-RdaNetworkState
+    $Global:RdaStreamProcess = $false
+    # This run is a direct one: the network wait's last line names this script's
+    # own command (it has no -Resume).
+    $Global:RdaDirectRun = $true
 
     $PreFlightInventoryRoot = if ($OutputDirectory)
     {
@@ -3199,7 +3268,7 @@ if (-not $RunAllSubs.IsPresent) { Write-ConsumptionFailureSummary -Failures $Glo
 if (-not $RunAllSubs.IsPresent -and -not $ZipWritten)
 {
     Write-Log -Message ("No report was written: {0} was not created. See the errors above, fix the cause and re-run." -f $Global:ZipOutputFile) -Severity 'Error'
-    exit 2
+    Exit-RdaProcess -Code 2 -OwnsProcess ([bool]$DirectRunOwnsProcess)
 }
 
 # A run can reach this line with no zip: when a step above failed, its throw does not stop
@@ -3246,9 +3315,14 @@ if (-not $RunAllSubs.IsPresent -and $ZipWritten)
     $SignInAdvice = @(if ($ConsumptionSignInSkipped) { 'The consumption phase was skipped: no usable Azure context/token after one reconnect attempt. Sign in again (Connect-AzAccount), then collect it again.' })
     Write-ConsumptionFailedBanner -Entries $ConsumptionIncomplete -Advice (@($SignInAdvice) + @('To collect one again, run:') + @($ConsumptionIncomplete | ForEach-Object { '  ' + (Get-DirectRunRetryCommand -TenantID $RetryTenant -SubscriptionID $_.Id @RetryArgs) }))
     # Metrics left incomplete because Azure Monitor kept failing: the same lines and codes.
+    # The banner gets every entry: it splits VM sizes from metrics before it
+    # drops repeats, so a subscription with both keeps both lines.
     $MetricsIncomplete = @(Get-MetricsIncompleteEntries -Entries $Global:MetricsFailedSubs)
-    Write-MetricsIncompleteBanner -Entries $MetricsIncomplete -Advice (@('To collect one again, run:') + @($MetricsIncomplete | ForEach-Object { '  ' + (Get-DirectRunRetryCommand -TenantID $RetryTenant -SubscriptionID $_.Id @RetryArgs) }))
+    Write-MetricsIncompleteBanner -Entries $Global:MetricsFailedSubs -Advice (@('To collect one again, run:') + @($MetricsIncomplete | ForEach-Object { '  ' + (Get-DirectRunRetryCommand -TenantID $RetryTenant -SubscriptionID $_.Id @RetryArgs) }))
     $DataIncomplete = $ConsumptionIncomplete.Count -gt 0 -or $MetricsIncomplete.Count -gt 0
     $DirectExitCode = if ($DataIncomplete -and $CollectorFailureCount -gt 0) { 5 } elseif ($DataIncomplete) { 3 } elseif ($CollectorFailureCount -gt 0) { 4 } else { 0 }
-    if ($DirectExitCode -ne 0) { exit $DirectExitCode }
+    # Code 0 too, not a plain end: a given-up Azure call can keep this process
+    # open (see Exit-RdaProcess). Under -RunAllSubs the caller goes on. [bool]:
+    # a copy of these lines run without the start-up line does not own a process.
+    Exit-RdaProcess -Code $DirectExitCode -OwnsProcess ([bool]$DirectRunOwnsProcess)
 }

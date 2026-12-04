@@ -611,7 +611,7 @@ Describe 'A run stopped by Ctrl+C before every subscription was processed' -Skip
 
 Describe 'Which launches may set the exit code of the pwsh process' {
     BeforeAll {
-        . (Join-Path $script:RepoRoot 'Functions/RunAllSubscriptions.Functions.ps1')
+        . (Join-Path (Split-Path $PSScriptRoot -Parent) 'Functions/Common.Functions.ps1')
         $script:Script = [System.IO.Path]::GetFullPath((Join-Path $script:TestBase 'tool/Run-AllSubscriptions.ps1'))
     }
 
@@ -628,6 +628,7 @@ Describe 'Which launches may set the exit code of the pwsh process' {
         @{ Case = '/NoExit'; Startup = $true; Arguments = @('pwsh', '/NoExit', '-File', '<script>'); Expected = $false },
         @{ Case = 'an en dash'; Startup = $true; Arguments = @('pwsh', ([string][char]0x2013 + 'noexit'), '-File', '<script>'); Expected = $false },
         @{ Case = 'the script path as a path relative to the current folder'; Startup = $true; Arguments = @('pwsh', '-File', '<relative>'); Expected = $true },
+        @{ Case = "a relative path written with '\' (pwsh takes it on Linux and macOS too)"; Startup = $true; Arguments = @('pwsh', '-File', '<backslash>'); Expected = $true },
         @{ Case = 'the script path not among the arguments'; Startup = $true; Arguments = @('pwsh', '-File', 'elsewhere.ps1', '-TenantID', 't'); Expected = $false },
         @{ Case = 'no script path found, a later value that starts with noe'; Startup = $true; Arguments = @('pwsh', '-File', 'elsewhere.ps1', 'noexample'); Expected = $false },
         @{ Case = 'Start-Job -FilePath (no script path, as measured)'; Startup = $true; Arguments = @('/opt/microsoft/powershell/7/pwsh.dll', '-s', '-NoLogo', '-NoProfile', '-wd', '/tmp'); NoPath = $true; Expected = $false },
@@ -637,9 +638,9 @@ Describe 'Which launches may set the exit code of the pwsh process' {
     ) {
         param($Case, $Startup, $Arguments, $Expected, [switch]$NoPath)
         $Relative = [System.IO.Path]::GetRelativePath([Environment]::CurrentDirectory, $script:Script)
-        $Given = if ($null -eq $Arguments) { $null } else { @($Arguments | ForEach-Object { if ($_ -eq '<script>') { $script:Script } elseif ($_ -eq '<relative>') { $Relative } else { $_ } }) }
+        $Given = if ($null -eq $Arguments) { $null } else { @($Arguments | ForEach-Object { if ($_ -eq '<script>') { $script:Script } elseif ($_ -eq '<relative>') { $Relative } elseif ($_ -eq '<backslash>') { '.\' + $Relative.Replace('/', '\') } else { $_ } }) }
         $Path = if ($NoPath) { '' } else { $script:Script }
-        Test-WrapperOwnsProcessExit -IsStartupScript $Startup -ScriptPath $Path -ProcessArguments $Given | Should -Be $Expected
+        Test-RdaOwnsProcessExit -IsStartupScript $Startup -ScriptPath $Path -ProcessArguments $Given | Should -Be $Expected
     }
 
     It 'gives $false in a Start-Job -FilePath job, read in the job itself' {
@@ -647,9 +648,9 @@ Describe 'Which launches may set the exit code of the pwsh process' {
         Set-Content -LiteralPath $Probe -Encoding utf8 -Value @'
 param([string]$Functions)
 . $Functions
-Test-WrapperOwnsProcessExit -IsStartupScript (@(Get-PSCallStack).Count -eq 1) -ScriptPath $PSCommandPath -ProcessArguments ([Environment]::GetCommandLineArgs())
+Test-RdaOwnsProcessExit -IsStartupScript (@(Get-PSCallStack).Count -eq 1) -ScriptPath $PSCommandPath -ProcessArguments ([Environment]::GetCommandLineArgs())
 '@
-        $Answer = Start-Job -FilePath $Probe -ArgumentList (Join-Path $script:RepoRoot 'Functions/RunAllSubscriptions.Functions.ps1') | Receive-Job -Wait -AutoRemoveJob
+        $Answer = Start-Job -FilePath $Probe -ArgumentList (Join-Path $script:RepoRoot 'Functions/Common.Functions.ps1') | Receive-Job -Wait -AutoRemoveJob
         @($Answer) | Should -Be @($false)
     }
 }

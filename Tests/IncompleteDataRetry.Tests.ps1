@@ -170,6 +170,11 @@ Describe 'Get-IncompleteDataReason' {
         Get-IncompleteDataReason -MetricsEntries $null -ConsumptionEntries @() | Should -BeNullOrEmpty
     }
 
+    It 'keeps two messages that differ only in punctuation (th-TH compares text without it)' {
+        $Entries = @([pscustomobject]@{ Id = 'sub-a'; Message = 'request timed-out' }, [pscustomobject]@{ Id = 'sub-a'; Message = 'request timedout' })
+        Get-IncompleteDataReason -MetricsEntries $Entries -ConsumptionEntries @() | Should -Be 'Metrics incomplete: request timed-out request timedout'
+    }
+
     It 'names the metrics gap the call appended' {
         $Entries = @([pscustomobject]@{ Id = 'sub-x'; Message = 'old' }, [pscustomobject]@{ Id = 'sub-a'; Message = $script:MetricsMsg })
         Get-IncompleteDataReason -MetricsEntries $Entries -MetricsBefore 1 -ConsumptionEntries @() | Should -Be ('Metrics incomplete: ' + $script:MetricsMsg)
