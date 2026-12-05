@@ -2109,14 +2109,15 @@ exit 1
             return [pscustomobject]@{ ExitCode = $Proc.ExitCode; Ended = $Ended; Text = $Text; Error = [string]$Err.Result; Root = $script:CaseRoot }
         }
 
+        # The subscriptions the resume state records as completed, or none.
+        function script:Get-StateCompletedIdsOrNone
+        {
+            if (-not (Test-Path -LiteralPath $script:CaseState)) { return @() }
+            @((Get-Content -LiteralPath $script:CaseState -Raw | ConvertFrom-Json).CompletedSubscriptionIds | Where-Object { $_ })
+        }
         # The per-stream state files a parallel run leaves in the inventory root
         # until it merges them, and the subscriptions they record as completed.
-        function script:Get-StateCompletedIdsOrNone
-    {
-        if (-not (Test-Path -LiteralPath $script:CaseState)) { return @() }
-        @((Get-Content -LiteralPath $script:CaseState -Raw | ConvertFrom-Json).CompletedSubscriptionIds | Where-Object { $_ })
-    }
-    function script:Get-StreamStateFiles
+        function script:Get-StreamStateFiles
         {
             if (-not (Test-Path -LiteralPath $script:CaseRoot)) { return @() }
             @(Get-ChildItem -LiteralPath $script:CaseRoot -Force -File -Filter ('.resume-state-{0}-stream-*.json' -f ([System.Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes(([string]$script:WrapperTenant).Trim().ToLowerInvariant()))).Substring(0, 12).ToLowerInvariant())))
