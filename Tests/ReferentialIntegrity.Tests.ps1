@@ -136,8 +136,8 @@ Describe "Consumption to Inventory Cross-Reference" {
         # dictionary (ResourceIdMap: masked id -> real id). A consumption row
         # whose real resource is in the inventory must carry the inventory's
         # masked id for it, string for string.
-        $DictPath = if ($env:TEST_DICT_PATH) { $env:TEST_DICT_PATH } else { $script:Fixture.DictionaryPath }
-        if ([string]::IsNullOrEmpty($DictPath) -or -not (Test-Path -LiteralPath $DictPath)) { Set-ItResult -Skipped -Because "no obfuscation dictionary for this zip, so real resources cannot be matched"; return }
+        if (-not (Assert-RdaTestDictionary $script:Fixture.Dictionary)) { Set-ItResult -Skipped -Because "no obfuscation dictionary for this zip, so real resources cannot be matched"; return }
+        $DictPath = $script:Fixture.Dictionary.Path
         $Map = (Get-Content -LiteralPath $DictPath -Raw | ConvertFrom-Json).ResourceIdMap
         $RealOf = @{}
         foreach ($P in @($Map.PSObject.Properties)) { $RealOf[$P.Name] = [string]$P.Value }

@@ -15,8 +15,9 @@
 #      -Obfuscate, metrics and consumption on, in a child pwsh, over a synthetic
 #      estate, the way ObfuscationRoundTrip.Tests.ps1 runs it. The run's local
 #      ObfuscationDictionary_*.json is returned with it.
-# The result has ZipPath, DictionaryPath ($null when there is none to offer),
-# Generated, WorkDir and, for a generated zip, the run's Exit code and Console.
+# The result has ZipPath, DictionaryPath and Dictionary (Get-RdaTestDictionaryState:
+# DictionaryPath is $null when there is none), Generated, WorkDir and, for a
+# generated zip, the run's Exit code and Console.
 # A generated zip lives in a temp dir of its own, which Remove-RdaTestReportZip
 # deletes; a zip the caller supplied is never touched.
 #
@@ -103,16 +104,85 @@ function Get-RdaTestReportZip
     [CmdletBinding()]
     param([string]$TestsRoot = (Split-Path -Path $PSScriptRoot -Parent))
 
-    if (-not [string]::IsNullOrEmpty($env:TEST_ZIP_PATH))
+    $Fixture = if (-not [string]::IsNullOrEmpty($env:TEST_ZIP_PATH))
     {
-        return [pscustomobject]@{ ZipPath = $env:TEST_ZIP_PATH; DictionaryPath = $null; Generated = $false; WorkDir = $null; Exit = $null; Console = $null }
+        [pscustomobject]@{ ZipPath = $env:TEST_ZIP_PATH; DictionaryPath = $null; Generated = $false; WorkDir = $null; Exit = $null; Console = $null }
     }
-    $Real = Get-ChildItem -Path $TestsRoot -Filter 'ResourcesReport_*.zip' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if ($null -ne $Real)
+    else
     {
-        return [pscustomobject]@{ ZipPath = $Real.FullName; DictionaryPath = $null; Generated = $false; WorkDir = $null; Exit = $null; Console = $null }
+        $Real = Get-ChildItem -Path $TestsRoot -Filter 'ResourcesReport_*.zip' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($null -ne $Real) { [pscustomobject]@{ ZipPath = $Real.FullName; DictionaryPath = $null; Generated = $false; WorkDir = $null; Exit = $null; Console = $null } }
+        else { New-RdaSyntheticReportZip -RepoRoot (Split-Path -Path $TestsRoot -Parent) -TestsRoot $TestsRoot }
     }
-    return (New-RdaSyntheticReportZip -RepoRoot (Split-Path -Path $TestsRoot -Parent) -TestsRoot $TestsRoot)
+    $State = Get-RdaTestDictionaryState -ZipPath $Fixture.ZipPath -GeneratedPath $Fixture.DictionaryPath
+    $Fixture.DictionaryPath = $State.Path
+    $Fixture | Add-Member -NotePropertyName Dictionary -NotePropertyValue $State
+    return $Fixture
+}
+
+# The obfuscation dictionary of a report zip, found in one place for every
+# test file: $env:TEST_DICT_PATH, else the one a generated run wrote
+# (-GeneratedPath), else the ObfuscationDictionary_*.json beside the zip (the
+# one named after the zip, else the newest). Path is $null when there is none.
+# Masked is true when an inventory ID of the zip starts with a masked
+# subscription token. LookedFor names where the dictionary was looked for.
+function Get-RdaTestDictionaryState
+{
+    param([string]$ZipPath, [string]$GeneratedPath)
+    $Dir = if (-not [string]::IsNullOrEmpty($ZipPath)) { Split-Path -Path $ZipPath -Parent } else { $null }
+    if (-not [string]::IsNullOrEmpty($env:TEST_DICT_PATH))
+    {
+        $Path = $env:TEST_DICT_PATH
+        $LookedFor = $env:TEST_DICT_PATH
+    }
+    elseif (-not [string]::IsNullOrEmpty($GeneratedPath))
+    {
+        $Path = $GeneratedPath
+        $LookedFor = $GeneratedPath
+    }
+    elseif ($null -ne $Dir)
+    {
+        $Named = Join-Path $Dir ('ObfuscationDictionary_{0}.json' -f [string]([System.IO.Path]::GetFileNameWithoutExtension($ZipPath)))
+        $Path = if (Test-Path -LiteralPath $Named) { $Named } else { Get-ChildItem -LiteralPath $Dir -Filter 'ObfuscationDictionary_*.json' -File -ErrorAction SilentlyContinue | Sort-Object -Property { [datetime]$_.LastWriteTime } -Descending | Select-Object -First 1 -ExpandProperty FullName }
+        $LookedFor = Join-Path $Dir 'ObfuscationDictionary_*.json'
+    }
+    else
+    {
+        $Path = $null
+        $LookedFor = 'ObfuscationDictionary_*.json beside the report zip'
+    }
+    $Available = -not [string]::IsNullOrEmpty($Path) -and (Test-Path -LiteralPath $Path)
+    [pscustomobject]@{ Path = $(if ($Available) { $Path } else { $null }); Available = $Available; Masked = (Test-RdaReportZipMasked -ZipPath $ZipPath); LookedFor = $LookedFor }
+}
+
+# True when an inventory ID in the zip's Inventory_*.json starts with a masked
+# subscription token (an -Obfuscate run); false for any other zip.
+function Test-RdaReportZipMasked
+{
+    param([string]$ZipPath)
+    if ([string]::IsNullOrEmpty($ZipPath) -or -not (Test-Path -LiteralPath $ZipPath)) { return $false }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $Zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $ZipPath).ProviderPath)
+    try
+    {
+        $Entry = @($Zip.Entries | Where-Object { [regex]::IsMatch([string]$_.Name, '^Inventory.*\.json$', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant') }) | Select-Object -First 1
+        if ($null -eq $Entry) { return $false }
+        $Reader = [System.IO.StreamReader]::new($Entry.Open())
+        try { $Text = $Reader.ReadToEnd() } finally { $Reader.Dispose() }
+        return ($Text -cmatch '"ID"\s*:\s*"/subscriptions/(prod|nonprod)_')
+    }
+    finally { $Zip.Dispose() }
+}
+
+# For a check that needs the dictionary: true when it is there; for a masked
+# report without one, a failure that names where it was looked for; false
+# (the caller skips) for a report made without -Obfuscate, which has none.
+function Assert-RdaTestDictionary
+{
+    param([Parameter(Mandatory = $true)]$State)
+    if ($State.Available) { return $true }
+    if ($State.Masked) { throw ('This masked report has no obfuscation dictionary: none at {0}. Put it there or set $env:TEST_DICT_PATH to it.' -f [string]($State.LookedFor)) }
+    return $false
 }
 
 function Remove-RdaTestReportZip

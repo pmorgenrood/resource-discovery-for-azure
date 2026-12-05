@@ -88,25 +88,12 @@ BeforeAll {
         }
     }
 
-    # Locate the reverse-lookup dictionary for the determinism (P1) checks.
-    # Same discovery convention as DictionaryValidation.Tests.ps1: prefer
-    # $env:TEST_DICT_PATH, then the Tests/ folder, then next to the zip. The
+    # The reverse-lookup dictionary for the determinism (P1) checks, found by
+    # Get-RdaTestDictionaryState (Tests/Helpers/SyntheticReportZip.ps1). The
     # dictionary is LOCAL-ONLY and is never inside the shared zip.
-    # A generated report brings the dictionary its own run wrote.
-    $DictPath = if ($env:TEST_DICT_PATH) { $env:TEST_DICT_PATH } elseif ($script:Fixture.Generated) { $script:Fixture.DictionaryPath } else
-    {
-        $Found = Get-ChildItem -Path $PSScriptRoot -Filter "ObfuscationDictionary_*.json" -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
-        if ([string]::IsNullOrEmpty($Found))
-        {
-            $ZipDir = if ($env:TEST_ZIP_PATH) { Split-Path $env:TEST_ZIP_PATH -Parent } else { $PSScriptRoot }
-            Get-ChildItem -Path $ZipDir -Filter "ObfuscationDictionary_*.json" -ErrorAction SilentlyContinue |
-                Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
-        }
-        else { $Found }
-    }
-    $script:DictionaryAvailable = -not [string]::IsNullOrEmpty($DictPath) -and (Test-Path $DictPath)
-    $script:Dictionary = if ($script:DictionaryAvailable) { Get-Content $DictPath -Raw | ConvertFrom-Json } else { $null }
+    $script:DictionaryState = $script:Fixture.Dictionary
+    $script:DictionaryAvailable = $script:DictionaryState.Available
+    $script:Dictionary = if ($script:DictionaryAvailable) { Get-Content -LiteralPath $script:DictionaryState.Path -Raw | ConvertFrom-Json } else { $null }
 }
 
 AfterAll {
@@ -859,7 +846,7 @@ Describe "Full Resource Dump Exclusion (P10)" {
 # ============================================================
 Describe "Obfuscation Determinism (P1)" {
     It "ResourceGroup: each real resource group maps to exactly one token" {
-        if (-not $script:DictionaryAvailable) { Set-ItResult -Skipped -Because "No ObfuscationDictionary fixture available; set `$env:TEST_DICT_PATH"; return }
+        if (-not (Assert-RdaTestDictionary $script:DictionaryState)) { Set-ItResult -Skipped -Because "No ObfuscationDictionary fixture available; set `$env:TEST_DICT_PATH"; return }
         $Map = $script:Dictionary.ResourceGroupMap
         if ($null -eq $Map -or @($Map.PSObject.Properties).Count -eq 0) { Set-ItResult -Skipped -Because "ResourceGroupMap absent/empty in this dictionary"; return }
         $Violations = Get-DeterminismViolation -Map $Map -RealValueSelector { param($v) if ($v -match '/resourceGroups/([^/]+)') { $Matches[1] } }
@@ -867,7 +854,7 @@ Describe "Obfuscation Determinism (P1)" {
     }
 
     It "Subscription: each real subscription maps to exactly one token" {
-        if (-not $script:DictionaryAvailable) { Set-ItResult -Skipped -Because "No ObfuscationDictionary fixture available; set `$env:TEST_DICT_PATH"; return }
+        if (-not (Assert-RdaTestDictionary $script:DictionaryState)) { Set-ItResult -Skipped -Because "No ObfuscationDictionary fixture available; set `$env:TEST_DICT_PATH"; return }
         $Map = $script:Dictionary.SubscriptionMap
         if ($null -eq $Map -or @($Map.PSObject.Properties).Count -eq 0) { Set-ItResult -Skipped -Because "SubscriptionMap absent/empty in this dictionary"; return }
         $Violations = Get-DeterminismViolation -Map $Map -RealValueSelector { param($v) if ($v -match '/subscriptions/([0-9a-fA-F-]+)') { $Matches[1] } }
@@ -875,7 +862,7 @@ Describe "Obfuscation Determinism (P1)" {
     }
 
     It "ResourceId: each real resource id maps to exactly one token" {
-        if (-not $script:DictionaryAvailable) { Set-ItResult -Skipped -Because "No ObfuscationDictionary fixture available; set `$env:TEST_DICT_PATH"; return }
+        if (-not (Assert-RdaTestDictionary $script:DictionaryState)) { Set-ItResult -Skipped -Because "No ObfuscationDictionary fixture available; set `$env:TEST_DICT_PATH"; return }
         $Map = $script:Dictionary.ResourceIdMap
         if ($null -eq $Map -or @($Map.PSObject.Properties).Count -eq 0) { Set-ItResult -Skipped -Because "ResourceIdMap absent/empty in this dictionary"; return }
         $Violations = Get-DeterminismViolation -Map $Map -RealValueSelector { param($v) $v }
@@ -883,7 +870,7 @@ Describe "Obfuscation Determinism (P1)" {
     }
 
     It "ResourceName: each real resource id maps to exactly one name token" {
-        if (-not $script:DictionaryAvailable) { Set-ItResult -Skipped -Because "No ObfuscationDictionary fixture available; set `$env:TEST_DICT_PATH"; return }
+        if (-not (Assert-RdaTestDictionary $script:DictionaryState)) { Set-ItResult -Skipped -Because "No ObfuscationDictionary fixture available; set `$env:TEST_DICT_PATH"; return }
         $Map = $script:Dictionary.ResourceNameMap
         if ($null -eq $Map -or @($Map.PSObject.Properties).Count -eq 0) { Set-ItResult -Skipped -Because "ResourceNameMap absent/empty in this dictionary"; return }
         # Name tokens are keyed per real resource id (two resources sharing a
@@ -894,7 +881,7 @@ Describe "Obfuscation Determinism (P1)" {
     }
 
     It "Tag: each real tag value maps to exactly one token" {
-        if (-not $script:DictionaryAvailable) { Set-ItResult -Skipped -Because "No ObfuscationDictionary fixture available; set `$env:TEST_DICT_PATH"; return }
+        if (-not (Assert-RdaTestDictionary $script:DictionaryState)) { Set-ItResult -Skipped -Because "No ObfuscationDictionary fixture available; set `$env:TEST_DICT_PATH"; return }
         $Map = $script:Dictionary.TagMap
         if ($null -eq $Map -or @($Map.PSObject.Properties).Count -eq 0) { Set-ItResult -Skipped -Because "TagMap absent/empty in this dictionary"; return }
         $Violations = Get-DeterminismViolation -Map $Map -RealValueSelector { param($v) $v }
@@ -902,7 +889,7 @@ Describe "Obfuscation Determinism (P1)" {
     }
 
     It "FreeText: each real free-text value maps to exactly one token" {
-        if (-not $script:DictionaryAvailable) { Set-ItResult -Skipped -Because "No ObfuscationDictionary fixture available; set `$env:TEST_DICT_PATH"; return }
+        if (-not (Assert-RdaTestDictionary $script:DictionaryState)) { Set-ItResult -Skipped -Because "No ObfuscationDictionary fixture available; set `$env:TEST_DICT_PATH"; return }
         $Map = $script:Dictionary.FreeTextMap
         if ($null -eq $Map -or @($Map.PSObject.Properties).Count -eq 0) { Set-ItResult -Skipped -Because "FreeTextMap absent/empty in this dictionary"; return }
         $Violations = Get-DeterminismViolation -Map $Map -RealValueSelector { param($v) $v }
@@ -932,7 +919,7 @@ Describe "Obfuscation Determinism (P1)" {
 # ============================================================
 Describe "Obfuscation Injectivity (P2)" {
     It "ResourceGroup: no two tokens share the same real resource group" {
-        if (-not $script:DictionaryAvailable) { Set-ItResult -Skipped -Because "No ObfuscationDictionary fixture available; set `$env:TEST_DICT_PATH"; return }
+        if (-not (Assert-RdaTestDictionary $script:DictionaryState)) { Set-ItResult -Skipped -Because "No ObfuscationDictionary fixture available; set `$env:TEST_DICT_PATH"; return }
         $Map = $script:Dictionary.ResourceGroupMap
         if ($null -eq $Map -or @($Map.PSObject.Properties).Count -eq 0) { Set-ItResult -Skipped -Because "ResourceGroupMap absent/empty in this dictionary"; return }
         $Collisions = Get-DeterminismViolation -Map $Map -RealValueSelector { param($v) if ($v -match '/resourceGroups/([^/]+)') { $Matches[1] } }
@@ -940,7 +927,7 @@ Describe "Obfuscation Injectivity (P2)" {
     }
 
     It "Subscription: no two tokens share the same real subscription" {
-        if (-not $script:DictionaryAvailable) { Set-ItResult -Skipped -Because "No ObfuscationDictionary fixture available; set `$env:TEST_DICT_PATH"; return }
+        if (-not (Assert-RdaTestDictionary $script:DictionaryState)) { Set-ItResult -Skipped -Because "No ObfuscationDictionary fixture available; set `$env:TEST_DICT_PATH"; return }
         $Map = $script:Dictionary.SubscriptionMap
         if ($null -eq $Map -or @($Map.PSObject.Properties).Count -eq 0) { Set-ItResult -Skipped -Because "SubscriptionMap absent/empty in this dictionary"; return }
         $Collisions = Get-DeterminismViolation -Map $Map -RealValueSelector { param($v) if ($v -match '/subscriptions/([0-9a-fA-F-]+)') { $Matches[1] } }
@@ -948,7 +935,7 @@ Describe "Obfuscation Injectivity (P2)" {
     }
 
     It "ResourceId: no two tokens share the same real resource id" {
-        if (-not $script:DictionaryAvailable) { Set-ItResult -Skipped -Because "No ObfuscationDictionary fixture available; set `$env:TEST_DICT_PATH"; return }
+        if (-not (Assert-RdaTestDictionary $script:DictionaryState)) { Set-ItResult -Skipped -Because "No ObfuscationDictionary fixture available; set `$env:TEST_DICT_PATH"; return }
         $Map = $script:Dictionary.ResourceIdMap
         if ($null -eq $Map -or @($Map.PSObject.Properties).Count -eq 0) { Set-ItResult -Skipped -Because "ResourceIdMap absent/empty in this dictionary"; return }
         $Collisions = Get-DeterminismViolation -Map $Map -RealValueSelector { param($v) $v }
@@ -956,7 +943,7 @@ Describe "Obfuscation Injectivity (P2)" {
     }
 
     It "ResourceName: no two name tokens share the same real resource id" {
-        if (-not $script:DictionaryAvailable) { Set-ItResult -Skipped -Because "No ObfuscationDictionary fixture available; set `$env:TEST_DICT_PATH"; return }
+        if (-not (Assert-RdaTestDictionary $script:DictionaryState)) { Set-ItResult -Skipped -Because "No ObfuscationDictionary fixture available; set `$env:TEST_DICT_PATH"; return }
         $Map = $script:Dictionary.ResourceNameMap
         if ($null -eq $Map -or @($Map.PSObject.Properties).Count -eq 0) { Set-ItResult -Skipped -Because "ResourceNameMap absent/empty in this dictionary"; return }
         # Name tokens are keyed per real resource id (mirrors the P1 selector),
@@ -966,7 +953,7 @@ Describe "Obfuscation Injectivity (P2)" {
     }
 
     It "Tag: no two tokens share the same real tag value" {
-        if (-not $script:DictionaryAvailable) { Set-ItResult -Skipped -Because "No ObfuscationDictionary fixture available; set `$env:TEST_DICT_PATH"; return }
+        if (-not (Assert-RdaTestDictionary $script:DictionaryState)) { Set-ItResult -Skipped -Because "No ObfuscationDictionary fixture available; set `$env:TEST_DICT_PATH"; return }
         $Map = $script:Dictionary.TagMap
         if ($null -eq $Map -or @($Map.PSObject.Properties).Count -eq 0) { Set-ItResult -Skipped -Because "TagMap absent/empty in this dictionary"; return }
         $Collisions = Get-DeterminismViolation -Map $Map -RealValueSelector { param($v) $v }
@@ -974,7 +961,7 @@ Describe "Obfuscation Injectivity (P2)" {
     }
 
     It "FreeText: no two tokens share the same real free-text value" {
-        if (-not $script:DictionaryAvailable) { Set-ItResult -Skipped -Because "No ObfuscationDictionary fixture available; set `$env:TEST_DICT_PATH"; return }
+        if (-not (Assert-RdaTestDictionary $script:DictionaryState)) { Set-ItResult -Skipped -Because "No ObfuscationDictionary fixture available; set `$env:TEST_DICT_PATH"; return }
         $Map = $script:Dictionary.FreeTextMap
         if ($null -eq $Map -or @($Map.PSObject.Properties).Count -eq 0) { Set-ItResult -Skipped -Because "FreeTextMap absent/empty in this dictionary"; return }
         $Collisions = Get-DeterminismViolation -Map $Map -RealValueSelector { param($v) $v }
