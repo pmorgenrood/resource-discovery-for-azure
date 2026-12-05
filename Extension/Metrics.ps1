@@ -742,6 +742,23 @@ if ($Task -eq 'Processing')
     $MetricMaxRetryAfterSeconds = 120
     # Get-RdaRetryAfterSeconds (Functions/Common.Functions.ps1) is not visible inside -Parallel runspaces; ship its definition.
     $MetricRetryAfterFnDef = if (Get-Command Get-RdaRetryAfterSeconds -CommandType Function -ErrorAction SilentlyContinue) { ${function:Get-RdaRetryAfterSeconds}.ToString() } else { $null }
+    # Network loss (Test-RdaNetworkFailure): a request that failed because the
+    # network did not carry it ends at once, without using its retries, and is sent
+    # again once Wait-RdaNetworkRecovery (on this thread, between passes) finds
+    # Azure again. The classifier is shipped to the -Parallel runspaces the same
+    # way. When the wait gives up, every request after it is not sent and its
+    # metrics are recorded as failed, so the subscription is incomplete.
+    $MetricNetworkFnDef = if ((Get-Command Test-RdaNetworkFailure -CommandType Function -ErrorAction SilentlyContinue) -and (Get-Command Get-RdaExceptionChain -CommandType Function -ErrorAction SilentlyContinue) -and (Get-Command Wait-RdaNetworkRecovery -CommandType Function -ErrorAction SilentlyContinue))
+    {
+        @{ Chain = ${function:Get-RdaExceptionChain}.ToString(); Test = ${function:Test-RdaNetworkFailure}.ToString() }
+    }
+    else { $null }
+    # A wait that gave up earlier in the run (Test-RdaNetworkDown) counts here too, as
+    # in the usage phase: the phase sends nothing and records its metrics as failed.
+    $MetricNetworkGaveUp = if ($null -ne $MetricNetworkFnDef -and (Get-Command Test-RdaNetworkDown -CommandType Function -ErrorAction SilentlyContinue)) { [bool](Test-RdaNetworkDown) } else { $false }
+    # At most this many waits for the network in one pass loop; after them a network
+    # failure uses the request's own retries.
+    $MetricNetworkMaxWaits = 3
 
 
     $MetricDiagnostics = [System.Collections.Concurrent.ConcurrentBag[psobject]]::new()
@@ -1140,6 +1157,12 @@ function Add-MetricRecord
                     $BatchTokenValues = @{}
                     foreach ($TenantKey in @($MetricBatchTokens.Keys)) { if ($null -ne $MetricBatchTokens[$TenantKey]) { $BatchTokenValues[$TenantKey] = $MetricBatchTokens[$TenantKey].Value } }
                     $HeldBack = [System.Collections.Concurrent.ConcurrentBag[object]]::new()
+                    # A request the network did not carry on the first pass is held back too,
+                    # and sent again on the second once Azure answers (below).
+                    $NetworkHeld = [System.Collections.Concurrent.ConcurrentBag[object]]::new()
+                    # The failures of those requests, for the network wait's first line.
+                    $NetworkHeldFailures = [System.Collections.Concurrent.ConcurrentQueue[object]]::new()
+                    $BatchNetworkWaitOn = -not $LastBatchPass -and -not $MetricNetworkGaveUp -and $null -ne $MetricNetworkFnDef
                     $TokenWorked = [System.Collections.Concurrent.ConcurrentDictionary[string, int]]::new([System.StringComparer]::OrdinalIgnoreCase)
                     $TenantsOff = [System.Collections.Concurrent.ConcurrentDictionary[string, int]]::new([System.StringComparer]::OrdinalIgnoreCase)
 
@@ -1166,6 +1189,16 @@ function Add-MetricRecord
                         $DiagBag = $using:MetricDiagnostics
                         $AbandonedCalls = $using:RdaAbandonedQueue
                         $MetricBag = ($using:Tmp).Metrics
+                        $NetworkHeldUnits = $using:NetworkHeld
+                        $NetworkHeldFailureQueue = $using:NetworkHeldFailures
+                        $NetworkWaitOn = [bool]$using:BatchNetworkWaitOn
+                        $NetFnDef = $using:MetricNetworkFnDef
+                        $NetworkGaveUp = [bool]$using:MetricNetworkGaveUp
+                        if ($NetworkWaitOn)
+                        {
+                            Set-Item -Path function:Get-RdaExceptionChain -Value ([scriptblock]::Create($NetFnDef.Chain))
+                            Set-Item -Path function:Test-RdaNetworkFailure -Value ([scriptblock]::Create($NetFnDef.Test))
+                        }
                         # Add-MetricRecord, defined by the source text below, reads these two.
                         $null = $DiagBag, $MetricBag
                         . ([scriptblock]::Create($using:AddMetricRecordSource))
@@ -1358,6 +1391,13 @@ function Add-MetricRecord
                                 $LastError = ('Not sent: {0} earlier request(s) are still stuck and hold every request slot' -f $ThreadJobLimit)
                                 break
                             }
+                            # The network wait of this phase gave up: nothing more is sent.
+                            if ($NetworkGaveUp)
+                            {
+                                $Kind = 'Error'
+                                $LastError = 'Not sent: Azure could not be reached for the whole network wait'
+                                break
+                            }
                             Add-BatchCount 1 1
                             # The whole request, body included, runs in a thread job, as one Get-AzMetric
                             # request does: -TimeoutSec alone does not cover reading the body. Wait-Job
@@ -1385,6 +1425,7 @@ function Add-MetricRecord
                                 elseif ($Status -eq 403) { 'Refused' }
                                 elseif ($Status -in 400, 404) { 'BadRequest' }
                                 elseif ($Status -in 429, 529 -or $LastError -match '(?i)throttl|TooManyRequests|rate limit') { 'Throttled' }
+                                elseif ($NetworkWaitOn -and $null -eq $Status -and (Test-RdaNetworkFailure -Exception $Failure.Exception)) { 'NetworkLost' }
                                 else { 'Error' }
                                 if ($null -ne $Status) { $LastError = ('HTTP {0}: {1}' -f $Status, $LastError) }
                             }
@@ -1397,7 +1438,7 @@ function Add-MetricRecord
                                 $Kind = 'Error'
                                 $LastError = ('Timed out after {0}s' -f $CallTimeoutSeconds)
                             }
-                            if ($Kind -in 'Refused', 'TokenRefused', 'BadRequest') { break }
+                            if ($Kind -in 'Refused', 'TokenRefused', 'BadRequest', 'NetworkLost') { break }
                             if ($Attempt -lt $CallMaxRetries)
                             {
                                 $Backoff = [math]::Min([math]::Pow(2, $Attempt), 30)
@@ -1409,6 +1450,13 @@ function Add-MetricRecord
                         $Seconds = $Stopwatch.Elapsed.TotalSeconds
                         $Attempts = [math]::Min($Attempt, $CallMaxRetries) + 1
 
+                        if ($Kind -eq 'NetworkLost')
+                        {
+                            # Sent again on the next pass once Azure answers; no retry is used.
+                            if ($null -ne $Failure) { $NetworkHeldFailureQueue.Enqueue($Failure.Exception) }
+                            $NetworkHeldUnits.Add($Unit)
+                            return
+                        }
                         if ($null -ne $Kind)
                         {
                             if ($Kind -eq 'TokenRefused')
@@ -1546,6 +1594,31 @@ function Add-MetricRecord
                             }
                         }
                     }
+                    # The requests the network did not carry: sent again on the next pass once
+                    # Azure answers; when it does not, their groups go to the per-resource path,
+                    # which sends nothing more after the wait gave up.
+                    $NetworkUnits = @($NetworkHeld)
+                    if ($NetworkUnits.Count -gt 0)
+                    {
+                        $FirstFailure = $null
+                        $null = $NetworkHeldFailures.TryPeek([ref]$FirstFailure)
+                        if (Wait-RdaNetworkRecovery -Activity 'Azure Monitor batch metric requests' -Exception $FirstFailure)
+                        {
+                            $PassUnits = @(@($PassUnits) + $NetworkUnits)
+                        }
+                        else
+                        {
+                            $MetricNetworkGaveUp = $true
+                            foreach ($NetworkUnit in $NetworkUnits)
+                            {
+                                foreach ($Group in $NetworkUnit.Groups)
+                                {
+                                    $BatchOutcomes.Add([pscustomobject]@{ Kind = 'Fallback'; Group = $Group })
+                                    $MetricBatchCounts[5] += @($Group).Count
+                                }
+                            }
+                        }
+                    }
                 }
 
                 foreach ($Outcome in $BatchOutcomes) { $DispatchItems.Add($Outcome.Group) }
@@ -1554,8 +1627,13 @@ function Add-MetricRecord
             }
 
             # Each parallel item is one group of definitions (with -UseMetricsBatch: one the
-            # batch requests did not answer, or could not express).
-            $DispatchItems | ForEach-Object -Parallel {
+            # batch requests did not answer, or could not express). A pass sends them all;
+            # the groups the network did not carry are sent again in the next pass once
+            # Wait-RdaNetworkRecovery finds Azure. After $MetricNetworkMaxWaits waits, or
+            # once a wait gave up, a pass hands nothing back, so the loop ends.
+            # The work of one group, for ForEach-Object -Parallel below ($using: values
+            # are read when each pass starts).
+            $PerResourceWork = {
                 $AzContext = $using:MetricAzContext
                 $CallTimeoutSeconds = $using:MetricTimeoutSeconds
                 $CallMaxRetries = $using:MetricMaxRetries
@@ -1568,6 +1646,18 @@ function Add-MetricRecord
                 $MetricBag = ($using:Tmp).Metrics
                 $RequestCounts = $using:MetricRequestCounts
                 $FailedGroupIds = $using:MetricFailedGroupIds
+                # Network loss: the group goes in this list, unrecorded, and is sent again
+                # after the wait on the main thread (see $MetricNetworkFnDef).
+                $NetworkRetryGroups = $using:NetworkRetry
+                $NetworkRetryFailureQueue = $using:NetworkRetryFailures
+                $NetworkWaitOn = [bool]$using:MetricNetworkWaitOn
+                $NetworkGaveUp = [bool]$using:MetricNetworkGaveUp
+                $NetFnDef = $using:MetricNetworkFnDef
+                if ($NetworkWaitOn)
+                {
+                    Set-Item -Path function:Get-RdaExceptionChain -Value ([scriptblock]::Create($NetFnDef.Chain))
+                    Set-Item -Path function:Test-RdaNetworkFailure -Value ([scriptblock]::Create($NetFnDef.Test))
+                }
                 # Start-ThreadJob has its own process-wide throttle (5 by default), so the
                 # run's limit is passed to it too; otherwise no more than 5 calls are in
                 # flight whatever -ConcurrencyLimit says.
@@ -1714,7 +1804,7 @@ function Add-MetricRecord
                     }
                     $CallOutcome = 'Success'
                     $CallAttempts = 0
-                    $Request = [PSCustomObject]@{ Succeeded = $false; Query = $null; Outcome = $null; Attempts = 0; ErrorMessage = $null; BadRequest = $false; NotFound = $false }
+                    $Request = [PSCustomObject]@{ Succeeded = $false; Query = $null; Outcome = $null; Attempts = 0; ErrorMessage = $null; BadRequest = $false; NotFound = $false; NetworkLost = $false }
 
                     $MetricArgs = @{
                         ResourceId      = $Def.Id
@@ -1748,11 +1838,19 @@ function Add-MetricRecord
                             $RetryAfterSeconds = 0
                             $BadRequest = $false
                             $NotFound = $false
+                            $NetworkLost = $false
 
                             # As in the batch path: with every slot held by a stuck request, a new job never starts.
                             if (@($AbandonedCalls | Where-Object { @('Completed', 'Failed', 'Stopped') -notcontains [string]$_.State }).Count -ge $ThreadJobLimit)
                             {
                                 $LastError = ('Not sent: {0} earlier request(s) are still stuck and hold every request slot' -f $ThreadJobLimit)
+                                $CallOutcome = 'Error'
+                                break
+                            }
+                            # The network wait of this phase gave up: nothing more is sent.
+                            if ($NetworkGaveUp)
+                            {
+                                $LastError = 'Not sent: Azure could not be reached for the whole network wait'
                                 $CallOutcome = 'Error'
                                 break
                             }
@@ -1799,6 +1897,12 @@ function Add-MetricRecord
                                             try { $RetryAfterSeconds = [double](Get-RdaRetryAfterSeconds -ErrorRecord $_) } catch { $RetryAfterSeconds = 0 }
                                         }
                                     }
+                                    elseif (-not $BadRequest -and $NetworkWaitOn -and (Test-RdaNetworkFailure -Exception $_.Exception))
+                                    {
+                                        $NetworkLost = $true
+                                        # For the network wait's first line on the main thread.
+                                        $NetworkRetryFailureQueue.Enqueue($_.Exception)
+                                    }
                                 }
                                 finally
                                 {
@@ -1832,6 +1936,14 @@ function Add-MetricRecord
                                 break
                             }
 
+                            # Not carried by the network: ends without using a retry; the caller
+                            # hands the request back to be sent again after the network wait.
+                            if ($NetworkLost)
+                            {
+                                $CallOutcome = 'Error'
+                                break
+                            }
+
                             # A BadRequest under -StopOnBadRequest has already left the loop above. A
                             # NotFound (404) is permanent: no retry can find the resource, so it ends
                             # after this attempt and is recorded as an Error, as before.
@@ -1858,6 +1970,7 @@ function Add-MetricRecord
                         {
                             $Request.BadRequest = $BadRequest
                             $Request.NotFound = $NotFound
+                            $Request.NetworkLost = $NetworkLost
                             throw ("Get-AzMetric failed after {0} attempt(s): {1}" -f $CallAttempts, $LastError)
                         }
 
@@ -1885,6 +1998,12 @@ function Add-MetricRecord
                 if ($GroupDefs.Count -eq 1)
                 {
                     $Request = Invoke-MetricRequest -Def $GroupDefs[0] -MetricNames $GroupDefs[0].MetricName -Kind 'Request' -StopOnBadRequest
+                    if ($Request.NetworkLost)
+                    {
+                        # Sent again after the network wait; nothing is recorded for it in this pass.
+                        $NetworkRetryGroups.Add([object[]]$GroupDefs)
+                        return
+                    }
                     if (-not $Request.Succeeded -and -not $Request.BadRequest)
                     {
                         $FailedGroupIds.Add([string]$GroupDefs[0].Id)
@@ -1895,6 +2014,12 @@ function Add-MetricRecord
                 {
                     $MetricNames = [string[]]@($GroupDefs | ForEach-Object { [string]$_.MetricName } | Select-Object -Unique)
                     $Request = Invoke-MetricRequest -Def $GroupDefs[0] -MetricNames $MetricNames -Kind 'Request' -StopOnBadRequest
+                    if ($Request.NetworkLost)
+                    {
+                        # The whole group is sent again after the network wait.
+                        $NetworkRetryGroups.Add([object[]]$GroupDefs)
+                        return
+                    }
                     # The group request's own duration, read once: a metric answered by it
                     # reports this time even when it is recorded after a fallback request
                     # for another metric of the group.
@@ -1943,6 +2068,12 @@ function Add-MetricRecord
                             # Its elapsed time includes the group request.
                             $SingleStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
                             $SingleRequest = Invoke-MetricRequest -Def $Def -MetricNames $Def.MetricName -Kind 'Fallback' -StopOnBadRequest
+                            if ($SingleRequest.NetworkLost)
+                            {
+                                # This metric alone is sent again after the network wait.
+                                $NetworkRetryGroups.Add([object[]]@($Def))
+                                continue
+                            }
                             if (-not $SingleRequest.Succeeded -and -not $SingleRequest.BadRequest)
                             {
                                 $FailedGroupIds.Add([string]$Def.Id)
@@ -1956,7 +2087,24 @@ function Add-MetricRecord
                 $ReturnedMetrics = $null
                 $SingleRequest = $null
 
-            } -ThrottleLimit $ConcurrencyLimit
+            }
+
+            $NetworkWaits = 0
+            while (@($DispatchItems).Count -gt 0)
+            {
+                $NetworkRetry = [System.Collections.Concurrent.ConcurrentBag[object]]::new()
+                $NetworkRetryFailures = [System.Collections.Concurrent.ConcurrentQueue[object]]::new()
+                $MetricNetworkWaitOn = -not $MetricNetworkGaveUp -and $null -ne $MetricNetworkFnDef -and $NetworkWaits -lt $MetricNetworkMaxWaits
+                $DispatchItems | ForEach-Object -Parallel $PerResourceWork -ThrottleLimit $ConcurrencyLimit
+                $DispatchItems = @($NetworkRetry.ToArray())
+                if ($DispatchItems.Count -gt 0)
+                {
+                    $NetworkWaits++
+                    $FirstFailure = $null
+                    $null = $NetworkRetryFailures.TryPeek([ref]$FirstFailure)
+                    if (-not (Wait-RdaNetworkRecovery -Activity 'Azure Monitor metric requests' -Exception $FirstFailure)) { $MetricNetworkGaveUp = $true }
+                }
+            }
 
             $BatchGroups.Clear()
             $BatchDefCount = 0
