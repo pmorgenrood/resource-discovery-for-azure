@@ -12,6 +12,10 @@ BeforeAll {
     $script:S = '33333333-3333-3333-3333-333333333333'
 
     # Stand-ins so Pester can mock Az.Resources cmdlets on a host without that module.
+    # Both marks are set either way: the script dot-sourced below turns on strict mode,
+    # under which AfterAll could not read a mark that was never set.
+    $script:MadeRoleStub = $false
+    $script:MadeDefStub = $false
     if (-not (Get-Command Get-AzRoleAssignment -ErrorAction SilentlyContinue))
     {
         function global:Get-AzRoleAssignment { param($Scope, $ObjectId) $null = $Scope, $ObjectId }
