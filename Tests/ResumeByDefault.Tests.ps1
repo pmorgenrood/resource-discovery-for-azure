@@ -1079,8 +1079,11 @@ Describe 'Resolve-RunStart and its readers' {
         . (Join-Path $script:RepoRoot 'Functions/RunAllSubscriptions.Functions.ps1')
         $script:Now = [datetime]::new(2026, 10, 30, 12, 0, 0, [System.DateTimeKind]::Utc)
         $script:Default = Get-RunDataSettings
-        function script:New-Info { param($StartedAt = $script:Now.AddDays(-1), $Settings = $script:Default, [switch]$Legacy, [switch]$Missing, $SettingsProblem)
-            [pscustomobject]@{ Exists = -not $Missing; Legacy = [bool]$Legacy; StartedAt = $StartedAt; StartedAtProblem = $(if ($null -eq $StartedAt) { 'it is not a date' }); Settings = $Settings; SettingsProblem = $SettingsProblem; Window = $null; WindowProblem = 'it is not recorded'; Values = [ordered]@{} } }
+        function script:New-Info
+        {
+            param($StartedAt = $script:Now.AddDays(-1), $Settings = $script:Default, [switch]$Legacy, [switch]$Missing, $SettingsProblem)
+            [pscustomobject]@{ Exists = -not $Missing; Legacy = [bool]$Legacy; StartedAt = $StartedAt; StartedAtProblem = $(if ($null -eq $StartedAt) { 'it is not a date' }); Settings = $Settings; SettingsProblem = $SettingsProblem; Window = $null; WindowProblem = 'it is not recorded'; Values = [ordered]@{} }
+        }
     }
 
     It '<Label> -> <Mode>' -ForEach @(
