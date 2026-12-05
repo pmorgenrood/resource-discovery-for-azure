@@ -63,11 +63,31 @@ AfterAll {
 # ============================================================
 Describe "PII Leak Scan" {
     It "Should not contain /subscriptions/ resource paths in any file" {
-        $Pattern = '/subscriptions/[0-9a-f]{8}-[0-9a-f]{4}'
+        if ($script:IsObfuscated)
+        {
+            $Pattern = '/subscriptions/[0-9a-f]{8}-[0-9a-f]{4}'
+            foreach ($fileName in $script:AllContent.Keys)
+            {
+                if ([string]::IsNullOrEmpty($script:AllContent[$fileName])) { continue }
+                $script:AllContent[$fileName] | Should -Not -Match $Pattern -Because "File '$fileName' should not contain Azure resource paths"
+            }
+            return
+        }
+        # A report made without -Obfuscate holds real resource paths. Each one names
+        # a subscription that an inventory row's ID names, so no other subscription
+        # id is written.
+        $Guid = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
+        $Known = @($script:Inventory.PSObject.Properties | Where-Object { $null -ne $_.Value -and $_.Name -ne 'Version' } | ForEach-Object { @($_.Value) } |
+                Where-Object { $null -ne $_ -and $null -ne $_.PSObject.Properties['ID'] -and [regex]::IsMatch([string]$_.ID, ('^/subscriptions/(' + $Guid + ')/'), [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant') } |
+                ForEach-Object { [regex]::Match([string]$_.ID, ('^/subscriptions/(' + $Guid + ')/'), [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant').Groups[1].Value.ToLowerInvariant() } | Sort-Object -Unique -Culture 'en-US')
+        $Known.Count | Should -BeGreaterThan 0 -Because 'a report without -Obfuscate names its subscriptions in its resource ids'
         foreach ($fileName in $script:AllContent.Keys)
         {
             if ([string]::IsNullOrEmpty($script:AllContent[$fileName])) { continue }
-            $script:AllContent[$fileName] | Should -Not -Match $Pattern -Because "File '$fileName' should not contain Azure resource paths"
+            foreach ($Found in [regex]::Matches($script:AllContent[$fileName], ('/subscriptions/(' + $Guid + ')'), [System.Text.RegularExpressions.RegexOptions]::CultureInvariant))
+            {
+                $Found.Groups[1].Value.ToLowerInvariant() | Should -BeIn $Known -Because "File '$fileName' should name only the report's own subscriptions"
+            }
         }
     }
 
@@ -107,7 +127,10 @@ Describe "Cross-Reference Integrity" {
     It "Every VMDisk AssociatedResource should match a VM ID or be null" {
         $Disks = @($script:Inventory.VMDisk) | Where-Object { $null -ne $_ }
         if ($Disks.Count -eq 0) { Set-ItResult -Skipped -Because "no VMDisk resources in this fixture"; return }
-        $VmIds = @($script:Inventory.VirtualMachines) | Where-Object { $null -ne $_ } | ForEach-Object { $_.ID }
+        # Under -Obfuscate, Services/Storage/VMDisk.ps1 writes the VM's masked ID (the
+        # dictionary id); without it, the VM's name (the name part of managedBy).
+        $Vms = @($script:Inventory.VirtualMachines) | Where-Object { $null -ne $_ }
+        $VmIds = if ($script:IsObfuscated) { @($Vms | ForEach-Object { $_.ID }) } else { @($Vms | ForEach-Object { $_.Name }) }
         $Checked = 0
         foreach ($disk in $Disks)
         {
