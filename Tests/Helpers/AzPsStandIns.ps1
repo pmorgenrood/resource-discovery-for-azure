@@ -138,3 +138,20 @@ function global:Invoke-AzRestMethod
     if ($Payload) { $Call.Payload = $Payload }
     return (& $Inner @Call)
 }
+
+# The direct run checks that Az.Accounts, Az.Compute, Az.Monitor and Az.Billing
+# are loaded, and loads them from the host when they are not. Empty stand-in
+# modules of those names (version 99.0.0) are loaded here instead, so a harness
+# run neither needs nor loads the Az modules installed on the host: the
+# stand-in functions above answer the Azure calls it makes. A module of one of
+# those names that the harness loaded itself is kept.
+$StandInModuleRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('RdaAzStandInModules_' + [guid]::NewGuid().ToString('N'))
+foreach ($StandInModule in @('Az.Accounts', 'Az.Compute', 'Az.Monitor', 'Az.Billing'))
+{
+    if (Get-Module | Where-Object { $_.Name -eq $StandInModule }) { continue }
+    $StandInModuleDir = Join-Path $StandInModuleRoot (Join-Path $StandInModule '99.0.0')
+    $null = New-Item -ItemType Directory -Path $StandInModuleDir -Force
+    Set-Content -LiteralPath (Join-Path $StandInModuleDir ($StandInModule + '.psm1')) -Value '' -Encoding utf8
+    Set-Content -LiteralPath (Join-Path $StandInModuleDir ($StandInModule + '.psd1')) -Value ([string]("@{{ ModuleVersion = '99.0.0'; RootModule = '{0}.psm1'; FunctionsToExport = @() }}" -f [string]($StandInModule))) -Encoding utf8
+    Import-Module -Name (Join-Path $StandInModuleDir ($StandInModule + '.psd1')) -Global -Force
+}
