@@ -3889,6 +3889,10 @@ function Get-WrapperExitCode
         # error): its metrics are incomplete, so 3, as for a failed billing
         # download.
         [bool]$MetricsIncomplete = $false,
+        # A subscription's report was written while Azure could not be reached for
+        # the whole network wait (Stopped By Network): kept, but incomplete, so 3,
+        # as for incomplete metrics.
+        [bool]$NetworkStopped = $false,
         # A -Resume run skipped a subscription whose earlier report zip could not
         # be carried into the consolidated zip, so that report is missing from it.
         # Same meaning as the verification gap (2) and takes precedence over 3-5:
@@ -3900,7 +3904,7 @@ function Get-WrapperExitCode
         [bool]$SubscriptionsFailed = $false
     )
     if ($ReportsMissing -or $SubscriptionsFailed) { return 2 }
-    $DataIncomplete = $AuthSkipped -or $ConsumptionFailed -or $MetricsIncomplete
+    $DataIncomplete = $AuthSkipped -or $ConsumptionFailed -or $MetricsIncomplete -or $NetworkStopped
     if ($DataIncomplete -and $CollectorsFailed) { return 5 }
     if ($DataIncomplete) { return 3 }
     if ($CollectorsFailed) { return 4 }
@@ -3939,7 +3943,9 @@ function Get-WrapperExitCodeSummary
         [bool]$MetricsIncomplete = $false,
         # The metrics list ($Global:MetricsFailedSubs), so the line names the same
         # banner as Write-MetricsIncompleteBanner (metrics, VM sizes or both).
-        [object[]]$MetricsEntries = @()
+        [object[]]$MetricsEntries = @(),
+        # A kept report the network stop left incomplete (Stopped By Network): 3, as Get-WrapperExitCode.
+        [bool]$NetworkStopped = $false
     )
     $CollectorText = 'one or more collectors failed'
     # The causes of 3, each with its banner, in the order the banners print.
@@ -3951,12 +3957,13 @@ function Get-WrapperExitCodeSummary
             $MetricsHeading = Get-MetricsIncompleteHeading -Entries $MetricsEntries
             [pscustomobject]@{ Text = ('the {0} of one or more subscriptions are incomplete' -f $MetricsHeading); Banner = ('FAILED ({0})' -f $MetricsHeading) }
         }
+        if ($NetworkStopped) { [pscustomobject]@{ Text = 'Azure could not be reached for the whole network wait while one or more subscriptions were collected; their reports are kept but incomplete'; Banner = 'Stopped By Network' } }
     )
     $AuthText = (@($DataCauses | ForEach-Object Text) -join ' and ')
     $AuthBanner = (@($DataCauses | ForEach-Object Banner) -join ' and ')
     $Unreadable = @(@($UnreadableStreams) | Where-Object { $null -ne $_ })
     $Others = @(@($OtherReasons) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-    $Code = Get-WrapperExitCode -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -ConsumptionFailed $ConsumptionFailed -MetricsIncomplete $MetricsIncomplete -SubscriptionsFailed ($SubscriptionsFailed -or $Unreadable.Count -gt 0 -or $VerificationGap) -ReportsMissing ($Others.Count -gt 0)
+    $Code = Get-WrapperExitCode -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -ConsumptionFailed $ConsumptionFailed -MetricsIncomplete $MetricsIncomplete -NetworkStopped $NetworkStopped -SubscriptionsFailed ($SubscriptionsFailed -or $Unreadable.Count -gt 0 -or $VerificationGap) -ReportsMissing ($Others.Count -gt 0)
     $Lines = [System.Collections.Generic.List[string]]::new()
     switch ($Code)
     {
@@ -3986,7 +3993,7 @@ function Get-WrapperExitCodeSummary
     }
     if ($Code -eq 2)
     {
-        $Hidden = Get-WrapperExitCode -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -ConsumptionFailed $ConsumptionFailed -MetricsIncomplete $MetricsIncomplete
+        $Hidden = Get-WrapperExitCode -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -ConsumptionFailed $ConsumptionFailed -MetricsIncomplete $MetricsIncomplete -NetworkStopped $NetworkStopped
         $HiddenText = switch ($Hidden) { 3 { $AuthText } 4 { $CollectorText } 5 { '{0} and {1}' -f $AuthText, $CollectorText } default { $null } }
         if ($null -ne $HiddenText) { $Lines.Add(('Exit code 2 takes priority over exit code {0}, which this run also has: {1}.' -f $Hidden, $HiddenText)) }
     }

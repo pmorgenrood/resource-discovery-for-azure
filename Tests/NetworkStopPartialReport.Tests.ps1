@@ -119,6 +119,32 @@ Describe 'A subscription the network stopped before it wrote a report, and whose
     }
 }
 
+Describe 'The last subscription, whose network wait gave up while it was collected, with its report written and no gap recorded' -Skip:$IsWindows {
+
+    It 'ends with exit 3, names it under Stopped By Network and never says clean run, in a <Mode> run' -ForEach @(
+        @{ Mode = 'sequential'; Streams = 1; OnlyC = $false }
+        @{ Mode = 'parallel'; Streams = 2; OnlyC = $false }
+        @{ Mode = 'parallel run of one subscription (collected in the wrapper''s own process)'; Streams = 2; OnlyC = $true }
+    ) {
+        # Sub C is the last subscription of the run (and of stream 0), so no later
+        # subscription is Not Collected, and its phases record no gap.
+        $Scenario = @{ NetDownAfterZipIds = @('sub-c'); NoGapIds = @('sub-c') }
+        if ($OnlyC) { $Scenario['Subscriptions'] = @([pscustomobject]@{ Id = 'sub-c'; Name = 'Sub C' }) }
+        $Case = script:Invoke-Case -Scenario $Scenario -Streams $Streams
+        $Why = [string[]]$Case.Run.Text -join "`n"
+        $Case.NotCollected | Should -HaveCount 0 -Because $Why
+        $Case.Failed | Should -HaveCount 0 -Because $Why
+        $Stopped = @($Case.Run.Text | Where-Object { ([string]$_).StartsWith('Stopped By Network:', [System.StringComparison]::OrdinalIgnoreCase) })
+        $Stopped | Should -HaveCount 1 -Because $Why
+        $Stopped[0] | Should -MatchExactly 'Sub\ C'
+        # The network was lost while the subscription was collected, not after its report was written.
+        $Stopped[0].Contains('Azure could not be reached for 10 minutes while they were collected; their reports are kept but incomplete', [System.StringComparison]::Ordinal) | Should -BeTrue -Because $Stopped[0]
+        @($Case.Run.Text | Where-Object { ([string]$_).Contains('clean run', [System.StringComparison]::OrdinalIgnoreCase) }) | Should -HaveCount 0 -Because $Why
+        @($Case.Run.Text | Where-Object { ([string]$_) -cmatch '^Exit code 3: .*Stopped By Network' }) | Should -HaveCount 1 -Because $Why
+        $Case.Run.ExitCode | Should -Be 3 -Because $Why
+    }
+}
+
 Describe 'A run whose network wait gave up during the up-front role checks' -Skip:$IsWindows {
 
     It 'stops with exit 1 and the network wording before it collects, and takes no failed run, in a run of three subscriptions' {

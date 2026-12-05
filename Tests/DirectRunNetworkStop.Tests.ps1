@@ -345,6 +345,21 @@ if ($Task -eq 'Processing')
     }
 }
 '@ | Set-Content -LiteralPath (Join-Path $StandInServices 'StandInWorking.ps1') -Encoding utf8
+        # The same row, from a collector whose network wait gave up, as the Fabric
+        # collector's does: Wait-RdaNetworkRecovery marks the network down
+        # ($Global:RdaNetworkDown) and the collector returns its rows with no gap of
+        # its own recorded (-Service StandInNetworkStop).
+        @'
+param($Sub, $Resources, $Task, $ResourceIdDictionary)
+if ($Task -eq 'Processing')
+{
+    $Global:RdaNetworkDown = $true
+    foreach ($1 in $Resources)
+    {
+        @{ 'ID' = $1.id; 'Subscription' = 'Demo Subscription'; 'ResourceGroup' = $1.resourcegroup; 'Name' = $1.name; 'Location' = $1.location }
+    }
+}
+'@ | Set-Content -LiteralPath (Join-Path $StandInServices 'StandInNetworkStop.ps1') -Encoding utf8
         # The same row, from a collector after which the output folder is read-only
         # (RDA_TEST_OUT), so the report and its zip cannot be written
         # (-Service StandInNoZip).
@@ -585,5 +600,13 @@ function global:Invoke-AzRestMethod
         $Run.Text | Should -MatchExactly 'STAND-IN: a call is stuck'
         $Run.ExitCode | Should -Be 1 -Because $Run.Text
         $Run.Text | Should -MatchExactly 'ending this process directly'
+    }
+
+    It 'ends with exit 3, not 0, when a network wait gave up and no phase recorded a gap (-SkipConsumption)' {
+        $Run = script:Start-DirectRun -Name 'out-network-stop' -ExtraArguments @('-Service', 'StandInNetworkStop') -GraphAnswers '1'
+        $Run.Zip.Count | Should -Be 1
+        $Run.Ended | Should -BeTrue -Because 'a plain exit waits for the stuck call for good'
+        $Run.Text | Should -MatchExactly 'Azure could not be reached for the whole network wait, so this report is incomplete'
+        $Run.ExitCode | Should -Be 3 -Because $Run.Text
     }
 }

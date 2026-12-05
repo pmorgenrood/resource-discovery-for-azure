@@ -3413,8 +3413,9 @@ Write-SkippedSubscriptionSummary -Decision $script:AccessSkipped
 
 # A direct run that lost a collector still writes the report and zip, then exits 4.
 # One whose billing download failed or stopped part-way for a subscription (other
-# than for the sign-in) ends with the FAILED (consumption) lines and exits 3, and
-# 5 when both happened: the codes Run-AllSubscriptions.ps1 uses. A direct run keeps
+# than for the sign-in), or whose network wait gave up, ends with the FAILED
+# (consumption) or network lines and exits 3, and 5 with a collector failure as
+# well: the codes Run-AllSubscriptions.ps1 uses. A direct run keeps
 # no retry list: the command printed collects the subscription again.
 # Under -RunAllSubs the wrapper treats any non-zero exit as a failed subscription and
 # reports these through its own exit code, so this is skipped there.
@@ -3441,7 +3442,14 @@ if (-not $RunAllSubs.IsPresent -and $ZipWritten)
     # drops repeats, so a subscription with both keeps both lines.
     $MetricsIncomplete = @(Get-MetricsIncompleteEntries -Entries $Global:MetricsFailedSubs)
     Write-MetricsIncompleteBanner -Entries $Global:MetricsFailedSubs -Advice (@('To collect one again, run:') + @($MetricsIncomplete | ForEach-Object { '  ' + (Get-DirectRunRetryCommand -TenantID $RetryTenant -SubscriptionID $_.Id @RetryArgs) }))
-    $DataIncomplete = $ConsumptionIncomplete.Count -gt 0 -or $MetricsIncomplete.Count -gt 0
+    # A report written while Azure could not be reached for the whole network wait
+    # (Test-RdaNetworkDown) is kept but incomplete, whether or not a phase listed a gap.
+    $NetworkStopped = [bool](Get-Command -Name 'Test-RdaNetworkDown' -ErrorAction SilentlyContinue) -and (Test-RdaNetworkDown)
+    if ($NetworkStopped)
+    {
+        Write-Log -Message 'Azure could not be reached for the whole network wait, so this report is incomplete. Once Azure can be reached, run the same ResourceInventory.ps1 command again.' -Severity 'Error'
+    }
+    $DataIncomplete = $ConsumptionIncomplete.Count -gt 0 -or $MetricsIncomplete.Count -gt 0 -or $NetworkStopped
     $DirectExitCode = if ($DataIncomplete -and $CollectorFailureCount -gt 0) { 5 } elseif ($DataIncomplete) { 3 } elseif ($CollectorFailureCount -gt 0) { 4 } else { 0 }
     # Code 0 too, not a plain end: a given-up Azure call can keep this process
     # open (see Exit-RdaProcess). Under -RunAllSubs the caller goes on. [bool]:

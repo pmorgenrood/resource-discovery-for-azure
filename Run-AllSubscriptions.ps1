@@ -535,6 +535,11 @@ $FailedSubscriptionDetail = @()
 # NotAttempted): the one being collected and every one after it. Not failed:
 # no failed run is counted for them, and -Resume collects them.
 $NotAttemptedSubscriptions = @()
+# The subscriptions whose report was written while Azure could not be reached for
+# the whole network wait ({ Id; Name }, a sequential run's and each stream's
+# Network incomplete rows): kept, but incomplete, so the run exits 3 (5 with a
+# collector failure) and names them under Stopped By Network.
+$NetworkStopKept = @()
 $NetworkStopReason = 'not collected: Azure could not be reached for 10 minutes, so the run stopped; to go on, run the command this run prints at its end'
 # The checked Failed rows of the stream summaries ({ Id; Name; Reason }), for
 # the resume state when a stream could not write its own.
@@ -2272,6 +2277,7 @@ if ($ParallelStreams -le 1)
             # A run whose network wait gave up while it was collected, and that still wrote its
             # report, is incomplete, as a stream names it.
             $IncompleteReason = Get-NetworkStopIncompleteReason -IncompleteReason $IncompleteReason -ReportWritten ($null -ne $NewReport)
+            if ($null -ne $NewReport -and (Test-RdaNetworkDown)) { $NetworkStopKept += [pscustomobject]@{ Id = [string]$Sub.Id; Name = [string]$Sub.Name } }
             if ($null -eq $NewReport -and (Test-RdaNetworkDown))
             {
                 # No report and the network lost: named Not Collected below, as a
@@ -2581,6 +2587,7 @@ else
                 $IncompleteReason = Get-IncompleteDataReason -MetricsEntries $Global:MetricsFailedSubs -MetricsBefore $MetricsGapsBefore -ConsumptionEntries $Global:ConsumptionFailedSubs -ConsumptionBefore $ConsumptionGapsBefore
                 # The same rule for a run the network stopped as the sequential branch.
                 $IncompleteReason = Get-NetworkStopIncompleteReason -IncompleteReason $IncompleteReason -ReportWritten ($null -ne $NewReport)
+                if ($null -ne $NewReport -and (Test-RdaNetworkDown)) { $NetworkStopKept += [pscustomobject]@{ Id = [string]$Sub.Id; Name = [string]$Sub.Name } }
                 if ($null -ne $NewReport) { $CompletedReports = @(@($CompletedReports) + $NewReport); $RunReports = @(@($RunReports) + $NewReport) }
                 if ($null -eq $NewReport -and (Test-RdaNetworkDown))
                 {
@@ -3071,6 +3078,8 @@ else
                     # retry list when the stream's own state file cannot be read.
                     $StreamIncompleteIds += @($Read.Incomplete | ForEach-Object { $_.Id })
                     $StreamFailedEntries += @($Read.Incomplete)
+                    # Kept reports the network stop left incomplete (Network), as in a sequential run.
+                    $NetworkStopKept += @($Read.Incomplete | Where-Object { $null -ne $_ -and $null -ne $_.PSObject.Properties['Network'] -and $_.Network -eq $true } | ForEach-Object { [pscustomobject]@{ Id = [string]$_.Id; Name = [string]$_.Name } })
                     # Each stream skips (on -Resume) the subs its own state file lists
                     # as completed, so only the stream knows which ones it skipped.
                     foreach ($k in @($Read.Skipped)) { $SkippedSubscriptions += [pscustomobject]@{ Id = $k.Id; Name = $k.Name } }
@@ -4443,6 +4452,13 @@ if ($NotAttemptedSubscriptions.Count -gt 0)
     Write-Host "Once Azure can be reached, continue the run to collect them:" -ForegroundColor Yellow
     Write-Host ('  ' + (Get-WrapperRunCommand -TenantID $TenantID -Mode '-Resume' -Settings $RetryCommandSettings)) -ForegroundColor Yellow
 }
+$NetworkStopKept = @($NetworkStopKept | Where-Object { $null -ne $_ } | Sort-Object -Property Id -Unique -Culture 'en-US')
+if ($NetworkStopKept.Count -gt 0)
+{
+    Write-Host ("Stopped By Network:      {0} ({1}) - Azure could not be reached for 10 minutes while they were collected; their reports are kept but incomplete; they stay on the retry list and no failed run is counted for them" -f [string]($NetworkStopKept.Count), [string](@($NetworkStopKept | ForEach-Object { $_.Name }) -join ', ')) -ForegroundColor Yellow
+    Write-Host "Once Azure can be reached, continue the run to collect them again:" -ForegroundColor Yellow
+    Write-Host ('  ' + (Get-WrapperRunCommand -TenantID $TenantID -Mode '-Resume' -Settings $RetryCommandSettings)) -ForegroundColor Yellow
+}
 if ($UnreadableStreamSummaries.Count -gt 0)
 {
     # Not failed subscriptions: the stream's reports may well be in the
@@ -4502,8 +4518,8 @@ if ($NotAttemptedSubscriptions.Count -gt 0) { $ExitTwoReasons += 'a subscription
 if ($ZipOwedIds.Count -gt 0) { $ExitTwoReasons += 'the reports of subscriptions completed earlier in the run are not in this -ResumeFailedOnly zip (see Not finished above)' }
 $ConsumptionIncomplete = @(Get-ConsumptionIncompleteEntries -Entries $Global:ConsumptionFailedSubs).Count -gt 0
 $MetricsIncompleteRun = @(Get-MetricsIncompleteEntries -Entries $Global:MetricsFailedSubs).Count -gt 0
-$WrapperExitCode = Get-WrapperExitCode -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -SubscriptionsFailed ($SubscriptionsFailed -or $UnreadableStreamSummaries.Count -gt 0) -ReportsMissing ($ExitTwoReasons.Count -gt 0) -ConsumptionFailed $ConsumptionIncomplete -MetricsIncomplete $MetricsIncompleteRun
-$ExitCodeLines = @(Get-WrapperExitCodeSummary -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -SubscriptionsFailed $SubscriptionsFailed -UnreadableStreams $UnreadableStreamSummaries -ReportMade ($null -ne $OuterZipFile -and (Test-Path -LiteralPath $OuterZipFile)) -OtherReasons $ExitTwoReasons -ConsumptionFailed $ConsumptionIncomplete -MetricsIncomplete $MetricsIncompleteRun -MetricsEntries $Global:MetricsFailedSubs)
+$WrapperExitCode = Get-WrapperExitCode -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -SubscriptionsFailed ($SubscriptionsFailed -or $UnreadableStreamSummaries.Count -gt 0) -ReportsMissing ($ExitTwoReasons.Count -gt 0) -ConsumptionFailed $ConsumptionIncomplete -MetricsIncomplete $MetricsIncompleteRun -NetworkStopped ($NetworkStopKept.Count -gt 0)
+$ExitCodeLines = @(Get-WrapperExitCodeSummary -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -SubscriptionsFailed $SubscriptionsFailed -UnreadableStreams $UnreadableStreamSummaries -ReportMade ($null -ne $OuterZipFile -and (Test-Path -LiteralPath $OuterZipFile)) -OtherReasons $ExitTwoReasons -ConsumptionFailed $ConsumptionIncomplete -MetricsIncomplete $MetricsIncompleteRun -MetricsEntries $Global:MetricsFailedSubs -NetworkStopped ($NetworkStopKept.Count -gt 0))
 
 # --- Fold run-level extras into the consolidated bundle --------------
 # Make the single AllSubscriptions zip the customer receives self-contained.

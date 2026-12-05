@@ -1361,14 +1361,14 @@ function Get-RdaExitCodeLineSet
     $MetricsKind = [pscustomobject]@{ Name = 'entry'; Id = 'm'; Complete = $false }
     $SizesKind = [pscustomobject]@{ Name = 'entry'; Id = 's'; Complete = $false; Source = 'VmSizes' }
     $EntryKinds = @(, @($MetricsKind)) + @(, @($SizesKind)) + @(, @($MetricsKind, $SizesKind))
-    for ($Bits = 0; $Bits -lt 256; $Bits++)
+    for ($Bits = 0; $Bits -lt 512; $Bits++)
     {
         $On = @(for ($Bit = 0; $Bit -lt 9; $Bit++) { ($Bits -band (1 -shl $Bit)) -ne 0 })
         $Other = if ($On[7]) { $Reasons } else { @() }
         # The metrics cause names its banner by the kinds of entry: metrics, VM sizes or both.
         foreach ($Kinds in $EntryKinds)
         {
-            foreach ($L in @(Get-WrapperExitCodeSummary -AuthSkipped (& $On 0) -CollectorsFailed (& $On 1) -SubscriptionsFailed (& $On 2) -VerificationGap (& $On 3) -ReportMade (& $On 4) -ConsumptionFailed (& $On 5) -MetricsIncomplete (& $On 6) -OtherReasons $Other -MetricsEntries $Kinds)) { [void]$Set.Add([string]$L) }
+            foreach ($L in @(Get-WrapperExitCodeSummary -AuthSkipped $On[0] -CollectorsFailed $On[1] -SubscriptionsFailed $On[2] -VerificationGap $On[3] -ReportMade $On[4] -ConsumptionFailed $On[5] -MetricsIncomplete $On[6] -OtherReasons $Other -MetricsEntries $Kinds -NetworkStopped $On[8])) { [void]$Set.Add([string]$L) }
         }
     }
     $script:RdaExitCodeLineSet = $Set

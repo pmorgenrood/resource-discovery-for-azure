@@ -265,6 +265,25 @@ Describe 'Get-WrapperExitCode' {
         $Lines | Should -Be (@('Exit code 2: a report is missing (verification gap, see Per-subscription output verification failed); no consolidated zip was made.') + $Also)
     }
 
+    It 'Get-WrapperExitCode and its summary give 3 (5 with a collector failure) for a kept report the network stop left incomplete' {
+        Get-WrapperExitCode -AuthSkipped $false -CollectorsFailed $false -NetworkStopped $true | Should -Be 3
+        Get-WrapperExitCode -AuthSkipped $false -CollectorsFailed $true -NetworkStopped $true | Should -Be 5
+        Get-WrapperExitCode -AuthSkipped $false -CollectorsFailed $false -NetworkStopped $true -SubscriptionsFailed $true | Should -Be 2
+        @(Get-WrapperExitCodeSummary -AuthSkipped $false -CollectorsFailed $false -NetworkStopped $true) | Should -Be @(
+            'Exit code 3: Azure could not be reached for the whole network wait while one or more subscriptions were collected; their reports are kept but incomplete (see Stopped By Network); the rest of the report was made.'
+        )
+        @(Get-WrapperExitCodeSummary -AuthSkipped $false -CollectorsFailed $false -NetworkStopped $true -OtherReasons @('a subscription was not collected because Azure could not be reached (see Not Collected)')) | Should -Be @(
+            'Exit code 2: a subscription was not collected because Azure could not be reached (see Not Collected).'
+            'Exit code 2 takes priority over exit code 3, which this run also has: Azure could not be reached for the whole network wait while one or more subscriptions were collected; their reports are kept but incomplete.'
+        )
+    }
+
+    It 'Is 3 when the wrapper lists a kept report the network stop left incomplete' {
+        $Text = Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'Run-AllSubscriptions.ps1') -Raw
+        $Text | Should -MatchExactly '\$WrapperExitCode = Get-WrapperExitCode [^\r\n]*-NetworkStopped \(\$NetworkStopKept\.Count -gt 0\)'
+        $Text | Should -MatchExactly '\$ExitCodeLines = @\(Get-WrapperExitCodeSummary [^\r\n]*-NetworkStopped \(\$NetworkStopKept\.Count -gt 0\)\)'
+    }
+
     # That the wrapper passes its failed subscriptions in is tested by running
     # it, in Tests/ExitCodeCarryOver.Tests.ps1: sequential, one subscription
     # with -ParallelStreams, a failed subscription in a stream, and a stream
