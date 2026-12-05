@@ -2569,6 +2569,10 @@ function ExecuteInventoryProcessing()
             }
         }
 
+        # Whether the usage cmdlet takes the context of each page (-DefaultProfile, below).
+        $UsageCommand = Get-Command -Name 'Get-UsageAggregates' -ErrorAction SilentlyContinue | Select-Object -First 1
+        $UsageTakesProfile = $null -ne $UsageCommand -and $null -ne $UsageCommand.Parameters -and $UsageCommand.Parameters.ContainsKey('DefaultProfile')
+
         foreach ($sub in $Global:Subscriptions)
         {
             if (![string]::IsNullOrEmpty($SubscriptionID) -and $SubscriptionID -ne $sub.Id)
@@ -2676,6 +2680,20 @@ function ExecuteInventoryProcessing()
                     }
 
                     $Params.ContinuationToken = if ($null -ne $UsageData) { $UsageData.ContinuationToken } else { $null }
+
+                    # Each page is read in this subscription's context, checked here and
+                    # handed to the call (-DefaultProfile): a switch given up earlier is
+                    # left running (Invoke-RdaBoundedCommand) and, should it still land, would
+                    # move the process's context, and a page read in another subscription's
+                    # context would be written under this one. On a mismatch the pull stops,
+                    # and the subscription's usage is incomplete.
+                    $PageContext = try { Get-AzContext -ErrorAction Stop } catch { $null }
+                    $PageSubscription = if ($null -ne $PageContext -and $null -ne $PageContext.PSObject.Properties['Subscription'] -and $null -ne $PageContext.Subscription) { [string]$PageContext.Subscription.Id } else { '' }
+                    if ($PageSubscription -ne [string]$sub.id)
+                    {
+                        throw [System.InvalidOperationException]::new(('the Azure context is on subscription {0}, not this one, so no usage page was read in it' -f $(if ($PageSubscription) { $PageSubscription } else { '(none)' })))
+                    }
+                    if ($UsageTakesProfile) { $Params.DefaultProfile = $PageContext }
 
                     $ConsumptionMaxRetries = 3
                     $ConsumptionAttempt = 0

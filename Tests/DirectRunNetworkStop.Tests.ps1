@@ -98,6 +98,53 @@ Describe 'The consumption phase of a direct run over every subscription after ne
         @($Gaps | Where-Object { $_.Id -ne 'sub-a' } | ForEach-Object { $_.Message }) | Should -MatchExactly 'Azure could not be reached for the whole network wait'
     }
 
+    It 'reads no usage page in another subscription''s context when the context moves after the switch, and records the subscription incomplete' {
+        # Only Bravo. The switch lands on Bravo; after Bravo's first page the context
+        # reads Alpha, as a switch given up earlier and still running would leave it.
+        $Global:Subscriptions = @([pscustomobject]@{ Id = 'sub-b'; Name = 'Bravo' })
+        $script:Moved = $false
+        $script:PagesAsked = 0
+        Mock Set-AzContext { [pscustomobject]@{ Subscription = [pscustomobject]@{ Id = $Subscription } } }
+        Mock Get-AzContext { [pscustomobject]@{ Subscription = [pscustomobject]@{ Id = $(if ($script:Moved) { 'sub-a' } else { 'sub-b' }) } } }
+        Mock Get-UsageAggregates {
+            $script:PagesAsked++
+            $script:Moved = $true
+            [pscustomobject]@{ UsageAggregations = @(); ContinuationToken = 'next-page' }
+        }
+        GetResorceConsumption
+        $script:PagesAsked | Should -Be 1
+        $Gaps = @($Global:ConsumptionFailedSubs | Where-Object { $null -ne $_ })
+        @($Gaps | ForEach-Object { $_.Id }) | Should -Be @('sub-b')
+        $Gaps[0].Complete | Should -BeFalse
+        $Gaps[0].Message | Should -MatchExactly 'the\ Azure\ context\ is\ on\ subscription\ sub\-a,\ not\ this\ one'
+    }
+
+    It 'waits at most 5 times for one usage page while each wait ends well, then ends on its retries (9 requests)' {
+        $Global:Subscriptions = @([pscustomobject]@{ Id = 'sub-a'; Name = 'Alpha' })
+        # Past 20 waits the wait gives up, so a page with no cap still ends here.
+        $Global:RdaTestWaits = 0
+        Mock Wait-RdaNetworkRecovery { $Global:RdaTestWaits++; $Global:RdaTestWaits -le 20 }
+        Mock Set-AzContext { $script:LastContext = $Subscription; [pscustomobject]@{ Subscription = [pscustomobject]@{ Id = $Subscription } } }
+        GetResorceConsumption
+        Should -Invoke Wait-RdaNetworkRecovery -Times 5 -Exactly
+        # 5 asked again after a wait, then 1 + 3 retries.
+        Should -Invoke Get-UsageAggregates -Times 9 -Exactly
+        $Global:RdaNetworkDown | Should -BeFalse
+        @($Global:ConsumptionFailedSubs | Where-Object { $null -ne $_ -and $_.Id -eq 'sub-a' -and $_.Complete -eq $false }).Count | Should -Be 1
+    }
+
+    It 'waits at most 5 times for the switch to a subscription while each wait ends well, then records it skipped (6 switches)' {
+        $Global:Subscriptions = @([pscustomobject]@{ Id = 'sub-a'; Name = 'Alpha' })
+        $Global:RdaTestWaits = 0
+        Mock Wait-RdaNetworkRecovery { $Global:RdaTestWaits++; $Global:RdaTestWaits -le 20 }
+        Mock Set-AzContext { throw [System.Net.Http.HttpRequestException]::new('No such host is known. (management.azure.com:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound)) }
+        GetResorceConsumption
+        Should -Invoke Wait-RdaNetworkRecovery -Times 5 -Exactly
+        Should -Invoke Set-AzContext -Times 6 -Exactly
+        Should -Invoke Get-UsageAggregates -Times 0 -Exactly
+        @($Global:ConsumptionFailedSubs | Where-Object { $null -ne $_ -and $_.Id -eq 'sub-a' -and $_.Complete -eq $false }).Count | Should -Be 1
+    }
+
     It 'switches once more, after one wait, when the switch only ran out of its own time limit, then records it skipped (2 switches)' {
         $Global:Subscriptions = @([pscustomobject]@{ Id = 'sub-a'; Name = 'Alpha' })
         $Global:RdaTestWaits = 0
