@@ -293,7 +293,8 @@ while time.time() < end:
     pump(0.5)
     done, status = os.waitpid(pid, os.WNOHANG)
     if done:
-        code = os.waitstatus_to_exitcode(status)
+        # Not os.waitstatus_to_exitcode: it needs Python 3.9, and python3 can be older.
+        code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else -os.WTERMSIG(status)
         break
 if code is None:
     os.kill(pid, signal.SIGKILL)
