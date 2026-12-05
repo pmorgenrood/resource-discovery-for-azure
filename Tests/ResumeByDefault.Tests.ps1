@@ -1178,6 +1178,12 @@ Describe 'Resolve-RunStart and its readers' {
         Write-StreamState -Path $File -Completed @('sub-a') -FailedAttempts @() -Reports @()
         $Earlier = [System.IO.File]::ReadAllBytes($File)
         $Written = Get-Content -LiteralPath $File -Raw | ConvertFrom-Json
+        # Write-StreamState reads these four by name from its caller, as from
+        # the stream worker's script scope.
+        $Written.Tenant | Should -Be $TenantID
+        $Written.StreamId | Should -Be $StreamId
+        $Written.RunId | Should -Be $RunId
+        [regex]::IsMatch([System.IO.File]::ReadAllText($File), ('"RunStartedAt":\s*"' + [regex]::Escape($StreamRunRecord.RunStartedAt) + '"'), [System.Text.RegularExpressions.RegexOptions]::CultureInvariant) | Should -BeTrue
         $Written.RunSettings.SkipMetrics | Should -BeTrue
         $Written.ConsumptionWindowEnd | Should -Be '2026-10-29'
         # A write that puts '{' where it writes and then fails, as on a full disk.

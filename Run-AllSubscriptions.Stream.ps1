@@ -113,12 +113,12 @@ if (-not (Test-Path -LiteralPath $AzModulesFunctionsFile -PathType Leaf))
 }
 . $AzModulesFunctionsFile
 
-# The parent run's record for Write-StreamState; a stream started without one
-# writes none.
-$StreamRunRecord = $null
+# The parent run's record for Write-StreamState, which reads it by name from
+# this script's scope; a stream started without one writes none.
+$script:StreamRunRecord = $null
 if (-not [string]::IsNullOrWhiteSpace($RunRecordJson))
 {
-    try { $StreamRunRecord = $RunRecordJson | ConvertFrom-Json -ErrorAction Stop } catch { $StreamRunRecord = $null }
+    try { $script:StreamRunRecord = $RunRecordJson | ConvertFrom-Json -ErrorAction Stop } catch { $script:StreamRunRecord = $null }
 }
 
 # Tag used to prefix all stdout lines so the parent wrapper can demultiplex

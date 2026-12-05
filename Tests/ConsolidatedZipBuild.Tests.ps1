@@ -625,10 +625,13 @@ Describe 'Run-AllSubscriptions.ps1: the end of a run without a consolidated zip'
 
     It 'the banner says to run the same command again (without -Fresh), or with -Resume, while the resume state is kept, and only to run again without one' {
         $InventoryRoot = Join-Path $TestDrive 'inv'
+        New-Item -ItemType Directory -Path $InventoryRoot -Force | Out-Null
         $BundleBuildError = 'x was lost while the run summary was added to it: the zip is not on disk.'
         $ResumeStateFile = Join-Path $TestDrive '.resume-state-e3b98a4da31a.json'
         Set-Content -LiteralPath $ResumeStateFile -Value '{}'
         $Kept = @(. $script:BannerBlock 6>&1 | ConvertTo-Lines)
+        $Kept | Should -Contain $BundleBuildError
+        $Kept | Should -Contain ('The per-subscription report zips of this run are still on disk under {0}.' -f [string]($InventoryRoot))
         $Kept | Should -Contain 'Fix the cause (for example, free up disk space), then run the same command again (without -Fresh), or with -Resume: it puts these reports into a new consolidated zip without collecting them again.'
         Remove-Item -LiteralPath $ResumeStateFile -Force
         $None = @(. $script:BannerBlock 6>&1 | ConvertTo-Lines)
