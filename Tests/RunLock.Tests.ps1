@@ -133,6 +133,9 @@ function Get-AzSubscription
         Set-Content -LiteralPath (Join-Path $HOME 'lock-at-list') -Value ([string](Test-Path -LiteralPath (Join-Path $HOME ('InventoryReports/.run-lock-{0}.json' -f ([System.Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes(([string]$TenantId).Trim().ToLowerInvariant()))).Substring(0, 12).ToLowerInvariant())))))
         throw 'stand-in: the subscription list failed'
     }
+    # A list that goes on past an error, as Az does when it cannot read part of
+    # it, while the case's home holds the marker error-at-list.
+    if (Test-Path -LiteralPath (Join-Path $HOME 'error-at-list')) { Write-Error 'stand-in: a page of the subscription list could not be read' }
     @($Scenario.Subscriptions | ForEach-Object { [pscustomobject]@{ Id = $_.Id; SubscriptionId = $_.Id; Name = $_.Name; State = 'Enabled'; TenantId = $Scenario.Tenant } })
 }
 # The Resource Manager paths a run reads up front: the resource group list, role
@@ -1956,6 +1959,28 @@ Describe 'The lock is released on every way out' -Skip:$IsWindows {
         script:Get-LockAtList -Run 'r1' | Should -Be 'True'
         $Run.Text | Should -Contain ('ERROR: Get-AzSubscription returned no subscriptions for tenant {0}.' -f $script:Tenant)
         Test-Path -LiteralPath $script:LockPath | Should -BeFalse
+        script:Set-Scenario -Subs 'A'
+        foreach ($Next in 'r2', 'r3')
+        {
+            $After = script:Invoke-Wrapper -Run $Next
+            $After.ExitCode | Should -Be 0
+            script:Get-LockLines -Text $After.Text | Should -BeNullOrEmpty
+            Test-Path -LiteralPath $script:LockPath | Should -BeFalse
+        }
+    }
+
+    It 'exit 1 after a subscription list that went on past an error came back empty: the error is shown, and the next two runs find no lock' {
+        script:Set-Scenario -Subs @()
+        $ErrorMarker = Join-Path $script:CaseHome 'error-at-list'
+        Set-Content -LiteralPath $ErrorMarker -Value 'yes'
+        $Run = script:Invoke-Wrapper -Run 'r1'
+        $Run.ExitCode | Should -Be 1
+        $Run.Text | Should -Contain ('ERROR: Get-AzSubscription returned no subscriptions for tenant {0}.' -f [string]($script:Tenant))
+        # The list's own error, as the cmdlet showed it when the wrapper called it directly.
+        $Said = [string]$Run.Error + "`n" + ([string[]]$Run.Text -join "`n")
+        $Said.Contains('stand-in: a page of the subscription list could not be read', [System.StringComparison]::Ordinal) | Should -BeTrue -Because $Said
+        Test-Path -LiteralPath $script:LockPath | Should -BeFalse
+        Remove-Item -LiteralPath $ErrorMarker
         script:Set-Scenario -Subs 'A'
         foreach ($Next in 'r2', 'r3')
         {

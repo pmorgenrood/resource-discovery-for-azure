@@ -454,7 +454,7 @@ function Get-RoleCheckCallerObjectId
         }
         $Call = Invoke-ConsumptionCallWithRetry -MaxRetries $MaxRetries -Argument $ResourceUrl -Operation {
             param($Url)
-            Get-AzAccessToken -ResourceUrl $Url -WarningAction SilentlyContinue -ErrorAction Stop
+            Invoke-RdaBoundedCommand -CommandName 'Get-AzAccessToken' -Parameters @{ ResourceUrl = $Url; WarningAction = 'SilentlyContinue' } -TimeoutSeconds (Get-RdaCallTimeoutSeconds -Kind Graph)
         }
         if ($null -ne $Call.Error) { throw $Call.Error }
         $Token = $Call.Value
@@ -504,7 +504,7 @@ function Invoke-RoleCheckGet
         }
         $Call = Invoke-ConsumptionCallWithRetry -MaxRetries $MaxRetries -Argument $Target -Operation {
             param($Request)
-            $Response = Invoke-AzRestMethod -Method GET @Request -ErrorAction Stop
+            $Response = Invoke-RdaBoundedCommand -CommandName 'Invoke-AzRestMethod' -Parameters (@{ Method = 'GET' } + $Request) -TimeoutSeconds (Get-RdaCallTimeoutSeconds -Kind Graph)
             $Status = [int]$Response.StatusCode
             if ($Status -eq 408 -or $Status -eq 429 -or $Status -ge 500)
             {
@@ -813,6 +813,16 @@ function Format-UsageRoleText
     }
 }
 
+# The line a run prints when the network wait gave up during an up-front check
+# (Test-RdaNetworkDown): the run stops there, before it collects anything, and a
+# check the network ended is no access or usage verdict. A direct run is told to
+# run its own command again; a wrapper run to run its command again.
+function Get-RdaUpFrontNetworkStopLine
+{
+    $Advice = if ([bool](Get-Variable -Name 'RdaDirectRun' -Scope Global -ValueOnly -ErrorAction SilentlyContinue)) { 'run the same ResourceInventory.ps1 command again' } else { 'run the same command again' }
+    return ('Azure could not be reached for the whole network wait during the up-front checks, so the run stopped before it collected anything (exit 1). Once Azure can be reached, {0}.' -f $Advice)
+}
+
 # Runs '& $Command -Item <item> @Arguments' for every item of $Items, at most
 # $ThrottleLimit at a time (ForEach-Object -Parallel), and passes each result
 # to $OnResult in the order of $Items, as soon as it and every earlier result
@@ -823,6 +833,12 @@ function Format-UsageRoleText
 # threads. An exception in one item becomes that item's result,
 # { Failed = $true; Item; Message }, so no item is ever left without one. With
 # $ThrottleLimit 1, or one item, it runs in the caller's runspace.
+# A runspace does not inherit the run's globals, so the ones the network wait
+# reads are passed in: whether the run is direct (RdaDirectRun, for its advice)
+# or a stream (RdaStreamProcess, for its pause line), and whether the network
+# is marked down (RdaNetworkDown). That mark is shared by every runspace of the
+# call: a wait that gives up in one makes the items after it fail at once, as in
+# the caller's runspace, and marks the caller as each result comes in.
 function Invoke-SubscriptionCheckInOrder
 {
     param(
@@ -844,12 +860,22 @@ function Invoke-SubscriptionCheckInOrder
     }
 
     $FunctionsFile = $PSCommandPath
+    $Marks = @{
+        DirectRun     = [bool](Get-Variable -Name 'RdaDirectRun' -Scope Global -ValueOnly -ErrorAction SilentlyContinue)
+        StreamProcess = [bool](Get-Variable -Name 'RdaStreamProcess' -Scope Global -ValueOnly -ErrorAction SilentlyContinue)
+    }
+    $Network = [hashtable]::Synchronized(@{ Down = [bool](Test-RdaNetworkDown) })
     $Indexed = for ($Index = 0; $Index -lt $Items.Count; $Index++) { [pscustomobject]@{ Index = $Index; Item = $Items[$Index] } }
     $Pending = @{}
     $NextIndex = 0
     $Indexed | ForEach-Object -ThrottleLimit $ThrottleLimit -Parallel {
         $Entry = $_
         $Name = $using:Command
+        $RunMarks = $using:Marks
+        $SharedNetwork = $using:Network
+        $Global:RdaDirectRun = $RunMarks.DirectRun
+        $Global:RdaStreamProcess = $RunMarks.StreamProcess
+        $Global:RdaNetworkDown = [bool]$SharedNetwork.Down
         try
         {
             if (-not (Get-Command -Name $Name -CommandType Function -ErrorAction Ignore)) { . $using:FunctionsFile }
@@ -860,8 +886,11 @@ function Invoke-SubscriptionCheckInOrder
         {
             $Value = [pscustomobject]@{ Failed = $true; Item = $Entry.Item; Message = $_.Exception.Message }
         }
-        [pscustomobject]@{ Index = $Entry.Index; Value = $Value }
+        $Down = [bool](Get-Variable -Name 'RdaNetworkDown' -Scope Global -ValueOnly -ErrorAction SilentlyContinue)
+        if ($Down) { $SharedNetwork.Down = $true }
+        [pscustomobject]@{ Index = $Entry.Index; Value = $Value; NetworkDown = $Down }
     } | ForEach-Object {
+        if ($_.NetworkDown) { $Global:RdaNetworkDown = $true }
         $Pending[$_.Index] = $_.Value
         while ($Pending.ContainsKey($NextIndex))
         {
@@ -1525,6 +1554,11 @@ function Invoke-ConsumptionCallWithRetry
         [int]$MaxRetries = 3
     )
     $Attempt = 0
+    $NetworkWaits = 0
+    $TimeoutWaits = 0
+    # Once the network wait has given up (Test-RdaNetworkDown), nothing is sent:
+    # each call would wait out its own time limit on the same lost network.
+    if (Test-RdaNetworkDown) { return [pscustomobject]@{ Value = $null; Error = [System.InvalidOperationException]::new('Not sent: Azure could not be reached for the whole network wait earlier in this run.'); Attempts = 0 } }
     while ($true)
     {
         $Attempt++
@@ -1536,6 +1570,24 @@ function Invoke-ConsumptionCallWithRetry
         catch
         {
             $LastError = $_.Exception
+            # A network failure (DNS, a dropped connection) waits for Azure
+            # (Wait-RdaNetworkRecovery) and makes the same call again without
+            # using an attempt, at most 5 times; once the wait has given up, it
+            # fails at once. A call that only ran out of its time limit
+            # (Test-RdaBoundedTimeout) waits so once: a slow answer does not prove
+            # the network was down, and later ones use the call's own retries.
+            if ((Test-RdaNetworkFailure -Exception $LastError))
+            {
+                $OwnTimeout = Test-RdaBoundedTimeout -Exception $LastError
+                if ($NetworkWaits -lt 5 -and -not ($OwnTimeout -and $TimeoutWaits -ge 1) -and (Wait-RdaNetworkRecovery -Activity 'an Azure call before collection' -Exception $LastError))
+                {
+                    $NetworkWaits++
+                    if ($OwnTimeout) { $TimeoutWaits++ }
+                    $Attempt--
+                    continue
+                }
+                if (Test-RdaNetworkDown) { return [pscustomobject]@{ Value = $null; Error = $LastError; Attempts = $Attempt } }
+            }
             if ($Attempt -gt $MaxRetries -or (Get-ConsumptionErrorKind -Exception $LastError) -ne 'Transient')
             {
                 return [pscustomobject]@{ Value = $null; Error = $LastError; Attempts = $Attempt }
@@ -1585,7 +1637,7 @@ function Get-SubscriptionResourceCounts
         } | ConvertTo-Json -Depth 4 -Compress
         $Call = Invoke-ConsumptionCallWithRetry -Argument $Payload -Operation {
             param($Body)
-            $Response = Invoke-AzRestMethod -Method POST -Path '/providers/Microsoft.ResourceGraph/resources?api-version=2021-03-01' -Payload $Body -ErrorAction Stop
+            $Response = Invoke-RdaBoundedCommand -CommandName 'Invoke-AzRestMethod' -Parameters @{ Method = 'POST'; Path = '/providers/Microsoft.ResourceGraph/resources?api-version=2021-03-01'; Payload = $Body } -TimeoutSeconds (Get-RdaCallTimeoutSeconds -Kind Graph)
             $Status = [int]$Response.StatusCode
             if ($Status -lt 200 -or $Status -ge 300)
             {
@@ -1673,7 +1725,7 @@ function Get-UsageAggregatesPage
     $Path = '/subscriptions/{0}/providers/Microsoft.Commerce/UsageAggregates?api-version=2015-06-01-preview&reportedStartTime={1}&reportedEndTime={2}&aggregationGranularity={3}&showDetails={4}' -f $SubscriptionId, $Start, $End, $AggregationGranularity, $(if ($ShowDetails) { 'true' } else { 'false' })
     if (-not [string]::IsNullOrEmpty($ContinuationToken)) { $Path += '&continuationToken=' + [uri]::EscapeDataString($ContinuationToken) }
 
-    $Response = Invoke-AzRestMethod -Method GET -Path $Path -ErrorAction Stop
+    $Response = Invoke-RdaBoundedCommand -CommandName 'Invoke-AzRestMethod' -Parameters @{ Method = 'GET'; Path = $Path } -TimeoutSeconds (Get-RdaCallTimeoutSeconds -Kind Graph)
     $Status = [int]$Response.StatusCode
     if ($Status -lt 200 -or $Status -ge 300)
     {
@@ -2350,10 +2402,24 @@ function Test-RdaInteractiveSession
 # homeTenantId and state.
 function Get-RdaTenantSubscriptions
 {
-    param([Parameter(Mandatory = $true)][string]$Tenant)
+    param([Parameter(Mandatory = $true)][string]$Tenant, [System.Collections.Generic.List[string]]$Problems)
     $Seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $List = [System.Collections.Generic.List[object]]::new()
-    foreach ($Sub in @(Get-AzSubscription -TenantId $Tenant -WarningAction SilentlyContinue))
+    # A list that cannot be read (an error that ends the call, its time limit, or
+    # the network wait given up) is an empty list. The errors the call went on past
+    # (-Errors) keep the subscriptions it did list. Each error is logged and added,
+    # as text, to -Problems, so the caller can tell a list that failed from one
+    # that is empty.
+    $ListErrors = [System.Collections.Generic.List[object]]::new()
+    $Found = try { @(Invoke-RdaBoundedAzCall -CommandName 'Get-AzSubscription' -Parameters @{ TenantId = $Tenant; WarningAction = 'SilentlyContinue' } -Errors $ListErrors -Activity 'the subscription list') }
+    catch { $ListErrors.Add($_); @() }
+    foreach ($ListError in $ListErrors)
+    {
+        $Text = if ($ListError -is [System.Management.Automation.ErrorRecord]) { [string]$ListError.Exception.Message } else { [string]$ListError }
+        Write-Log -Message ('Could not list the subscriptions of tenant {0}: {1}' -f [string]($Tenant), [string]($Text)) -Severity 'Error'
+        if ($null -ne $Problems) { $Problems.Add($Text) }
+    }
+    foreach ($Sub in $Found)
     {
         if ($null -eq $Sub -or [string]::IsNullOrWhiteSpace([string]$Sub.Id)) { continue }
         if (-not $Seen.Add([string]$Sub.Id)) { continue }
@@ -2396,7 +2462,8 @@ function Test-AzPsTokenSilent
     $Warnings = @()
     try
     {
-        $Token = Get-AzAccessToken -TenantId $Tenant -ErrorAction Stop -WarningVariable warnings -WarningAction SilentlyContinue
+        $Warnings = [System.Collections.Generic.List[object]]::new()
+        $Token = Invoke-RdaBoundedAzCall -CommandName 'Get-AzAccessToken' -Parameters @{ TenantId = $Tenant } -Warnings $Warnings -Activity 'a token check'
         if ($null -eq $Token -or [string]::IsNullOrWhiteSpace($Token.Token)) { return $false }
         # Filter out known-benign warnings before deciding the call failed.
         # Az.Accounts >= 4.x emits a deprecation banner about the plain-string
@@ -2430,6 +2497,10 @@ function Test-AzPsTokenSilent
 # checks the token again; when the token still fails it throws, so the
 # wrapper stops instead of prompting a second time or collecting an empty
 # inventory. A usable sign-in is never disconnected.
+# The token check waits for the network (Invoke-RdaBoundedAzCall). When that
+# wait has given up (Test-RdaNetworkDown), no sign-in is started: Connect-AzAccount
+# has no time limit and would wait on the same lost network. It throws the
+# up-front network stop line (Get-RdaUpFrontNetworkStopLine) instead.
 function Connect-RdaWrapperSession
 {
     param([Parameter(Mandatory = $true)][string]$TenantID, [switch]$DeviceLogin)
@@ -2440,6 +2511,7 @@ function Connect-RdaWrapperSession
         Write-Host ("Existing session detected for tenant {0} (token probe ok); skipping interactive login." -f $TenantID) -ForegroundColor Green
         return
     }
+    if (Test-RdaNetworkDown) { throw (Get-RdaUpFrontNetworkStopLine) }
 
     if ($null -eq $PsTenant)
     {
@@ -2577,7 +2649,7 @@ function Register-RdaInsightsProvider
     $Path = '/subscriptions/{0}/providers/Microsoft.Insights/register?api-version={1}' -f $SubscriptionId, (Get-RdaInsightsProviderApiVersion)
     try
     {
-        $Response = Invoke-AzRestMethod -Method POST -Path $Path -ErrorAction Stop
+        $Response = Invoke-RdaBoundedAzCall -CommandName 'Invoke-AzRestMethod' -Parameters @{ Method = 'POST'; Path = $Path } -Activity 'the Microsoft.Insights registration'
         $Status = [int]$Response.StatusCode
         if ($Status -ge 200 -and $Status -lt 300) { return $null }
         $Code = ''
@@ -2885,7 +2957,7 @@ function Global:Get-RdaVmSizeSkus
             # a while: the network is temporary, so a later collector asks them again.
             if (Test-RdaNetworkFailure -Exception $Failure.Exception)
             {
-                if (-not $NetworkRetried -and (Wait-RdaNetworkRecovery -Activity ('the VM size lookup for {0}' -f $Location)))
+                if (-not $NetworkRetried -and (Wait-RdaNetworkRecovery -Activity ('the VM size lookup for {0}' -f $Location) -Exception $Failure.Exception))
                 {
                     $NetworkRetried = $true
                     continue
@@ -3046,13 +3118,20 @@ function Global:Get-RdaBoundedCallState
 # then change that copy and not the context this runspace reads. The Az profile
 # is one per process, so the switch made in the other runspace is the one this
 # runspace reads after it (Tests/BoundedContextSwitch.Tests.ps1).
+# -Warnings (a list) receives the warnings the cmdlet wrote, as -WarningVariable
+# would in the caller; they are not shown. -Errors (a list) receives its
+# non-terminating errors, as -ErrorVariable with -ErrorAction SilentlyContinue
+# would: the call goes on past them and returns its output. A terminating error,
+# and the time limit, still throw.
 function Global:Invoke-RdaBoundedCommand
 {
     param(
         [Parameter(Mandatory = $true)][string]$CommandName,
         [hashtable]$Parameters = @{},
         [Parameter(Mandatory = $true)][double]$TimeoutSeconds,
-        [switch]$ChangesProcessContext
+        [switch]$ChangesProcessContext,
+        [System.Collections.Generic.List[object]]$Warnings,
+        [System.Collections.Generic.List[object]]$Errors
     )
     $Command = Get-Command -Name $CommandName -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -ne $Command -and $Command.CommandType -eq 'Alias') { $Command = $Command.ResolvedCommand }
@@ -3063,11 +3142,24 @@ function Global:Invoke-RdaBoundedCommand
     {
         $InlineParameters = @{} + $Parameters
         if ($null -ne $Command -and $Command.Parameters -and $Command.Parameters.ContainsKey('ErrorAction')) { $InlineParameters['ErrorAction'] = 'Stop' }
+        if (($null -ne $Warnings -or $null -ne $Errors) -and $null -ne $Command -and $Command.Parameters -and $Command.Parameters.ContainsKey('WarningVariable'))
+        {
+            $InlineParameters['WarningVariable'] = 'RdaInlineWarnings'
+            $InlineParameters['ErrorVariable'] = 'RdaInlineErrors'
+            if (-not $InlineParameters.ContainsKey('WarningAction')) { $InlineParameters['WarningAction'] = 'SilentlyContinue' }
+            if ($null -ne $Errors) { $InlineParameters['ErrorAction'] = 'SilentlyContinue' }
+            $RdaInlineWarnings = $null
+            $RdaInlineErrors = $null
+            $InlineOutput = & $CommandName @InlineParameters
+            if ($null -ne $Warnings) { foreach ($W in @($RdaInlineWarnings)) { if ($null -ne $W) { $Warnings.Add($W) } } }
+            if ($null -ne $Errors) { foreach ($E in @($RdaInlineErrors)) { if ($null -ne $E) { $Errors.Add($E) } } }
+            return $InlineOutput
+        }
         return (& $CommandName @InlineParameters)
     }
 
     $CallParameters = @{} + $Parameters
-    $CallParameters['ErrorAction'] = 'Stop'
+    $CallParameters['ErrorAction'] = if ($null -ne $Errors) { 'SilentlyContinue' } else { 'Stop' }
     if (-not $ChangesProcessContext -and $Command.Parameters.ContainsKey('DefaultProfile') -and -not $CallParameters.ContainsKey('DefaultProfile'))
     {
         # Fails closed: without this session's context the other runspace could read
@@ -3079,7 +3171,21 @@ function Global:Invoke-RdaBoundedCommand
 
     $Shell = [powershell]::Create()
     $Shell.RunspacePool = Get-RdaBoundedCallPool -Command $Command
-    $null = $Shell.AddCommand($Command).AddParameters($CallParameters)
+    $Packed = $null -ne $Warnings -or $null -ne $Errors
+    if ($Packed)
+    {
+        # The warnings and errors are read with -WarningVariable and -ErrorVariable in
+        # that runspace and handed back with the output; the cmdlet is named with its
+        # module, which the pool imports.
+        if (-not $CallParameters.ContainsKey('WarningAction')) { $CallParameters['WarningAction'] = 'SilentlyContinue' }
+        foreach ($Key in @('WarningVariable', 'ErrorVariable')) { $null = $CallParameters.Remove($Key) }
+        $Qualified = if ($Command.ModuleName) { '{0}\{1}' -f $Command.ModuleName, $Command.Name } else { $Command.Name }
+        $null = $Shell.AddScript('param($RdaCommand, $RdaParameters) $RdaWarnings = $null; $RdaErrors = $null; $RdaOutput = & $RdaCommand @RdaParameters -WarningVariable RdaWarnings -ErrorVariable RdaErrors; [pscustomobject]@{ RdaBoundedOutput = @(@($RdaOutput) | Where-Object { $null -ne $_ }); RdaBoundedWarnings = @($RdaWarnings); RdaBoundedErrors = @($RdaErrors) }').AddArgument($Qualified).AddArgument($CallParameters)
+    }
+    else
+    {
+        $null = $Shell.AddCommand($Command).AddParameters($CallParameters)
+    }
     $Handle = $Shell.BeginInvoke()
     if (-not $Handle.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($TimeoutSeconds)))
     {
@@ -3092,11 +3198,17 @@ function Global:Invoke-RdaBoundedCommand
         # Marked as this helper's own limit: a slow answer is not proof the network was down
         # (Test-RdaBoundedTimeout), so callers repeat such a call only once without counting it.
         $Timeout.Data['RdaBoundedTimeout'] = $true
+        $Timeout.Data['RdaBoundedTimeoutSeconds'] = $TimeoutSeconds
         throw $Timeout
     }
     try
     {
-        return $Shell.EndInvoke($Handle)
+        $Output = $Shell.EndInvoke($Handle)
+        if (-not $Packed) { return $Output }
+        $Result = @($Output)[0]
+        if ($null -ne $Warnings) { foreach ($W in @($Result.RdaBoundedWarnings)) { if ($null -ne $W) { $Warnings.Add($W) } } }
+        if ($null -ne $Errors) { foreach ($E in @($Result.RdaBoundedErrors)) { if ($null -ne $E) { $Errors.Add($E) } } }
+        return $Result.RdaBoundedOutput
     }
     catch
     {
@@ -3114,6 +3226,59 @@ function Global:Invoke-RdaBoundedCommand
     {
         $Shell.Dispose()
     }
+}
+
+# One Az cmdlet call with the time limit of a Resource Graph page
+# (Invoke-RdaBoundedCommand) and the network wait, for the calls of the sign-in,
+# the subscription list and the up-front steps that have no retry loop of their
+# own: a network failure waits for Azure (Wait-RdaNetworkRecovery, -Activity
+# names the call) and makes the same call again, at most 5 times; a call that
+# only ran out of its time limit is repeated so once. Returns what the cmdlet
+# returns and throws what it throws (as with -ErrorAction Stop), so a caller
+# that goes on after an error catches it.
+function Global:Invoke-RdaBoundedAzCall
+{
+    param(
+        [Parameter(Mandatory = $true)][string]$CommandName,
+        [hashtable]$Parameters = @{},
+        [string]$Activity = 'an Azure call',
+        [switch]$ChangesProcessContext,
+        [System.Collections.Generic.List[object]]$Warnings,
+        [System.Collections.Generic.List[object]]$Errors,
+        [double]$TimeoutSeconds = (Get-RdaCallTimeoutSeconds -Kind Graph)
+    )
+    $NetworkWaits = 0
+    $TimeoutWaits = 0
+    while ($true)
+    {
+        try
+        {
+            return (Invoke-RdaBoundedCommand -CommandName $CommandName -Parameters $Parameters -TimeoutSeconds $TimeoutSeconds -ChangesProcessContext:$ChangesProcessContext -Warnings $Warnings -Errors $Errors)
+        }
+        catch
+        {
+            $Failure = $_.Exception
+            $OwnTimeout = Test-RdaBoundedTimeout -Exception $Failure
+            if ($NetworkWaits -lt 5 -and -not ($OwnTimeout -and $TimeoutWaits -ge 1) -and (Test-RdaNetworkFailure -Exception $Failure) -and (Wait-RdaNetworkRecovery -Activity $Activity -Exception $Failure))
+            {
+                $NetworkWaits++
+                if ($OwnTimeout) { $TimeoutWaits++ }
+                continue
+            }
+            throw $Failure
+        }
+    }
+}
+
+# Points this process's Azure context at $Tenant with the sign-in it holds (no
+# new sign-in), bounded and with the network wait (Invoke-RdaBoundedAzCall). A
+# switch that fails is logged as a warning and the run goes on; each caller
+# checks the context afterwards.
+function Global:Switch-RdaProcessTenant
+{
+    param([Parameter(Mandatory = $true)][string]$Tenant)
+    try { $null = Invoke-RdaBoundedAzCall -CommandName 'Set-AzContext' -Parameters @{ Tenant = $Tenant; Scope = 'Process' } -ChangesProcessContext -Activity 'a switch to the tenant' }
+    catch { Write-Log -Message ('Could not switch this process to tenant {0}: {1}' -f $Tenant, $_.Exception.Message) -Severity 'Warning' }
 }
 
 # The calls of this process given up while still running, kept in the
@@ -3551,7 +3716,11 @@ function Global:Wait-RdaNetworkRecovery
     param(
         [string]$Activity = 'an Azure call',
         [int[]]$ScheduleSeconds = @(15, 30, 60, 120),
-        [int]$BudgetSeconds = 600
+        [int]$BudgetSeconds = 600,
+        # The failure that started the wait. When it is this tool's own time limit
+        # (Test-RdaBoundedTimeout), the first line says so: a call that did not answer
+        # in time does not prove Azure could not be reached.
+        [object]$Exception
     )
     if (Test-RdaNetworkDown) { return $false }
     # A schedule with no wait, or a wait under 1 s, would let the loop run without end.
@@ -3562,7 +3731,16 @@ function Global:Wait-RdaNetworkRecovery
     # In a parallel run only this stream pauses and the others go on; a
     # sequential or direct run pauses as a whole.
     $Paused = if ([bool](Get-Variable -Name 'RdaStreamProcess' -Scope Global -ValueOnly -ErrorAction SilentlyContinue)) { 'this stream' } else { 'this run' }
-    Write-Log -Message ('[network] Azure could not be reached during {0}; pausing {1}. No subscription attempt is counted.' -f $Activity, $Paused) -Severity 'Warning'
+    if ($null -ne $Exception -and (Test-RdaBoundedTimeout -Exception $Exception))
+    {
+        $Limit = foreach ($Ex in (Get-RdaExceptionChain -Exception $Exception)) { if ($Ex -is [System.Exception] -and $Ex.Data.Contains('RdaBoundedTimeoutSeconds')) { $Ex.Data['RdaBoundedTimeoutSeconds']; break } }
+        $Within = if ($null -ne $Limit) { ' within {0} s' -f ([double]$Limit).ToString([cultureinfo]::InvariantCulture) } else { ' in time' }
+        Write-Log -Message ('[network] {0} did not answer{1} (this tool''s time limit for the call); checking whether Azure answers, pausing {2}. No subscription attempt is counted.' -f $Activity, $Within, $Paused) -Severity 'Warning'
+    }
+    else
+    {
+        Write-Log -Message ('[network] Azure could not be reached during {0}; pausing {1}. No subscription attempt is counted.' -f $Activity, $Paused) -Severity 'Warning'
+    }
     # Each check has a fixed time after the wait began, the sum of the schedule so
     # far: with the default schedule 15 s, 45 s, 105 s, then every 120 s up to
     # 585 s, all before the 600 s deadline. A slow failed check does not move the

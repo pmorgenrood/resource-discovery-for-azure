@@ -31,6 +31,8 @@ BeforeAll {
         [pscustomobject]@{ id = 'sub-warn'; name = 'Warn'; tenantId = $Tenant; homeTenantId = $Tenant; state = 'Warned' }
     }
     function Stop-SignIn { param([string]$Message, [string]$Advice) throw ('STOP: ' + $Message + ' ADVICE: ' + $Advice) }
+    # The network wait has not given up in these cases (Functions/Common.Functions.ps1 is not loaded).
+    function Test-RdaNetworkDown { $false }
 
     function script:Invoke-Set
     {
@@ -93,6 +95,29 @@ Describe 'A direct run lists the subscriptions it collects' {
         try { Invoke-Set -SubscriptionID $SubscriptionID -Listed @() | Out-Null } catch { $Err = $_.Exception.Message }
         $Err | Should -BeLike '*lists no subscriptions*'
         $Err | Should -Not -BeLike '*pass -SubscriptionID*'
+    }
+
+    It 'stops with the list''s error, not as a tenant with no subscriptions, when the list could not be read' {
+        $SubscriptionID = $null
+        function Get-RdaTenantSubscriptions { param([string]$Tenant, [System.Collections.Generic.List[string]]$Problems) $Problems.Add('stand-in: the list call failed') }
+        $Err = $null
+        try { Invoke-Set -SubscriptionID $SubscriptionID | Out-Null } catch { $Err = $_.Exception.Message }
+        ([string]$Err).Contains('the subscription list of tenant tenant-1 could not be read: stand-in: the list call failed', [System.StringComparison]::Ordinal) | Should -BeTrue -Because $Err
+        ([string]$Err).Contains('lists no subscriptions', [System.StringComparison]::Ordinal) | Should -BeFalse -Because $Err
+    }
+
+    It 'stops with exit 1 and the network line, not as a tenant with no subscriptions, when the network wait gave up during the list' {
+        $SubscriptionID = $null
+        $script:Logged = [System.Collections.Generic.List[string]]::new()
+        function Test-RdaNetworkDown { $true }
+        function Get-RdaUpFrontNetworkStopLine { 'stand-in: the network stop line' }
+        # Made from text, so the stand-in does not read as a redefined built-in command.
+        . ([scriptblock]::Create('function Write-Log { param([string]$Message, [string]$Severity) $script:Logged.Add($Message) }'))
+        function Exit-RdaProcess { param([int]$Code, [bool]$OwnsProcess) throw ('EXIT ' + [string]$Code) }
+        $Err = $null
+        try { Invoke-Set -SubscriptionID $SubscriptionID -Listed @() | Out-Null } catch { $Err = $_.Exception.Message }
+        $Err | Should -Be 'EXIT 1'
+        $script:Logged | Should -Contain 'stand-in: the network stop line'
     }
 }
 

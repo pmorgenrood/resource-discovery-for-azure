@@ -28,7 +28,7 @@ if ($Task -eq 'Processing')
         $MaxPages = 100
         # Once Fabric has answered Throttled, no more Fabric calls are made in this run, so a throttled tenant
         # costs at most one call's waits, not one per workspace and job.
-        $FabricState = @{ Throttled = $false }
+        $FabricState = @{ Throttled = $false; NetworkWaits = 0; TimeoutWaits = 0 }
 
         # One GET. Returns Status 'Ok' with the parsed body, or one status word. 401/403 -> NoFabricAccess,
         # 429 -> wait as Retry-After says (delta or date form) and try again, up to $MaxRetries times; a wait
@@ -47,10 +47,31 @@ if ($Task -eq 'Processing')
                 try
                 {
                     # Debug and verbose off: under -Debug, Az would print the request URI, which holds workspace and job ids.
-                    $Response = Invoke-AzRestMethod @Request -Method GET -ErrorAction Stop -Debug:$false -Verbose:$false 5>$null 4>$null
+                    # Bounded (Invoke-RdaBoundedCommand): a call that does not answer in time is a network failure below.
+                    $Call = @{ Method = 'GET'; Debug = $false; Verbose = $false } + $Request
+                    $Response = if (Get-Command -Name 'Invoke-RdaBoundedCommand' -ErrorAction SilentlyContinue) { Invoke-RdaBoundedCommand -CommandName 'Invoke-AzRestMethod' -Parameters $Call -TimeoutSeconds (Get-RdaCallTimeoutSeconds -Kind Graph) 5>$null 4>$null }
+                    else { Invoke-AzRestMethod @Call -ErrorAction Stop 5>$null 4>$null }
                 }
                 catch
                 {
+                    # A network failure (DNS, a dropped connection) waits for Azure and makes the same
+                    # call again, counting no attempt, at most 5 waits in this run. When the wait gives
+                    # up it marks the network down, so the subscription is collected again. A call that
+                    # only ran out of its time limit (Test-RdaBoundedTimeout) waits so once in this run:
+                    # a slow answer does not prove the network was down, and the health check asks
+                    # Azure Resource Manager, not the Fabric host.
+                    if ((Get-Command -Name 'Test-RdaNetworkFailure' -ErrorAction SilentlyContinue) -and (Test-RdaNetworkFailure -Exception $_.Exception))
+                    {
+                        $OwnTimeout = [bool](Get-Command -Name 'Test-RdaBoundedTimeout' -ErrorAction SilentlyContinue) -and (Test-RdaBoundedTimeout -Exception $_.Exception)
+                        if ($FabricState.NetworkWaits -lt 5 -and -not ($OwnTimeout -and $FabricState.TimeoutWaits -ge 1) -and (Wait-RdaNetworkRecovery -Activity 'a Fabric capacity call' -Exception $_.Exception))
+                        {
+                            $FabricState.NetworkWaits++
+                            if ($OwnTimeout) { $FabricState.TimeoutWaits++ }
+                            $Attempt--
+                            continue
+                        }
+                        return [pscustomobject]@{ Status = 'ApiUnavailable'; Body = $null }
+                    }
                     $Word = if ($_.Exception.Message -match '(?i)token|AADSTS|login|sign.?in|unauthori[sz]ed|forbidden|credential') { 'NoFabricAccess' } else { 'ApiUnavailable' }
                     return [pscustomobject]@{ Status = $Word; Body = $null }
                 }

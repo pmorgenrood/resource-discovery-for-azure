@@ -1014,11 +1014,14 @@ Function RunInventorySetup()
         # do service principal and managed identity sign-ins.
         if (!$RunAllSubs.IsPresent)
         {
+            # Ends with exit 1 through Exit-RdaProcess: a token check or subscription
+            # list given up on its time limit can still wait, and would keep a plain
+            # exit waiting.
             function Stop-SignIn([string]$Message, [string]$Advice)
             {
                 Write-Log -Message $Message -Severity 'Error'
                 Write-Log -Message $Advice -Severity 'Error'
-                exit 1
+                Exit-RdaProcess -Code 1 -OwnsProcess ([bool]$DirectRunOwnsProcess)
             }
 
             function Stop-UnusableSignIn([string]$Tenant, [string]$Advice)
@@ -1035,8 +1038,18 @@ Function RunInventorySetup()
             # The one sign-in of a run. A failed sign-in stops the run: it is
             # not tried again, and the run does not go on with whatever was
             # signed in before it.
+            # Once the network wait has given up (a token check before it waited for
+            # the network), no sign-in is started: Connect-AzAccount has no time limit
+            # and would wait on the same lost network. The run stops as at an up-front
+            # check, ending its own process (Exit-RdaProcess), since the given-up call
+            # can still wait.
             function Invoke-AzPsSignIn([hashtable]$SignInArgs, [string]$What, [string]$Advice)
             {
+                if (Test-RdaNetworkDown)
+                {
+                    Write-Log -Message (Get-RdaUpFrontNetworkStopLine) -Severity 'Error'
+                    Exit-RdaProcess -Code 1 -OwnsProcess ([bool]$DirectRunOwnsProcess)
+                }
                 try { Connect-AzAccount @SignInArgs -ErrorAction Stop | Out-Null }
                 catch { Stop-SignIn -Message ("Az PowerShell: {0} failed: {1}" -f $What, $_.Exception.Message) -Advice $Advice }
             }
@@ -1064,7 +1077,7 @@ Function RunInventorySetup()
             {
                 $Id = [guid]::Empty
                 if ([guid]::TryParse($Tenant, [ref]$Id)) { return $Tenant }
-                try { return [string](Get-AzAccessToken -TenantId $Tenant -ErrorAction Stop -WarningAction SilentlyContinue).TenantId }
+                try { return [string](Invoke-RdaBoundedAzCall -CommandName 'Get-AzAccessToken' -Parameters @{ TenantId = $Tenant; WarningAction = 'SilentlyContinue' } -Activity 'a token for the tenant').TenantId }
                 catch { return $null }
             }
 
@@ -1107,9 +1120,21 @@ Function RunInventorySetup()
             function Set-RdaRunSubscriptions([string]$Tenant)
             {
                 $script:RdaRunTenant = $Tenant
-                $Listed = @(Get-RdaTenantSubscriptions -Tenant $Tenant)
+                $ListProblems = [System.Collections.Generic.List[string]]::new()
+                $Listed = @(Get-RdaTenantSubscriptions -Tenant $Tenant -Problems $ListProblems)
                 $Access = 'Check that the signed-in identity has at least Reader on a subscription of the tenant, and that -TenantID names the right tenant, then re-run.'
                 $Empty = "Az PowerShell: tenant {0} lists {1} for this sign-in; stopping instead of writing an empty report."
+                # The network wait gave up while the list was read: the run stops as at
+                # an up-front check, not as a sign-in with no access.
+                if ($Listed.Count -eq 0 -and (Test-RdaNetworkDown))
+                {
+                    Write-Log -Message (Get-RdaUpFrontNetworkStopLine) -Severity 'Error'
+                    Exit-RdaProcess -Code 1 -OwnsProcess ([bool]$DirectRunOwnsProcess)
+                }
+                if ($Listed.Count -eq 0 -and $ListProblems.Count -gt 0)
+                {
+                    Stop-SignIn -Message ("Az PowerShell: the subscription list of tenant {0} could not be read: {1}; stopping instead of writing an empty report." -f [string]($Tenant), [string]($ListProblems -join '; ')) -Advice 'Run the same command again; if it fails the same way, check that Get-AzSubscription -TenantId <tenant> answers in this session.'
+                }
                 if ($Listed.Count -eq 0)
                 {
                     Stop-SignIn -Message ($Empty -f $Tenant, 'no subscriptions') -Advice $Access
@@ -1209,7 +1234,9 @@ Function RunInventorySetup()
                 # HomeTenantId: a subscription delegated with Azure Lighthouse
                 # has the customer's tenant as its home), plus the tenant the
                 # sign-in is on.
-                $Tenants = @(@(@(Get-AzSubscription -WarningAction SilentlyContinue).TenantId) + @(Get-AzPsSignedInTenant) | Where-Object { $_ } | Sort-Object -Unique)
+                $Listed = try { @(Invoke-RdaBoundedAzCall -CommandName 'Get-AzSubscription' -Parameters @{ WarningAction = 'SilentlyContinue' } -Activity 'the subscription list') }
+                catch { Write-Log -Message ('Could not list the subscriptions: {0}' -f $_.Exception.Message) -Severity 'Error'; @() }
+                $Tenants = @(@(@($Listed).TenantId) + @(Get-AzPsSignedInTenant) | Where-Object { $_ } | Sort-Object -Unique -Culture 'en-US')
 
                 Write-Log -Message ('Checking number of Tenants') -Severity 'Info'
 
@@ -1262,7 +1289,7 @@ Function RunInventorySetup()
                 # process only, so the user's saved context is left alone.
                 if ((Get-AzPsSignedInTenant) -ne $TargetTenant)
                 {
-                    Set-AzContext -Tenant $TargetTenant -Scope Process | Out-Null
+                    Switch-RdaProcessTenant -Tenant $TargetTenant
                 }
 
                 $Advice = Get-UserSignInAdvice -Tenant $TargetTenant
@@ -1287,7 +1314,7 @@ Function RunInventorySetup()
                 # The cached account reaches the target tenant without a
                 # prompt: switch this process to it instead of signing in.
                 Write-Log -Message ("Az PowerShell: signed in to tenant {0}; switching this process to {1} with the same sign-in." -f $PsTenant, $TargetTenant) -Severity 'Info'
-                Set-AzContext -Tenant $TargetTenant -Scope Process | Out-Null
+                Switch-RdaProcessTenant -Tenant $TargetTenant
                 $Reused = Test-AzPsContextOnTenant -Tenant $TargetTenant
             }
 
@@ -1323,13 +1350,15 @@ Function RunInventorySetup()
         if ($TargetTenant -and $ContextTenant -and $ContextTenant -ne $TargetTenant)
         {
             Write-Log -Message ("Current session is for tenant {0}, but requested tenant is {1}. Switching this process to it." -f $ContextTenant, $TargetTenant) -Severity 'Warning'
-            Set-AzContext -Tenant $TargetTenant -Scope Process | Out-Null
+            Switch-RdaProcessTenant -Tenant $TargetTenant
         }
 
         if (!$TargetTenant)
         {
             Write-Log -Message ('Tenant ID not specified. Use -TenantID parameter if you want to specify directly.') -Severity 'Warning'
-            $Tenants = @((Get-AzSubscription -WarningAction SilentlyContinue).HomeTenantId | Where-Object { $_ } | Sort-Object -Unique)
+            $Listed = try { @(Invoke-RdaBoundedAzCall -CommandName 'Get-AzSubscription' -Parameters @{ WarningAction = 'SilentlyContinue' } -Activity 'the subscription list') }
+            catch { Write-Log -Message ('Could not list the subscriptions: {0}' -f $_.Exception.Message) -Severity 'Error'; @() }
+            $Tenants = @(@($Listed).HomeTenantId | Where-Object { $_ } | Sort-Object -Unique -Culture 'en-US')
             if ($Tenants.Count -gt 0)
             {
                 $TargetTenant = $Tenants[0]
@@ -1345,17 +1374,30 @@ Function RunInventorySetup()
         }
 
         # The wrapper starts this script once per subscription in the same
-        # process; the tenant's subscription list is read once.
+        # process; the tenant's subscription list is read once, and kept only when
+        # it was read without an error.
+        $script:RdaSubscriptionListProblem = $null
         $Cache = $Global:RdaTenantSubscriptionCache
         if ($null -ne $Cache -and $Cache.Tenant -eq $TargetTenant)
         {
             $Global:Subscriptions = @($Cache.Subscriptions)
-            return
         }
-        $Global:Subscriptions = @(Get-RdaTenantSubscriptions -Tenant $TargetTenant)
-        if ($Global:Subscriptions.Count -gt 0)
+        else
         {
-            $Global:RdaTenantSubscriptionCache = @{ Tenant = $TargetTenant; Subscriptions = @($Global:Subscriptions) }
+            $ListProblems = [System.Collections.Generic.List[string]]::new()
+            $Global:Subscriptions = @(Get-RdaTenantSubscriptions -Tenant $TargetTenant -Problems $ListProblems)
+            if ($Global:Subscriptions.Count -gt 0 -and $ListProblems.Count -eq 0)
+            {
+                $Global:RdaTenantSubscriptionCache = @{ Tenant = $TargetTenant; Subscriptions = @($Global:Subscriptions) }
+            }
+            if ($ListProblems.Count -gt 0) { $script:RdaSubscriptionListProblem = ('the subscription list could not be read: {0}' -f [string]($ListProblems -join '; ')) }
+        }
+        # The consumption phase reads the usage of the subscriptions in this list
+        # only; one the list does not hold is recorded there as not collected, with
+        # this reason (GetResorceConsumption).
+        if (![string]::IsNullOrEmpty($SubscriptionID) -and @($Global:Subscriptions | Where-Object { [string]$_.id -eq $SubscriptionID }).Count -eq 0 -and $null -eq $script:RdaSubscriptionListProblem)
+        {
+            $script:RdaSubscriptionListProblem = 'the subscription list of the tenant does not hold this subscription'
         }
     }
 
@@ -1666,6 +1708,11 @@ Function RunInventorySetup()
                 Write-Host ("Verifying access to resource group '{0}' up front..." -f $ResourceGroup) -ForegroundColor Cyan
             }
             $AccessProbed = @(Test-SubscriptionRoleAccessAll -Subscriptions $ConsumptionCheckScope -ResourceGroup $ResourceGroup -IncludeUsage:(-not $SkipConsumption.IsPresent))
+            if (Test-RdaNetworkDown)
+            {
+                Write-Log -Message (Get-RdaUpFrontNetworkStopLine) -Severity 'Error'
+                Exit-RdaProcess -Code 1 -OwnsProcess ([bool]$DirectRunOwnsProcess)
+            }
             $AccessDecision = Resolve-AccessPreflight -Probed $AccessProbed
             Write-AccessPreflightReport -Decision $AccessDecision -ScopeCount @($ConsumptionCheckScope).Count -ResourceGroup $ResourceGroup
             if ($AccessDecision.ShouldBlock)
@@ -1685,6 +1732,11 @@ Function RunInventorySetup()
         if (-not $SkipConsumption.IsPresent)
         {
             $ConsumptionCheck = Invoke-ConsumptionDataCheck -Subscriptions $ConsumptionCheckScope -RoleCheck $AccessProbed -Window $script:ConsumptionWindow -ResourceGroup $ResourceGroup
+            if (Test-RdaNetworkDown)
+            {
+                Write-Log -Message (Get-RdaUpFrontNetworkStopLine) -Severity 'Error'
+                Exit-RdaProcess -Code 1 -OwnsProcess ([bool]$DirectRunOwnsProcess)
+            }
             Write-ConsumptionDataCheckReport -Result $ConsumptionCheck
             Write-UsageRoleReport -ConsumptionResult $ConsumptionCheck -RoleCheck $AccessProbed
             if ($ConsumptionCheck.ShouldBlock)
@@ -2025,13 +2077,23 @@ function ExecuteInventoryProcessing()
             if ($null -eq $Ctx -or $null -eq $Ctx.Account) { return $false }
             try
             {
-                $Tok = Get-AzAccessToken -ErrorAction Stop -WarningAction SilentlyContinue
+                $Tok = Invoke-RdaBoundedAzCall -CommandName 'Get-AzAccessToken' -Parameters @{ WarningAction = 'SilentlyContinue' } -Activity 'a token check'
                 return ($null -ne $Tok -and -not [string]::IsNullOrWhiteSpace($Tok.Token))
             }
             catch { return $false }
         }
 
-        if (& $TokenOk) { return $true }
+        # Once the network wait has given up (Test-RdaNetworkDown, before the token
+        # check or during it), no token check and no reconnect are made:
+        # Connect-AzAccount has no time limit and would wait on the same lost network.
+        # True, so the phase goes on to its own network stop, which sends nothing and
+        # records its data as not collected because Azure could not be reached.
+        if (-not (Test-RdaNetworkDown) -and (& $TokenOk)) { return $true }
+        if (Test-RdaNetworkDown)
+        {
+            Write-Log -Message ("{0}: Azure could not be reached for the whole network wait earlier in this run; no token check or reconnect is made." -f [string]($Phase)) -Severity 'Warning'
+            return $true
+        }
 
         Write-Log -Message ("{0}: no usable Azure context/token detected; attempting one reconnect before collecting {0} data." -f $Phase) -Severity 'Warning'
 
@@ -2076,7 +2138,7 @@ function ExecuteInventoryProcessing()
                 # point this process back at it.
                 $script:RdaReconnectTried = $true
                 Write-Log -Message ("{0}: switching this process back to tenant {1} with the same sign-in." -f $Phase, $RunTenant) -Severity 'Info'
-                Set-AzContext -Tenant $RunTenant -Scope Process -ErrorAction Stop | Out-Null
+                $null = Invoke-RdaBoundedAzCall -CommandName 'Set-AzContext' -Parameters @{ Tenant = $RunTenant; Scope = 'Process' } -ChangesProcessContext -Activity 'a switch to the tenant'
             }
             elseif ($script:RdaUserSignInMade)
             {
@@ -2468,6 +2530,34 @@ function ExecuteInventoryProcessing()
             return
         }
 
+        # Under -RunAllSubs the usage is read for the subscriptions of the tenant's
+        # list only. When that list could not be read, or does not hold
+        # -SubscriptionID, the loop below would read nothing and record no gap; so the
+        # subscription's consumption is recorded here as not collected, with the
+        # reason, and the run ends incomplete (exit 3) and keeps it on the retry list.
+        # A network wait that gave up reads as the network stop it is.
+        if ($RunAllSubs.IsPresent -and ![string]::IsNullOrEmpty($SubscriptionID) -and @($Global:Subscriptions | Where-Object { [string]$_.Id -eq $SubscriptionID }).Count -eq 0)
+        {
+            $ListProblem = Get-Variable -Name 'RdaSubscriptionListProblem' -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+            $NotListedMessage = if (Test-RdaNetworkDown) { 'Consumption not collected: Azure could not be reached for the whole network wait earlier in this run, so no usage page was asked for.' }
+            elseif ($ListProblem) { 'Consumption not collected: {0}, so no usage page was asked for.' -f [string]($ListProblem) }
+            else { 'Consumption not collected: the subscription list of the tenant does not hold this subscription, so no usage page was asked for.' }
+            Write-Log -Message ("Consumption: {0} - {1}" -f [string]($SubscriptionID), [string]($NotListedMessage)) -Severity 'Error'
+            if ($null -eq $Global:ConsumptionRecordCount) { $Global:ConsumptionRecordCount = 0 }
+            if ($null -eq $Global:ConsumptionFailedSubs) { $Global:ConsumptionFailedSubs = @() }
+            $Global:ConsumptionFailedSubs += [pscustomobject]@{
+                Name             = [string]$SubscriptionID
+                Id               = [string]$SubscriptionID
+                Message          = $NotListedMessage
+                Complete         = $false
+                PageAtFailure    = 0
+                RecordsCollected = 0
+                ReportFolder     = $ConsumptionReportFolder
+                SubscriptionId   = [string]$SubscriptionID
+            }
+            return
+        }
+
         # A -SubscriptionID run passes over every other subscription in the list:
         # one line in the local debug log, never one console line for each.
         if (![string]::IsNullOrEmpty($SubscriptionID))
@@ -2511,15 +2601,29 @@ function ExecuteInventoryProcessing()
 
             $ContextOk = $false
             $ContextSwitchError = $null
-            try
+            # For this run only: -Scope Process keeps the switch out of the user's saved default
+            # subscription. The switch asks Azure for the subscription, so it has a time limit
+            # (Invoke-RdaBoundedCommand; -ChangesProcessContext, so it switches the context this
+            # run reads), and a network failure waits for Azure and switches again, at most 5 times.
+            # A switch that only ran out of its time limit (Test-RdaBoundedTimeout) waits so once:
+            # a slow answer does not prove the network was down.
+            $SwitchTimeoutWaits = 0
+            for ($SwitchWaits = 0; $true; $SwitchWaits++)
             {
-                # For this run only: -Scope Process keeps the switch out of the user's saved default subscription.
-                $null = Set-AzContext -Subscription $sub.id -Scope Process -ErrorAction Stop
-                $ContextOk = ((Get-AzContext).Subscription.Id -eq $sub.id)
-            }
-            catch
-            {
-                $ContextSwitchError = $_.Exception.Message
+                try
+                {
+                    $null = Invoke-RdaBoundedCommand -CommandName 'Set-AzContext' -Parameters @{ Subscription = $sub.id; Scope = 'Process' } -TimeoutSeconds (Get-RdaCallTimeoutSeconds -Kind Graph) -ChangesProcessContext
+                    $ContextOk = ((Get-AzContext).Subscription.Id -eq $sub.id)
+                    $ContextSwitchError = $null
+                    break
+                }
+                catch
+                {
+                    $ContextSwitchError = $_.Exception.Message
+                    $SwitchOwnTimeout = Test-RdaBoundedTimeout -Exception $_.Exception
+                    if (-not ($SwitchWaits -lt 5 -and -not ($SwitchOwnTimeout -and $SwitchTimeoutWaits -ge 1) -and (Test-RdaNetworkFailure -Exception $_.Exception) -and (Wait-RdaNetworkRecovery -Activity 'a switch to the subscription' -Exception $_.Exception))) { break }
+                    if ($SwitchOwnTimeout) { $SwitchTimeoutWaits++ }
+                }
             }
 
             if (-not $ContextOk)
@@ -2595,7 +2699,7 @@ function ExecuteInventoryProcessing()
                             # repeated so once: a slow answer does not prove the network was down.
                             $OwnTimeout = Test-RdaBoundedTimeout -Exception $_.Exception
                             $NetworkFailure = Test-RdaNetworkFailure -Exception $_.Exception
-                            if ($ConsumptionNetworkWaits -lt 5 -and -not ($OwnTimeout -and $ConsumptionTimeoutWaits -ge 1) -and $NetworkFailure -and (Wait-RdaNetworkRecovery -Activity ('consumption page {0} of {1}' -f $ConsumptionPageIndex, $sub.Name)))
+                            if ($ConsumptionNetworkWaits -lt 5 -and -not ($OwnTimeout -and $ConsumptionTimeoutWaits -ge 1) -and $NetworkFailure -and (Wait-RdaNetworkRecovery -Activity ('consumption page {0} of {1}' -f $ConsumptionPageIndex, $sub.Name) -Exception $_.Exception))
                             {
                                 $ConsumptionNetworkWaits++
                                 if ($OwnTimeout) { $ConsumptionTimeoutWaits++ }

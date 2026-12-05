@@ -416,7 +416,7 @@ function Invoke-AzGraphPage
         # page that keeps timing out while Azure answers health checks still ends; a
         # page that only ran out of its time limit is repeated so once.
         $OwnTimeout = $null -ne $Thrown -and (Test-RdaBoundedTimeout -Exception $Thrown)
-        if ($null -ne $Thrown -and $NetworkWaits -lt 5 -and -not ($OwnTimeout -and $TimeoutWaits -ge 1) -and (Test-RdaNetworkFailure -Exception $Thrown) -and (Wait-RdaNetworkRecovery -Activity 'a Resource Graph query'))
+        if ($null -ne $Thrown -and $NetworkWaits -lt 5 -and -not ($OwnTimeout -and $TimeoutWaits -ge 1) -and (Test-RdaNetworkFailure -Exception $Thrown) -and (Wait-RdaNetworkRecovery -Activity 'a Resource Graph query' -Exception $Thrown))
         {
             $NetworkWaits++
             if ($OwnTimeout) { $TimeoutWaits++ }

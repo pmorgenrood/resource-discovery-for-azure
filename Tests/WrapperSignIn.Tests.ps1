@@ -129,6 +129,20 @@ Describe 'Connect-RdaWrapperSession' {
         Should -Invoke Connect-AzAccount -Times 1 -Exactly -ParameterFilter { $UseDeviceAuthentication.IsPresent }
     }
 
+    It 'starts no sign-in, and throws the network stop line, when the token check''s network wait gave up' {
+        $script:Sim.Tenant = $script:Tenant
+        # The token check fails for network loss and its wait gives up, leaving the mark.
+        Mock Get-AzAccessToken { $Global:RdaNetworkDown = $true; throw [System.Net.Http.HttpRequestException]::new('No such host is known. (login.microsoftonline.com:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound)) }
+        try
+        {
+            $Message = ({ Connect-RdaWrapperSession -TenantID $script:Tenant } | Should -Throw -PassThru).Exception.Message
+            $Message.StartsWith('Azure could not be reached for the whole network wait during the up-front checks', [System.StringComparison]::Ordinal) | Should -BeTrue -Because $Message
+        }
+        finally { $Global:RdaNetworkDown = $false }
+        Should -Invoke Connect-AzAccount -Times 0 -Exactly
+        Should -Invoke Write-Host -Times 0 -Exactly -ParameterFilter { ([string]$Object).Contains('re-authenticating', [System.StringComparison]::Ordinal) }
+    }
+
     It 'throws after one attempt when the sign-in itself fails' {
         $script:Sim.SignInFails = $true
 

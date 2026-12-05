@@ -676,6 +676,11 @@ if ($PreflightOnly)
         catch
         {
             Write-Host ("ERROR: {0}" -f $_.Exception.Message) -ForegroundColor Red
+            if (Test-RdaNetworkDown)
+            {
+                Write-Host (Get-RdaUpFrontNetworkStopLine) -ForegroundColor Red
+                & $PreflightFailed 'Azure could not be reached for the tenant lookup'
+            }
             & $PreflightFailed 'the tenant'
         }
         # What a run checks before it signs in, read only: another run's lock on
@@ -731,13 +736,26 @@ if ($PreflightOnly)
         try { Connect-RdaWrapperSession -TenantID $TenantID -DeviceLogin:$DeviceLogin }
         catch
         {
+            if (Test-RdaNetworkDown)
+            {
+                Write-Host (Get-RdaUpFrontNetworkStopLine) -ForegroundColor Red
+                & $PreflightFailed 'Azure could not be reached for the sign-in'
+            }
             Write-Host "ERROR: Authentication failed. $_" -ForegroundColor Red
             & $PreflightFailed 'the sign-in'
         }
         Write-Host ('  Sign-in to tenant {0}: ok.' -f $TenantID) -ForegroundColor Green
-        $PfWarnings = @()
-        $PfErrors = @()
-        $PfAll = @(Get-AzSubscription -TenantId $TenantID -WarningVariable PfWarnings -WarningAction SilentlyContinue -ErrorVariable PfErrors -ErrorAction SilentlyContinue | Where-Object { $null -ne $_ })
+        # Bounded, with the network wait (Invoke-RdaBoundedAzCall); its warnings and
+        # errors are read as -WarningVariable and -ErrorVariable read them.
+        $PfWarnings = [System.Collections.Generic.List[object]]::new()
+        $PfErrors = [System.Collections.Generic.List[object]]::new()
+        $PfAll = try { @(Invoke-RdaBoundedAzCall -CommandName 'Get-AzSubscription' -Parameters @{ TenantId = $TenantID } -Warnings $PfWarnings -Errors $PfErrors -Activity 'the subscription list' | Where-Object { $null -ne $_ }) }
+        catch { $PfErrors.Add($_); @() }
+        if (Test-RdaNetworkDown)
+        {
+            Write-Host (Get-RdaUpFrontNetworkStopLine) -ForegroundColor Red
+            & $PreflightFailed 'Azure could not be reached for the subscription list'
+        }
         $PfProblems = @(@($PfWarnings) + @($PfErrors) | Where-Object { $_ } | ForEach-Object { [string]$_ })
         if ($PfAll.Count -eq 0)
         {
@@ -828,6 +846,11 @@ if ($PreflightOnly)
         }
         Write-Host ("Verifying subscription access up front for {0} subscription(s)..." -f $PfScope.Count) -ForegroundColor Cyan
         $PfProbed = @(Test-SubscriptionRoleAccessAll -Subscriptions $PfScope -IncludeUsage:(-not $SkipConsumption))
+        if (Test-RdaNetworkDown)
+        {
+            Write-Host (Get-RdaUpFrontNetworkStopLine) -ForegroundColor Red
+            & $PreflightFailed 'Azure could not be reached'
+        }
         $PfDecision = Resolve-AccessPreflight -Probed $PfProbed
         if (@($PfDecision.Inaccessible).Count -gt 0)
         {
@@ -942,6 +965,7 @@ try
 catch
 {
     Write-Host ("ERROR: {0}" -f $_.Exception.Message) -ForegroundColor Red
+    if (Test-RdaNetworkDown) { Write-Host (Get-RdaUpFrontNetworkStopLine) -ForegroundColor Red }
     Exit-Wrapper -Code 1
 }
 
@@ -1082,7 +1106,10 @@ try
 }
 catch
 {
-    Write-Host "ERROR: Authentication failed. $_" -ForegroundColor Red
+    # The network wait gave up during the token check (Test-RdaNetworkDown): the
+    # run stops as at an up-front check, with no sign-in made.
+    if (Test-RdaNetworkDown) { Write-Host (Get-RdaUpFrontNetworkStopLine) -ForegroundColor Red }
+    else { Write-Host "ERROR: Authentication failed. $_" -ForegroundColor Red }
     Exit-Wrapper -Code 1
 }
 
@@ -1094,9 +1121,28 @@ catch
 # this wrapper to report "All subscriptions processed!" with an empty
 # inventory. Capture warnings and treat zero-results-with-warnings as a
 # loud failure instead of a silent one.
-$SubWarnings = @()
-$SubErrors = @()
-$AllSubscriptions = Get-AzSubscription -TenantId $TenantID -WarningVariable subWarnings -WarningAction SilentlyContinue -ErrorVariable subErrors
+# Bounded, with the network wait (Invoke-RdaBoundedAzCall); its warnings and
+# errors are read as -WarningVariable and -ErrorVariable read them. An error that
+# ends the call ends the script; the errors the call went on past are written
+# with Write-Error.
+$SubWarnings = [System.Collections.Generic.List[object]]::new()
+$SubErrors = [System.Collections.Generic.List[object]]::new()
+$AllSubscriptions = try { Invoke-RdaBoundedAzCall -CommandName 'Get-AzSubscription' -Parameters @{ TenantId = $TenantID } -Warnings $SubWarnings -Errors $SubErrors -Activity 'the subscription list' }
+catch
+{
+    # The network wait gave up while the list was read: the run stops as at an
+    # up-front check. Any other error ends the script.
+    if (Test-RdaNetworkDown)
+    {
+        Write-Host (Get-RdaUpFrontNetworkStopLine) -ForegroundColor Red
+        Exit-Wrapper -Code 1
+    }
+    throw
+}
+foreach ($ListError in $SubErrors)
+{
+    if ($ListError -is [System.Management.Automation.ErrorRecord]) { Write-Error -ErrorRecord $ListError } else { Write-Error -Message ([string]$ListError) }
+}
 if ($null -eq $AllSubscriptions) { $AllSubscriptions = @() }
 $AllSubscriptions = @($AllSubscriptions)
 
@@ -1762,6 +1808,13 @@ if ($ScopeForProbe.Count -gt 0)
 {
     Write-Host ("Verifying subscription access up front for {0} subscription(s)..." -f $ScopeForProbe.Count) -ForegroundColor Cyan
     $AccessProbed = @(Test-SubscriptionRoleAccessAll -Subscriptions $ScopeForProbe -IncludeUsage:(-not $SkipConsumption))
+    # A check the network ended is no access verdict: the run stops here and its
+    # resume state stays as it is on disk.
+    if (Test-RdaNetworkDown)
+    {
+        Write-Host (Get-RdaUpFrontNetworkStopLine) -ForegroundColor Red
+        Exit-Wrapper -Code 1
+    }
     # The subscriptions left out of the check are the completed ones (-Resume only).
     $AccessDecision = Resolve-AccessPreflight -Probed $AccessProbed -CompletedCount (@($Subscriptions).Count - $ScopeForProbe.Count)
     Write-AccessPreflightReport -Decision $AccessDecision -ScopeCount $ScopeForProbe.Count -Resume:$Resume
@@ -1898,6 +1951,11 @@ $ConsumptionCheckScope = if ($Resume) { @($Subscriptions | Where-Object { -not (
 if (-not $SkipConsumption -and $ConsumptionCheckScope.Count -gt 0)
 {
     $ConsumptionCheck = Invoke-ConsumptionDataCheck -Subscriptions $ConsumptionCheckScope -RoleCheck $AccessProbed -Window $ConsumptionWindow
+    if (Test-RdaNetworkDown)
+    {
+        Write-Host (Get-RdaUpFrontNetworkStopLine) -ForegroundColor Red
+        Exit-Wrapper -Code 1
+    }
     $ConsumptionReportArgs = @{ Result = $ConsumptionCheck }
     # The run stops here, so the resume state file stays as it is on disk now:
     # with one there, the next run would continue it with its settings

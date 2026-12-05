@@ -27,6 +27,15 @@
 #   NetDownNoZipIds  let the network wait give up and return without a report
 #   KillIds     kill the process that runs this call at once (in a sequential
 #               run, the wrapper's own process)
+#   StuckIds    give up one bounded call that never answers and leave one thread
+#               job that never returns (both stay behind in the process, whose
+#               PID goes to <home>/stuck-<id>.pid), then collect as usual
+#   SummaryBlockedIds  put a folder where the stream's summary goes, so the
+#               stream worker cannot write it
+# and, for the stand-in Azure: UpFrontNetDown (true) makes every up-front role
+# check meet network loss after the network wait gave up, UsageCheckNetDown
+# (true) does the same to every up-front usage check, TokenNetDown (true) to the
+# sign-in's token check, and ListNetDown (true) to the subscription list.
 # Every call of the stand-in adds its subscription id to <home>/called.txt.
 # On Windows the wrapper writes to C:\InventoryReports, whatever the home. A test
 # that runs there uses the helpers at the end of this file: it runs only with
@@ -58,6 +67,25 @@ $CaseHome = $env:RDA_STANDIN_HOME
 if ([string]::IsNullOrEmpty($CaseHome)) { throw 'stand-in: RDA_STANDIN_HOME is not set; the test that starts the wrapper sets it to the case folder' }
 $Root = if ($PSVersionTable.Platform -eq 'Unix') { Join-Path $HOME 'InventoryReports' } else { 'C:\InventoryReports' }
 Add-Content -LiteralPath (Join-Path $CaseHome 'called.txt') -Value $SubscriptionID
+# One bounded call that never answers is given up and left behind in this process,
+# and the subscription is then collected as usual.
+if (@($Scenario.StuckIds) -contains $SubscriptionID)
+{
+    # The process that holds the stuck call, for a test that checks it ends.
+    Set-Content -LiteralPath (Join-Path $CaseHome ('stuck-' + $SubscriptionID + '.pid')) -Value ([string]$PID)
+    Import-Module Rda.StuckStandIn
+    try { Invoke-RdaBoundedCommand -CommandName 'Get-RdaStuckAnswer' -TimeoutSeconds 2 }
+    catch { $null = $_ }
+    # And a metrics request left on a dead connection: a thread job that never returns.
+    $StuckJob = Start-ThreadJob -ScriptBlock { [System.Threading.Thread]::Sleep(600000) }
+    (Get-RdaAbandonedCallQueue -Kind ThreadJob).Enqueue($StuckJob)
+}
+# The stream's summary path is taken by a folder, so the stream worker cannot write
+# its summary (this stand-in runs in the worker, which holds $StreamSummaryPath).
+if (@($Scenario.SummaryBlockedIds) -contains $SubscriptionID -and $StreamSummaryPath)
+{
+    New-Item -ItemType Directory -Path (Join-Path $StreamSummaryPath 'blocked') -Force | Out-Null
+}
 if (@($Scenario.NetDownIds) -contains $SubscriptionID)
 {
     if ($Scenario.StuckCall)
@@ -136,6 +164,13 @@ function Connect-AzAccount { [CmdletBinding()] param($Tenant, [switch]$UseDevice
 function Get-AzAccessToken
 {
     [CmdletBinding()] param($TenantId, $ResourceUrl, [switch]$AsSecureString)
+    # TokenNetDown: the sign-in's token check (-TenantId) meets network loss after
+    # the network wait gave up (the mark the wait leaves).
+    if ($TenantId -and (Get-RdaStandInScenario).TokenNetDown)
+    {
+        $Global:RdaNetworkDown = $true
+        throw [System.Net.Http.HttpRequestException]::new('No such host is known. (login.microsoftonline.com:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound))
+    }
     # The token names the caller's object id, which the up-front role check reads.
     $Claims = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('{"oid":"stand-in-caller"}')).TrimEnd('=').Replace('+', '-').Replace('/', '_')
     [pscustomobject]@{ Token = ('e30.{0}.c2ln' -f $Claims); Type = 'Bearer'; ExpiresOn = (Get-Date).AddHours(1) }
@@ -144,6 +179,12 @@ function Get-AzSubscription
 {
     [CmdletBinding()] param($TenantId, $SubscriptionId)
     $Scenario = Get-RdaStandInScenario
+    # ListNetDown: the subscription list meets network loss after the network wait gave up.
+    if ($Scenario.ListNetDown)
+    {
+        $Global:RdaNetworkDown = $true
+        throw [System.Net.Http.HttpRequestException]::new('No such host is known. (management.azure.com:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound))
+    }
     @($Scenario.Subscriptions | ForEach-Object { [pscustomobject]@{ Id = $_.Id; SubscriptionId = $_.Id; Name = $_.Name; State = 'Enabled'; TenantId = $Scenario.Tenant } })
 }
 function Invoke-AzRestMethod
@@ -156,6 +197,13 @@ function Invoke-AzRestMethod
     if ($Path -match '^/subscriptions/([^/?]+)/providers/Microsoft\.Authorization/roleAssignments\?')
     {
         $Id = $Matches[1]
+        # UpFrontNetDown: the role check meets network loss after the network wait
+        # gave up (the mark the wait leaves), in whichever runspace it runs.
+        if ((Get-RdaStandInScenario).UpFrontNetDown)
+        {
+            $Global:RdaNetworkDown = $true
+            throw [System.Net.Http.HttpRequestException]::new('No such host is known. (management.azure.com:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound))
+        }
         return & $Answer 200 @{ value = @(@{ properties = @{ scope = "/subscriptions/$Id"; principalId = 'stand-in-caller'; roleDefinitionId = "/subscriptions/$Id/providers/Microsoft.Authorization/roleDefinitions/stand-in-reader" } }) }
     }
     if ($Path -match '/providers/Microsoft\.Authorization/roleDefinitions/[^/?]+\?')
@@ -170,6 +218,11 @@ function Invoke-AzRestMethod
     }
     if ($Path -match '^/subscriptions/([^/?]+)/providers/Microsoft\.Commerce/UsageAggregates\?')
     {
+        if ((Get-RdaStandInScenario).UsageCheckNetDown)
+        {
+            $Global:RdaNetworkDown = $true
+            throw [System.Net.Http.HttpRequestException]::new('No such host is known. (management.azure.com:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound))
+        }
         return & $Answer 200 @{ value = @(@{ properties = @{ quantity = 1.5; meterCategory = 'Stand-in'; instanceData = '' } }) }
     }
     return & $Answer 404 @{ error = @{ code = 'NotFound'; message = 'stand-in: no answer for this path' } }

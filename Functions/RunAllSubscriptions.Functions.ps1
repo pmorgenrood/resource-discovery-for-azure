@@ -387,6 +387,10 @@ function Invoke-PreFlightChecks
 # later call (Connect-AzAccount, Get-AzSubscription, the resume state filename, the
 # auth gate) operates on a stable identifier even if Azure later renames the
 # domain.
+# The request has the time limit of a Resource Graph page and the network wait
+# (Invoke-RdaBoundedAzCall); -TimeoutSec also ends the request itself, since
+# Invoke-RestMethod waits without end by default. Once the wait has given up
+# (Test-RdaNetworkDown) it fails at once, and the caller stops the run.
 function Resolve-TenantId
 {
     param([Parameter(Mandatory = $true)][string]$Value)
@@ -398,7 +402,8 @@ function Resolve-TenantId
     Write-Host ("Resolving tenant '{0}' via OIDC discovery..." -f $Value) -ForegroundColor Cyan
     try
     {
-        $Config = Invoke-RestMethod -Uri $Url -Method Get -ErrorAction Stop
+        $Limit = Get-RdaCallTimeoutSeconds -Kind Graph
+        $Config = Invoke-RdaBoundedAzCall -CommandName 'Invoke-RestMethod' -Parameters @{ Uri = $Url; Method = 'Get'; TimeoutSec = [int]$Limit } -TimeoutSeconds $Limit -Activity 'the tenant lookup'
     }
     catch
     {

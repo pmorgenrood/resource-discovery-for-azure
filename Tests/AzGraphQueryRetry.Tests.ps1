@@ -273,6 +273,44 @@ Describe 'Invoke-AzGraphQuerySafe retry behavior' {
                 $Msg | Should -Match 'after 4 attempt\(s\)'
             }
         }
+
+        It 'waits for the network at most 5 times while each wait ends well, then ends on its own attempts (9 requests)' {
+            $Global:RdaNetworkDown = $false
+            $Global:RdaTestWaits = 0
+            Mock -CommandName Start-Sleep -MockWith { }
+            Mock -CommandName Write-Log -MockWith { }
+            # Each wait ends well (Azure answers its health check) while the page keeps
+            # failing for network loss, as when only another host is blocked. Past 20
+            # waits the wait gives up, so a page with no cap still ends here.
+            Mock -CommandName Wait-RdaNetworkRecovery -MockWith { $Global:RdaTestWaits++; $Global:RdaTestWaits -le 20 }
+            Mock -CommandName Invoke-AzRestMethod -MockWith { throw [System.Net.Http.HttpRequestException]::new('No such host is known. (management.azure.com:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound)) }
+
+            $Page = Invoke-AzGraphPage -Query 'resources | summarize count()' -SubscriptionId $script:Sub
+            $Page.Ok | Should -BeFalse
+            Should -Invoke Wait-RdaNetworkRecovery -Times 5 -Exactly
+            # 5 sent again after a wait, then the 4 attempts of the page.
+            Should -Invoke -CommandName Invoke-AzRestMethod -Exactly -Times 9
+        }
+
+        It 'logs that the call did not answer in time, not that Azure could not be reached' {
+            $Global:RdaNetworkDown = $false
+            $script:Calls = 0
+            $script:Logged = [System.Collections.Generic.List[string]]::new()
+            Mock -CommandName Start-Sleep -MockWith { }
+            Mock -CommandName Test-RdaAzureEndpoint -MockWith { [pscustomobject]@{ Ok = $true; Status = 400; Failure = $null } }
+            Mock -CommandName Write-Log -MockWith { $script:Logged.Add([string]$Message) }
+            Mock -CommandName Invoke-AzRestMethod -MockWith {
+                $script:Calls++
+                if ($script:Calls -eq 1) { throw $script:OwnTimeout }
+                New-GraphResponse -Rows @(@{ count_ = 7 })
+            }
+
+            $Result = Invoke-AzGraphQuerySafe -Query 'resources | summarize count()' -SubscriptionId $script:Sub
+            $Result.data.count_ | Should -Be 7
+            $First = @($script:Logged | Where-Object { ([string]$_).StartsWith('[network]', [System.StringComparison]::OrdinalIgnoreCase) })[0]
+            $First | Should -Not -MatchExactly 'could\ not\ be\ reached'
+            $First | Should -MatchExactly 'a\ Resource\ Graph\ query\ did\ not\ answer\ within\ 0\.3\ s'
+        }
     }
 
     Context 'Permanent failure (HTTP 403 AuthorizationFailed) fails fast, no retries' {

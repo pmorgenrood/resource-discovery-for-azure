@@ -16,6 +16,8 @@
 # at the same subscription would otherwise reach the retry limit. The run
 # names that subscription, and the ones the stream did not reach, under Not
 # Collected (as a sequential run does), not as failed.
+# And one stream that gave up a call which still waits, and then cannot write
+# its summary: its worker must still end its own process, so the run ends.
 #
 # Every run is Run-AllSubscriptions.ps1 itself, started as its own pwsh process
 # (stdin closed) from a copy of the tool whose ResourceInventory.ps1 is a
@@ -40,15 +42,15 @@ BeforeAll {
     . (Join-Path $PSScriptRoot 'Helpers/WrapperProcessHarness.ps1')
     $script:Tool = New-RdaWrapperProcessTool -TestBase $script:TestBase
     # The resume state the network test seeds and reads.
-    . (Join-Path $script:RepoRoot 'Functions/Common.Functions.ps1')
-    . (Join-Path $script:RepoRoot 'Functions/RunAllSubscriptions.Functions.ps1')
+    . (Join-Path (Split-Path $PSScriptRoot -Parent) 'Functions/Common.Functions.ps1')
+    . (Join-Path (Split-Path $PSScriptRoot -Parent) 'Functions/RunAllSubscriptions.Functions.ps1')
 
     # A fresh home (its InventoryReports folder is the run's inventory root) and
     # scenario for each test: subscriptions A, B and C, so stream 0 holds A and C
     # and stream 1 holds B.
     function script:New-Case
     {
-        param([string[]]$PromptIds = @(), [string[]]$DieIds = @(), [string[]]$NetDownIds = @())
+        param([string[]]$PromptIds = @(), [string[]]$DieIds = @(), [string[]]$NetDownIds = @(), [string[]]$StuckIds = @(), [string[]]$SummaryBlockedIds = @())
         $script:CaseHome = Join-Path $script:TestBase ([guid]::NewGuid().ToString().Substring(0, 8))
         New-Item -ItemType Directory -Path $script:CaseHome -Force | Out-Null
         # The run's inventory root (C:\InventoryReports on Windows), made here and
@@ -56,13 +58,16 @@ BeforeAll {
         $script:Root = Get-RdaWrapperInventoryRoot -CaseHome $script:CaseHome
         $script:Marker = New-RdaWrapperInventoryRoot -Root $script:Root
         $script:Scenario = Join-Path $script:CaseHome 'scenario.json'
-        [pscustomobject]@{
+        $ScenarioJson = [pscustomobject]@{
             Tenant        = $script:Tenant
             Subscriptions = @('A', 'B', 'C' | ForEach-Object { [pscustomobject]@{ Id = ('sub-' + $_.ToLowerInvariant()); Name = ('Sub ' + $_) } })
             PromptIds     = @($PromptIds)
             DieIds        = @($DieIds)
             NetDownIds    = @($NetDownIds)
-        } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $script:Scenario -Encoding utf8
+            StuckIds      = @($StuckIds)
+            SummaryBlockedIds = @($SummaryBlockedIds)
+        } | ConvertTo-Json -Depth 4
+        Set-Content -LiteralPath $script:Scenario -Value ([string]$ScenarioJson) -Encoding utf8
     }
 
     # One run of the wrapper as its own process, stdin closed. A run that has not
@@ -71,7 +76,7 @@ BeforeAll {
     {
         param([int]$TimeoutSeconds = 180)
         $Run = Invoke-RdaWrapperProcess -Tool $script:Tool -CaseHome $script:CaseHome -Scenario $script:Scenario -Tenant $script:Tenant -Streams 2 -TimeoutSeconds $TimeoutSeconds
-        if (-not $Run.Ended) { throw ('The wrapper run did not end within {0} seconds.' -f $TimeoutSeconds) }
+        if (-not $Run.Ended) { throw ('The wrapper run did not end within {0} seconds.' -f [string]($TimeoutSeconds)) }
         return $Run
     }
 
@@ -134,15 +139,34 @@ Describe 'The parallel wrapper waits for every stream job to finish' {
         Save-CompletedSubscriptionIds -Path $State -Tenant $script:Tenant -Ids @() -FailedAttempts @([pscustomobject]@{ Id = 'sub-a'; Name = 'Sub A'; LastFailedAt = (Get-Date).ToString('o'); Reason = 'an earlier failure'; Attempts = 2 })
         $Run = script:Invoke-Wrapper
         $Entry = @(Get-FailedAttempts -Path $State -Tenant $script:Tenant | Where-Object { $null -ne $_ -and $_.Id -eq 'sub-a' })
-        $Entry | Should -HaveCount 1 -Because ($Run.Text -join "`n")
+        $Entry | Should -HaveCount 1 -Because ([string[]]$Run.Text -join "`n")
         [int]$Entry[0].Attempts | Should -Be 2
         # Sub A (stopped while collected) and Sub C (after it in the same
         # stream) are named as not collected, as in a sequential run, not as
         # failed.
-        @($Run.Text | Where-Object { $_ -like 'Subscriptions Failed:*' }) | Should -HaveCount 0 -Because ($Run.Text -join "`n")
-        $NotCollected = @($Run.Text | Where-Object { $_ -like 'Not Collected:*' })
-        $NotCollected | Should -HaveCount 1 -Because ($Run.Text -join "`n")
-        $NotCollected[0] | Should -BeLike '*Sub A*'
-        $NotCollected[0] | Should -BeLike '*Sub C*'
+        @($Run.Text | Where-Object { ([string]$_).StartsWith('Subscriptions Failed:', [System.StringComparison]::OrdinalIgnoreCase) }) | Should -HaveCount 0 -Because ([string[]]$Run.Text -join "`n")
+        $NotCollected = @($Run.Text | Where-Object { ([string]$_).StartsWith('Not Collected:', [System.StringComparison]::OrdinalIgnoreCase) })
+        $NotCollected | Should -HaveCount 1 -Because ([string[]]$Run.Text -join "`n")
+        $NotCollected[0] | Should -MatchExactly 'Sub\ A'
+        $NotCollected[0] | Should -MatchExactly 'Sub\ C'
+    }
+
+    It 'ends when a stream with a given-up call still waiting cannot write its summary' {
+        if ($script:Skip) { Set-ItResult -Skipped -Because $script:Skip; return }
+        # Stream 1 holds sub-b alone.
+        script:New-Case -StuckIds 'sub-b' -SummaryBlockedIds 'sub-b'
+        $Run = script:Invoke-Wrapper -TimeoutSeconds 240
+        $Why = [string[]]$Run.Text -join "`n"
+        @($Run.Text | Where-Object { ([string]$_).StartsWith('[stream-1] FATAL: could not write stream summary to ', [System.StringComparison]::OrdinalIgnoreCase) }) | Should -HaveCount 1 -Because $Why
+        script:Get-NoSummaryLines $Run | Should -MatchExactly '^\[stream-1\] WARNING: no summary file at '
+        @($Run.Text | Where-Object { ([string]$_) -cmatch '^Stream Summary Missing:.*stream-1 \(1 subscription\(s\) not confirmed;' }) | Should -HaveCount 1 -Because $Why
+        # The worker ends its own process (Exit-RdaProcess), so PowerShell reads its job
+        # as one whose process ended abnormally: Failed. A plain exit ends only the
+        # worker's script, and its job is then Completed.
+        @($Run.Text | Where-Object { ([string]$_) -ceq '[stream-1] job ended in state Failed' }) | Should -HaveCount 1 -Because $Why
+        # And the worker process is gone once the run has ended.
+        $WorkerPid = [int](Get-Content -LiteralPath (Join-Path $script:CaseHome 'stuck-sub-b.pid'))
+        for ($I = 0; $I -lt 60 -and $null -ne (Get-Process -Id $WorkerPid -ErrorAction SilentlyContinue); $I++) { Start-Sleep -Milliseconds 500 }
+        Get-Process -Id $WorkerPid -ErrorAction SilentlyContinue | Should -BeNullOrEmpty -Because 'the stream worker that holds the stuck call must end its own process'
     }
 }

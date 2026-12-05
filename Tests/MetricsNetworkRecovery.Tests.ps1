@@ -254,6 +254,19 @@ Describe 'A metric request the network did not carry' {
         @($Run.FailedSubs | Where-Object { $_.Complete -eq $false -and $_.Id -eq $script:SubscriptionId }) | Should -HaveCount 1
     }
 
+    It 'waits at most 3 times (4 passes) while each wait ends well and the request keeps failing for network loss, and marks the metrics incomplete' {
+        # The network stays down and each wait ends well; past 20 waits the wait
+        # gives up, so a phase with no cap still ends here.
+        $Global:RdaTestWaits = 0
+        Mock Wait-RdaNetworkRecovery { $Global:RdaTestWaits++; $Global:RdaTestWaits -le 20 }
+        $Run = Invoke-MetricsRun -RunName 'per-resource-cap'
+        Should -Invoke Wait-RdaNetworkRecovery -Times 3 -Exactly -Because $Run.DebugText
+        @($Run.Calls | Where-Object { -not $_.Down }) | Should -HaveCount 0
+        $Run.Records | Should -HaveCount 4
+        @($Run.Records | Where-Object { -not $_.MetricError }) | Should -HaveCount 0
+        @($Run.FailedSubs | Where-Object { $_.Complete -eq $false -and $_.Id -eq $script:SubscriptionId }) | Should -HaveCount 1
+    }
+
     It 'sends nothing when an earlier phase''s wait already gave up, and marks the metrics incomplete (<Path>)' -ForEach @(
         @{ Path = 'per-resource'; Batch = $false }
         @{ Path = 'batch'; Batch = $true }

@@ -46,7 +46,7 @@ BeforeAll {
     # incomplete, sub-a's failed-run count and whether a report of sub-a is kept.
     function script:Invoke-Case
     {
-        param([hashtable]$Scenario, [int]$Streams)
+        param([hashtable]$Scenario, [int]$Streams, [string[]]$ExtraArguments = @())
         $CaseHome = Join-Path $script:TestBase ([guid]::NewGuid().ToString().Substring(0, 8))
         New-Item -ItemType Directory -Path $CaseHome -Force | Out-Null
         $File = Join-Path $CaseHome 'scenario.json'
@@ -58,7 +58,7 @@ BeforeAll {
         New-Item -ItemType Directory -Path $Root -Force | Out-Null
         $State = Get-ResumeStatePath -InventoryRoot $Root -Tenant $script:Tenant
         Save-CompletedSubscriptionIds -Path $State -Tenant $script:Tenant -Ids @() -FailedAttempts @([pscustomobject]@{ Id = 'sub-a'; Name = 'Sub A'; LastFailedAt = (Get-Date).ToString('o'); Reason = 'an earlier failure'; Attempts = 2 })
-        $Run = Invoke-RdaWrapperProcess -Tool $script:Tool -CaseHome $CaseHome -Scenario $File -Tenant $script:Tenant -Streams $Streams -TimeoutSeconds 180
+        $Run = Invoke-RdaWrapperProcess -Tool $script:Tool -CaseHome $CaseHome -Scenario $File -Tenant $script:Tenant -Streams $Streams -TimeoutSeconds 180 -ExtraArguments $ExtraArguments
         if (-not $Run.Ended) { throw 'The wrapper run did not end within 180 seconds.' }
         $Entry = @(Get-FailedAttempts -Path $State -Tenant $script:Tenant | Where-Object { $null -ne $_ -and $_.Id -eq 'sub-a' })
         [pscustomobject]@{
@@ -116,5 +116,67 @@ Describe 'A subscription the network stopped before it wrote a report, and whose
         # Not named as a run that left no report zip.
         @($Case.Run.Text | Where-Object { $_ -cmatch 'Sub A' -and [regex]::IsMatch([string]$_, 'no (report )?zip', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant') }) | Should -HaveCount 0 -Because $Why
         $Case.Run.ExitCode | Should -Be 2 -Because $Why
+    }
+}
+
+Describe 'A run whose network wait gave up during the up-front role checks' -Skip:$IsWindows {
+
+    It 'stops with exit 1 and the network wording before it collects, and takes no failed run, in a run of three subscriptions' {
+        # Three subscriptions, so the checks run in parallel runspaces.
+        $Case = script:Invoke-Case -Scenario @{ UpFrontNetDown = $true } -Streams 1
+        $Why = [string[]]$Case.Run.Text -join "`n"
+        @($Case.Run.Text | Where-Object { ([string]$_).StartsWith('Azure could not be reached for the whole network wait during the up-front checks, so the run stopped before it collected anything', [System.StringComparison]::OrdinalIgnoreCase) }) | Should -HaveCount 1 -Because $Why
+        @($Case.Run.Text | Where-Object { ([string]$_).StartsWith('Processing subscription:', [System.StringComparison]::OrdinalIgnoreCase) }) | Should -HaveCount 0 -Because $Why
+        # The earlier failed runs of Sub A stay as they were: no role-check run is counted.
+        $Case.Attempts | Should -Be 2 -Because $Why
+        $Case.Run.ExitCode | Should -Be 1 -Because $Why
+    }
+
+    It 'stops with exit 1 and the network wording before it collects when the wait gave up during the up-front usage checks' {
+        $Case = script:Invoke-Case -Scenario @{ UsageCheckNetDown = $true } -Streams 1
+        $Why = [string[]]$Case.Run.Text -join "`n"
+        @($Case.Run.Text | Where-Object { ([string]$_).StartsWith('Azure could not be reached for the whole network wait during the up-front checks, so the run stopped before it collected anything', [System.StringComparison]::OrdinalIgnoreCase) }) | Should -HaveCount 1 -Because $Why
+        @($Case.Run.Text | Where-Object { ([string]$_).StartsWith('Processing subscription:', [System.StringComparison]::OrdinalIgnoreCase) }) | Should -HaveCount 0 -Because $Why
+        $Case.Attempts | Should -Be 2 -Because $Why
+        $Case.Run.ExitCode | Should -Be 1 -Because $Why
+    }
+
+    It 'stops a -PreflightOnly run with exit 1 and the network wording, not an access verdict' {
+        $Case = script:Invoke-Case -Scenario @{ UpFrontNetDown = $true } -Streams 1 -ExtraArguments @('-PreflightOnly')
+        $Why = [string[]]$Case.Run.Text -join "`n"
+        @($Case.Run.Text | Where-Object { ([string]$_).StartsWith('Azure could not be reached for the whole network wait during the up-front checks, so the run stopped before it collected anything', [System.StringComparison]::OrdinalIgnoreCase) }) | Should -HaveCount 1 -Because $Why
+        @($Case.Run.Text | Where-Object { ([string]$_).StartsWith('Preflight failed: Azure could not be reached.', [System.StringComparison]::OrdinalIgnoreCase) }) | Should -HaveCount 1 -Because $Why
+        $Case.Run.ExitCode | Should -Be 1 -Because $Why
+    }
+}
+
+Describe 'A run whose network wait gave up during the sign-in or the subscription list' -Skip:$IsWindows {
+
+    It 'stops with exit 1 and the network wording, with no sign-in started, when the wait gave up during the token check (<Mode>)' -ForEach @(
+        @{ Mode = 'a run'; Extra = @(); Failed = $null }
+        @{ Mode = 'a -PreflightOnly run'; Extra = @('-PreflightOnly'); Failed = 'Preflight failed: Azure could not be reached for the sign-in.' }
+    ) {
+        $Case = script:Invoke-Case -Scenario @{ TokenNetDown = $true } -Streams 1 -ExtraArguments $Extra
+        $Why = [string[]]$Case.Run.Text -join "`n"
+        @($Case.Run.Text | Where-Object { ([string]$_).StartsWith('Azure could not be reached for the whole network wait during the up-front checks, so the run stopped before it collected anything', [System.StringComparison]::OrdinalIgnoreCase) }) | Should -HaveCount 1 -Because $Why
+        # The stand-in's Connect-AzAccount throws 'stand-in: no sign-in expected'.
+        ([string[]]$Case.Run.Text -join "`n").Contains('no sign-in expected', [System.StringComparison]::Ordinal) | Should -BeFalse -Because $Why
+        @($Case.Run.Text | Where-Object { ([string]$_).Contains('Authentication failed', [System.StringComparison]::Ordinal) }) | Should -HaveCount 0 -Because $Why
+        if ($Failed) { @($Case.Run.Text | Where-Object { ([string]$_).StartsWith($Failed, [System.StringComparison]::OrdinalIgnoreCase) }) | Should -HaveCount 1 -Because $Why }
+        $Case.Attempts | Should -Be 2 -Because $Why
+        $Case.Run.ExitCode | Should -Be 1 -Because $Why
+    }
+
+    It 'stops with exit 1 and the network wording when the wait gave up during the subscription list (<Mode>)' -ForEach @(
+        @{ Mode = 'a run'; Extra = @(); Failed = $null }
+        @{ Mode = 'a -PreflightOnly run'; Extra = @('-PreflightOnly'); Failed = 'Preflight failed: Azure could not be reached for the subscription list.' }
+    ) {
+        $Case = script:Invoke-Case -Scenario @{ ListNetDown = $true } -Streams 1 -ExtraArguments $Extra
+        $Why = [string[]]$Case.Run.Text -join "`n"
+        @($Case.Run.Text | Where-Object { ([string]$_).StartsWith('Azure could not be reached for the whole network wait during the up-front checks, so the run stopped before it collected anything', [System.StringComparison]::OrdinalIgnoreCase) }) | Should -HaveCount 1 -Because $Why
+        @($Case.Run.Text | Where-Object { ([string]$_).StartsWith('ERROR: Get-AzSubscription returned no subscriptions', [System.StringComparison]::OrdinalIgnoreCase) }) | Should -HaveCount 0 -Because $Why
+        if ($Failed) { @($Case.Run.Text | Where-Object { ([string]$_).StartsWith($Failed, [System.StringComparison]::OrdinalIgnoreCase) }) | Should -HaveCount 1 -Because $Why }
+        $Case.Attempts | Should -Be 2 -Because $Why
+        $Case.Run.ExitCode | Should -Be 1 -Because $Why
     }
 }

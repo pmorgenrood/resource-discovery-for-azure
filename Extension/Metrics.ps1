@@ -276,6 +276,20 @@ function Group-MetricDefinition
 # resource id (no resource group, an extension resource with a second
 # '/providers/', an odd number of type and name parts), which the batch call
 # cannot express, so that resource keeps the per-resource path.
+# A metrics data plane token (Get-AzAccessToken with $TokenArgs), with the time
+# limit of a Resource Graph page (Invoke-RdaBoundedCommand), so a token call on a
+# dead connection cannot hang the phase; it throws as Get-AzAccessToken does,
+# and a call that runs out of time throws a TimeoutException.
+function Get-RdaMetricsToken
+{
+    param([Parameter(Mandatory = $true)][hashtable]$TokenArgs)
+    if (Get-Command -Name 'Invoke-RdaBoundedCommand' -ErrorAction SilentlyContinue)
+    {
+        return Invoke-RdaBoundedCommand -CommandName 'Get-AzAccessToken' -Parameters $TokenArgs -TimeoutSeconds (Get-RdaCallTimeoutSeconds -Kind Graph)
+    }
+    return Get-AzAccessToken @TokenArgs
+}
+
 function Get-MetricBatchTarget
 {
     param([string]$Id)
@@ -901,7 +915,7 @@ if ($Task -eq 'Processing')
                     {
                         $TokenArgs = @{ ResourceUrl = 'https://metrics.monitor.azure.com'; WarningAction = 'SilentlyContinue'; ErrorAction = 'Stop' }
                         if (-not [string]::IsNullOrEmpty($TenantKey)) { $TokenArgs['TenantId'] = $TenantKey }
-                        $TokenObj = Get-AzAccessToken @TokenArgs
+                        $TokenObj = Get-RdaMetricsToken -TokenArgs $TokenArgs
                         $MetricBatchTokens[$TenantKey] = [pscustomobject]@{
                             Value     = $(if ($TokenObj.Token -is [securestring]) { [System.Net.NetworkCredential]::new('', $TokenObj.Token).Password } else { [string]$TokenObj.Token })
                             ExpiresOn = $TokenObj.ExpiresOn
@@ -1128,7 +1142,7 @@ function Add-MetricRecord
                         try
                         {
                             $RenewArgs = $Held.Args
-                            $TokenObj = Get-AzAccessToken @RenewArgs
+                            $TokenObj = Get-RdaMetricsToken -TokenArgs $RenewArgs
                             $Held.Value = if ($TokenObj.Token -is [securestring]) { [System.Net.NetworkCredential]::new('', $TokenObj.Token).Password } else { [string]$TokenObj.Token }
                             $Held.ExpiresOn = $TokenObj.ExpiresOn
                             # A new token: a 401 for it gets its own renewal.
@@ -1618,7 +1632,7 @@ function Add-MetricRecord
                             try
                             {
                                 $RenewArgs = $Held.Args
-                                $TokenObj = Get-AzAccessToken @RenewArgs
+                                $TokenObj = Get-RdaMetricsToken -TokenArgs $RenewArgs
                                 $Held.Value = if ($TokenObj.Token -is [securestring]) { [System.Net.NetworkCredential]::new('', $TokenObj.Token).Password } else { [string]$TokenObj.Token }
                                 $Held.ExpiresOn = $TokenObj.ExpiresOn
                             }
