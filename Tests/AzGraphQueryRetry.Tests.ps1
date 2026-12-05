@@ -378,13 +378,19 @@ Describe 'Invoke-AzGraphQuerySafe retry behavior' {
         }
 
         It 'caps a very long Retry-After at 60 seconds' {
+            # Name kept from the base suite. Azure does not serve a request sent
+            # before its Retry-After ends, so an hour is not cut to 60 s: it is
+            # longer than the page's whole wait budget, so the page ends at once,
+            # with no wait and no early request (Tests/RetryAfterBudget.Tests.ps1
+            # covers a Retry-After that fits the budget).
             $script:Answers = [System.Collections.Generic.Queue[object]]::new()
             $script:Answers.Enqueue((New-GraphError -Status 429 -Code 'RateLimiting' -Message 'slow down' -Headers @{ 'Retry-After' = '3600' }))
             $script:Answers.Enqueue((New-GraphResponse -Rows @(@{ count_ = 3 })))
             Mock -CommandName Invoke-AzRestMethod -MockWith { $script:Answers.Dequeue() }
 
-            Invoke-AzGraphQuerySafe -Query 'resources | summarize count()' -SubscriptionId $script:Sub | Out-Null
-            Should -Invoke -CommandName Start-Sleep -Exactly -Times 1 -ParameterFilter { $Seconds -eq 60 }
+            ({ Invoke-AzGraphQuerySafe -Query 'resources | summarize count()' -SubscriptionId $script:Sub } | Should -Throw -PassThru).Exception.Message | Should -MatchExactly 'Retry-After'
+            Should -Invoke -CommandName Start-Sleep -Exactly -Times 0
+            Should -Invoke -CommandName Invoke-AzRestMethod -Exactly -Times 1
         }
     }
 

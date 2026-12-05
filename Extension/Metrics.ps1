@@ -739,7 +739,8 @@ if ($Task -eq 'Processing')
     # Throttling (429) has its OWN retry budget and honours the server's Retry-After: a throttle wave used to exhaust
     # the 3 generic retries in ~28s and record the metric as failed, when waiting the directed few seconds would have succeeded.
     $MetricMaxThrottleRetries = 6
-    $MetricMaxRetryAfterSeconds = 120
+    # The most seconds of Retry-After one request waits in all, per-resource and batch.
+    $MetricMaxRetryAfterSeconds = 600
     # Get-RdaRetryAfterSeconds (Functions/Common.Functions.ps1) is not visible inside -Parallel runspaces; ship its definition.
     $MetricRetryAfterFnDef = if (Get-Command Get-RdaRetryAfterSeconds -CommandType Function -ErrorAction SilentlyContinue) { ${function:Get-RdaRetryAfterSeconds}.ToString() } else { $null }
     # Network loss (Test-RdaNetworkFailure): a request that failed because the
@@ -1185,6 +1186,7 @@ function Add-MetricRecord
                         $EndpointFormat = $using:MetricsBatchEndpointFormat
                         $CallTimeoutSeconds = $using:MetricTimeoutSeconds
                         $CallMaxRetries = $using:MetricMaxRetries
+                        $CallMaxRetryAfterSeconds = $using:MetricMaxRetryAfterSeconds
                         $ThreadJobLimit = $using:ConcurrencyLimit
                         $DiagBag = $using:MetricDiagnostics
                         $AbandonedCalls = $using:RdaAbandonedQueue
@@ -1231,6 +1233,27 @@ function Add-MetricRecord
                             }
                             catch { }
                             return 0
+                        }
+
+                        # The wait before failed attempt $Attempt is sent again. Pure (no sleeping),
+                        # so it is unit-testable. Returns @{ Send; SleepSeconds; PlannedSeconds }.
+                        # 2^attempt s (at most 30), doubled for a throttled answer (at most 60).
+                        # Azure does not serve a request sent before its Retry-After ends, so the
+                        # full Retry-After is waited, from one budget of $MaxRetryAfterSeconds for
+                        # the request ($RetryAfterWaited: what it has waited so far); a wait (the
+                        # Retry-After, or the backoff when that is longer) longer than what is left
+                        # ends the request, unsent. PlannedSeconds is that wait, sent or not.
+                        # $JitterSeconds (drawn by the caller, under 1 s) is part of the wait:
+                        # SleepSeconds is the exact sleep, and the budget counts it whole.
+                        function Get-BatchRetryWait([int]$Attempt, [bool]$Throttled, [double]$RetryAfterSeconds, [double]$RetryAfterWaited, [double]$MaxRetryAfterSeconds, [double]$JitterSeconds = 0)
+                        {
+                            $Backoff = [math]::Min([math]::Pow(2, $Attempt), 30)
+                            if (-not $Throttled) { return @{ Send = $true; SleepSeconds = $Backoff + $JitterSeconds; PlannedSeconds = $Backoff + $JitterSeconds } }
+                            $Backoff = [math]::Min($Backoff * 2, 60)
+                            if ($RetryAfterSeconds -le 0) { return @{ Send = $true; SleepSeconds = $Backoff + $JitterSeconds; PlannedSeconds = $Backoff + $JitterSeconds } }
+                            $Planned = [math]::Max($Backoff, $RetryAfterSeconds) + $JitterSeconds
+                            if ($RetryAfterWaited + $Planned -gt $MaxRetryAfterSeconds) { return @{ Send = $false; SleepSeconds = 0; PlannedSeconds = $Planned } }
+                            return @{ Send = $true; SleepSeconds = $Planned; PlannedSeconds = $Planned }
                         }
 
                         # The HTTP status of a failed request, or $null.
@@ -1376,6 +1399,7 @@ function Add-MetricRecord
                         $LastError = $null
                         $Kind = $null
                         $RetryAfter = 0
+                        $RetryAfterWaited = 0
                         # Same rules as one Get-AzMetric request: at most 1 + $CallMaxRetries
                         # attempts. When $CallTimeoutSeconds is positive, each attempt is bounded by
                         # it; 401, 403, 400 and 404 end at once (the same request is refused the
@@ -1441,9 +1465,19 @@ function Add-MetricRecord
                             if ($Kind -in 'Refused', 'TokenRefused', 'BadRequest', 'NetworkLost') { break }
                             if ($Attempt -lt $CallMaxRetries)
                             {
-                                $Backoff = [math]::Min([math]::Pow(2, $Attempt), 30)
-                                if ($Kind -eq 'Throttled') { $Backoff = [math]::Min([math]::Max($Backoff * 2, $RetryAfter), 60) }
-                                Start-Sleep -Seconds ([math]::Round($Backoff + (Get-Random -Minimum 0 -Maximum 1000) / 1000.0, 2))
+                                $Throttled = $Kind -eq 'Throttled'
+                                # Jitter so a wave of throttled calls does not retry in lockstep; drawn
+                                # first, so the budget counts the exact sleep.
+                                $Jitter = (Get-Random -Minimum 0 -Maximum 1000) / 1000.0
+                                $Wait = Get-BatchRetryWait -Attempt $Attempt -Throttled $Throttled -RetryAfterSeconds $RetryAfter -RetryAfterWaited $RetryAfterWaited -MaxRetryAfterSeconds $CallMaxRetryAfterSeconds -JitterSeconds $Jitter
+                                if (-not $Wait.Send)
+                                {
+                                    $LastError = ('{0}; Azure asked to wait {1} s (Retry-After), and the next wait of {2} s is more than the {3} s left of this request''s wait' -f $LastError, ([math]::Ceiling($RetryAfter)).ToString([cultureinfo]::InvariantCulture), ([math]::Ceiling($Wait.PlannedSeconds)).ToString([cultureinfo]::InvariantCulture), ([double]($CallMaxRetryAfterSeconds - $RetryAfterWaited)).ToString([cultureinfo]::InvariantCulture))
+                                    break
+                                }
+                                $Backoff = $Wait.SleepSeconds
+                                if ($Throttled -and $RetryAfter -gt 0) { $RetryAfterWaited += $Backoff }
+                                Start-Sleep -Seconds $Backoff
                             }
                             $Attempt++
                         }
@@ -1664,13 +1698,19 @@ function Add-MetricRecord
                 $ThreadJobLimit = $using:ConcurrencyLimit
 
                 # Retry decision for one failed Get-AzMetric attempt. Pure (no sleeping) so it is unit-testable.
-                # Throttled attempts draw on their own budget and wait at least the server's Retry-After (bounded); every
-                # other failure uses the generic budget and 2^attempt backoff. Returns @{ Retry; SleepSeconds } (no jitter).
+                # Throttled attempts draw on their own budget and wait at least Azure's Retry-After; every
+                # other failure uses the generic budget and 2^attempt backoff. Returns @{ Retry; SleepSeconds }.
+                # Azure does not serve a request sent before its Retry-After ends, so the full Retry-After is
+                # waited, from one budget of $MaxRetryAfterSeconds for the request ($RetryAfterWaited: the
+                # Retry-After seconds it has waited so far); a wait (the Retry-After, or the backoff when that is
+                # longer) longer than what is left ends it, unsent.
+                # $JitterSeconds (drawn by the caller, under 1 s) is part of the wait: SleepSeconds is
+                # the exact sleep, and the budget counts it whole.
                 function Get-RdaMetricRetryPlan
                 {
                     param(
                         [int]$Attempt, [bool]$Throttled, [int]$ThrottledAttempts, [double]$RetryAfterSeconds, [bool]$Permanent,
-                        [int]$MaxRetries, [int]$MaxThrottleRetries, [double]$MaxRetryAfterSeconds
+                        [int]$MaxRetries, [int]$MaxThrottleRetries, [double]$MaxRetryAfterSeconds, [double]$RetryAfterWaited = 0, [double]$JitterSeconds = 0
                     )
                     if ($Permanent) { return @{ Retry = $false; SleepSeconds = 0 } }
                     $Retry = if ($Throttled) { $ThrottledAttempts -le $MaxThrottleRetries } else { $Attempt -lt $MaxRetries }
@@ -1679,9 +1719,14 @@ function Add-MetricRecord
                     if ($Throttled)
                     {
                         $Backoff = [math]::Min($Backoff * 2, 60)
-                        if ($RetryAfterSeconds -gt 0) { $Backoff = [math]::Min([math]::Max($RetryAfterSeconds, $Backoff), $MaxRetryAfterSeconds) }
+                        if ($RetryAfterSeconds -gt 0)
+                        {
+                            $Backoff = [math]::Max($RetryAfterSeconds, $Backoff) + $JitterSeconds
+                            if ($RetryAfterWaited + $Backoff -gt $MaxRetryAfterSeconds) { return @{ Retry = $false; SleepSeconds = 0 } }
+                            return @{ Retry = $true; SleepSeconds = $Backoff }
+                        }
                     }
-                    return @{ Retry = $true; SleepSeconds = $Backoff }
+                    return @{ Retry = $true; SleepSeconds = $Backoff + $JitterSeconds }
                 }
 
                 # The exception and the ones it wraps (inner exceptions and a wrapped error
@@ -1825,6 +1870,7 @@ function Add-MetricRecord
                     {
                         $Attempt = 0
                         $ThrottledAttempts = 0
+                        $RetryAfterWaited = 0
                         $Succeeded = $false
                         $LastError = $null
                         $MetricQuery = $null
@@ -1947,14 +1993,15 @@ function Add-MetricRecord
                             # A BadRequest under -StopOnBadRequest has already left the loop above. A
                             # NotFound (404) is permanent: no retry can find the resource, so it ends
                             # after this attempt and is recorded as an Error, as before.
+                            # Jitter so a wave of throttled calls does not retry in lockstep; drawn first,
+                            # so the budget counts the exact sleep.
+                            $Jitter = (Get-Random -Minimum 0 -Maximum 1000) / 1000.0
                             $Plan = Get-RdaMetricRetryPlan -Attempt $Attempt -Throttled $Throttled -ThrottledAttempts $ThrottledAttempts -RetryAfterSeconds $RetryAfterSeconds -Permanent $NotFound `
-                                -MaxRetries $CallMaxRetries -MaxThrottleRetries $CallMaxThrottleRetries -MaxRetryAfterSeconds $CallMaxRetryAfterSeconds
+                                -MaxRetries $CallMaxRetries -MaxThrottleRetries $CallMaxThrottleRetries -MaxRetryAfterSeconds $CallMaxRetryAfterSeconds -RetryAfterWaited $RetryAfterWaited -JitterSeconds $Jitter
                             if ($Plan.Retry)
                             {
-                                # Jitter so a wave of throttled calls does not retry in lockstep.
-                                $Jitter = (Get-Random -Minimum 0 -Maximum 1000) / 1000.0
-                                $SleepSeconds = [math]::Round($Plan.SleepSeconds + $Jitter, 2)
-                                Start-Sleep -Seconds $SleepSeconds
+                                if ($Throttled -and $RetryAfterSeconds -gt 0) { $RetryAfterWaited += $Plan.SleepSeconds }
+                                Start-Sleep -Seconds $Plan.SleepSeconds
                             }
                             else
                             {

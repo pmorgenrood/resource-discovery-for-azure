@@ -368,8 +368,11 @@ Function Global:Get-RdaDiagnosticSubLabel([string]$Id, [System.Collections.IDict
 # of throwing, because the production $ErrorActionPreference of
 # 'SilentlyContinue' suppresses a bare `throw`: { Ok; Content; PageSize;
 # Attempts; Error }. Bounded: at most $MaxAttempts transient failures (408,
-# 429, 5xx, a request that throws), waiting Retry-After (capped at
-# $MaxRetryAfterSeconds) or an exponential backoff with jitter between them.
+# 429, 5xx, a request that throws), waiting Retry-After or an exponential
+# backoff with jitter between them. Azure does not serve a request sent before
+# its Retry-After ends, so the full Retry-After is waited, from one budget of
+# $MaxRetryAfterSeconds for the page; a Retry-After longer than what is left
+# of it ends the page at once, without sending early.
 # 400/401/403/404 and any other non-2xx status fail at once. An answer too
 # large for one page (ResponsePayloadTooLarge) is asked for again with half
 # the page size, down to one row; the smaller size is returned so later
@@ -382,8 +385,10 @@ function Invoke-AzGraphPage
         [int]$PageSize = 1000,
         [string]$SkipToken,
         [int]$MaxAttempts = 4,
-        [int]$MaxRetryAfterSeconds = 60
+        # The most seconds of Retry-After this page waits in all.
+        [int]$MaxRetryAfterSeconds = 600
     )
+    $RetryAfterWaited = 0
 
     $GraphPath = '/providers/Microsoft.ResourceGraph/resources?api-version=2021-03-01'
     $Transient = 0
@@ -467,7 +472,12 @@ function Invoke-AzGraphPage
 
         if ($null -ne $RetryAfter)
         {
-            $Wait = [math]::Min([math]::Max([math]::Ceiling($RetryAfter), 1), $MaxRetryAfterSeconds)
+            $Wait = [math]::Max([math]::Ceiling($RetryAfter), 1)
+            if ($RetryAfterWaited + $Wait -gt $MaxRetryAfterSeconds)
+            {
+                return [pscustomobject]@{ Ok = $false; Content = $null; PageSize = $PageSize; Attempts = $Requests; Error = ('{0} after {1} attempt(s); Azure asked to wait {2} s (Retry-After), more than the {3} s left of this page''s wait, so it was not asked again' -f $LastError, $Requests, $Wait, ($MaxRetryAfterSeconds - $RetryAfterWaited)) }
+            }
+            $RetryAfterWaited += $Wait
         }
         else
         {
@@ -475,7 +485,7 @@ function Invoke-AzGraphPage
             # throttled calls does not retry in lockstep; throttled calls wait
             # twice as long.
             $Backoff = [math]::Min([math]::Pow(2, $Transient - 1), 30)
-            if ($Throttled) { $Backoff = [math]::Min($Backoff * 2, $MaxRetryAfterSeconds) }
+            if ($Throttled) { $Backoff = [math]::Min($Backoff * 2, 60) }
             $Wait = [math]::Round($Backoff + (Get-Random -Minimum 0 -Maximum 1000) / 1000.0, 2)
         }
         Start-Sleep -Seconds $Wait

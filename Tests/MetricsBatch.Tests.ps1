@@ -942,6 +942,19 @@ $null = & (Join-Path $RepoRoot 'Extension/Metrics.ps1') -Subscriptions @([pscust
         $Run.Seconds | Should -BeGreaterOrEqual 5
     }
 
+    It 'does not send a throttled request again before a Retry-After longer than its wait budget ends' {
+        # Azure does not serve a request sent before its Retry-After ends. An hour is
+        # more than the request's whole wait, so it is not sent again early (at 60 s
+        # or any other time): its metrics go to the per-resource path at once.
+        $Expected = Invoke-MetricsRun -Resources @($script:Mixed[2]) -RunName 'per-retry-after-long'
+        $Run = Invoke-MetricsRun -Resources @($script:Mixed[2]) -RunName 'batch-retry-after-long' -Batch -Control @{ Status = 429; FailFirst = 1; RetryAfter = 3600 }
+
+        $Run.Posts.Count | Should -Be 1
+        $Run.Calls.Count | Should -BeGreaterThan 0
+        $Run.Seconds | Should -BeLessThan 30
+        Assert-SameRecords -Expected $Expected -Actual $Run
+    }
+
     It 'writes the same masked records under -Obfuscate' {
         $Dict = {
             $D = @{ Id = @{}; Name = @{}; Sub = @{}; Rg = @{} }

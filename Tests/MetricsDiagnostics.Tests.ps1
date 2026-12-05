@@ -232,7 +232,7 @@ Describe 'Metrics phase diagnostics across several batches' {
         $Log = $script:Run.Log
         # 14 summary lines, then the metrics-incomplete line (the next case).
         $Log.Count | Should -Be 15
-        $Log[0] | Should -Be '[Metrics] Starting metrics collection: 800 metric definition(s), ThrottleLimit=16, per-call timeout=120s, max retries=3, throttle retries=6 (honours Retry-After up to 120s), lookback=31 day(s).'
+        $Log[0] | Should -Be '[Metrics] Starting metrics collection: 800 metric definition(s), ThrottleLimit=16, per-call timeout=120s, max retries=3, throttle retries=6 (honours Retry-After up to 600s), lookback=31 day(s).'
         $Log[1] | Should -Be '[Metrics] ===== Metrics phase summary ====='
         $Log[3] | Should -Be '[Metrics] Azure Monitor requests: 207 for 800 metric definition(s), of which 7 single-metric fallback request(s); retries not counted'
         $Log[4] | Should -Be '[Metrics] Non-success metric definitions (where it got stuck):'
@@ -299,7 +299,7 @@ Describe 'Metrics phase diagnostics with no metric definitions' {
         $Run.Output.Count | Should -Be 0
         $Run.Verbose.Count | Should -Be 0
         @($Run.Log | ForEach-Object { Hide-Seconds $_ }) | Should -Be @(
-            '[Metrics] Starting metrics collection: 0 metric definition(s), ThrottleLimit=16, per-call timeout=120s, max retries=3, throttle retries=6 (honours Retry-After up to 120s), lookback=31 day(s).'
+            '[Metrics] Starting metrics collection: 0 metric definition(s), ThrottleLimit=16, per-call timeout=120s, max retries=3, throttle retries=6 (honours Retry-After up to 600s), lookback=31 day(s).'
             '[Metrics] ===== Metrics phase summary ====='
             '[Metrics] Metric definitions: 0 | Success: 0 | Timeout: 0 | Throttled: 0 | Error: 0 | Elapsed: <s>s'
             '[Metrics] Azure Monitor requests: 0 for 0 metric definition(s), of which 0 single-metric fallback request(s); retries not counted'

@@ -62,7 +62,13 @@ Describe 'Get-RdaMetricRetryPlan - throttled attempts' {
     }
 
     It 'bounds an absurd Retry-After to the configured maximum' {
-        (Plan @{ Throttled = $true; ThrottledAttempts = 1; RetryAfterSeconds = 3600 }).SleepSeconds | Should -Be $script:MaxRetryAfter
+        # Name kept from the base suite. Azure does not serve a request sent before
+        # its Retry-After ends, so a Retry-After over the maximum is not cut to it
+        # (that request would be sent early): the request ends without a wait or a
+        # retry (Tests/RetryAfterBudget.Tests.ps1 covers the budget across retries).
+        $P = Plan @{ Throttled = $true; ThrottledAttempts = 1; RetryAfterSeconds = 3600 }
+        $P.Retry | Should -BeFalse
+        $P.SleepSeconds | Should -Be 0
     }
 
     It 'falls back to its own backoff when no Retry-After was supplied' {
