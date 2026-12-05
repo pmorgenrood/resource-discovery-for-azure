@@ -8,7 +8,7 @@
 #       on the module path and PATH of the run), and a binary module with one
 #       cmdlet, Get-RdaStuckAnswer, that never returns and ignores a stop request
 #       (as an Az cmdlet blocked on a dead connection does).
-#   Invoke-RdaWrapperProcess -Tool <tool> -CaseHome <home> -Scenario <json file> -Tenant <id> [-Streams N] [-Launch File|Command]
+#   Invoke-RdaWrapperProcess -Tool <tool> -CaseHome <home> -Scenario <json file> -Tenant <id> [-Streams N] [-Launch File|Command] [-ExtraArguments <args>]
 #       runs the wrapper with that home (its InventoryReports folder is the
 #       run's inventory root) and returns its exit code, its lines and whether
 #       it ended within -TimeoutSeconds (a run still open then is killed).
@@ -25,6 +25,8 @@
 #               the id is also in NoGapIds), then let the network wait give up
 #               and return, as a run that lost the network in its last phase
 #   NetDownNoZipIds  let the network wait give up and return without a report
+#   KillIds     kill the process that runs this call at once (in a sequential
+#               run, the wrapper's own process)
 # Every call of the stand-in adds its subscription id to <home>/called.txt.
 # On Windows the wrapper writes to C:\InventoryReports, whatever the home. A test
 # that runs there uses the helpers at the end of this file: it runs only with
@@ -73,6 +75,8 @@ if (@($Scenario.NetDownNoZipIds) -contains $SubscriptionID)
     $null = Wait-RdaNetworkRecovery -Activity 'a stand-in call' -BudgetSeconds 1
     return
 }
+# The process is killed at once, as when the machine or the session ends mid-run.
+if (@($Scenario.KillIds) -contains $SubscriptionID) { Stop-Process -Id $PID -Force }
 # Once stream 1 has written its summary, this stream either prompts three times
 # (its job is Blocked until the wrapper answers) or its worker process is killed.
 if (@($Scenario.PromptIds) -contains $SubscriptionID -or @($Scenario.DieIds) -contains $SubscriptionID)
@@ -222,10 +226,13 @@ function Invoke-RdaWrapperProcess
         [int]$TimeoutSeconds = 180,
         # 'File': pwsh -File <wrapper> ...; 'Command': pwsh -Command "& '<wrapper>' ...",
         # as a scheduler or pipeline often starts it.
-        [ValidateSet('File', 'Command')][string]$Launch = 'File'
+        [ValidateSet('File', 'Command')][string]$Launch = 'File',
+        # More wrapper arguments, after -TenantID and -ParallelStreams (with -Launch File only).
+        [string[]]$ExtraArguments = @()
     )
+    if ($Launch -eq 'Command' -and $ExtraArguments.Count -gt 0) { throw '-ExtraArguments is for -Launch File only.' }
     $Info = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh'))
-    $Start = if ($Launch -eq 'Command') { @('-Command', ("& '{0}' -TenantID '{1}' -ParallelStreams {2}" -f $Tool.Wrapper, $Tenant, $Streams)) } else { @('-File', $Tool.Wrapper, '-TenantID', $Tenant, '-ParallelStreams', [string]$Streams) }
+    $Start = if ($Launch -eq 'Command') { @('-Command', ("& '{0}' -TenantID '{1}' -ParallelStreams {2}" -f [string]($Tool.Wrapper), [string]($Tenant), [string]($Streams))) } else { @(@('-File', $Tool.Wrapper, '-TenantID', $Tenant, '-ParallelStreams', [string]$Streams) + $ExtraArguments) }
     foreach ($Arg in @(@('-NoLogo', '-NoProfile', '-NonInteractive') + $Start)) { $Info.ArgumentList.Add($Arg) }
     $Info.UseShellExecute = $false
     $Info.RedirectStandardInput = $true

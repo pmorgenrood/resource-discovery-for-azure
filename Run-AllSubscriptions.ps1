@@ -2109,7 +2109,7 @@ if ($ParallelStreams -le 1)
         # only sets the reason. A count that cannot be saved stops the run here.
         # The list before it, for a run the network stops (below).
         $FailedBeforeWriteAhead = $FailedAttempts
-        $WriteAhead = Save-WriteAheadAttempt -Path $ResumeStateFile -Tenant $TenantID -Id $Sub.Id -Name $Sub.Name -CompletedIds $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports
+        $WriteAhead = Save-WriteAheadAttempt -Path $ResumeStateFile -Tenant $ResumeScope -Id $Sub.Id -Name $Sub.Name -CompletedIds $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports
         if (-not $WriteAhead.Saved)
         {
             Write-Host ("ERROR: The resume state file {0} could not be saved with one more failed run of {1} before collecting it, so it is not collected and the run stops here (exit 2). Free disk space or fix the folder, then run again." -f $ResumeStateFile, $Sub.Name) -ForegroundColor Red
