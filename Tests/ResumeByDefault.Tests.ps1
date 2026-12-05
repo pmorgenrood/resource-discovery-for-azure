@@ -1186,11 +1186,18 @@ Describe 'Resolve-RunStart and its readers' {
         [regex]::IsMatch([System.IO.File]::ReadAllText($File), ('"RunStartedAt":\s*"' + [regex]::Escape($StreamRunRecord.RunStartedAt) + '"'), [System.Text.RegularExpressions.RegexOptions]::CultureInvariant) | Should -BeTrue
         $Written.RunSettings.SkipMetrics | Should -BeTrue
         $Written.ConsumptionWindowEnd | Should -Be '2026-10-29'
-        # A write that puts '{' where it writes and then fails, as on a full disk.
-        function Set-Content { param([string]$Path, $Value, $Encoding, $ErrorAction) [System.IO.File]::WriteAllText($Path, '{'); throw [System.IO.IOException]::new('No space left on device') }
+        # The write of the temporary file puts '{' where it writes and then
+        # fails, as on a full disk. Only that call is replaced (a Pester mock,
+        # for this test only); every other Set-Content is the cmdlet.
+        Mock Set-Content -ParameterFilter { ([string]$LiteralPath).EndsWith('.json.tmp', [System.StringComparison]::OrdinalIgnoreCase) } -MockWith { [System.IO.File]::WriteAllText([string]$LiteralPath, '{'); throw [System.IO.IOException]::new('No space left on device') }
         Write-StreamState -Path $File -Completed @('sub-a', 'sub-b') -FailedAttempts @() -Reports @() 6>$null
+        Should -Invoke Set-Content -Times 1 -Exactly -ParameterFilter { ([string]$LiteralPath).EndsWith('.json.tmp', [System.StringComparison]::OrdinalIgnoreCase) }
         [System.IO.File]::ReadAllBytes($File) | Should -Be $Earlier
         Test-Path -LiteralPath "$File.tmp" | Should -BeFalse
+        # A later Set-Content of another file writes it.
+        $After = Join-Path $Dir 'after.txt'
+        Set-Content -LiteralPath $After -Value 'written'
+        [System.IO.File]::ReadAllText($After).TrimEnd() | Should -Be 'written'
     }
 
     It 'every save of the resume state keeps the start time, settings and cost window the file holds' {
