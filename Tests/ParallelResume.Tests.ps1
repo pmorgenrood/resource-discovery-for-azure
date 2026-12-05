@@ -340,17 +340,20 @@ function global:Add-Type
     # -ParallelStreams out, so the run picks the automatic value. -EndWhen is
     # polled while the run is going; once it is true the process tree is killed,
     # as when a session ends. A run that has not ended after $TimeoutSeconds is
-    # stopped and the test fails.
+    # stopped and the test fails. A run whose stream worker process ended
+    # abnormally fails the test with that worker's exit code, stdout and stderr
+    # (Get-StreamWorkerCrashes), ahead of any assertion on what the run
+    # collected. -Wrapper runs another copy of the tool.
     function script:Invoke-Wrapper
     {
-        param([string[]]$Arguments = @(), [int]$Streams = 1, [hashtable]$Environment = @{}, [scriptblock]$EndWhen, [int]$TimeoutSeconds = 300, [switch]$StrictMode)
-        $All = @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $script:Wrapper, '-TenantID', $script:Tenant)
+        param([string[]]$Arguments = @(), [int]$Streams = 1, [hashtable]$Environment = @{}, [scriptblock]$EndWhen, [int]$TimeoutSeconds = 300, [switch]$StrictMode, [string]$Wrapper = $script:Wrapper)
+        $All = @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $Wrapper, '-TenantID', $script:Tenant)
         if ($Streams -gt 0) { $All += @('-ParallelStreams', [string]$Streams) }
         $All += @($Arguments)
         $Label = ((@($All | Select-Object -Skip 7) + @(if ($StrictMode) { '(strict mode)' })) -join ' ')
         # With -StrictMode the wrapper runs under Set-StrictMode -Version Latest,
         # set by the shell that starts it.
-        if ($StrictMode) { $All = @('-NoLogo', '-NoProfile', '-NonInteractive', '-Command', ("Set-StrictMode -Version Latest; & '{0}' {1}; exit `$LASTEXITCODE" -f $script:Wrapper, (@($All | Select-Object -Skip 5) -join ' '))) }
+        if ($StrictMode) { $All = @('-NoLogo', '-NoProfile', '-NonInteractive', '-Command', ("Set-StrictMode -Version Latest; & '{0}' {1}; exit `$LASTEXITCODE" -f [string]($Wrapper), [string](([string[]]@($All | Select-Object -Skip 5) -join ' ')))) }
         $Info = [System.Diagnostics.ProcessStartInfo]::new($script:Pwsh)
         foreach ($Arg in @($All)) { $Info.ArgumentList.Add($Arg) }
         $Info.UseShellExecute = $false
@@ -395,7 +398,32 @@ function global:Add-Type
         $Run = [pscustomobject]@{ ExitCode = $Proc.ExitCode; Text = $Text; Error = [string]$Err.Result }
         $script:CaseRuns.Add([pscustomobject]@{ Arguments = $Label; ExitCode = $Proc.ExitCode; Ended = $Ended; Text = $Text; Error = $Run.Error })
         if ($EndWhen -and -not $Ended) { throw 'The run ended before the point at which the test ends it.' }
+        if (-not $Ended)
+        {
+            $Crashes = @(script:Get-StreamWorkerCrashes -ErrorText $Run.Error)
+            if ($Crashes.Count -gt 0)
+            {
+                $NoSummary = @($Text | Where-Object { $_ -cmatch '^\[stream-\d+\] WARNING: no summary file at ' }).Count -gt 0
+                throw ([string[]]@($Crashes | ForEach-Object { 'stream worker exited {0}{1} (stdout: ''{2}'', stderr: ''{3}'')' -f [string]($_.ExitCode), [string]($(if ($NoSummary) { ' before writing its summary' })), [string]($_.Stdout), [string]($_.Stderr) }) -join '; ')
+            }
+        }
         return $Run
+    }
+
+    # Each stream worker process that ended abnormally, as the wrapper's error
+    # output names it: PowerShell's job host reports the process's exit code and
+    # what it wrote on stdout and stderr ('The background process closed or
+    # ended abnormally: Exit code: 139 Stdout: '' Stderr: '''). A worker ended
+    # by a native crash (SIGSEGV, exit 139) writes nothing else, so without this
+    # a test fails only on a later result that is missing.
+    function script:Get-StreamWorkerCrashes
+    {
+        param([string]$ErrorText)
+        $Plain = [string]$ErrorText -replace "`e\[[0-9;]*m", ''
+        foreach ($M in [regex]::Matches($Plain, "The background process closed or ended abnormally:\s*Exit code:\s*(-?\d+)\s*Stdout:\s*'(.*?)'\s*Stderr:\s*'(.*?)'\s*\.", [System.Text.RegularExpressions.RegexOptions]::Singleline))
+        {
+            [pscustomobject]@{ ExitCode = [int]$M.Groups[1].Value; Stdout = $M.Groups[2].Value; Stderr = $M.Groups[3].Value }
+        }
     }
 
     # True once each listed subscription's collection has started to hang.
@@ -1873,6 +1901,41 @@ Describe 'The run id ties per-stream state files to the run that wrote them' -Sk
         script:Get-UnknownStrictErrors $Known | Should -BeNullOrEmpty
         $Stdout = [pscustomobject]@{ Text = @('ERROR processing subscription Sub A: The property ''RunId'' cannot be found on this object.'); Error = '' }
         @(script:Get-UnknownStrictErrors $Stdout).Count | Should -Be 1
+    }
+}
+
+Describe 'A stream worker process that ends abnormally' -Skip:$IsWindows {
+    BeforeEach { script:New-Case }
+    AfterEach { script:Write-FailedCaseRuns }
+
+    It 'fails the test with each worker''s exit code, stdout and stderr before any assertion on what the run collected (exit 139, no output)' {
+        # A copy of the tool whose stream worker ends its own process with
+        # exit code 139 before it writes anything, as a native crash of the
+        # .NET runtime (SIGSEGV) ends it.
+        $Tool = Join-Path $script:TestBase ('crash-tool-' + [guid]::NewGuid().ToString().Substring(0, 8))
+        Copy-Item -LiteralPath $script:ToolRoot -Destination $Tool -Recurse -Force
+        Set-Content -LiteralPath (Join-Path $Tool 'Run-AllSubscriptions.Stream.ps1') -Value '[System.Environment]::Exit(139)' -Encoding utf8
+        script:Set-Scenario -Subs 'A', 'B'
+        $Crash = { script:Invoke-Wrapper -Streams 2 -Wrapper (Join-Path $Tool 'Run-AllSubscriptions.ps1') } | Should -Throw -PassThru
+        $One = "stream worker exited 139 before writing its summary (stdout: '', stderr: '')"
+        $Crash.Exception.Message | Should -Be ($One + '; ' + $One)
+        $script:CaseRuns.Count | Should -Be 1
+        $script:CaseRuns[0].ExitCode | Should -Be 2
+        # Nothing was collected: without the check above, the first assertion
+        # on the run's collection fails on a missing result instead.
+        @($script:CaseRuns[0].Text | Where-Object { $_ -cmatch '^\[stream-\d+\] processing ' }) | Should -BeNullOrEmpty
+    }
+
+    It 'Get-StreamWorkerCrashes reads each worker''s exit code, stdout and stderr, and nothing from other error text' {
+        $Text = "OpenError: [localhost] The background process closed or ended abnormally: `e[31;1m`n      Exit code: 139`n      Stdout: ''`n      Stderr: ''`n    .`nOpenError: [localhost] The background process closed or ended abnormally:`n      Exit code: 134`n      Stdout: 'a'`n      Stderr: 'b c'`n    ."
+        $Read = @(script:Get-StreamWorkerCrashes -ErrorText $Text)
+        $Read.Count | Should -Be 2
+        $Read[0].ExitCode | Should -Be 139
+        $Read[0].Stdout | Should -Be ''
+        $Read[1].ExitCode | Should -Be 134
+        $Read[1].Stdout | Should -Be 'a'
+        $Read[1].Stderr | Should -Be 'b c'
+        @(script:Get-StreamWorkerCrashes -ErrorText 'WARNING: something else') | Should -BeNullOrEmpty
     }
 }
 
