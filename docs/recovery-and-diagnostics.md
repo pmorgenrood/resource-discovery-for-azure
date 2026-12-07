@@ -8,6 +8,10 @@ missing piece instead of re-running the whole tenant.
 
 Applies to build **3.2.2** and later.
 
+For a run that lost its network to Azure (how long it waits, what it keeps, and
+which command to run afterwards), see
+[Network loss during a run](network-resilience.md).
+
 Contents:
 - [The problem these solve](#the-problem-these-solve)
 - [`-Service` — targeted collector selection](#-service--targeted-collector-selection)
@@ -187,4 +191,4 @@ to surface the underlying error.
 
 ---
 
-Related: [Consumption data](consumption-data.md) · main [README](../README.md).
+Related: [Consumption data](consumption-data.md) · [Network loss during a run](network-resilience.md) · main [README](../README.md).

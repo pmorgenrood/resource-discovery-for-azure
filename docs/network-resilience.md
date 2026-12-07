@@ -1,0 +1,403 @@
+# Network loss during a run
+
+This document explains what `Run-AllSubscriptions.ps1` and `ResourceInventory.ps1`
+do when the network to Azure drops during a run (a VPN reconnect, a DNS outage, a
+laptop that sleeps, a Wi-Fi drop), and which command to run afterwards.
+
+Contents:
+- [In short](#in-short)
+- [What starts network recovery](#what-starts-network-recovery)
+- [Time limits on Azure calls](#time-limits-on-azure-calls)
+- [The ten-minute wait and its health checks](#the-ten-minute-wait-and-its-health-checks)
+- [When Azure answers again](#when-azure-answers-again)
+- [When the wait gives up](#when-the-wait-gives-up)
+- [What is kept, and what is collected again](#what-is-kept-and-what-is-collected-again)
+- [Parallel streams](#parallel-streams)
+- [Exit codes and output](#exit-codes-and-output)
+- [Commands to run after an outage](#commands-to-run-after-an-outage)
+- [A process that stays open after a stop](#a-process-that-stays-open-after-a-stop)
+- [Limits](#limits)
+
+## In short
+
+| Outage | What the run does | What you run |
+|---|---|---|
+| Azure answers again within 10 minutes | Pauses, then sends the same failed call again and goes on. No retry is used and nothing is counted as failed. | Nothing. |
+| Azure does not answer within 10 minutes, during the checks before collection | Stops before it collects anything, with exit code `1`. | The same command again, once Azure can be reached. |
+| Azure does not answer within 10 minutes, while subscriptions are collected | Stops safely: it starts no further subscription, keeps every report it finished, and prints the command that goes on. | The command printed at the end of the run (`Run-AllSubscriptions.ps1 ... -Resume`), or for a direct run, the same `ResourceInventory.ps1` command again. |
+
+The ten minutes are counted from the moment a call fails, not from the start of
+the outage. A call on a connection that hangs instead of failing first runs out
+of its own time limit (see [Time limits on Azure calls](#time-limits-on-azure-calls)).
+
+## What starts network recovery
+
+A failed Azure call starts the network wait when the failure shows that the
+network did not carry it:
+
+- the host name could not be looked up (DNS failed or did not answer);
+- the connection was refused, reset or aborted, or the host or network was unreachable;
+- the connection or the request timed out;
+- the answer was cut off before its end;
+- a TLS handshake was cut off by a lost link (an I/O or socket error, with no certificate or trust error);
+- the call did not answer within this tool's own time limit for it (metric
+  requests aside, see below). A slow answer does not prove the network is down,
+  so such a call waits for the network only once; a second time limit on the
+  same call uses the call's own retries.
+
+These failures do **not** start the network wait. Each keeps the retries its call already has:
+
+- any answer from Azure that carries an HTTP status: for example `401`, `403`,
+  `404`, `429` (throttled) or `5xx` (an Azure error);
+- a TLS failure on a certificate, trust or protocol rule, and a handshake error with no cause;
+- a proxy that refuses the tunnel to Azure (for example HTTP `407`, proxy sign-in needed);
+- any other error.
+
+The failure is read from the error's type and code, which are the same on
+Windows, Linux and macOS. The message text is read only when the error carries no code.
+
+## Time limits on Azure calls
+
+Every Azure call the run makes, except signing in with `Connect-AzAccount`, has a
+time limit, so a call on a dead connection cannot hang the run. A call that runs
+out of time is given up and the run goes on.
+
+| Call | Time limit | Network waits for one call |
+|---|---|---|
+| Resource Graph page (resource discovery, resource counts) | 120 s | up to 5 |
+| Usage (consumption) page | 180 s | up to 5 |
+| Switch to a subscription before its usage is read | 120 s | up to 5 |
+| Up-front role and usage checks | 120 s | up to 5 |
+| Sign-in token checks, tenant lookup, tenant switches, subscription lists | 120 s | up to 5 |
+| Microsoft Fabric capacity calls | 120 s | up to 5 for the subscription's Fabric step |
+| VM size list for one region | 300 s | 1 |
+| Azure Monitor metric request, per resource (one attempt) | 120 s | up to 3 for the requests of one batch of resources |
+| Azure Monitor batch metric request (`-UseMetricsBatch`, one attempt) | 120 s | 1 |
+| Azure Monitor data plane token (`-UseMetricsBatch`) | 120 s | none |
+
+A metric request that runs out of its time limit is retried with its own
+retries; it does not start the network wait. A metric request that fails because
+the network did not carry it does.
+
+A network wait repeats only while each wait ends with Azure answering. When the
+cap in the table is reached, the next network failure of that call uses the
+call's own retries.
+
+## The ten-minute wait and its health checks
+
+After a network failure, the run pauses and checks whether Azure can be reached:
+
+- The checks start 15, 45, 105, 225, 345, 465 and 585 seconds after the wait
+  began (each at most about 1 second late). A slow check does not move the later ones.
+- The wait has a budget of 600 seconds (10 minutes). No check starts at or after
+  that time, and no check runs past it. When the last check (at 585 seconds)
+  fails, the wait gives up: between 585 and 600 seconds after it began.
+- Each check is one HTTPS `GET` of the Azure Resource Manager root page of the
+  signed-in cloud (`https://management.azure.com/` for the public cloud), with no
+  sign-in, no token and no redirects, and a time limit of 15 seconds. It reads no
+  data and changes nothing.
+- A check counts as "Azure answered" only when the answer carries Azure Resource
+  Manager's request id header, or Azure Resource Manager's error body. A proxy,
+  gateway or sign-in page that answers without them does not count. Nor does a
+  redirect, `407` or `408`. An Azure `5xx` answer counts: the network is back, and
+  the call's own retries handle the `5xx`.
+
+The console shows the wait. For example, a sequential run whose DNS came back
+after the second check:
+
+```text
+[network] Azure could not be reached during a Resource Graph query; pausing this run. No subscription attempt is counted.
+[network] health check 1 at 15 s
+[network] health check 1: DNS failed
+[network] health check 2 at 45 s
+[network] Azure answered again (HTTP 400) after 00:45; repeating the same call
+```
+
+The time after `Azure answered again` is the time measured since the wait began.
+While one subscription is collected, each line can start with the first 8
+characters of its subscription id, in brackets. In a parallel stream the first line says
+`pausing this stream` instead (see [Parallel streams](#parallel-streams)). When
+the call only ran out of this tool's time limit, the first line says so instead,
+for example `[network] a Resource Graph query did not answer within 120 s (this tool's time limit for the call); checking whether Azure answers, pausing this run. No subscription attempt is counted.`
+
+## When Azure answers again
+
+- The run sends the same call again: the same Resource Graph page, the same usage
+  page with the same continuation token, the same metric request, the same switch
+  to the subscription.
+- No retry of that call is used, and the subscription gets no failed run.
+- A usage page is written to the report once, after it was read, so a page sent
+  again is not written twice.
+- The run goes on as if the outage had not happened. If no other problem
+  occurred, the run ends with exit code `0`.
+
+## When the wait gives up
+
+When no health check finds Azure within the 10-minute budget, the run marks the
+network as down for the rest of the process and stops safely. The last wait line
+says so, with the time measured since the wait began (here the last check failed
+at once):
+
+```text
+[network] Azure could not be reached for 09:45; stopping safely. Once Azure can be reached, run the command this run prints at its end to go on.
+```
+
+A direct `ResourceInventory.ps1` run says instead:
+`Once Azure can be reached, run the same ResourceInventory.ps1 command again.`
+
+Once the network is marked down, the process sends no further up-front check,
+switch to a subscription, usage page, metric request or VM size lookup, and it
+starts no new sign-in. The data those calls would have read is recorded as not
+collected.
+
+### During the checks before collection
+
+The sign-in's token checks, the tenant lookup, the subscription list and the
+up-front role and usage checks all run before anything is collected. When the
+wait gives up during any of them, the run prints:
+
+```text
+Azure could not be reached for the whole network wait during the up-front checks, so the run stopped before it collected anything (exit 1). Once Azure can be reached, run the same command again.
+```
+
+It gives no access or usage verdict for the check the network ended, counts no
+failed run, and leaves the resume state as it was on disk. A `-PreflightOnly`
+run stops the same way. A direct run names `the same ResourceInventory.ps1 command` instead.
+
+### While `Run-AllSubscriptions.ps1` collects
+
+- The subscription being collected when the wait gave up:
+  - if its report zip was written, the report is kept but is incomplete (its
+    usage and metrics may be missing or partial), and it is named under
+    `Stopped By Network`;
+  - if no report zip was written, it is named under `Not Collected`.
+- Every subscription after it is not started and is named under `Not Collected`.
+  None of them waits another 10 minutes.
+- No failed run is counted for any of them, so the stop does not bring a
+  subscription closer to the retry limit (3 failed runs in a row).
+- Every subscription completed before the stop stays completed.
+- The run still builds the consolidated zip of the reports it has, and prints
+  the command to go on:
+
+```text
+Not Collected:           2 (sub-c, sub-d) - Azure could not be reached for 10 minutes, so the run stopped before it collected them; no failed run is counted for them
+Once Azure can be reached, continue the run to collect them:
+  ./Run-AllSubscriptions.ps1 -TenantID 12345678-1234-1234-1234-123456789012 -Resume -Obfuscate
+```
+
+The printed command carries the run's own settings (`-Obfuscate`,
+`-SkipMetrics`, `-SkipConsumption`, `-IncludeDisabled`,
+`-IncludeNetworkResources`, `-DeviceLogin`, and `-SubscriptionID` for a run of
+one subscription), so it continues the same run.
+
+### While a direct `ResourceInventory.ps1` run collects
+
+A direct run keeps no resume state. When the wait gives up:
+
+- during resource discovery (Resource Graph), it writes no report and exits `1`
+  with `Resource discovery failed`;
+- later (VM sizes, metrics, usage), it sends no further context switch, usage
+  page or metric request, records the remaining usage and metrics as not
+  collected, still writes its report, prints
+  `Azure could not be reached for the whole network wait, so this report is incomplete. Once Azure can be reached, run the same ResourceInventory.ps1 command again.`
+  and exits `3` (`5` when a collector also failed). This is so with
+  `-SkipConsumption` too.
+
+## What is kept, and what is collected again
+
+Progress is saved per subscription, in the resume state file
+`InventoryReports/.resume-state-<tenant key>.json` (see
+[Resuming an interrupted run](../README.md#resuming-an-interrupted-run)).
+
+| Subscription | Saved state | What `-Resume` does |
+|---|---|---|
+| Completed before the stop | Completed, with the path of its report zip | Skips it and carries its report zip into the new consolidated zip. |
+| Stopped By Network (report kept, incomplete) | On the retry list, with its reason; its failed-run count as it was before this run | Collects it again from the start. |
+| Not Collected, being collected at the stop | On the retry list; its failed-run count as it was before this run | Collects it again from the start. |
+| Not Collected, not reached | No change: not completed | Collects it. |
+
+Limits on progress inside one subscription:
+
+- While the process runs, the current request is kept in memory: the same
+  metric request, or the same usage page with Azure's continuation token for the
+  next page. That is what lets the run send the same call again after a short outage.
+- None of that is saved to disk. After the process ends, there is no saved point
+  inside a subscription: no last metric collected and no last usage page.
+- So an unfinished subscription is collected again from the start: its
+  inventory, all its metrics and all its usage pages.
+- A half-written report is never used: a subscription counts as completed only
+  once its report zip is written and no part of it is incomplete.
+- The consolidated zip of a run that stopped still holds the incomplete report
+  of a `Stopped By Network` subscription. Share the consolidated zip of the run
+  that finished the work, not the one of the run that stopped.
+
+## Parallel streams
+
+With `-ParallelStreams`, each stream is its own PowerShell process, and each
+process waits for the network on its own:
+
+- A network failure in one stream pauses only that stream. Its lines say
+  `pausing this stream`. The other streams go on until they hit the loss themselves.
+- There is no shared pause across streams. One outage can show one wait, with
+  its own health checks, in each stream that hit it, each starting from that
+  stream's own first failure.
+- When a stream's wait gives up, that stream starts no further subscription of
+  its share. The other streams keep their own state: a stream whose own wait
+  ended well, or that was not affected, goes on.
+- At the end, the run lists the subscriptions each stopped stream left under
+  `Not Collected` and `Stopped By Network`, as a sequential run does, and prints
+  the same command to go on.
+
+The checks before collection run up to 8 subscriptions at a time. Each check that
+hits the loss waits on its own. Once one of those waits gives up, the checks after
+it send nothing, and the run stops before collection as described above.
+
+Within one subscription, metric requests run in parallel. The requests the
+network did not carry are held back until the others of that pass are done.
+Then the run waits for the network once for all of them, and sends them again.
+
+## Exit codes and output
+
+`Run-AllSubscriptions.ps1`:
+
+| Code | After network loss |
+|---|---|
+| `0` | Azure answered within 10 minutes every time, and nothing else went wrong. |
+| `1` | The wait gave up before collection (sign-in, tenant lookup, subscription list, or up-front checks). Nothing was collected. |
+| `2` | The wait gave up while collecting, and at least one subscription is `Not Collected`. Code `2` wins over `3` to `5`. The consolidated zip is still made for the reports the run has. |
+| `3` | The wait gave up while collecting, and every affected subscription kept its report (`Stopped By Network`), for example when it was the last subscription. |
+| `5` | As `3`, and a collector also failed. |
+
+`ResourceInventory.ps1` (direct run):
+
+| Code | After network loss |
+|---|---|
+| `0` | Azure answered within 10 minutes every time, and nothing else went wrong. |
+| `1` | The wait gave up before collection, or during resource discovery. No report was written. |
+| `2` | No report zip was written for another reason (`No report was written`). |
+| `3` | The report was written, but the wait gave up during the run, so it is incomplete. |
+| `5` | As `3`, and a collector also failed. |
+
+Other output:
+
+- The end-of-run summary names the affected subscriptions under `Not Collected`
+  and `Stopped By Network`, and the `Exit code` lines name the cause.
+- The usage of a subscription the run could not read is named in the
+  `FAILED (consumption)` lines, for example
+  `Consumption not collected: Azure could not be reached for the whole network wait earlier in this run, so no usage page was asked for.`
+- Metrics not sent are recorded as failed (`MetricError` set in the report) and
+  named in the `FAILED (metrics)` lines.
+- VM sizes that could not be read leave the CPU and memory of those virtual
+  machines and scale sets blank. They are named in the `FAILED (VM sizes)` lines,
+  and `Run-AllSubscriptions.ps1` also lists them under `VM Sizes Incomplete`.
+- When the wait gives up during the Microsoft Fabric step, the capacity shows
+  `ApiUnavailable` and the report counts as incomplete, so the next run collects
+  that subscription again.
+- `RunSummary.log` in the consolidated zip lists the same counts, with the
+  `Which flag to use` guide.
+
+## Commands to run after an outage
+
+Run these once Azure can be reached again, from the tool's folder, as the same
+user on the same machine (or Cloud Shell with the same storage). The resume state
+is in the inventory folder: `$HOME/InventoryReports` on Linux, macOS and Cloud
+Shell, `C:\InventoryReports` on Windows.
+
+**A `Run-AllSubscriptions.ps1` run that stopped while collecting (exit `2` or `3`):**
+run the command it printed. It is the original command with `-Resume`:
+
+```powershell
+./Run-AllSubscriptions.ps1 -TenantID "12345678-1234-1234-1234-123456789012" -Resume
+```
+
+Add the same settings the first run had (for example `-Obfuscate`). The printed
+command already holds them. A run with different settings stops before it signs
+in, and names each setting. `-Resume` continues the run at any age (with a
+warning past `-ResumeMaxAgeDays`). The same command without `-Resume` continues
+it too, unless the run started more than `-ResumeMaxAgeDays` days ago (7 by
+default); then it starts a new run.
+
+**A `Run-AllSubscriptions.ps1` run of one subscription:** the printed command
+keeps `-SubscriptionID`:
+
+```powershell
+./Run-AllSubscriptions.ps1 -TenantID "12345678-1234-1234-1234-123456789012" -SubscriptionID "87654321-4321-4321-4321-210987654321" -Resume
+```
+
+**A run that stopped before collection (exit `1`, `the run stopped before it collected anything`):**
+run the same command again. Nothing was collected, so there is nothing to continue.
+
+**A direct `ResourceInventory.ps1` run:** run the same command again. It
+collects the whole scope again, since a direct run keeps no resume state:
+
+```powershell
+./ResourceInventory.ps1 -TenantID "12345678-1234-1234-1234-123456789012" -SubscriptionID "87654321-4321-4321-4321-210987654321"
+```
+
+Do not use these after a network stop:
+
+- `-ResumeFailedOnly`: it retries only the retry list, so the `Not Collected`
+  subscriptions the run never reached are left out.
+- `-Fresh`: it starts a new run and collects every subscription again, the
+  completed ones included.
+
+## A process that stays open after a stop
+
+A call given up on its time limit can still be waiting on the dead connection
+inside the process. So that it cannot keep the process open, the run ends its
+own process at once, after every result is saved, when it owns that process:
+when it was started with `pwsh -File` (without `-NoExit`), or with a
+`pwsh -Command` that runs only the tool's script. It keeps its exit code and prints:
+
+```text
+2 Azure call(s) were given up while still waiting; ending this process directly so they cannot keep it open.
+```
+
+A run started at a PowerShell prompt (for example in Cloud Shell) is not ended,
+because the process is your session. It goes back to the prompt, and the line
+says instead that the session (or process) may not end on its own. When you see that line,
+start the next run in a new PowerShell window: metric requests still stuck in the
+old session can hold its request slots. A later run in the same session whose
+slots are all held sends no metric request, marks the metrics incomplete, and
+says `Run the tool again in a new PowerShell window.`
+
+For unattended runs, start the tool with `pwsh -File`, for example:
+
+```powershell
+pwsh -NoProfile -File ./Run-AllSubscriptions.ps1 -TenantID "12345678-1234-1234-1234-123456789012"
+```
+
+## Limits
+
+- The wait is per process. Parallel streams do not pause together (see
+  [Parallel streams](#parallel-streams)).
+- Signing in (`Connect-AzAccount`, a service principal or managed identity
+  sign-in included) has no time limit and no network wait. Once the network is
+  marked down, the run starts no sign-in.
+- Progress inside a subscription is not saved (see
+  [What is kept, and what is collected again](#what-is-kept-and-what-is-collected-again)).
+- The health check proves only that Azure Resource Manager answers over HTTPS.
+  It says nothing about access. A call that still fails after Azure answers uses
+  its own retries.
+- An outage that comes and goes can start more than one wait for the same call,
+  up to the caps in [Time limits on Azure calls](#time-limits-on-azure-calls).
+- The time limits can be turned off (below). A call on a dead connection can
+  then wait without end.
+
+The environment variable `RDA_BOUNDED_CALLS` set to `0` turns every time limit
+off, metric requests included. Use it only when the time-limited calls misbehave
+on your host:
+
+```powershell
+$env:RDA_BOUNDED_CALLS = '0'
+```
+
+To turn the time limits back on in that session:
+
+```powershell
+Remove-Item Env:RDA_BOUNDED_CALLS
+```
+
+---
+
+Related: [Recovery & diagnostics features](recovery-and-diagnostics.md) · main [README](../README.md).
