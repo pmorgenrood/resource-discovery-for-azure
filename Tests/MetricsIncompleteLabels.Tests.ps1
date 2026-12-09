@@ -260,4 +260,18 @@ Describe 'End banners: a VM size entry is named as VM sizes, a metrics entry kee
         $Html | Should -MatchExactly '<b>Metrics incomplete: 2 subscription\(s\)\.</b> Azure Monitor requests still failed after their retries \(throttling, timeout or server error\) for: sub-b, sub-c</div>'
         $Html | Should -MatchExactly '<b>VM sizes incomplete: 1 subscription\(s\)\.</b>[^<]*: sub-d</div>'
     }
+
+    It 'shows the VM sizes banner, then the collectors partly collected, then the collectors that threw' {
+        $Run = Join-Path $TestDrive 'sizes-order'
+        New-Item -ItemType Directory -Path $Run -Force | Out-Null
+        $Out = Join-Path $Run 'main.html'
+        $Partial = [pscustomobject]@{ Id = 'sub-a'; Module = 'AVDUsers'; Message = 'AVD user counts: 1 of 2 host pool(s) not read after their retries (Throttled).'; Facts = ''; Incomplete = $true }
+        $Threw = [pscustomobject]@{ Id = 'sub-a'; Module = 'VMSS'; Message = 'collector error' }
+        New-RdaAllSubHtmlSummary -RunOutputDirectory $Run -HtmlFile $Out -MetricsFailedSubs $script:SizesOnly -CollectorFailures @($Threw, $Partial) | Out-Null
+        $Html = Get-Content -LiteralPath $Out -Raw
+        $At = @('<b>VM sizes incomplete: 1 subscription(s).</b>', '<b>1 collector(s) partly collected</b>', '<b>1 collector failure(s)</b>' | ForEach-Object { $Html.IndexOf($_, [System.StringComparison]::Ordinal) })
+        $At[0] | Should -BeGreaterThan -1
+        $At[1] | Should -BeGreaterThan $At[0]
+        $At[2] | Should -BeGreaterThan $At[1]
+    }
 }
