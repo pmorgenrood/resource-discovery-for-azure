@@ -4635,15 +4635,32 @@ elseif ($PendingRetryCount -gt 0)
 if ($NotAttemptedSubscriptions.Count -gt 0)
 {
     Write-Host ("Not Collected:           {0} ({1}) - Azure could not be reached for 10 minutes, so the run stopped before it collected them; no failed run is counted for them" -f $NotAttemptedSubscriptions.Count, (@($NotAttemptedSubscriptions | ForEach-Object { $_.Name }) -join ', ')) -ForegroundColor Yellow
-    Write-Host "Once Azure can be reached, continue the run to collect them:" -ForegroundColor Yellow
-    Write-Host ('  ' + (Get-WrapperRunCommand -TenantID $TenantID -Mode '-Resume' -Settings $RetryCommandSettings)) -ForegroundColor Yellow
+    # As every other line here that names a way on: only the new run when a run that continues this one is not safe.
+    if ($ContinueUnsafe)
+    {
+        Write-Host ("Once Azure can be reached, start a new run to collect them ({0}):" -f (Get-FreshOnlyReason)) -ForegroundColor Yellow
+        Write-Host ('  ' + $FreshCommand) -ForegroundColor Yellow
+    }
+    else
+    {
+        Write-Host "Once Azure can be reached, continue the run to collect them:" -ForegroundColor Yellow
+        Write-Host ('  ' + (Get-WrapperRunCommand -TenantID $TenantID -Mode '-Resume' -Settings $RetryCommandSettings)) -ForegroundColor Yellow
+    }
 }
 $NetworkStopKept = @($NetworkStopKept | Where-Object { $null -ne $_ } | Sort-Object -Property Id -Unique -Culture 'en-US')
 if ($NetworkStopKept.Count -gt 0)
 {
     Write-Host ("Stopped By Network:      {0} ({1}) - Azure could not be reached for 10 minutes while they were collected; their reports are kept but incomplete; they stay on the retry list and no failed run is counted for them" -f [string]($NetworkStopKept.Count), [string](@($NetworkStopKept | ForEach-Object { $_.Name }) -join ', ')) -ForegroundColor Yellow
-    Write-Host "Once Azure can be reached, continue the run to collect them again:" -ForegroundColor Yellow
-    Write-Host ('  ' + (Get-WrapperRunCommand -TenantID $TenantID -Mode '-Resume' -Settings $RetryCommandSettings)) -ForegroundColor Yellow
+    if ($ContinueUnsafe)
+    {
+        Write-Host ("Once Azure can be reached, start a new run to collect them again ({0}):" -f (Get-FreshOnlyReason)) -ForegroundColor Yellow
+        Write-Host ('  ' + $FreshCommand) -ForegroundColor Yellow
+    }
+    else
+    {
+        Write-Host "Once Azure can be reached, continue the run to collect them again:" -ForegroundColor Yellow
+        Write-Host ('  ' + (Get-WrapperRunCommand -TenantID $TenantID -Mode '-Resume' -Settings $RetryCommandSettings)) -ForegroundColor Yellow
+    }
 }
 if ($UnreadableStreamSummaries.Count -gt 0)
 {
