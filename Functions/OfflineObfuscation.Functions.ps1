@@ -179,6 +179,8 @@ function Get-RdaOfflineFieldRule
         @{ Section = 'AvSet'; Field = 'VirtualMachines'; Kind = 'NameRef'; Sections = @('VirtualMachines'); SameGroup = $true }
         @{ Section = 'AVD'; Field = 'HostId'; Kind = 'IdRef'; Target = 'VirtualMachines' }
         @{ Section = 'AVD'; Field = 'Hostname'; Kind = 'NameOfId'; IdField = 'HostId' }
+        @{ Section = 'AVDUsers'; Field = 'HostId'; Kind = 'IdRef'; Target = 'VirtualMachines' }
+        @{ Section = 'AVDUsers'; Field = 'Hostname'; Kind = 'NameOfId'; IdField = 'HostId' }
         @{ Section = 'ARCServers'; Field = 'DomainName'; Kind = 'Value'; Value = 'obfuscated' }
         @{ Section = 'AppServices'; Field = 'ServerFarmId'; Kind = 'IdRef'; Target = 'AppServicePlan' }
         @{ Section = 'ARO'; Field = 'Clusters'; Kind = 'Value'; Value = 'obfuscated' }
@@ -1309,8 +1311,13 @@ function ConvertFrom-RdaDiagnosticsText
                 if ($Si -eq 1)
                 {
                     if ($Rest -notmatch '^([^:]+): (.*)$') { throw 'a collector failure line of the diagnostics log is not understood' }
-                    $Last = [pscustomobject]@{ Id = $Id; Module = $Matches[1]; Message = $Matches[2] }
-                    $Last | Add-Member -NotePropertyName Facts -NotePropertyValue (& $ReadFacts $Matches[2] $Si)
+                    $CfModule = $Matches[1]; $CfMessage = $Matches[2]
+                    # A collector named partly collected wrote its rows but not all of them (Incomplete), as the writer marks it.
+                    $CfPartly = $CfModule.EndsWith(' (partly collected)', [System.StringComparison]::Ordinal)
+                    if ($CfPartly) { $CfModule = $CfModule.Substring(0, $CfModule.Length - ' (partly collected)'.Length) }
+                    $Last = [pscustomobject]@{ Id = $Id; Module = $CfModule; Message = $CfMessage }
+                    $Last | Add-Member -NotePropertyName Facts -NotePropertyValue (& $ReadFacts $CfMessage $Si)
+                    if ($CfPartly) { $Last | Add-Member -NotePropertyName Incomplete -NotePropertyValue $true }
                     $Out.CollectorFailures.Add($Last)
                 }
                 else
@@ -1354,8 +1361,10 @@ function Get-RdaExitCodeLineSet
 
 # A plain run's RunSummary.log (Get-RunSummaryLogContent) read back into the
 # arguments that function takes, so Get-RunSummaryLogContent -Obfuscated writes the
-# log a -Obfuscate run writes. Counts become lists of that many entries (an
-# obfuscated log prints counts only); the per-subscription detail is not read.
+# log a -Obfuscate run writes, but for the guide's commands: they are the plain
+# run's own, which continue it (see the guide below). Counts become lists of that
+# many entries (an obfuscated log prints counts only); the per-subscription detail
+# is not read.
 # The coverage lines' reasons are read back to their kinds (Get-RunReportCoverage),
 # which an obfuscated log counts. A line the log does not have is an error.
 function ConvertFrom-RdaRunSummaryText
@@ -1387,14 +1396,23 @@ function ConvertFrom-RdaRunSummaryText
     # the reports it can, so its count can be above its entries.
     $Detail = [ordered]@{
         'Failed subscriptions (detail):'                                                                                 = 'Health Failed subscriptions'
-        'Retry limit reached (detail; to try them again, run the same command with -Resume -RetryLimitReached in place of -Fresh or -ResumeFailedOnly (it keeps what the unfinished run completed), or start a new run with -Fresh):' = 'Retry limit reached'
-        'Report missing, retry limit reached (detail; not in this zip; to try them again, run the same command with -Resume -RetryLimitReached in place of -Fresh or -ResumeFailedOnly (it keeps what the unfinished run completed), or start a new run with -Fresh):' = 'Report missing, retry limit reached'
+        'Retry limit reached (detail; to try them again, see Which flag to use above):'                                  = 'Retry limit reached'
+        'Report missing, retry limit reached (detail; not in this zip; to try them again, see Which flag to use above):' = 'Report missing, retry limit reached'
         '0-resource subscriptions with NO ACCESS (grant Reader, re-run -Resume):'                                       = '0 resources - no access'
         'Collector failures (detail):'                                                                                   = 'Health Collector failures'
         'Metrics auth-skipped subscriptions (detail):'                                                                   = 'Health Metrics auth-skipped subs'
         'Metrics incomplete subscriptions (detail):'                                                                     = 'Health Metrics incomplete subs'
         'Consumption failed subscriptions (detail):'                                                                     = 'Health Consumption failed subs'
     }
+    # The heads an earlier build wrote for the same lists (case for case), read as the heads above, so the
+    # bundle of a run of that build can still be masked.
+    $EarlierHeads = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+    $EarlierHeads['Retry limit reached (detail; to try them again, run the same command with -Resume -RetryLimitReached in place of -Fresh or -ResumeFailedOnly (it keeps what the unfinished run completed), or start a new run with -Fresh):'] = 'Retry limit reached (detail; to try them again, see Which flag to use above):'
+    $EarlierHeads['Report missing, retry limit reached (detail; not in this zip; to try them again, run the same command with -Resume -RetryLimitReached in place of -Fresh or -ResumeFailedOnly (it keeps what the unfinished run completed), or start a new run with -Fresh):'] = 'Report missing, retry limit reached (detail; not in this zip; to try them again, see Which flag to use above):'
+    # The count line the same build wrote for those reports, read as the line this build writes (case for case)
+    # when the Subscriptions section is compared below.
+    $EarlierTally = '^(  Report missing, retry limit reached : \d+ )' + [regex]::Escape('(not in this zip; a run that continues this one does not collect these without -RetryLimitReached; to try them again, run the same command with -Resume -RetryLimitReached in place of -Fresh or -ResumeFailedOnly (it keeps what the unfinished run completed), or start a new run with -Fresh)') + '\z'
+    $TallyNow = '(not in this zip; a run that continues this one does not collect these without -RetryLimitReached; to try them again, see Which flag to use below)'
     # The wrapper's own parameter names, from its param block.
     if ($null -eq $script:RdaWrapperParams)
     {
@@ -1488,8 +1506,9 @@ function ConvertFrom-RdaRunSummaryText
         # run over lines, may hold any text. Its entries are counted at least once each.
         if ($Section -eq 'detail')
         {
-            $LineRank = [array]::IndexOf([string[]]$DetailOrder, $Line)
-            if ($LineRank -gt $HeadRank -and $DetailOrder[$LineRank] -ceq $Line) { $Head = $Line; $HeadRank = $LineRank; $DetailListed[$Head] = 0 }
+            $AsHead = if ($EarlierHeads.ContainsKey($Line)) { $EarlierHeads[$Line] } else { $Line }
+            $LineRank = [array]::IndexOf([string[]]$DetailOrder, $AsHead)
+            if ($LineRank -gt $HeadRank -and $DetailOrder[$LineRank] -ceq $AsHead) { $Head = $AsHead; $HeadRank = $LineRank; $DetailListed[$Head] = 0 }
             elseif ($null -ne $Head -and $Line.StartsWith('  - ')) { $DetailListed[$Head]++ }
             continue
         }
@@ -1631,8 +1650,17 @@ function ConvertFrom-RdaRunSummaryText
     if ($GuideAt -ge 0)
     {
         if ($GuideAt -lt 1 -or $Lines[$GuideAt - 1] -ne '' -or $GuideAt + 1 -ge @($Lines).Count) { throw 'the guide of the run summary is not as the run writes it' }
-        if ([string]$Lines[$GuideAt + 1] -cnotmatch '^  Run stopped part way, or not everything done: \./Run-AllSubscriptions\.ps1 -TenantID <tenant id>( -SubscriptionID <subscription id>)? -Resume((?: -[A-Za-z]+)*) \(it continues') { throw 'the guide of the run summary is not as the run writes it' }
-        $GuideSub = $Matches[1]; $GuideOn = @([regex]::Matches($Matches[2], '-([A-Za-z]+)') | ForEach-Object { $_.Groups[1].Value })
+        # A -Service run's commands carry its collector names, each quoted (Get-WrapperRunCommand); a collector
+        # name is letters and digits only. A plain run has no -ObfuscationDictionary (it needs -Obfuscate).
+        # Its first line is the -Resume way on, or the one -Fresh way on when a run that continues this one is
+        # not safe (Get-ContinueUnsafe, Get-RunSummaryLogContent -FreshOnly).
+        $GuideFirst = [string]$Lines[$GuideAt + 1]
+        $GuideCommand = '\./Run-AllSubscriptions\.ps1 -TenantID <tenant id>( -SubscriptionID <subscription id>)?(?: -Service ''([A-Za-z0-9]+(?:'',''[A-Za-z0-9]+)*)'')?'
+        if ($GuideFirst -cmatch ('^  Start over: {0} -Fresh((?: -[A-Za-z]+)*) \(collects everything this run covers again: ' -f $GuideCommand)) { $A.FreshOnly = [switch]::Present }
+        elseif (-not ($GuideFirst -cmatch ('^  Run stopped part way, or not everything done: {0} -Resume((?: -[A-Za-z]+)*) \(it continues' -f $GuideCommand))) { throw 'the guide of the run summary is not as the run writes it' }
+        $GuideSub = $Matches[1]; $GuideService = [string[]]@(if ($Matches[2]) { $Matches[2] -split ''',''' }); $GuideOn = @([regex]::Matches($Matches[3], '-([A-Za-z]+)') | ForEach-Object { $_.Groups[1].Value })
+        # The guide carries -Service exactly when the run was given it (the Parameters: section).
+        if (($GuideService.Count -gt 0) -ne $Params.Contains('Service')) { throw 'the guide of the run summary does not carry the switches the run was given' }
         # The run's own switches, in the order the wrapper builds them ($RetryCommandSettings): the run settings, -DeviceLogin, then -UseMetricsBatch.
         $GuideNames = @(Get-RunDataSettingNames) + 'DeviceLogin', 'UseMetricsBatch'
         $Last = -1
@@ -1644,12 +1672,15 @@ function ConvertFrom-RdaRunSummaryText
         if ($GuideOn -ccontains 'Obfuscate') { throw 'the guide of the run summary does not carry the switches the run was given' }
         $RunSet = Get-RunDataSettings -Obfuscate ($GuideOn -contains 'Obfuscate') -SkipMetrics ($GuideOn -contains 'SkipMetrics') -SkipConsumption ($GuideOn -contains 'SkipConsumption') -IncludeDisabled ($GuideOn -contains 'IncludeDisabled') -IncludeNetworkResources ($GuideOn -contains 'IncludeNetworkResources')
         $A.WorkLeft = [switch]::Present
-        $PlainCommandSettings = Get-RetryCommandSettings -Settings $RunSet -DeviceLogin ($GuideOn -contains 'DeviceLogin') -SubscriptionID $(if ($GuideSub) { '<subscription id>' } else { '' })
+        $PlainCommandSettings = Get-RetryCommandSettings -Settings $RunSet -DeviceLogin ($GuideOn -contains 'DeviceLogin') -SubscriptionID $(if ($GuideSub) { '<subscription id>' } else { '' }) -Service $GuideService
         if ($GuideOn -contains 'UseMetricsBatch') { $PlainCommandSettings['UseMetricsBatch'] = $true }
-        # The same settings as a -Obfuscate run holds them: the masked guide's commands carry -Obfuscate.
-        $MaskedSet = Get-RunDataSettings -Obfuscate $true -SkipMetrics ($GuideOn -contains 'SkipMetrics') -SkipConsumption ($GuideOn -contains 'SkipConsumption') -IncludeDisabled ($GuideOn -contains 'IncludeDisabled') -IncludeNetworkResources ($GuideOn -contains 'IncludeNetworkResources')
-        $A.CommandSettings = Get-RetryCommandSettings -Settings $MaskedSet -DeviceLogin ($GuideOn -contains 'DeviceLogin') -SubscriptionID $(if ($GuideSub) { '<subscription id>' } else { '' })
-        if ($GuideOn -contains 'UseMetricsBatch') { $A.CommandSettings['UseMetricsBatch'] = $true }
+        # The masked guide keeps this plain run's own commands, which continue it, with or without -Service: a
+        # run that continues the unfinished run must use its settings (Resolve-RunStart stops one whose
+        # -Obfuscate differs from the resume state's), and Run-AllSubscriptions.ps1 takes -Obfuscate with
+        # -Service only with -SubscriptionID and the -ObfuscationDictionary of an earlier masked run. The
+        # masked log says to mask the finished run's bundle again (Get-RunSummaryLogContent). A fresh-only guide
+        # keeps its one -Fresh command, which runs the plain run again as it ran.
+        $A.CommandSettings = $PlainCommandSettings
     }
     # The exit code section (Get-WrapperExitCodeSummary's lines, written in both modes): it stands
     # right after the Health lines, or after the guide when there is one, and one blank line.
@@ -1709,9 +1740,10 @@ function ConvertFrom-RdaRunSummaryText
     $Again = @(Get-RunSummaryLogContent @PlainArgs)
     # The Host RAM figure's decimal mark is the writer's culture: read as one mark on both sides.
     $Section = { param($All, $Name) $From = [array]::IndexOf([string[]]$All, $Name); if ($From -lt 0) { return , @() }; $To = $From + 1; while ($To -lt $All.Count -and $All[$To] -ne '') { $To++ }; , @(@($All[($From + 1)..($To - 1)]) | ForEach-Object { $_ -creplace '^(  Host RAM \(GB\)     : \d+)[.,/\u066B](\d+)\z', '$1.$2' }) }
+    $AsNow = @(@($Lines) | ForEach-Object { $Line = [string]$_; if ($Line -cmatch $EarlierTally) { $Matches[1] + $TallyNow } else { $Line } })
     foreach ($Name in 'Parameters:', 'Host / parallelism:', 'Subscriptions:', 'Health:')
     {
-        if (((& $Section @($Lines) $Name) -join "`n") -cne ((& $Section $Again $Name) -join "`n")) { throw 'a section of the run summary is not as the run writes it' }
+        if (((& $Section $AsNow $Name) -join "`n") -cne ((& $Section $Again $Name) -join "`n")) { throw 'a section of the run summary is not as the run writes it' }
     }
     # The guide: the lines at its place in the log, against the lines the writer gives for these settings.
     $GuideLines = @()
@@ -1940,6 +1972,21 @@ function Get-RdaPageFailedCollector
     $Stated = [int]$Matches[1]
     $Names = @([regex]::Matches($Matches[2], '<code>([^<]+)</code>') | ForEach-Object { [System.Net.WebUtility]::HtmlDecode($_.Groups[1].Value) })
     if ($Names.Count -ne $Stated) { throw 'the report page''s collector banner lists fewer collectors than it counts' }
+    return $Names
+}
+
+# The collectors a plain report page names as partly collected in its 'Partly collected' banner: the rows they read
+# are in the inventory file of the report, the rest could not be read after their retries. Throws when that banner
+# is cut or lists fewer collectors than it counts. (Get-RdaPageFailedCollector checks that the page itself is whole.)
+function Get-RdaPagePartialCollector
+{
+    param([string]$Html)
+
+    if ($Html -notmatch '<b>Partly collected:</b>') { return @() }
+    if ($Html -notmatch '<b>Partly collected:</b> (\d+) collector\(s\) could not read all of their rows after their retries \(throttling, a timeout, a server error or a partial answer\): (.*?)\. The rows they read are in the inventory file of this report \(Inventory_\*\.json\); collect the subscription again for the rest\.</div></div>') { throw 'the report page''s partly collected banner is cut off' }
+    $Stated = [int]$Matches[1]
+    $Names = @([regex]::Matches($Matches[2], '<code>([^<]+)</code>') | ForEach-Object { [System.Net.WebUtility]::HtmlDecode($_.Groups[1].Value) })
+    if ($Names.Count -ne $Stated) { throw 'the report page''s partly collected banner lists fewer collectors than it counts' }
     return $Names
 }
 

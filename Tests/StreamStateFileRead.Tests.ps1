@@ -57,12 +57,15 @@ BeforeAll {
     }
 
     # The end-of-run clean-up of the resume state.
-    $Cleanup = @($Top | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -like '$FailedSubscriptions.Count -eq 0 -and $RetryOwedCount -eq 0*' })
+    # Its condition is read from $ClearStateDue, which the wrapper sets above the clear, so that is lifted with it.
+    $ClearDue = @($Top | Where-Object { $_.Extent.Text.StartsWith('$ClearStateDue = ') } | ForEach-Object { $_.Extent.Text }) -join "`n"
+    $Cleanup = @($Top | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -eq '& $ClearStateDue' })
     if ($Cleanup.Count -ne 1) { throw "Expected one end-of-run clean-up of the resume state, found $($Cleanup.Count)." }
     $script:CleanupBlock = [scriptblock]::Create(
         "param(`$ResumeStateFile, `$RunEndUnreadable, `$UnreadableStreamFiles = @())`n" +
         # The retry entries left are counted before the clean-up ($RetryOwedCount, safe under strict mode).
         "`$FailedSubscriptions = @(); `$FailedAttempts = @(); `$RetryOwedCount = 0; `$LeftStreamFiles = @(); `$FoldedStreamFiles = @()`n" +
+        $ClearDue + "`n" +
         $Cleanup[0].Extent.Text)
 
     function script:New-StreamFile

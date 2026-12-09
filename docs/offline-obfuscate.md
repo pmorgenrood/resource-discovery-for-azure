@@ -111,3 +111,11 @@ holds plain copies of the report, so delete it.
   closed-list facts of the error object only: its .NET exception type (only from an exact list of common types), an HTTP status number, an Azure error code on a fixed list
   (`$Global:RdaDiagnosticErrorCodes`) and, for a consumption pull, the page and record count where it stopped. A plain log written before
   this change has the message text; its text is dropped and no facts are read from it.
+- The `Which flag to use` guide in the masked `RunSummary.log` keeps the plain run's own commands, without
+  `-Obfuscate`, so they continue that run: a run that would continue it with `-Obfuscate` stops with exit
+  code `1`, as its settings differ from those of the unfinished run (`-Obfuscate` off), and
+  `Run-AllSubscriptions.ps1` takes `-Obfuscate` with `-Service` only with `-SubscriptionID` and the
+  `-ObfuscationDictionary` of an earlier masked run. Its last line says to mask the finished run's
+  consolidated zip again. A guide that holds only the `-Fresh` command (the run said a run that
+  continues it is not safe) keeps that one command, which starts a new run of the plain run's settings
+  rather than continuing it, and its last line says the command runs that run again as it ran.

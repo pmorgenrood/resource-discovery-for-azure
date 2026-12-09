@@ -33,11 +33,27 @@ BeforeAll {
         )
         VMSS       = @()
     }
+    # The same with the AVDUsers row of a pool that was read, as a partly collected run writes it.
+    $script:InventoryWithAvdUsers = [pscustomobject]@{
+        StorageAcc = $script:Inventory.StorageAcc
+        KeyVault   = $script:Inventory.KeyVault
+        VMSS       = @()
+        AVDUsers   = @(
+            [pscustomobject]@{ Name = 'pool-demo-01'; Subscription = 'sub-demo'; Location = 'eastus'; ResourceGroup = 'rg-demo'; Level = 'HostPool'; MonthlyUsers = 3; PeakConcurrentSessions = 2; ConnectionCount = 5 }
+        )
+    }
 
     function New-Failure
     {
         param($Module, [string]$Message = 'collector error')
         [pscustomobject]@{ Id = '12345678-1234-1234-1234-123456789012'; Module = $Module; Message = $Message }
+    }
+    # A collector that wrote its rows but could not read some of them after its retries (ResourceInventory.ps1
+    # adds it with Incomplete = $true, for Services/Compute/AVDUsers.ps1).
+    function New-PartialFailure
+    {
+        param($Module)
+        [pscustomobject]@{ Id = '12345678-1234-1234-1234-123456789012'; Module = $Module; Message = 'AVD user counts: 1 of 2 host pool(s) not read after their retries (Throttled).'; Facts = ''; Incomplete = $true }
     }
 
     # Runs Summary.ps1 and returns the HTML plus the console lines it wrote.
@@ -45,11 +61,11 @@ BeforeAll {
     # omitted case is the standalone invocation.
     function Invoke-Summary
     {
-        param($CollectorFailures)
+        param($CollectorFailures, $Inventory = $script:Inventory)
 
         $JsonPath = Join-Path $script:WorkDir ('inv_{0}.json' -f [guid]::NewGuid().ToString('N'))
         $HtmlPath = Join-Path $script:WorkDir ('rpt_{0}.html' -f [guid]::NewGuid().ToString('N'))
-        $script:Inventory | ConvertTo-Json -Depth 8 | Out-File -FilePath $JsonPath -Encoding utf8
+        $Inventory | ConvertTo-Json -Depth 8 | Out-File -FilePath $JsonPath -Encoding utf8
 
         $Params = @{ JsonFile = $JsonPath; HtmlFile = $HtmlPath }
         if ($PSBoundParameters.ContainsKey('CollectorFailures')) { $Params['CollectorFailures'] = $CollectorFailures }
@@ -104,6 +120,37 @@ Describe 'Collector-failure banner in the HTML report' {
         $R = Invoke-Summary -CollectorFailures @(New-Failure -Module '<b>x</b>')
 
         $R.Html | Should -Match '<code>&lt;b&gt;x&lt;/b&gt;</code>'
+    }
+
+    It 'names a collector that wrote some of its rows as partly collected, never as missing' {
+        $R = Invoke-Summary -CollectorFailures @(New-PartialFailure -Module 'AVDUsers') -Inventory $script:InventoryWithAvdUsers
+
+        $R.Html | Should -Match '<b>Partly collected:</b> 1 collector\(s\) could not read all of their rows after their retries \(throttling, a timeout, a server error or a partial answer\): <code>AVDUsers</code>\. The rows they read are in the inventory file of this report \(Inventory_\*\.json\); collect the subscription again for the rest\.'
+        $R.Html | Should -Not -Match 'Incomplete collection'
+        $R.Html | Should -Not -MatchExactly 'MISSING'
+        $R.Html | Should -Match '<span class="incomplete-note">'
+        ($R.Console | Where-Object { $_ -cmatch 'MISSING|missing because' }) | Should -BeNullOrEmpty
+        $R.Console[-1] | Should -Be '  Collection INCOMPLETE: 1 collector(s) partly collected (the rows they read are in the inventory file, the rest were not read after their retries): AVDUsers'
+    }
+
+    It 'says the rows a partly collected collector read are in the inventory file, since this page does not show them' {
+        $R = Invoke-Summary -CollectorFailures @(New-PartialFailure -Module 'AVDUsers') -Inventory $script:InventoryWithAvdUsers
+
+        $Banner = [regex]::Match($R.Html, '<b>Partly collected:</b>.*?</div></div>').Value
+        $Banner | Should -Match ([regex]::Escape('The rows they read are in the inventory file of this report (Inventory_*.json);'))
+        # The page leaves the AVD user counts section out, so the row the collector wrote is not on it.
+        $R.Html | Should -Not -Match 'pool-demo-01'
+        $Banner | Should -Not -Match 'are here|resource type'
+        $R.Console[-1] | Should -Not -Match 'resource type'
+    }
+
+    It 'names a collector that threw as missing and one that wrote some rows as partly collected, each in its own banner' {
+        $R = Invoke-Summary -CollectorFailures @((New-Failure -Module 'VMSS'), (New-PartialFailure -Module 'AVDUsers')) -Inventory $script:InventoryWithAvdUsers
+
+        $R.Html | Should -Match '<b>Incomplete collection:</b> 1 resource type\(s\) could not be collected and are MISSING from this report - not empty because there are none, but because the collector errored: <code>VMSS</code>\.'
+        $R.Html | Should -Match '<b>Partly collected:</b> 1 collector\(s\) could not read all of their rows after their retries \(throttling, a timeout, a server error or a partial answer\): <code>AVDUsers</code>\. The rows they read are in the inventory file of this report \(Inventory_\*\.json\); collect the subscription again for the rest\.'
+        $R.Console[-2] | Should -Be '  Collection INCOMPLETE: 1 resource type(s) missing because the collector errored: VMSS'
+        $R.Console[-1] | Should -Be '  Collection INCOMPLETE: 1 collector(s) partly collected (the rows they read are in the inventory file, the rest were not read after their retries): AVDUsers'
     }
 
     It 'renders no banner when -CollectorFailures is omitted' {

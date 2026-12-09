@@ -476,6 +476,27 @@ Describe 'Resolve-StreamSummary (the one reader of a stream summary)' {
         $Items[0].Name | Should -Be 'ResourcesReport_a.zip'
     }
 
+    It 'Get-RunReportZipItems takes the report zips of this run''s records, not every zip written in the folder, and the README says so' {
+        $Root = Join-Path $script:TestRoot ('zipitems_own_' + [guid]::NewGuid().ToString().Substring(0, 6))
+        foreach ($Name in 'ResourcesReport_own', 'ResourcesReport_other')
+        {
+            New-Item -ItemType Directory -Path (Join-Path $Root $Name) -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $Root "$Name/$Name.zip") -Value 'zip'
+        }
+        # Both zips are written while the run goes on; only one is in its records.
+        $Items = @(Get-RunReportZipItems -InventoryRoot $Root -Reports @([pscustomobject]@{ Id = 'sub-a'; Zip = 'ResourcesReport_own/ResourcesReport_own.zip' }))
+        @($Items | ForEach-Object { $_.Name }) | Should -Be @('ResourcesReport_own.zip')
+        $Readme = @(Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'README.md'))
+        $Lines = @($Readme | Where-Object { $_.Contains('bundles the per-subscription ZIPs into a single `AllSubscriptions_ResourcesReport_<timestamp>.zip`') })
+        $Lines.Count | Should -Be 1
+        $Lines[0].Contains("The zip takes only the report zips in this run's own records") | Should -BeTrue -Because $Lines[0]
+        $Lines[0].Contains('the ones it carries from that run') | Should -BeTrue -Because $Lines[0]
+        $Lines[0] | Should -Not -Match 'since the run started|every per-subscription report zip written|mix its reports'
+        # The rule that keeps two runs of one tenant apart is the run lock, with its own section.
+        $Lines[0].Contains("A second run for the same tenant in the same folder stops on the tenant's run lock (see [One run at a time for each tenant](#one-run-at-a-time-for-each-tenant))") | Should -BeTrue -Because $Lines[0]
+        $Readme | Should -Contain '#### One run at a time for each tenant'
+    }
+
     It 'Get-UnconfirmedReportRows makes a row for each completed id with a report zip record, there or not; a second record for the same id is no second row, and no subscription whose zip another names keeps it' {
         $Root = Join-Path $script:TestRoot ('unconf_' + [guid]::NewGuid().ToString().Substring(0, 6))
         New-Item -ItemType Directory -Path (Join-Path $Root 'ResourcesReport_a') -Force | Out-Null
@@ -1148,11 +1169,13 @@ Describe 'Get-RunSummaryLogContent run-level shareable log' {
         $Limited = @([pscustomobject]@{ Name = 'Sub B'; Id = 'sub-b'; Attempts = 3; Reason = 'its report zip was not written' })
         $Clear = @(Get-RunSummaryLogContent -MissingReportCount 2 -MissingReports $Missing -RetryLimited $Limited)
         $Clear | Should -Contain '  Report missing      : 1 (completed, but their report zip is not in this zip; the next run collects them)'
-        $Clear | Should -Contain '  Report missing, retry limit reached : 1 (not in this zip; a run that continues this one does not collect these without -RetryLimitReached; to try them again, run the same command with -Resume -RetryLimitReached in place of -Fresh or -ResumeFailedOnly (it keeps what the unfinished run completed), or start a new run with -Fresh)'
+        $Clear | Should -Contain '  Report missing, retry limit reached : 1 (not in this zip; a run that continues this one does not collect these without -RetryLimitReached; to try them again, see Which flag to use below)'
+        # That guide names the -RetryLimitReached command.
+        @($Clear | Where-Object { $_ -like '  Past the retry limit (3 failed runs in a row): ./Run-AllSubscriptions.ps1 -TenantID <tenant id> -Resume -RetryLimitReached *' }) | Should -HaveCount 1
         $At = [array]::IndexOf($Clear, 'Report missing (detail; not in this zip, the next run collects them):')
         $Clear[$At + 1] | Should -Be '  - Sub A (sub-a)'
         $Clear[$At + 2] | Should -Be '' -Because 'Sub B is not among those the next run collects'
-        $Limit = [array]::IndexOf($Clear, 'Report missing, retry limit reached (detail; not in this zip; to try them again, run the same command with -Resume -RetryLimitReached in place of -Fresh or -ResumeFailedOnly (it keeps what the unfinished run completed), or start a new run with -Fresh):')
+        $Limit = [array]::IndexOf($Clear, 'Report missing, retry limit reached (detail; not in this zip; to try them again, see Which flag to use above):')
         $Clear[$Limit + 1] | Should -Be '  - Sub B (sub-b)'
         $Only = @(Get-RunSummaryLogContent -MissingReportCount 1 -MissingReports @($Missing[1]) -RetryLimited $Limited)
         ($Only -join "`n") | Should -Not -Match 'the next run collects them'

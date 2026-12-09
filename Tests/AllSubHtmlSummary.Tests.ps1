@@ -144,6 +144,53 @@ Describe 'New-RdaAllSubHtmlSummary aggregate report' {
         $Html | Should -Match '1 subscription\(s\) have 0 resources in their report'
     }
 
+    It 'counts a collector that wrote some of its rows as partly collected, not as one that threw' {
+        $Run = New-Run
+        New-SubFolder -Root $Run -Services @{ VirtualMachines = 1 } -SubName 'Sub A' | Out-Null
+        $Out = Join-Path $Run 'main.html'
+        $Partial = [pscustomobject]@{ Id = 'sub-a'; Module = 'AVDUsers'; Message = 'AVD user counts: 1 of 2 host pool(s) not read after their retries (Throttled).'; Facts = ''; Incomplete = $true }
+        $Threw = [pscustomobject]@{ Id = 'sub-a'; Module = 'VMSS'; Message = 'collector error' }
+
+        New-RdaAllSubHtmlSummary -RunOutputDirectory $Run -HtmlFile $Out -CollectorFailures @($Partial) | Out-Null
+        $Html = Get-Content -Path $Out -Raw
+        $Html | Should -Match '<b>1 collector\(s\) partly collected</b> in 1 subscription\(s\) across the run \(collectors that could not read all of their rows after their retries: throttling, a timeout, a server error or a partial answer; the rows they read are in the inventory files of the reports\)\.'
+        $Html | Should -Not -Match 'resource types in the report'
+        $Html | Should -Not -Match 'threw during collection'
+        $Html | Should -Not -MatchExactly 'MISSING'
+
+        New-RdaAllSubHtmlSummary -RunOutputDirectory $Run -HtmlFile $Out -CollectorFailures @($Partial, $Threw) | Out-Null
+        $Html = Get-Content -Path $Out -Raw
+        $Html | Should -Match '<b>1 collector failure\(s\)</b> across the run \(individual resource types that threw during collection\)\.'
+        $Html | Should -Match '<b>1 collector\(s\) partly collected</b>'
+        # The partly collected banner comes before the one of the collectors that threw.
+        $PartialAt = $Html.IndexOf('<b>1 collector(s) partly collected</b>', [System.StringComparison]::Ordinal)
+        $ThrewAt = $Html.IndexOf('<b>1 collector failure(s)</b>', [System.StringComparison]::Ordinal)
+        $PartialAt | Should -BeGreaterThan -1
+        $ThrewAt | Should -BeGreaterThan $PartialAt
+    }
+
+    It 'counts one collector partly collected in two subscriptions as one collector in two subscriptions' {
+        $Run = New-Run
+        New-SubFolder -Root $Run -Services @{ VirtualMachines = 1 } -SubName 'Sub A' | Out-Null
+        $Out = Join-Path $Run 'main.html'
+        $Partial = @(foreach ($Sub in 'sub-a', 'sub-b') { [pscustomobject]@{ Id = $Sub; Module = 'AVDUsers'; Message = 'AVD user counts: 1 of 2 host pool(s) not read after their retries (Throttled).'; Facts = ''; Incomplete = $true } })
+        New-RdaAllSubHtmlSummary -RunOutputDirectory $Run -HtmlFile $Out -CollectorFailures $Partial | Out-Null
+        $Html = Get-Content -Path $Out -Raw
+        $Html | Should -Match ([regex]::Escape('<b>1 collector(s) partly collected</b> in 2 subscription(s) across the run'))
+        $Html | Should -Not -Match ([regex]::Escape('<b>2 collector(s) partly collected</b>'))
+    }
+
+    It 'the comment above the -CollectorFailures parameter of Extension/Summary.ps1 says it takes both kinds of entry' {
+        $Lines = @(Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'Extension/Summary.ps1'))
+        $At = [array]::IndexOf($Lines, '    $CollectorFailures = @(),')
+        $At | Should -BeGreaterThan 0
+        $From = $At
+        while ($From -gt 0 -and $Lines[$From - 1].TrimStart().StartsWith('#')) { $From-- }
+        $Said = (@($Lines[$From..($At - 1)] | ForEach-Object { $_.TrimStart() -replace '^#\s?', '' }) -join ' ')
+        $Said | Should -Match 'Incomplete = \$true' -Because $Said
+        $Said | Should -Match 'partly collected' -Because $Said
+    }
+
     It 'says what a report with 0 resources means, without naming read access as a cause' {
         # Every subscription a run collects passed the up-front role check, and a
         # report lists only the types a collector covers, so a subscription with
@@ -387,6 +434,162 @@ Describe 'New-RdaAllSubHtmlSummaryFromZip (rebuild from consolidated zip)' {
         {
             Test-Path -Path (Join-Path $OutDir $L) | Should -BeTrue -Because "link '$L' must resolve on disk"
         }
+    }
+
+    It 'rebuilds the zip of a -Service run with its scope: the scope banner and the scoped empty wording, not the full-run sentence' {
+        $Run = New-Run
+        $SrcDir = Join-Path $Run 'src'
+        $InnerDir = Join-Path $Run 'inner'
+        New-Item -ItemType Directory -Path $SrcDir, $InnerDir -Force | Out-Null
+        $F1 = New-SubFolder -Root $SrcDir -Services @{ AVD = 1 } -SubName 'Sub A'
+        $F2 = New-SubFolder -Root $SrcDir -Services @{} -SubName 'Sub B'
+        foreach ($F in @($F1, $F2)) { Compress-Archive -Path (Join-Path $F '*') -DestinationPath (Join-Path $InnerDir ((Split-Path $F -Leaf) + '.zip')) -Force }
+        # The page the run wrote at the zip's root, with the collectors it picked.
+        New-RdaAllSubHtmlSummary -RunOutputDirectory $SrcDir -HtmlFile (Join-Path $InnerDir 'MainSummary.html') -Service @('AVD', 'AVDUsers') *> $null
+        $Outer = Join-Path $Run 'AllSubscriptions_ResourcesReport_service.zip'
+        Compress-Archive -Path (Join-Path $InnerDir '*') -DestinationPath $Outer -Force
+
+        New-RdaAllSubHtmlSummaryFromZip -InputZip $Outer -OutputDirectory (Join-Path $Run 'rebuilt_service') *> $null
+        $Content = Get-Content -LiteralPath (Join-Path $Run 'rebuilt_service/MainSummary.html') -Raw
+        $Content | Should -Match ([regex]::Escape('This run collected only these collectors (-Service): AVD, AVDUsers.'))
+        $Content | Should -Match ([regex]::Escape('They hold none of the resource types of the collectors this run collected (AVD, AVDUsers)'))
+        $Content | Should -Match ([regex]::Escape('<div class="l">Total resources (AVD, AVDUsers only)</div>'))
+        $Content | Should -Not -Match ([regex]::Escape('They hold no resources of the types this tool reports'))
+
+        # The page of a run of every collector names no scope; a page that names no collector of this code stops the rebuild.
+        $Every = Join-Path $Run 'every'
+        New-Item -ItemType Directory -Path $Every -Force | Out-Null
+        New-RdaAllSubHtmlSummary -RunOutputDirectory $SrcDir -HtmlFile (Join-Path $Every 'MainSummary.html') *> $null
+        (Get-Content -LiteralPath (Join-Path $Every 'MainSummary.html') -Raw) | Should -Match ([regex]::Escape('They hold no resources of the types this tool reports'))
+        Get-RdaZipServiceScope -Staging $Every | Should -BeNullOrEmpty
+        $Bad = Join-Path $Run 'bad'
+        New-Item -ItemType Directory -Path $Bad -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $Bad 'MainSummary.html') -Value '<div class="banner warn"><b>This run collected only these collectors (-Service): AVD, NotACollector.</b></div>'
+        { Get-RdaZipServiceScope -Staging $Bad } | Should -Throw '*names a -Service collector this code does not have*'
+        # -Service takes a name in any letter case, and the page writes it as given.
+        Set-Content -LiteralPath (Join-Path $Bad 'MainSummary.html') -Value '<div class="banner warn"><b>This run collected only these collectors (-Service): avd.</b></div>'
+        @(Get-RdaZipServiceScope -Staging $Bad) | Should -Be @('avd')
+    }
+
+    It 'rebuilds the zip of a -Service run that has no MainSummary.html with the scope its <Case> RunSummary.log names' -ForEach @(
+        @{ Case = 'plain'; Obfuscated = $false }
+        @{ Case = 'masked'; Obfuscated = $true }
+    ) {
+        # The run's RunSummary.log, as the wrapper writes it (Get-RunSummaryLogContent).
+        . (Join-Path (Split-Path $PSScriptRoot -Parent) 'Functions/RunAllSubscriptions.Functions.ps1')
+        $Run = New-Run
+        $SrcDir = Join-Path $Run 'src'
+        $InnerDir = Join-Path $Run 'inner'
+        New-Item -ItemType Directory -Path $SrcDir, $InnerDir -Force | Out-Null
+        $F1 = New-SubFolder -Root $SrcDir -Services @{ AVD = 1 } -SubName 'Sub A'
+        $F2 = New-SubFolder -Root $SrcDir -Services @{} -SubName 'Sub B'
+        foreach ($F in @($F1, $F2)) { Compress-Archive -Path (Join-Path $F '*') -DestinationPath (Join-Path $InnerDir ((Split-Path $F -Leaf) + '.zip')) -Force }
+        # No MainSummary.html at the root, as when the run could not build it; work is left, so the guide is written.
+        $Settings = Get-RetryCommandSettings -Settings (Get-RunDataSettings -SkipMetrics $true) -Service @('AVD')
+        $Log = @(Get-RunSummaryLogContent -InvocationParameters ([ordered]@{ Service = [string[]]@('AVD'); SkipMetrics = [switch]::Present }) -Version '1.2.3' -Visible 3 -Eligible 3 -Processed 3 -FailedSubscriptions @([pscustomobject]@{ Name = 'Sub C'; Id = 'sub-c' }) -CommandSettings $Settings -WorkLeft -Obfuscated:$Obfuscated)
+        $Log | Should -Contain $(if ($Obfuscated) { '  -Service <value omitted>' } else { '  -Service AVD' })
+        Set-Content -LiteralPath (Join-Path $InnerDir 'RunSummary.log') -Value $Log -Encoding utf8
+        $Outer = Join-Path $Run 'AllSubscriptions_ResourcesReport_service_nopage.zip'
+        Compress-Archive -Path (Join-Path $InnerDir '*') -DestinationPath $Outer -Force
+
+        New-RdaAllSubHtmlSummaryFromZip -InputZip $Outer -OutputDirectory (Join-Path $Run 'rebuilt_nopage') *> $null
+        $Content = Get-Content -LiteralPath (Join-Path $Run 'rebuilt_nopage/MainSummary.html') -Raw
+        $Content | Should -Match ([regex]::Escape('This run collected only these collectors (-Service): AVD, AVDUsers.'))
+        $Content | Should -Match ([regex]::Escape('<div class="l">Total resources (AVD, AVDUsers only)</div>'))
+        $Content | Should -Not -Match ([regex]::Escape('They hold no resources of the types this tool reports'))
+    }
+
+    It 'a masked -Service run with nothing left to do and no MainSummary.html stops the rebuild with the reason, and the help of the rebuild script says so' {
+        . (Join-Path (Split-Path $PSScriptRoot -Parent) 'Functions/RunAllSubscriptions.Functions.ps1')
+        $Settings = Get-RetryCommandSettings -Settings (Get-RunDataSettings -SkipMetrics $true) -Service @('AVD')
+        $Log = @(Get-RunSummaryLogContent -InvocationParameters ([ordered]@{ Service = [string[]]@('AVD'); SkipMetrics = [switch]::Present }) -Version '1.2.3' -Visible 3 -Eligible 3 -Processed 3 -CommandSettings $Settings -Obfuscated)
+        $Log | Should -Contain '  -Service <value omitted>'
+        @($Log | Where-Object { $_ -like '*Which flag to use*' }).Count | Should -Be 0 -Because 'a finished run writes no guide'
+        $Dir = Join-Path (New-Run) 'staging'
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $Dir 'RunSummary.log') -Value $Log -Encoding utf8
+        { Get-RdaZipServiceScope -Staging $Dir } | Should -Throw '*neither it nor a MainSummary.html names its collectors. A masked log leaves the value out*rebuild from the zip as the run wrote it, with its MainSummary.html.'
+        $Help = Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'Build-MainSummaryFromZip.ps1') -Raw
+        $Help | Should -Match 'A masked zip of a finished -Service run that holds no MainSummary\.html\s+names them nowhere, so the rebuild stops'
+        $Help | Should -Match 'old\s+or new, except the masked one named above'
+    }
+
+    It 'the comments of the rebuild say a zip of this version holds MainSummary.html, and an earlier one or one whose main summary could not be built holds none' {
+        $Root = Split-Path $PSScriptRoot -Parent
+        $Said = {
+            param([string]$File)
+            $Tokens = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root $File), [ref]$Tokens, [ref]$null)
+            ((@($Tokens | Where-Object { $_.Kind -eq 'Comment' } | ForEach-Object { $_.Text -replace '^#\s?', '' })) -join ' ') -replace '\s+', ' '
+        }
+        foreach ($File in 'Functions/AllSubHtmlSummary.Functions.ps1', 'Build-MainSummaryFromZip.ps1')
+        {
+            $Text = & $Said $File
+            $Text | Should -Not -Match 'carries no summary|carries no aggregate summary' -Because $File
+            $Text | Should -Match 'A zip this version writes also holds (a )?MainSummary\.html at its root' -Because $File
+            $Text | Should -Match 'a zip from an earlier version, or one whose main summary could not be built \(the run warns and ships( the zip)? (it )?without (it|one)\), holds (no summary|none)' -Because $File
+        }
+        # As the wrapper does: it folds MainSummary.html into the zip it ships, and only warns when the page cannot be built.
+        $Wrapper = Get-Content -LiteralPath (Join-Path $Root 'Run-AllSubscriptions.ps1') -Raw
+        $Wrapper | Should -Match ([regex]::Escape('Write-Host ("WARNING: Could not build the main summary: {0}" -f $_.Exception.Message) -ForegroundColor Yellow'))
+        $Wrapper | Should -Match ([regex]::Escape("Copy-RdaBundleSummary -MainSummaryFile `$MainSummaryFile -BundleStage `$BundleStage -ReportFolders `$BundleReportFolders"))
+    }
+
+    It 'reads the collectors only for a scope to check: a copy of the code with no Services folder rebuilds a zip with no scope, and refuses a scope' {
+        # A copy of the summary library with no Services folder beside it, as a rebuild copied on its own has.
+        $Tree = Join-Path (New-Run) 'tree-without-services'
+        New-Item -ItemType Directory -Path (Join-Path $Tree 'Functions') -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'Functions/AllSubHtmlSummary.Functions.ps1') -Destination (Join-Path $Tree 'Functions')
+        Test-Path -LiteralPath (Join-Path $Tree 'Services') | Should -BeFalse
+        $Staging = Join-Path $Tree 'staging'
+        New-Item -ItemType Directory -Path $Staging -Force | Out-Null
+        $Head = @('Resource Discovery for Azure - run summary', 'Non-obfuscated run: contains real subscription names/ids.', 'Tool version    : 1.2.3', '', 'Parameters:')
+        # Dot-sourced in a child scope, so the copy's functions do not replace this file's. Any error stops it, so a
+        # listing of the missing Services folder fails the test instead of only writing an error.
+        $Ask = { param($Library, $Dir) $ErrorActionPreference = 'Stop'; . $Library; Get-RdaZipServiceScope -Staging $Dir }
+        $Library = Join-Path $Tree 'Functions/AllSubHtmlSummary.Functions.ps1'
+        # No page and no log; a log with no -Service; a page with no scope banner: no scope, and no error.
+        @(& $Ask $Library $Staging) | Should -BeNullOrEmpty
+        Set-Content -LiteralPath (Join-Path $Staging 'RunSummary.log') -Value ($Head + @('  -SkipMetrics', '', 'Subscriptions:'))
+        @(& $Ask $Library $Staging) | Should -BeNullOrEmpty
+        Set-Content -LiteralPath (Join-Path $Staging 'MainSummary.html') -Value '<div class="banner">Every collector ran.</div>'
+        @(& $Ask $Library $Staging) | Should -BeNullOrEmpty
+        # A scope to check: no collector is known, so it is refused, from the page and from the log.
+        Set-Content -LiteralPath (Join-Path $Staging 'MainSummary.html') -Value '<div class="banner warn"><b>This run collected only these collectors (-Service): AVD, AVDUsers.</b></div>'
+        { & $Ask $Library $Staging } | Should -Throw '*the MainSummary.html of the zip names a -Service collector this code does not have*'
+        Remove-Item -LiteralPath (Join-Path $Staging 'MainSummary.html')
+        Set-Content -LiteralPath (Join-Path $Staging 'RunSummary.log') -Value ($Head + @('  -Service AVD', '', 'Subscriptions:'))
+        { & $Ask $Library $Staging } | Should -Throw '*the RunSummary.log of the zip names a -Service collector this code does not have*'
+    }
+
+    It 'a zip with no MainSummary.html gives the -Service names of its RunSummary.log as the run picks them, and stops when they cannot be read' {
+        $Dir = Join-Path (New-Run) 'staging'
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+        $Log = Join-Path $Dir 'RunSummary.log'
+        $Head = @('Resource Discovery for Azure - run summary', 'Non-obfuscated run: contains real subscription names/ids.', 'Tool version    : 1.2.3', '', 'Parameters:')
+        # Names as a run is given them (one text split by commas, or several), in any letter case.
+        Set-Content -LiteralPath $Log -Value ($Head + @('  -Service avdusers,VirtualMachines', '  -SkipMetrics', '', 'Subscriptions:'))
+        @(Get-RdaZipServiceScope -Staging $Dir) | Should -Be @('AVDUsers', 'VirtualMachines')
+        Set-Content -LiteralPath $Log -Value ($Head + @('  -Service AVD VirtualMachines', '', 'Subscriptions:'))
+        @(Get-RdaZipServiceScope -Staging $Dir) | Should -Be @('AVD', 'AVDUsers', 'VirtualMachines')
+        # Sorted by name, whatever the folder each collector file is in (Compute holds VirtualMachines, Containers holds AKS).
+        Set-Content -LiteralPath $Log -Value ($Head + @('  -Service VirtualMachines,AKS', '', 'Subscriptions:'))
+        @(Get-RdaZipServiceScope -Staging $Dir) | Should -Be @('AKS', 'VirtualMachines')
+        # A run of every collector, or no log: no scope.
+        Set-Content -LiteralPath $Log -Value ($Head + @('  -SkipMetrics', '', 'Subscriptions:'))
+        Get-RdaZipServiceScope -Staging $Dir | Should -BeNullOrEmpty
+        Remove-Item -LiteralPath $Log
+        Get-RdaZipServiceScope -Staging $Dir | Should -BeNullOrEmpty
+        # A name that is no collector, and a masked log that leaves the value out with no guide to name it.
+        Set-Content -LiteralPath $Log -Value ($Head + @('  -Service AVD,NotACollector', '', 'Subscriptions:'))
+        { Get-RdaZipServiceScope -Staging $Dir } | Should -Throw '*names a -Service collector this code does not have*'
+        Set-Content -LiteralPath $Log -Value ($Head + @('  -Service <value omitted>', '', 'Subscriptions:'))
+        { Get-RdaZipServiceScope -Staging $Dir } | Should -Throw '*says the run had -Service, but neither it nor a MainSummary.html names its collectors*'
+        # A plain log whose -Service value is empty has no masked value to explain: its message says only that the collectors are not named.
+        Set-Content -LiteralPath $Log -Value ($Head + @('  -Service ', '', 'Subscriptions:'))
+        $Message = try { Get-RdaZipServiceScope -Staging $Dir; '' } catch { $_.Exception.Message }
+        $Message | Should -BeLike '*names its collectors.'
+        $Message | Should -Not -BeLike '*A masked log*'
     }
 
     It 'emits a portable bundle with -PackageZip' {

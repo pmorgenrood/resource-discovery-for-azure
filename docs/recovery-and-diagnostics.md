@@ -44,6 +44,18 @@ is case-insensitive.
 
 This is the mechanism used to re-collect a single failed collector for recovery.
 
+`-Service AVD` also runs `AVDUsers` (the AVD user counts of the same host
+pools); `-Service AVDUsers` runs only the counts. `Merge-RecoveryData -Service
+AVD` (below) takes both keys too.
+
+`Run-AllSubscriptions.ps1 -Service <name[,name...]>` passes the names to every
+subscription's run, so one command collects them in every subscription the
+wrapper collects. Every name must be a collector, or the wrapper stops with
+exit code 1 before it signs in. It keeps its own resume state, so
+`-Resume`, `-ResumeFailedOnly` and a plain rerun of the same command continue
+only that run. Under `-Obfuscate` it needs `-SubscriptionID` and that
+subscription's `-ObfuscationDictionary` (below): one subscription per command.
+
 ## `-ObfuscationDictionary` — seed tokens from a prior run
 
 `ResourceInventory.ps1 -Obfuscate -ObfuscationDictionary <path>` preloads the
@@ -96,7 +108,8 @@ Behaviour:
 - **Inventory splice** adds/replaces the recovered service keys in the gap
   inventory. If `-Service` explicitly names a key that is not in the recovery
   inventory (total or partial miss), it **fails loud** rather than silently
-  dropping it.
+  dropping it. `-Service AVD` also takes `AVDUsers` when the recovery inventory
+  holds it, as the recovery run's `-Service AVD` collected both.
 - **`-RecoverConsumption` / `-RecoverMetrics`** whole-file replace those files
   with the recovery bundle's copies (metrics are rebased to the output bundle
   name, batch suffixes preserved). Each fails loud if the recovery bundle lacks
@@ -111,7 +124,10 @@ Behaviour:
 ### A single inventory collector failed on a subscription
 
 Symptom: the run summary shows a collector failure for a subscription; that
-service's key is present but **empty** in the report.
+service's key is present but **empty** in the report. A collector named
+**partly collected** (for example the AVD user counts, after their retries)
+did not fail outright: its key holds the rows it read, and the same recipe
+collects it again.
 
 ```powershell
 # 1. Re-collect just that service, seeded from the original dictionary
@@ -149,7 +165,8 @@ Two logs help diagnose partial failures (also summarised in the README):
 - **`Diagnostics_<ReportName>_<timestamp>.log`** — **shareable**, human-readable,
   diagnostics with **no failure message text**. Built on `-Obfuscate` runs and **included in the ZIP**.
   Subscriptions appear as obfuscated tokens. It lists
-  phase timings and one-line health entries for collector failures, metrics
+  phase timings and one-line health entries for collector failures (one that
+  wrote some of its rows is marked `(partly collected)`), metrics
   auth-skips, and **consumption failures — including exactly where a consumption
   pull stopped** (`PageAtFailure` / `RecordsCollected`), so a truncated billing
   sheet is obvious rather than inferred. It is a plain `.log` (not `.json`) on

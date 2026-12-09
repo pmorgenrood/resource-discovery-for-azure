@@ -7,15 +7,16 @@
 #     subscription; a new run that is interrupted in turn is continued without
 #     the earlier run's completed subscriptions.
 #   - A run whose settings (-Obfuscate, -SkipMetrics, -SkipConsumption,
-#     -IncludeDisabled) differ from the unfinished run's, or whose recorded
+#     -IncludeDisabled, -IncludeNetworkResources) differ from the unfinished run's, or whose recorded
 #     settings cannot be read, stops with exit 1 before it signs in, collects
 #     anything or writes the resume state (it leaves only its transcript, and
 #     releases its run lock), and stops the same way again; the same settings
 #     continue it and -Fresh starts over.
 #   - The age is checked before the settings: an unfinished run older than
-#     -ResumeMaxAgeDays (7 by default), or whose start time cannot be read, is
-#     not continued by a run without -Resume, which starts a new run; -Resume
-#     continues it with a warning.
+#     -ResumeMaxAgeDays (7 by default), or whose start time cannot be read or is
+#     more than a day ahead, is not continued by a run with neither -Resume nor
+#     -ResumeFailedOnly, which starts a new run; -Resume continues it with a
+#     warning.
 #   - A continued run uses the cost window the run recorded at its start, for
 #     the up-front check and every subscription; a window that cannot be read
 #     is replaced by today's, with a warning, and recorded.
@@ -1202,6 +1203,213 @@ Describe 'Resolve-RunStart and its readers' {
     }
 }
 
+Describe 'What the README and the run say to do when a run without -Resume continues the unfinished run' {
+    BeforeAll {
+        # Names of its own: the file's end-to-end tests read $script:Wrapper and $script:Now.
+        . (Join-Path $script:RepoRoot 'Functions/Common.Functions.ps1')
+        . (Join-Path $script:RepoRoot 'Functions/RunAllSubscriptions.Functions.ps1')
+        $script:AdviceReadme = @(Get-Content -LiteralPath (Join-Path $script:RepoRoot 'README.md'))
+        $From = [array]::IndexOf($script:AdviceReadme, '#### Resuming an interrupted run')
+        $To = $From + 1
+        while ($To -lt $script:AdviceReadme.Count -and -not $script:AdviceReadme[$To].StartsWith('#')) { $To++ }
+        $script:AdviceSection = ($script:AdviceReadme[$From..($To - 1)] -join "`n")
+        # The rows of the wrapper's exit code table only (the direct run has a table of its own).
+        $From = [array]::IndexOf($script:AdviceReadme, '### Exit Codes (Run-AllSubscriptions.ps1)')
+        $To = [array]::IndexOf($script:AdviceReadme, '### Exit Codes (ResourceInventory.ps1, direct run)')
+        if ($From -lt 0 -or $To -le $From) { throw 'expected the two exit code tables in the README' }
+        $script:AdviceExitRows = @($script:AdviceReadme[$From..$To] | Where-Object { $_.StartsWith('| `1` |') -or $_.StartsWith('| `2` |') })
+        $script:AdviceWrapperText = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'Run-AllSubscriptions.ps1') -Raw
+        $script:AdviceNow = [datetime]::new(2026, 10, 30, 12, 0, 0, [System.DateTimeKind]::Utc)
+        # The comment lines right above the one line of the functions file that is $Code, joined.
+        $script:AdviceCommentAbove = {
+            param([string]$Code)
+            $Lines = @(Get-Content -LiteralPath (Join-Path $script:RepoRoot 'Functions/RunAllSubscriptions.Functions.ps1'))
+            $At = [array]::IndexOf($Lines, $Code)
+            $At | Should -BeGreaterThan 0
+            $From = $At
+            while ($From -gt 0 -and $Lines[$From - 1].StartsWith('#')) { $From-- }
+            (@($Lines[$From..($At - 1)] | ForEach-Object { $_ -replace '^#\s?', '' }) -join ' ')
+        }
+    }
+
+    It 'a run with neither -Resume nor -ResumeFailedOnly continues an unfinished run within -ResumeMaxAgeDays' {
+        $Info = [pscustomobject]@{ Exists = $true; Legacy = $false; StartedAt = $script:AdviceNow.AddDays(-1); StartedAtProblem = $null; Settings = (Get-RunDataSettings); SettingsProblem = $null; Window = $null; WindowProblem = 'it is not recorded'; Values = [ordered]@{} }
+        (Resolve-RunStart -Info $Info -Settings (Get-RunDataSettings) -Now $script:AdviceNow).Mode | Should -Be 'Continue'
+    }
+
+    It 'the README names -Resume -RetryLimitReached or -Fresh for a subscription past the retry limit, as the run does, and no run without a switch' {
+        $script:AdviceSection | Should -Not -Match 'start a run without `-Resume` or `-ResumeFailedOnly`'
+        $script:AdviceSection | Should -Not -Match 'until a run without either collects it'
+        $script:AdviceSection | Should -Not -Match 'is not retried by `-Resume` or `-ResumeFailedOnly`\.'
+        $script:AdviceSection.Contains('To try it again, run the same command with `-Resume -RetryLimitReached` in place of `-Fresh` or `-ResumeFailedOnly`, which keeps what the unfinished run completed, or start a new run with `-Fresh`') | Should -BeTrue
+        $script:AdviceSection.Contains('is not retried by a run that continues the unfinished run (with or without `-Resume`) or by `-ResumeFailedOnly`, unless the run has `-RetryLimitReached`') | Should -BeTrue
+        $script:AdviceSection.Contains('until a run with `-Resume -RetryLimitReached`, or a new run (`-Fresh`') | Should -BeTrue
+        $script:AdviceSection.Contains('then says to run the same command with `-Resume -RetryLimitReached` (or to start a new run with `-Fresh`) once the check can read it') | Should -BeTrue
+        # The run's own words for it.
+        $NotRetried = @($script:AdviceWrapperText -split "`n" | Where-Object { $_.Contains('Write-Host ("Not retried: {0} ({1}) failed {2} runs in a row') })
+        $NotRetried.Count | Should -Be 1
+        $NotRetried[0] | Should -Match ([regex]::Escape('run the same command with -Resume -RetryLimitReached in place of -Fresh or -ResumeFailedOnly'))
+        $NotRetried[0] | Should -Match ([regex]::Escape('or start a new run with -Fresh'))
+    }
+
+    It 'the README says a run continues the unfinished run with or without -Resume, not that -Resume is opt-in' {
+        $script:AdviceSection | Should -Not -Match 'is opt-in'
+        $script:AdviceSection.Contains('A run continues the unfinished run whether or not it has `-Resume` (see above)') | Should -BeTrue
+        $script:AdviceSection | Should -Not -Match 'for a later `-Resume` to skip on'
+    }
+
+    It 'the README says to start a new run with -Fresh after a failed save of the resume state, as the banner does' {
+        $Row = @($script:AdviceExitRows | Where-Object { $_.StartsWith('| `2` |') })
+        $Row.Count | Should -Be 1
+        $Row[0].Contains('(see the "FAILED (resume state not saved)" banner: once the cause is fixed, start a new run with `-Fresh`, which collects every subscription; when the file holds an earlier save of the run that lists as completed only subscriptions the run completed, with their reports, none of them past the retry limit, and no per-stream state file is on disk, as after a failed save in a sequential run, the banner says to run the same command with `-Resume`, which continues the run at any age, instead)') | Should -BeTrue
+        @($script:AdviceExitRows | Where-Object { $_ -match 'run again without `-Resume` (or|and) `-ResumeFailedOnly`' }) | Should -BeNullOrEmpty
+        $Banner = [regex]::Match($script:AdviceWrapperText, '(?s)FAILED \(resume state not saved\) =+" -ForegroundColor Red\r?\n(.*?)=====')
+        $Banner.Success | Should -BeTrue
+        $Banner.Groups[1].Value | Should -Match ([regex]::Escape('if ($ContinueUnsafe)'))
+        $Banner.Groups[1].Value | Should -Match ([regex]::Escape('then start a new run: {0}. It collects every subscription." -f $FreshCommand)'))
+        $Banner.Groups[1].Value | Should -Match ([regex]::Escape('which continues this run at any age: {0}" -f (Get-WrapperRunCommand -TenantID $TenantID -Mode ''-Resume'' -Settings $RetryCommandSettings))'))
+        $script:AdviceWrapperText | Should -Match ([regex]::Escape("`$FreshCommand = Get-WrapperRunCommand -TenantID `$TenantID -Mode '-Fresh' -Settings `$RetryCommandSettings"))
+    }
+
+    It 'the run and the README name only -Fresh for the subscriptions held only in kept stream summaries' {
+        $Out = @(& { Write-StreamSummaryUnsaved -Unsaved @([pscustomobject]@{ Name = 'Sub C'; Id = 'sub-c'; Outcome = 'failed' }) -Then 'so run again' } 6>&1 | ForEach-Object { [string]$_ })
+        $Out[-1] | Should -BeExactly '  -ResumeFailedOnly does not retry them, and a run that continues this one, with or without -Resume, can skip one that a resume state file still lists as completed and carry its earlier report, so run again with -Fresh: a new run collects every subscription, these too. Then remove the kept stream summaries.'
+        $Row = @($script:AdviceExitRows | Where-Object { $_.StartsWith('| `1` |') })
+        $Row.Count | Should -Be 1
+        $Row[0].Contains('so once the file can be opened, run again with `-Fresh`, as the stop says: a new run collects every subscription, these too, while a run that continues this one, with or without `-Resume`, can skip one that a resume state file still lists as completed and carry its earlier report') | Should -BeTrue
+        $Row[0] | Should -Not -Match 'a plain run runs every subscription'
+        $Row[0] | Should -Not -Match 'run again without `-ResumeFailedOnly`'
+        # The comments above the two functions that name the way on say the same.
+        $Said = & $script:AdviceCommentAbove 'function Write-StreamSummaryUnsaved'
+        $Said | Should -Not -Match 'a plain run' -Because $Said
+        $Said | Should -Not -Match 'one that\s+continues this run collects' -Because $Said
+        $Said.Contains('so the way is a new run with -Fresh, which collects every one') | Should -BeTrue -Because $Said
+        $Said = & $script:AdviceCommentAbove 'function Stop-StreamResumeStateUnopened'
+        $Said | Should -Not -Match 'a plain run' -Because $Said
+        $Said.Contains('the way to run them again is a new run with -Fresh, which collects every subscription') | Should -BeTrue -Because $Said
+        # The stop's last line, when it names such subscriptions, says -Fresh too.
+        $Functions = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'Functions/RunAllSubscriptions.Functions.ps1') -Raw
+        $Functions | Should -Match ([regex]::Escape("`$Again = if (`$Unsaved.Count -gt 0) { 'then run again with -Fresh (see above)' } else { 'then run again' }"))
+        # At the end of the run, the Subscriptions Failed and the Pending Retries
+        # lines name the -Fresh command when those records are in no file.
+        @([regex]::Matches($script:AdviceWrapperText, 'if \(\$ContinueUnsafe\)\s*(\{\s*)?Write-Host \("Start a new run to retry them: \{0\}\. It collects every subscription')).Count | Should -Be 2
+        $script:AdviceWrapperText | Should -Match ([regex]::Escape('$StreamRecordsUnsaved = $false'))
+    }
+
+    It 'the README says a run that continues, with or without -Resume, checks only the subscriptions still to do, and a new run checks every one, as the wrapper does' {
+        $Para = @($script:AdviceReadme | Where-Object { $_ -like '*only the subscriptions that still need processing are checked*' })
+        $Para.Count | Should -Be 1
+        $Para[0] | Should -Not -Match 'On `-Resume`, only the subscriptions'
+        $Para[0] | Should -Not -Match 'A run without `-Resume` stops whenever none of the subscriptions it checks is readable'
+        $Para[0] | Should -Not -Match 'the next `-Resume` starts fresh'
+        $Para[0].Contains('On a run that continues the unfinished run (with or without `-Resume`), only the subscriptions that still need processing are checked.') | Should -BeTrue
+        $Para[0].Contains('A new run (there is no unfinished run, `-Fresh` is passed, or, with neither `-Resume` nor `-ResumeFailedOnly`, the unfinished run started more than `-ResumeMaxAgeDays` days ago or its recorded start time cannot be read or is more than a day ahead) checks every subscription in scope and stops whenever none of them is readable.') | Should -BeTrue
+        # As the run does: the check leaves out the completed subscriptions when
+        # $Resume is set, which it is for every run that continues.
+        $script:AdviceWrapperText | Should -Match ([regex]::Escape("`$ScopeForProbe = if (`$Resume) { @(`$Subscriptions | Where-Object { -not (`$CompletedIds -contains `$_.Id) }) } else { @(`$Subscriptions) }"))
+        $script:AdviceWrapperText | Should -Match ([regex]::Escape("`$Resume = (`$RunStart.Mode -eq 'Continue' -and (`$Resume -or -not `$ResumeFailedOnly))"))
+    }
+
+    It 'the README and the comments define a new run as Resolve-RunStart does, not by the switches the run was given' {
+        # Resolve-RunStart: a run that is past the age limit, or whose start time cannot be read or is more than a day ahead,
+        # starts a new run only with neither -Resume nor -ResumeFailedOnly.
+        $Info = { param($StartedAt) [pscustomobject]@{ Exists = $true; Legacy = $false; StartedAt = $StartedAt; StartedAtProblem = $(if ($null -eq $StartedAt) { 'it is not a date' }); Settings = (Get-RunDataSettings); SettingsProblem = $null; Window = $null; WindowProblem = 'it is not recorded'; Values = [ordered]@{} } }
+        foreach ($When in @($script:AdviceNow.AddDays(-9), $script:AdviceNow.AddDays(2), $null))
+        {
+            (Resolve-RunStart -Info (& $Info $When) -Settings (Get-RunDataSettings) -Now $script:AdviceNow).Mode | Should -Be 'New'
+            (Resolve-RunStart -Info (& $Info $When) -ResumeFailedOnly $true -Settings (Get-RunDataSettings) -Now $script:AdviceNow).Mode | Should -Be 'Continue'
+            (Resolve-RunStart -Info (& $Info $When) -Resume $true -Settings (Get-RunDataSettings) -Now $script:AdviceNow).Mode | Should -Be 'Continue'
+        }
+        $Def = 'there is no unfinished run, `-Fresh` is passed, or, with neither `-Resume` nor `-ResumeFailedOnly`, the unfinished run started more than `-ResumeMaxAgeDays` days ago or its recorded start time cannot be read or is more than a day ahead'
+        @($script:AdviceReadme | Where-Object { $_.Contains($Def) }).Count | Should -Be 3 -Because 'the access check, the start of the resume section and its new-run paragraph give the same definition'
+        ($script:AdviceReadme -join "`n") | Should -Not -Match 'is older than `-ResumeMaxAgeDays` and `-Resume` is not passed'
+        ($script:AdviceReadme -join "`n") | Should -Not -Match 'or a run without `-Resume` once the unfinished run is older than'
+        # The other places the README says when a run starts a new run: by the mode, every cause named.
+        foreach ($Stale in 'or, for a run without `-Resume` or `-ResumeFailedOnly`, when the unfinished run started more than', 'or one whose recorded start time cannot be read, and starts a new run', 'a run without `-Resume` past `-ResumeMaxAgeDays` starts a new run', 'still continued by a run without `-Resume` or `-ResumeFailedOnly`; an older one makes the run start a new run')
+        {
+            ($script:AdviceReadme -join "`n").Contains($Stale) | Should -BeFalse -Because $Stale
+        }
+        foreach ($Said in 'a run with neither `-Resume` nor `-ResumeFailedOnly` does not continue a run past the limit, or one whose recorded start time cannot be read or is more than a day ahead, and starts a new run', 'a run with neither `-Resume` nor `-ResumeFailedOnly` starts a new run instead when that time is past `-ResumeMaxAgeDays`, cannot be read or is more than a day ahead', 'a run with neither `-Resume` nor `-ResumeFailedOnly` starts a new run instead when the unfinished run is past `-ResumeMaxAgeDays` or its start time cannot be read or is more than a day ahead', 'an older one, or one whose recorded start time cannot be read or is more than a day ahead, makes such a run start a new run')
+        {
+            ($script:AdviceReadme -join "`n").Contains($Said) | Should -BeTrue -Because $Said
+        }
+        # The comments, read as text with the comment marks taken out.
+        $Said = {
+            param([string]$File)
+            $Tokens = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:RepoRoot $File), [ref]$Tokens, [ref]$null)
+            ((@($Tokens | Where-Object { $_.Kind -eq 'Comment' } | ForEach-Object { $_.Text -replace '^#\s?', '' })) -join ' ') -replace '\s+', ' '
+        }
+        $Functions = & $Said 'Functions/RunAllSubscriptions.Functions.ps1'
+        $Wrapper = & $Said 'Run-AllSubscriptions.ps1'
+        foreach ($Stale in 'A run without -Resume or -ResumeFailedOnly writes a new id', 'at the start of a run without -Resume or -ResumeFailedOnly', 'for a run without -Resume or -ResumeFailedOnly, right before it starts collecting', 'one-stream run without -Resume or -ResumeFailedOnly leaves them', 'or when the unfinished run is older than -ResumeMaxAgeDays (a run without -Resume or -ResumeFailedOnly only)', 'a new run (-Fresh, or one past -ResumeMaxAgeDays) still does')
+        {
+            $Functions.Contains($Stale) | Should -BeFalse -Because $Stale
+        }
+        foreach ($Stale in 'A run without -Resume or -ResumeFailedOnly starts a new one', 'so the next run should start without -Resume', 'the startup fold and the end-of-run merge use only the per-stream files that carry it', 'A run without -Resume or -ResumeFailedOnly collects every subscription and writes its own state', 'A run without -Resume or -ResumeFailedOnly: first the shape', 'a run without -Resume can slice a completed sub', 'or (without -Resume or -ResumeFailedOnly) when that run is older than -ResumeMaxAgeDays', 'run without -Resume or -ResumeFailedOnly; an older one makes it start a new run', 'unless it is older than -ResumeMaxAgeDays. Cannot be combined')
+        {
+            $Wrapper.Contains($Stale) | Should -BeFalse -Because $Stale
+        }
+        $Functions.Contains('with neither -Resume nor -ResumeFailedOnly, when the unfinished run started more than -ResumeMaxAgeDays days ago or its recorded start time cannot be read or is more than a day ahead') | Should -BeTrue
+        $Wrapper.Contains('with neither -Resume nor -ResumeFailedOnly, when that run started more than -ResumeMaxAgeDays days ago or its recorded start time cannot be read or is more than a day ahead') | Should -BeTrue
+        # The test files that say what their runs are: by the mode the run is in, not by a switch left out.
+        $TestComments = @{
+            'Tests/StreamStateFold.Tests.ps1' = @('-Resume and -ResumeFailedOnly fold their records', 'A run without either switch collects every subscription and writes its own state', 'later -Resume would fold the same old records in again')
+            'Tests/ResumeByDefault.Tests.ps1' = @('is not continued by a run without -Resume, which starts a new run', '#38: a run without either switch removes the per-stream files')
+            'Tests/RetryLimit.Tests.ps1'      = @('A run without -Resume still collects it.', 'A run without -Resume reads and writes the same retry list', 'The run the advice names, without -Resume', 'a run without it is a new run')
+        }
+        foreach ($File in $TestComments.Keys)
+        {
+            $Text = & $Said $File
+            foreach ($Stale in $TestComments[$File]) { $Text.Contains($Stale) | Should -BeFalse -Because ('{0}: {1}' -f $File, $Stale) }
+        }
+        (& $Said 'Tests/StreamStateFold.Tests.ps1').Contains('A new run (Resolve-RunStart chooses New: $Resume and $ResumeFailedOnly both off)') | Should -BeTrue
+        (& $Said 'Tests/RetryLimit.Tests.ps1').Contains('-Resume here is a run that continues the unfinished run, and -ResumeFailedOnly continues it too, retrying only its failures; a new run has both off') | Should -BeTrue
+        # The one-day threshold: a start time ahead by a day or less is not a future time (Resolve-RunStart), in every comment that says so.
+        foreach ($File in 'Functions/RunAllSubscriptions.Functions.ps1', 'Run-AllSubscriptions.ps1', 'Tests/ResumeByDefault.Tests.ps1', 'Tests/RetryLimit.Tests.ps1')
+        {
+            (& $Said $File) | Should -Not -Match 'cannot be read or is ahead|be read or is ahead|or is ahead\)' -Because $File
+        }
+        $Functions.Contains('A new run (Resolve-RunStart chose New) writes a new id at its start; a run that continues the unfinished run, with or without -Resume, and -ResumeFailedOnly keep this one.') | Should -BeTrue
+        $Wrapper.Contains('The startup fold below reads every per-stream file of the run''s key (Get-StreamResumeStateFiles); the end-of-run merge uses only the per-stream files that carry this run''s id (Test-StreamStateRunId).') | Should -BeTrue
+        # As the code does: the startup fold lists every per-stream file of the key.
+        $script:AdviceWrapperText | Should -Match ([regex]::Escape('$StrandedStreamFiles = @(Get-StreamResumeStateFiles -InventoryRoot $InventoryRoot -Tenant $ResumeScope)'))
+    }
+
+    It 'the README guide line, the unreadable-subscription line and the per-stream line say what Resolve-RunStart does, in the present tense' {
+        $Readme = (Get-Content -LiteralPath (Join-Path $script:RepoRoot 'README.md') -Raw) -replace '\s+', ' '
+        # The guide: a run without -Resume starts a new run for an aged, unreadable or more-than-a-day-ahead start time.
+        $Readme.Contains('it continues the unfinished run at any age, while the same command without it starts a new run when the unfinished run started more than `-ResumeMaxAgeDays` days ago or its recorded start time cannot be read or is more than a day ahead)') | Should -BeTrue
+        $Readme | Should -Not -Match 'without it does so only before'
+        # The line on subscriptions that cannot be read: a run without -Resume continues the run only when Resolve-RunStart says so.
+        $Readme.Contains('a run without `-Resume` that continues the unfinished run (see above) checks the same subscriptions') | Should -BeTrue
+        $Readme | Should -Not -Match 'a run without `-Resume` checks the same subscriptions'
+        # The per-stream line states what it does, not what it did.
+        $Readme.Contains('Every per-stream state file carries the run''s record') | Should -BeTrue
+        $Readme | Should -Not -Match '\bnow carr(y|ies)\b'
+    }
+
+    It 'names its tests for what they run and check' {
+        # The It names of the files whose tests speak of a run that continues, a plain run or a new run.
+        $Names = foreach ($File in 'ExitCodeCarryOver', 'ReaderAccessCheck', 'ResumeByDefault', 'RetryCommandSettings', 'RetryLimit')
+        {
+            $Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:RepoRoot ('Tests/{0}.Tests.ps1' -f $File)), [ref]$null, [ref]$null)
+            foreach ($Call in @($Ast.FindAll({ $args[0] -is [System.Management.Automation.Language.CommandAst] -and $args[0].GetCommandName() -eq 'It' }, $true)))
+            {
+                $Name = @($Call.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $_.StringConstantType -ne 'BareWord' })[0]
+                if ($null -ne $Name) { [pscustomobject]@{ File = $File; Name = $Name.Value; Body = [string]@($Call.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.ScriptBlockExpressionAst] })[0] } }
+            }
+        }
+        @($Names).Count | Should -BeGreaterThan 100
+        foreach ($N in $Names)
+        {
+            $N.Name | Should -Not -Match 'says a plain run runs it|; a plain run runs it|none is readable without -Resume|of a <Case>|^a run without -Resume still collects it|^is dropped by the next run without -Resume|^a run without -Resume that collects the subscription past the limit' -Because ('{0}: {1}' -f $N.File, $N.Name)
+            # A name that says a comment says something has a body that reads the comment.
+            if ($N.Name -match '\bcomments?\b') { $N.Body | Should -Match 'Comment|StartsWith\(''#''\)|\^\\s\*#' -Because ('{0}: {1}' -f $N.File, $N.Name) }
+        }
+    }
+}
+
 Describe 'The next runs after each case, with the exit of every run' -Skip:$IsWindows {
     BeforeEach { script:New-Case }
     AfterEach { script:Write-FailedCaseRuns }
@@ -1514,9 +1722,10 @@ Describe 'The run record in every per-stream state file' -Skip:$IsWindows {
         @($R2.Text | Where-Object { $_ -like 'ERROR: This run stops here*' -or $_ -like 'Recovered per-stream state*' }) | Should -BeNullOrEmpty
         script:Get-Collected $R2 | Should -Be (script:Get-Ids 'A', 'B', 'C', 'D')
         @(script:Get-Calls | Where-Object { $_ -notlike '*|Obfuscate=False|*' }) | Should -BeNullOrEmpty
-        # #38: a run without either switch removes the per-stream files of an
-        # earlier run as stale at its start, after it merges their retry entries;
-        # it does not name them as another run's.
+        # #38: a new run (Resolve-RunStart chose New: the unfinished run is past
+        # -ResumeMaxAgeDays) removes the per-stream files of an earlier run as stale at its
+        # start, after it merges their retry entries; it does not name them as
+        # another run's.
         @($R2.Text | Where-Object { $_ -like 'Removed the per-stream state files*' -or $_ -like '*written by another run*' }) | Should -BeNullOrEmpty
         script:Read-State | Should -BeNullOrEmpty
         @(script:Get-StreamFiles) | Should -BeNullOrEmpty
@@ -1915,7 +2124,7 @@ Describe 'Resume by default: the state each run records, and the advice it print
         {
             $R = script:Invoke-Wrapper -Arguments '-ResumeFailedOnly' -Streams 1
             $R.ExitCode | Should -Be 2
-            $R.Text | Should -Contain '  Next: run the same command with -Resume in place of -ResumeFailedOnly (the unfinished run is past -ResumeMaxAgeDays, or its start time cannot be read, so a run without either switch would start a new run). It collects no completed subscription again, puts their reports into a new consolidated zip and clears the state once it ends clean.'
+            $R.Text | Should -Contain '  Next: run the same command with -Resume in place of -ResumeFailedOnly (the unfinished run is past -ResumeMaxAgeDays, or its start time cannot be read or is more than a day ahead, so a run without either switch would start a new run). It collects no completed subscription again, puts their reports into a new consolidated zip and clears the state once it ends clean.'
         }
         $R4 = script:Invoke-Wrapper -Arguments '-Resume' -Streams 1
         $R4.ExitCode | Should -Be 0

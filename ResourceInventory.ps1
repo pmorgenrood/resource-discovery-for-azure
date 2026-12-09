@@ -2245,22 +2245,25 @@ function ExecuteInventoryProcessing()
         if ($Service -and @($Service).Count -gt 0)
         {
             $AvailableServices = @($Modules | ForEach-Object { $_.BaseName } | Sort-Object)
-            $Modules = @($Modules | Where-Object { $_.BaseName -in $Service })
+            # The pre-flight check picks with the same helper (AVD also picks AVDUsers).
+            $ServicePick = Select-RdaServiceCollector -Names $AvailableServices -Service $Service
+            $Modules = @($Modules | Where-Object { $ServicePick.Selected -contains $_.BaseName })
 
-            if (@($Modules).Count -eq 0)
+            # Every name must be a collector: a direct run's pre-flight and the wrapper stop on any other name
+            # before they sign in, so this is the last guard (a -RunAllSubs run started by hand). A throw here
+            # would not stop the run under the default SilentlyContinue preference (the run would go on and end
+            # with exit 0 and no report), so it exits 1 before any collector runs; the wrapper reads a non-zero
+            # exit as a failed subscription.
+            $UnmatchedServices = @($ServicePick.Unmatched)
+            if (@($Modules).Count -eq 0 -or @($UnmatchedServices).Count -gt 0)
             {
-                Write-Log -Message ("-Service matched no collectors. Requested: [{0}]. Available: [{1}]." -f ($Service -join ', '), ($AvailableServices -join ', ')) -Severity 'Error'
-                throw ("-Service matched no collectors. Requested: [{0}]." -f ($Service -join ', '))
+                $Problem = if (@($Modules).Count -eq 0) { '-Service matched no collectors' } else { '-Service names that are no collector: [{0}]' -f ($UnmatchedServices -join ', ') }
+                Write-Log -Message ("{0}. Requested: [{1}]. Available: [{2}]. The run stopped before any collector ran (exit 1)." -f $Problem, ($Service -join ', '), ($AvailableServices -join ', ')) -Severity 'Error'
+                exit 1
             }
 
             $MatchedNames = @($Modules | ForEach-Object { $_.BaseName } | Sort-Object)
             Write-Log -Message ("-Service filter active: collecting {0} of {1} collectors: [{2}]" -f @($Modules).Count, @($AvailableServices).Count, ($MatchedNames -join ', ')) -Severity 'Info'
-
-            $UnmatchedServices = @($Service | Where-Object { $_ -notin $MatchedNames })
-            if (@($UnmatchedServices).Count -gt 0)
-            {
-                Write-Log -Message ("-Service: these requested names matched nothing and were ignored: [{0}]. Available: [{1}]." -f ($UnmatchedServices -join ', '), ($AvailableServices -join ', ')) -Severity 'Warning'
-            }
         }
 
         $Resource = $Resources | Select-Object -First $Resources.count
@@ -2283,12 +2286,32 @@ function ExecuteInventoryProcessing()
 
             Write-Log -Message ("START ({0}/{1}) {2}" -f $ModuleIndex, $ModuleTotal, $ModName) -NoConsole -ToDebugLog
 
+            # A collector that wrote its rows but could not read some of them for a passing reason (its retries
+            # spent on throttling, a timeout, a server error or a partial answer; Services/Compute/AVDUsers.ps1) adds one line here,
+            # read through its caller's scope. Its rows are kept, and it counts as a failed collector with
+            # Incomplete set, which keeps the subscription on the wrapper's retry list (Get-IncompleteDataReason).
+            $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
             try
             {
                 $Result = & $Module -Sub $Subscriptions -Resources $Resource -Task "Processing" -ResourceIdDictionary $(if ($Obfuscate.IsPresent) { $ResourceIdDictionary } else { $null })
                 $ConsecutiveCollectorFailures = 0
 
                 Write-Log -Message ("DONE  ({0}/{1}) {2}" -f $ModuleIndex, $ModuleTotal, $ModName) -NoConsole -ToDebugLog
+
+                if ($CollectorIncomplete.Count -gt 0)
+                {
+                    if ($null -eq $Global:CollectorFailures) { $Global:CollectorFailures = @() }
+                    $CollectorFailure = [pscustomobject]@{
+                        Id         = $SubscriptionID
+                        Module     = $ModName
+                        Message    = ($CollectorIncomplete -join ' ')
+                        Facts      = ''
+                        Incomplete = $true
+                    }
+                    $Global:CollectorFailures += $CollectorFailure
+                    $script:CollectorFailuresThisRun += $CollectorFailure
+                    Write-Log -Message ("Collector INCOMPLETE: {0}: {1} The rows it read are in this report; collect it again for the rest." -f $ModName, $CollectorFailure.Message) -Severity 'Error'
+                }
             }
             catch
             {
@@ -2888,14 +2911,34 @@ if (-not $RunAllSubs.IsPresent)
     if ($Service -and @($Service).Count -gt 0)
     {
         $PreFlightAvailableServices = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'Services') -Filter '*.ps1' -Recurse | ForEach-Object { $_.BaseName } | Sort-Object)
-        $PreFlightMatchedServices = @($Service | Where-Object { $_ -in $PreFlightAvailableServices })
+        # The collectors the run will pick, as the collector loop picks them (Select-RdaServiceCollector). Every
+        # name must be a collector: a run that collected only the names that are would leave the others out of the
+        # report with no error.
+        $PreFlightPick = Select-RdaServiceCollector -Names $PreFlightAvailableServices -Service $Service
+        $PreFlightMatchedServices = @($PreFlightPick.Selected)
         if (@($PreFlightMatchedServices).Count -eq 0)
         {
             Write-Host ("ERROR: -Service matched no collectors. Requested: [{0}]." -f ($Service -join ', ')) -ForegroundColor Red
             Write-Host ("Valid collector names: [{0}]" -f ($PreFlightAvailableServices -join ', ')) -ForegroundColor Yellow
             exit 1
         }
+        if (@($PreFlightPick.Unmatched).Count -gt 0)
+        {
+            Write-Host ("ERROR: -Service names that are no collector: [{0}]. Requested: [{1}]. The run stopped before it signed in or wrote a report." -f (@($PreFlightPick.Unmatched) -join ', '), ($Service -join ', ')) -ForegroundColor Red
+            Write-Host ("Valid collector names: [{0}]" -f ($PreFlightAvailableServices -join ', ')) -ForegroundColor Yellow
+            exit 1
+        }
         Write-Host ("Pre-flight: -Service will collect {0} of {1} collectors: [{2}]" -f @($PreFlightMatchedServices).Count, @($PreFlightAvailableServices).Count, ($PreFlightMatchedServices -join ', ')) -ForegroundColor Green
+    }
+
+    # A window from a day to the same day: the AVD user counts read the window's time from its start up to, not
+    # including, its end, which is no time at all, and no other window may stand in for the one the run was
+    # given. So such a window stops the run here.
+    $PreFlightSameDay = [datetime]::MinValue
+    if (-not [string]::IsNullOrEmpty($ConsumptionWindowStart) -and $ConsumptionWindowStart -ceq $ConsumptionWindowEnd -and [datetime]::TryParseExact($ConsumptionWindowStart, 'yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$PreFlightSameDay))
+    {
+        Write-Host ("ERROR: -ConsumptionWindowStart and -ConsumptionWindowEnd are the same day ({0}). Pass an end day after the start day. The run stopped before it signed in or wrote a report." -f $ConsumptionWindowStart) -ForegroundColor Red
+        exit 1
     }
 
     if (-not [string]::IsNullOrEmpty($ObfuscationDictionary))

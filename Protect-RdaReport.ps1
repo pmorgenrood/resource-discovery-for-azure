@@ -350,9 +350,11 @@ try
         # given this run's failures only). The diagnostics log is not used for this: a
         # stream worker's log also lists collectors that failed for an earlier subscription.
         $PageText = [System.IO.File]::ReadAllText((Join-Path $In $Expected.Html))
-        try { $FailedCollectors = @(Get-RdaPageFailedCollector -Html $PageText) }
+        # A collector it names as partly collected wrote its rows but not all of them (its retries spent): it is
+        # given to the masked page and the main summary as such (Incomplete), as a run gives it.
+        try { $FailedCollectors = @(Get-RdaPageFailedCollector -Html $PageText); $PartialCollectors = @(Get-RdaPagePartialCollector -Html $PageText) }
         catch { Stop-RdaOfflineMask ("{0}: the report page is cut off or not as a run writes it. Nothing was written." -f $ReportZip.Name) }
-        if (@($FailedCollectors | Where-Object { $_ -ne '(unnamed collector)' -and -not $Shape.Sections.ContainsKey($_) }).Count -gt 0) { Stop-RdaOfflineMask ("{0}: the report page names a collector this code does not have. Nothing was written." -f $ReportZip.Name) }
+        if (@(@($FailedCollectors) + @($PartialCollectors) | Where-Object { $_ -ne '(unnamed collector)' -and -not $Shape.Sections.ContainsKey($_) }).Count -gt 0) { Stop-RdaOfflineMask ("{0}: the report page names a collector this code does not have. Nothing was written." -f $ReportZip.Name) }
 
         # --- The run's subscriptions and resource rows, as the pull gave them ---
         $SubNames = [ordered]@{}
@@ -663,7 +665,7 @@ try
             # only a collector failure this report's page names is this subscription's.
             # The others stay <guid>, as a run writes a subscription it does not know.
             # The log lists the worker's earlier subscriptions first: a module's last entry is this one's.
-            $OwnModules = @($FailedCollectors)
+            $OwnModules = @(@($FailedCollectors) + @($PartialCollectors))
             $Entries = @($Parsed.CollectorFailures)
             for ($E = $Entries.Count - 1; $E -ge 0; $E--)
             {
@@ -680,7 +682,7 @@ try
 
         # The main summary counts each report's own collector failures (its page's), once,
         # with or without a diagnostics log.
-        $PerReportFailures.Add([pscustomobject]@{ CollectorFailures = @($FailedCollectors | ForEach-Object { [pscustomobject]@{ Id = $OnlySub; Module = $_; Message = '' } }) })
+        $PerReportFailures.Add([pscustomobject]@{ CollectorFailures = @(@($FailedCollectors | ForEach-Object { [pscustomobject]@{ Id = $OnlySub; Module = $_; Message = '' } }) + @($PartialCollectors | ForEach-Object { [pscustomobject]@{ Id = $OnlySub; Module = $_; Message = ''; Incomplete = $true } })) })
 
         $HtmlOut = Join-Path $Out $Expected.Html
         # A run over several subscriptions labels its page with their count, as the plain
@@ -711,7 +713,7 @@ try
         # A run writes the setup time on every page.
         if ($null -eq $PageSetup -or @([regex]::Matches($PageText, '<b>Setup and resource discovery:</b>|<b>Total collection \(all phases\):</b>')).Count -ne $(if ($null -ne $PageTotal) { 2 } else { 1 })) { Stop-RdaOfflineMask ("{0}: the report page's run times are not as a run writes them. Nothing was written." -f $ReportZip.Name) }
         $PageLabel = if ($PageText -match '<b>Subscription:</b> (\d+ subscriptions \(consolidated\))') { $Matches[1] } else { $null }
-        $null = & (Join-Path $PSScriptRoot 'Extension/Summary.ps1') -JsonFile $InvOut -HtmlFile $HtmlOut -Title ('Azure Resource Inventory - {0}' -f $ReportName) -SubscriptionName $PageLabel -TenantId $null -Version $ReportVersion -ExtractionRunTime $PageSetup -ReportingRunTime $PageTotal -PhaseTimings $PhaseTimings -PlatOS $PagePlat -ConsumptionFile $CsvOut -CollectorFailures @($FailedCollectors | ForEach-Object { [pscustomobject]@{ Module = $_ } }) *> $null
+        $null = & (Join-Path $PSScriptRoot 'Extension/Summary.ps1') -JsonFile $InvOut -HtmlFile $HtmlOut -Title ('Azure Resource Inventory - {0}' -f $ReportName) -SubscriptionName $PageLabel -TenantId $null -Version $ReportVersion -ExtractionRunTime $PageSetup -ReportingRunTime $PageTotal -PhaseTimings $PhaseTimings -PlatOS $PagePlat -ConsumptionFile $CsvOut -CollectorFailures @(@($FailedCollectors | ForEach-Object { [pscustomobject]@{ Module = $_ } }) + @($PartialCollectors | ForEach-Object { [pscustomobject]@{ Module = $_; Incomplete = $true } })) *> $null
         if (-not (Test-Path -LiteralPath $HtmlOut)) { Stop-RdaOfflineMask ("{0}: the report page could not be written. Nothing was written." -f $ReportZip.Name) }
 
         # --- The report zip, with the files a run puts in it, in its order ------
@@ -767,7 +769,18 @@ try
             catch { Stop-RdaOfflineMask 'MainSummary.html is cut off, or does not show the failures RunSummary.log counts. Nothing was written.' }
             $MainMetrics = $Marks.MetricsFailedSubs; $MainConsumption = $Marks.ConsumptionFailedSubs
             $Detailed = $HasRunSummary -and $Summary.Arguments.InvocationParameters.Contains('Detailed')
-            New-RdaAllSubHtmlSummary -RunOutputDirectory $WorkOut -HtmlFile $MainHtml -ReportFolders @($SubFolders) -CoverageLines $Coverage `
+            # A -Service run's main summary says which collectors it covers (the names its log's Parameters: section
+            # gives, as the wrapper picks them: Select-RdaServiceCollector on the Services folder's collectors). Only
+            # names of this code's collectors reach the masked page.
+            $MainService = [string[]]@()
+            if ($HasRunSummary -and $Summary.Arguments.InvocationParameters.Contains('Service'))
+            {
+                $CollectorNames = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'Services') -Filter '*.ps1' -File -Recurse | ForEach-Object { $_.BaseName } | Sort-Object -Unique)
+                $ServicePick = Select-RdaServiceCollector -Names $CollectorNames -Service @(([string]$Summary.Arguments.InvocationParameters['Service']) -split '[ ,]')
+                if ($ServicePick.Requested.Count -eq 0 -or $ServicePick.Unmatched.Count -gt 0) { Stop-RdaOfflineMask 'RunSummary.log names a -Service collector this code does not have. Nothing was written.' }
+                $MainService = [string[]]$ServicePick.Selected
+            }
+            New-RdaAllSubHtmlSummary -RunOutputDirectory $WorkOut -HtmlFile $MainHtml -ReportFolders @($SubFolders) -CoverageLines $Coverage -Service $MainService `
                 -FailedSubscriptions $Failed `
                 -ConsumptionFailedSubs $MainConsumption `
                 -MetricsFailedSubs $MainMetrics `

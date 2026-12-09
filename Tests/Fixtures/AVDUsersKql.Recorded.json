@@ -1,0 +1,170 @@
+{
+  "carried-and-ended-before-the-window": {
+    "Sha256": "ec6c68286c82fd13b68c08b327159bac939c266e42a4b2f3729642e84173a704",
+    "Columns": [
+      "Level",
+      "Pool",
+      "Host",
+      "MonthlyUsers",
+      "PeakConcurrentSessions",
+      "ConnectionCount"
+    ],
+    "Rows": [
+      [
+        "HostPool",
+        "/subscriptions/00000000-1111-2222-3333-444444444444/resourcegroups/rg-vdi/providers/microsoft.desktopvirtualization/hostpools/pool-a",
+        "",
+        0,
+        2,
+        0
+      ],
+      [
+        "SessionHost",
+        "/subscriptions/00000000-1111-2222-3333-444444444444/resourcegroups/rg-vdi/providers/microsoft.desktopvirtualization/hostpools/pool-a",
+        "h2.corp.example",
+        0,
+        2,
+        0
+      ]
+    ]
+  },
+  "open-at-window-start": {
+    "Sha256": "447d461f49fd4f614564c35d8669b75ce3b4f6f372f3feec2a8b9faf0f7ba8c6",
+    "Columns": [
+      "Level",
+      "Pool",
+      "Host",
+      "MonthlyUsers",
+      "PeakConcurrentSessions",
+      "ConnectionCount"
+    ],
+    "Rows": [
+      [
+        "HostPool",
+        "/subscriptions/00000000-1111-2222-3333-444444444444/resourcegroups/rg-vdi/providers/microsoft.desktopvirtualization/hostpools/pool-a",
+        "",
+        0,
+        1,
+        0
+      ],
+      [
+        "SessionHost",
+        "/subscriptions/00000000-1111-2222-3333-444444444444/resourcegroups/rg-vdi/providers/microsoft.desktopvirtualization/hostpools/pool-a",
+        "h2.corp.example",
+        0,
+        1,
+        0
+      ]
+    ]
+  },
+  "open-at-window-start-from-31-days-before": {
+    "Sha256": "d092afb2233ebb1a90a6959754522708833e4493b2869e06da0de59fbf1f2bf9",
+    "Columns": [
+      "Level",
+      "Pool",
+      "Host",
+      "MonthlyUsers",
+      "PeakConcurrentSessions",
+      "ConnectionCount"
+    ],
+    "Rows": [
+      [
+        "HostPool",
+        "/subscriptions/00000000-1111-2222-3333-444444444444/resourcegroups/rg-vdi/providers/microsoft.desktopvirtualization/hostpools/pool-a",
+        "",
+        0,
+        1,
+        0
+      ],
+      [
+        "SessionHost",
+        "/subscriptions/00000000-1111-2222-3333-444444444444/resourcegroups/rg-vdi/providers/microsoft.desktopvirtualization/hostpools/pool-a",
+        "h2.corp.example",
+        0,
+        1,
+        0
+      ]
+    ]
+  },
+  "open-at-window-start-past-the-retention": {
+    "Sha256": "d06d38afeac8b35426fcff6d281051c510f3c86a2f275c6550abe0c6bc6bf740",
+    "Columns": [
+      "Level",
+      "Pool",
+      "Host",
+      "MonthlyUsers",
+      "PeakConcurrentSessions",
+      "ConnectionCount"
+    ],
+    "Rows": []
+  },
+  "worked": {
+    "Sha256": "0526b7bd97f1497d98b86c9781a59769ceabe4e3b08f6d12b2e8a91394cbf211",
+    "Columns": [
+      "Level",
+      "Pool",
+      "Host",
+      "MonthlyUsers",
+      "PeakConcurrentSessions",
+      "ConnectionCount"
+    ],
+    "Rows": [
+      [
+        "HostPool",
+        "/subscriptions/00000000-1111-2222-3333-444444444444/resourcegroups/rg-vdi/providers/microsoft.desktopvirtualization/hostpools/pool-a",
+        "",
+        2,
+        3,
+        4
+      ],
+      [
+        "HostPool",
+        "/subscriptions/00000000-1111-2222-3333-444444444444/resourcegroups/rg-vdi/providers/microsoft.desktopvirtualization/hostpools/pool-b",
+        "",
+        2,
+        2,
+        2
+      ],
+      [
+        "HostPool",
+        "/subscriptions/00000000-1111-2222-3333-444444444444/resourcegroups/rg-vdi/providers/microsoft.desktopvirtualization/hostpools/pool-c",
+        "",
+        0,
+        1,
+        1
+      ],
+      [
+        "SessionHost",
+        "/subscriptions/00000000-1111-2222-3333-444444444444/resourcegroups/rg-vdi/providers/microsoft.desktopvirtualization/hostpools/pool-a",
+        "h1.corp.example",
+        2,
+        2,
+        3
+      ],
+      [
+        "SessionHost",
+        "/subscriptions/00000000-1111-2222-3333-444444444444/resourcegroups/rg-vdi/providers/microsoft.desktopvirtualization/hostpools/pool-a",
+        "h2.corp.example",
+        1,
+        1,
+        1
+      ],
+      [
+        "SessionHost",
+        "/subscriptions/00000000-1111-2222-3333-444444444444/resourcegroups/rg-vdi/providers/microsoft.desktopvirtualization/hostpools/pool-b",
+        "hb1.corp.example",
+        2,
+        2,
+        2
+      ],
+      [
+        "SessionHost",
+        "/subscriptions/00000000-1111-2222-3333-444444444444/resourcegroups/rg-vdi/providers/microsoft.desktopvirtualization/hostpools/pool-c",
+        "hc1.corp.example",
+        0,
+        1,
+        1
+      ]
+    ]
+  }
+}

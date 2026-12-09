@@ -701,6 +701,18 @@ Describe 'Get-RdaPageFailedCollector' {
     }
 }
 
+Describe 'Get-RdaPagePartialCollector' {
+    It 'reads the collectors a page names as partly collected, and refuses a banner that is cut or lists fewer than it counts' {
+        $Banner = '<div class="coverage-banner"><span class="coverage-icon">&#9888;</span><div><b>Partly collected:</b> 1 collector(s) could not read all of their rows after their retries (throttling, a timeout, a server error or a partial answer): <code>AVDUsers</code>. The rows they read are in the inventory file of this report (Inventory_*.json); collect the subscription again for the rest.</div></div>'
+        $Page = "<html><body>$Banner<p>x</p><script>`n</script>`n</body>`n</html>`n"
+        @(Get-RdaPagePartialCollector -Html $Page) | Should -Be @('AVDUsers')
+        @(Get-RdaPageFailedCollector -Html $Page).Count | Should -Be 0
+        @(Get-RdaPagePartialCollector -Html ($Page -replace [regex]::Escape($Banner), '')).Count | Should -Be 0
+        { Get-RdaPagePartialCollector -Html ($Page -replace '<code>AVDUsers</code>', '') } | Should -Throw '*fewer*'
+        { Get-RdaPagePartialCollector -Html ($Page -replace '\. The rows they read.*?</div></div>', '') } | Should -Throw '*banner is cut off*'
+    }
+}
+
 Describe 'ConvertFrom-RdaRunSummaryText detail lists' {
     BeforeAll {
         # As the wrapper writes it (Out-File) and the mask reads it (Get-Content): a message
@@ -747,6 +759,39 @@ Describe 'ConvertFrom-RdaRunSummaryText detail lists' {
             { ConvertFrom-RdaRunSummaryText -Lines $Lines[0..$HealthLast] } | Should -Throw '*detail list*' -Because ($Case.Keys -join ',')
             { ConvertFrom-RdaRunSummaryText -Lines $Lines[0..($Lines.Count - 2)] } | Should -Throw '*detail list*' -Because ($Case.Keys -join ',')
         }
+    }
+
+    It 'says the legacy log format by what it is in its comments, not by the builds that wrote it' {
+        $Tokens = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseFile($PSCommandPath, [ref]$Tokens, [ref]$null)
+        $Said = ((@($Tokens | Where-Object { $_.Kind -eq 'Comment' } | ForEach-Object { $_.Text -replace '^#\s?', '' })) -join ' ') -replace '\s+', ' '
+        $Said | Should -Not -Match 'fork main|the build before this one|an earlier build wrote'
+        $Said.Contains('A log in the legacy format the mask still reads') | Should -BeTrue
+    }
+
+    It 'reads the retry-limit detail lists under the heads an earlier build wrote' {
+        $Case = @{ RetryLimited = @([pscustomobject]@{ Name = 'Sub H'; Id = $script:Guid; Attempts = 3; Reason = 'x' }); MissingReports = @([pscustomobject]@{ Name = 'Sub H'; Id = $script:Guid }); MissingReportCount = 1 }
+        $Lines = script:Get-RoundTrip @(Get-RunSummaryLogContent @script:RsArgs @Case)
+        $Way = 'run the same command with -Resume -RetryLimitReached in place of -Fresh or -ResumeFailedOnly (it keeps what the unfinished run completed), or start a new run with -Fresh'
+        # A log in the legacy format the mask still reads: its two list heads and its count line name the way on
+        # in full, where the current format points at the guide.
+        $Tally = '  Report missing, retry limit reached : 1 (not in this zip; a run that continues this one does not collect these without -RetryLimitReached; to try them again, see Which flag to use below)'
+        $EarlierTally = '  Report missing, retry limit reached : 1 (not in this zip; a run that continues this one does not collect these without -RetryLimitReached; to try them again, {0})' -f $Way
+        $Lines | Should -Contain $Tally
+        $Earlier = @($Lines | ForEach-Object { $_.Replace('to try them again, see Which flag to use above):', ('to try them again, {0}):' -f $Way)).Replace($Tally, $EarlierTally) })
+        @($Earlier | Where-Object { $_ -like "*$Way*" }) | Should -HaveCount 3
+        $Earlier | Should -Contain $EarlierTally
+        $S = ConvertFrom-RdaRunSummaryText -Lines $Earlier
+        @($S.Arguments.RetryLimited).Count | Should -Be 1
+        # The mask writes this build's lines from it.
+        $RsArgs = $S.Arguments
+        $Masked = @(Get-RunSummaryLogContent @RsArgs -Obfuscated)
+        $Masked | Should -Contain $Tally
+        @($Masked | Where-Object { $_ -like "*$Way*" }) | Should -BeNullOrEmpty
+        # Still read as list heads: the lists hold their entries.
+        { ConvertFrom-RdaRunSummaryText -Lines @($Earlier | Where-Object { $_ -notlike '  - Sub H*' }) } | Should -Throw '*detail list*'
+        # Only that exact line is read as this build's: any other text there is refused.
+        { ConvertFrom-RdaRunSummaryText -Lines @($Earlier | ForEach-Object { $_.Replace($EarlierTally, $EarlierTally.Replace('-Fresh)', '-Fresh again)')) }) } | Should -Throw '*not as the run writes it*'
     }
 
     It 'keeps a reason''s own bullet line in its entry, and refuses a reason line that reads as a section, or a coverage line not as the run writes it' {
@@ -1137,8 +1182,8 @@ Describe 'The run summary and the diagnostics log read back write what a -Obfusc
         $Plain | Should -Contain '  Consumption sign-in skipped   : 2 subscription(s)'
         $Plain | Should -Contain 'Exit code:'
         $RunArgs.InvocationParameters['Obfuscate'] = [switch]::Present
-        # A -Obfuscate run's guide commands carry -Obfuscate.
-        $RunArgs.CommandSettings = Get-RetryCommandSettings -Settings (Get-RunDataSettings -Obfuscate $true -SkipMetrics $false -SkipConsumption $false -IncludeDisabled $false -IncludeNetworkResources $false) -DeviceLogin $false -SubscriptionID ''
+        # The masked log's guide keeps the plain run's commands (-Obfuscate off), which continue that run.
+        $RunArgs.CommandSettings = Get-RetryCommandSettings -Settings (Get-RunDataSettings -Obfuscate $false -SkipMetrics $false -SkipConsumption $false -IncludeDisabled $false -IncludeNetworkResources $false) -DeviceLogin $false -SubscriptionID ''
         $Expected = Get-RunSummaryLogContent @RunArgs -Obfuscated
         $Back = (ConvertFrom-RdaRunSummaryText -Lines $Plain).Arguments
         $Again = Get-RunSummaryLogContent @Back -Obfuscated
@@ -1171,7 +1216,8 @@ Describe 'The run summary and the diagnostics log read back write what a -Obfusc
             CoverageLines = @(Get-RunReportCoverageLines -Coverage ([pscustomobject]@{ InRun = 4; Visible = 5; ReportsInZip = 2; UnnamedMissing = 1; WithoutReport = $Without }))
             ConsumptionRecordCount = 701; HostVCpu = 32; HostRamGB = 61.4; Streams = 6; StreamsSource = 'auto'; Concurrency = 16; ConcurrencySource = 'auto'
         }
-        # The guide's commands carry the run's switches (-SkipMetrics, -DeviceLogin) and, with -Obfuscate, -Obfuscate: the same settings, as a run holds them.
+        # The guide's commands carry the run's switches (-SkipMetrics, -DeviceLogin), in the masked log too: they continue
+        # the plain run, whose settings a run that continues it must keep.
         $RunArgs.CommandSettings = Get-RetryCommandSettings -Settings (Get-RunDataSettings -Obfuscate $false -SkipMetrics $true -SkipConsumption $false -IncludeDisabled $false -IncludeNetworkResources $false) -DeviceLogin $true -SubscriptionID '00000000-0000-0000-0000-00000000000f'
         $RunArgs.CommandSettings['UseMetricsBatch'] = $true
         $Plain = Get-RunSummaryLogContent @RunArgs
@@ -1179,15 +1225,15 @@ Describe 'The run summary and the diagnostics log read back write what a -Obfusc
         $Kinds = @($Without | ForEach-Object { [pscustomobject]@{ Kind = $_.Kind } })
         $RunArgs.CoverageLines = @(Get-RunReportCoverageLines -Coverage ([pscustomobject]@{ InRun = 4; Visible = 5; ReportsInZip = 2; UnnamedMissing = 1; WithoutReport = $Kinds }) -Obfuscated)
         $RunArgs.InvocationParameters['Obfuscate'] = [switch]::Present
-        $RunArgs.CommandSettings = Get-RetryCommandSettings -Settings (Get-RunDataSettings -Obfuscate $true -SkipMetrics $true -SkipConsumption $false -IncludeDisabled $false -IncludeNetworkResources $false) -DeviceLogin $true -SubscriptionID '00000000-0000-0000-0000-00000000000f'
-        $RunArgs.CommandSettings['UseMetricsBatch'] = $true
         $Expected = Get-RunSummaryLogContent @RunArgs -Obfuscated
         $Back = (ConvertFrom-RdaRunSummaryText -Lines $Plain).Arguments
         $Again = Get-RunSummaryLogContent @Back -Obfuscated
         @($Again | Where-Object { $_ -notlike 'Generated (UTC)*' }) | Should -Be @($Expected | Where-Object { $_ -notlike 'Generated (UTC)*' })
         ($Again -join "`n") | Should -Not -Match 'Sub |id-|Contoso|boom'
         # The guide is read back as the run writes it, with the placeholders and the switches; a changed guide is refused.
-        ($Again -join "`n") | Should -Match '-TenantID <tenant id> -SubscriptionID <subscription id> -Resume -Obfuscate -SkipMetrics -DeviceLogin -UseMetricsBatch'
+        ($Again -join "`n") | Should -Match '-TenantID <tenant id> -SubscriptionID <subscription id> -Resume -SkipMetrics -DeviceLogin -UseMetricsBatch \(it continues'
+        @($Again | Where-Object { $_ -match '\./Run-AllSubscriptions\.ps1 [^(]*-Obfuscate' }).Count | Should -Be 0
+        $Again | Should -Contain '  Masked after the run: this run did not use -Obfuscate, and the commands above continue it as it ran. When it is complete, mask its consolidated zip again: ./Protect-RdaReport.ps1 -Path <AllSubscriptions_ResourcesReport_*.zip>'
         ($Again -join "`n") | Should -Not -Match '00000000-0000-0000-0000-00000000000f'
         { ConvertFrom-RdaRunSummaryText -Lines @($Plain -replace '-Resume -SkipMetrics -DeviceLogin -UseMetricsBatch \(it continues', '-Resume -DeviceLogin -SkipMetrics -UseMetricsBatch (it continues') } | Should -Throw
         # A switch of the guide the run was not given, or one it was given that the guide leaves out, is refused.
@@ -1249,6 +1295,44 @@ Describe 'The run summary and the diagnostics log read back write what a -Obfusc
             @(Get-Content -LiteralPath $AgainFile | Where-Object { $_ -notlike 'Generated (UTC)*' }) | Should -Be @(Get-Content -LiteralPath $ExpectedFile | Where-Object { $_ -notlike 'Generated (UTC)*' })
             (Get-Content -LiteralPath $AgainFile -Raw) | Should -Not -Match 'vm-secret-01|boom|Contoso'
             (ConvertFrom-RdaDiagnosticsText -Lines (Get-Content -LiteralPath $AgainFile)).Obfuscated | Should -BeTrue
+        }
+        finally
+        {
+            Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue
+            $Global:CollectorFailures = @(); $Global:MetricsFailedSubs = @(); $Global:ConsumptionFailedSubs = @(); $Global:FreeTextDictionary = $null
+        }
+    }
+
+    It 'names a collector that wrote some of its rows partly collected, never as a plain failure, in the plain diagnostics log, the masked one read back from it, and the run summary' {
+        $Dir = Join-Path ([IO.Path]::GetTempPath()) ('RdaDiagPartly_' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $Dir | Out-Null
+        try
+        {
+            $Global:ResourceIdDictionary = $null; $Global:ResourceNameDictionary = $null; $Global:ResourceSubscriptionDictionary = $null; $Global:ResourceResourceGroupDictionary = $null; $Global:TagValueDictionary = $null; $Global:FreeTextDictionary = $null
+            $Sub = '11111111-2222-3333-4444-555555555555'
+            $Failures = @(
+                [pscustomobject]@{ Id = $Sub; Module = 'AVDUsers'; Message = 'AVD user counts: 1 of 2 host pool(s) not read after their retries (Throttled).'; Facts = ''; Incomplete = $true },
+                [pscustomobject]@{ Id = $Sub; Module = 'VMSS'; Message = 'boom'; Facts = '' })
+            $Global:CollectorFailures = $Failures; $Global:MetricsFailedSubs = @(); $Global:ConsumptionFailedSubs = @()
+            $Partly = '^  \[sub [^\]]*\] AVDUsers \(partly collected\): '
+            $Threw = '^  \[sub [^\]]*\] VMSS: '
+            $Plain = @(Get-Content -LiteralPath (Write-RdaShareableDiagnosticsLog -DefaultPath ($Dir + '/') -ReportName 'P' -RunDateTime '1' -Version '3.2.3' -PhaseTimings ([ordered]@{})))
+            @($Plain -cmatch $Partly).Count | Should -Be 1
+            @($Plain -cmatch $Threw).Count | Should -Be 1
+            @($Plain -cmatch '^  \[sub [^\]]*\] AVDUsers: ').Count | Should -Be 0
+            $Parsed = ConvertFrom-RdaDiagnosticsText -Lines $Plain -ReportFolder 'ResourcesReport1'
+            $Parsed.CollectorFailures[0].Module | Should -BeExactly 'AVDUsers'
+            $Parsed.CollectorFailures[0].Incomplete | Should -BeTrue
+            $Parsed.CollectorFailures[1].Module | Should -BeExactly 'VMSS'
+            $Parsed.CollectorFailures[1].PSObject.Properties['Incomplete'] | Should -BeNullOrEmpty
+            $Global:CollectorFailures = @($Parsed.CollectorFailures)
+            $Masked = @(Get-Content -LiteralPath (Write-RdaShareableDiagnosticsLog -DefaultPath ($Dir + '/') -ReportName 'A' -RunDateTime '1' -Version $Parsed.Version -PhaseTimings $Parsed.PhaseTimings -Obfuscated))
+            @($Masked -cmatch $Partly).Count | Should -Be 1
+            @($Masked -cmatch $Threw).Count | Should -Be 1
+            # The run summary's collector detail, written in a plain run only.
+            $Summary = @(Get-RunSummaryLogContent -InvocationParameters @{} -Version '3.2.3' -Visible 1 -Eligible 1 -Processed 1 -CollectorFailures $Failures)
+            @($Summary -clike "  - ``[sub $Sub``] AVDUsers (partly collected): AVD user counts: *").Count | Should -Be 1
+            @($Summary -clike "  - ``[sub $Sub``] VMSS: boom").Count | Should -Be 1
         }
         finally
         {
@@ -1675,6 +1759,189 @@ Describe 'Protect-RdaReport.ps1 takes a consolidated zip, an unzipped one, and a
         (script:Read-Zip $Zip)['MainSummary.html'] | Should -Match '1 collector failure'
     }
 
+    It 'counts a collector its page names as partly collected as such in the main summary, never as a failure' {
+        $Copy = Join-Path $script:Work 'partial'
+        Copy-Item -LiteralPath $script:Bundle -Destination $Copy -Recurse
+        $InnerZip = @(Get-ChildItem -LiteralPath $Copy -Filter 'ResourcesReport_*.zip')[0].FullName
+        $Archive = [System.IO.Compression.ZipFile]::Open($InnerZip, 'Update')
+        try
+        {
+            @($Archive.Entries | Where-Object { $_.Name -like 'Diagnostics_*' }) | ForEach-Object { $_.Delete() }
+            $Page = @($Archive.Entries | Where-Object { $_.Name -like '*.html' })[0]
+            $R = [IO.StreamReader]::new($Page.Open()); $T = $R.ReadToEnd(); $R.Dispose()
+            $Name = $Page.FullName; $Page.Delete()
+            $E = $Archive.CreateEntry($Name); $W = [IO.StreamWriter]::new($E.Open()); $W.Write(($T -replace '<body>', '<body><div class="coverage-banner"><span class="coverage-icon">&#9888;</span><div><b>Partly collected:</b> 1 collector(s) could not read all of their rows after their retries (throttling, a timeout, a server error or a partial answer): <code>AVDUsers</code>. The rows they read are in the inventory file of this report (Inventory_*.json); collect the subscription again for the rest.</div></div>')); $W.Dispose()
+        }
+        finally { $Archive.Dispose() }
+        $Out = Join-Path $script:Work 'out-partial'
+        $Run = script:Invoke-Protect -Path $Copy -Out $Out
+        $Run.ExitCode | Should -Be 0 -Because ($Run.Text -join ' | ')
+        $Zip = @(Get-ChildItem -LiteralPath $Out -Filter 'AllSubscriptions_*.zip')[0].FullName
+        $Files = script:Read-Zip $Zip
+        $Files['MainSummary.html'] | Should -Match '<b>1 collector\(s\) partly collected</b>'
+        $Files['MainSummary.html'] | Should -Not -Match 'collector failure'
+    }
+
+    It 'masks a plain -Service AVD bundle <Case>, and keeps its collectors in the main summary and the run summary' -ForEach @(
+        @{ Case = 'whose run summary has the guide (work left)'; WorkLeft = $true }
+        @{ Case = 'whose run summary has no guide'; WorkLeft = $false }
+    ) {
+        # Work left: a metrics sign-in skip, which keeps the subscription on the retry list. None: no failure at all,
+        # so the run summary has no guide.
+        $Skipped = @(if ($WorkLeft) { [pscustomobject]@{ Name = 'Demo Subscription'; Id = '12345678-1234-1234-1234-123456789012'; Message = 'auth' } })
+        # A plain -Service AVD run: its main summary names the collectors it covers, and its run summary the
+        # -Service it was given, in the Parameters section and in every command of its guide.
+        $Copy = Join-Path $script:Work ('service-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        Copy-Item -LiteralPath $script:Bundle -Destination $Copy -Recurse
+        $Stamp = (Split-Path -Leaf $script:PlainRun.ZipPath) -replace '^ResourcesReport_(.+)\.zip$', '$1'
+        New-RdaAllSubHtmlSummary -RunOutputDirectory (Join-Path $script:Work 'run') -HtmlFile (Join-Path $Copy 'MainSummary.html') -ReportFolders @("ResourcesReport$Stamp") -Service @('AVD', 'AVDUsers') -MetricsFailedSubs @($Skipped | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Id = $_.Id; Message = $_.Message; ReportFolder = "ResourcesReport$Stamp" } }) *> $null
+        (Get-Content -LiteralPath (Join-Path $Copy 'MainSummary.html') -Raw) -replace 'href="ResourcesReport', 'href="HTML' | Set-Content -LiteralPath (Join-Path $Copy 'MainSummary.html') -NoNewline
+        $Scope = 'This run collected only these collectors (-Service): AVD, AVDUsers.'
+        (Get-Content -LiteralPath (Join-Path $Copy 'MainSummary.html') -Raw) | Should -Match ([regex]::Escape($Scope))
+        $Settings = Get-RetryCommandSettings -Settings (Get-RunDataSettings -Obfuscate $false -SkipMetrics $false -SkipConsumption $false -IncludeDisabled $false -IncludeNetworkResources $false) -DeviceLogin $false -Service @('AVD')
+        $Lines = Get-RunSummaryLogContent -InvocationParameters ([ordered]@{ ParallelStreams = 2; Service = [string[]]@('AVD') }) -CommandSettings $Settings -WorkLeft:$WorkLeft -Version '3.2.3' -StartTime ([datetime]'2026-11-13 08:00:00') -EndTime ([datetime]'2026-11-13 09:00:00') -Visible 1 -Eligible 1 -Processed 1 -CoverageLines @('1 subscription(s) in this run (1 visible to the tenant), 1 report(s) in this zip.') -ConsumptionRecordCount 7 -MetricsFailedSubs $Skipped
+        @($Lines | Where-Object { $_ -like "*./Run-AllSubscriptions.ps1 -TenantID <tenant id> -Service 'AVD' -Resume (it continues*" }).Count | Should -Be $(if ($WorkLeft) { 1 } else { 0 })
+        $Lines | Set-Content -LiteralPath (Join-Path $Copy 'RunSummary.log')
+
+        $Out = Join-Path $script:Work ('out-' + (Split-Path -Leaf $Copy))
+        $Run = script:Invoke-Protect -Path $Copy -Out $Out
+        $Run.ExitCode | Should -Be 0 -Because ($Run.Text -join ' | ')
+        $Files = script:Read-Zip @(Get-ChildItem -LiteralPath $Out -Filter 'AllSubscriptions_*.zip')[0].FullName
+        $Files['MainSummary.html'] | Should -Match ([regex]::Escape($Scope))
+        $Files['MainSummary.html'] | Should -Match ([regex]::Escape('<div class="l">Total resources (AVD, AVDUsers only)</div>'))
+        $Files['RunSummary.log'] | Should -Match '(?m)^  -Service <value omitted>\r?$'
+        # The masked guide keeps the plain run's commands (a masked -Service run needs a dictionary this run had
+        # not), and says to mask the finished run again.
+        $Masked = @(([string]$Files['RunSummary.log']) -split "`n" | ForEach-Object { $_.TrimEnd("`r") })
+        @($Masked | Where-Object { $_ -like "*./Run-AllSubscriptions.ps1 -TenantID <tenant id> -Service 'AVD' -Resume (it continues*" }).Count | Should -Be $(if ($WorkLeft) { 1 } else { 0 })
+        @($Masked | Where-Object { $_ -match '\./Run-AllSubscriptions\.ps1 [^(]*-Obfuscate' }).Count | Should -Be 0
+        @($Masked | Where-Object { $_ -ceq '  Masked after the run: this run did not use -Obfuscate, and the commands above continue it as it ran. When it is complete, mask its consolidated zip again: ./Protect-RdaReport.ps1 -Path <AllSubscriptions_ResourcesReport_*.zip>' }).Count | Should -Be $(if ($WorkLeft) { 1 } else { 0 })
+    }
+
+    It 'prints in the masked guide of a plain <Kind> only commands the wrapper takes, which continue that run (<Case>)' -ForEach @(
+        @{ Kind = '-Service run'; Case = 'of every subscription'; SubscriptionID = ''; Service = @('AVD') }
+        @{ Kind = '-Service run'; Case = 'of one subscription'; SubscriptionID = '12345678-1234-1234-1234-123456789012'; Service = @('AVD') }
+        @{ Kind = 'run without -Service'; Case = 'of every subscription'; SubscriptionID = ''; Service = @() }
+        @{ Kind = 'run without -Service'; Case = 'of one subscription'; SubscriptionID = '12345678-1234-1234-1234-123456789012'; Service = @() }
+    ) {
+        # The wrapper's own checks of its parameters, the ones it runs before PowerShell 7 is offered: its param
+        # block and the statements from the first of them to that offer, run in a new pwsh (they exit). Past them,
+        # the probe prints the parameters PowerShell bound for the command.
+        $Wrapper = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:RepoRoot 'Run-AllSubscriptions.ps1'), [ref]$null, [ref]$null)
+        $Body = @($Wrapper.EndBlock.Statements)
+        $From = @(0..($Body.Count - 1) | Where-Object { $Body[$_].Extent.Text.StartsWith('$EarlyServiceNamed = ', [System.StringComparison]::Ordinal) })
+        $To = @(0..($Body.Count - 1) | Where-Object { $Body[$_] -is [System.Management.Automation.Language.IfStatementAst] -and $Body[$_].Clauses[0].Item1.Extent.Text -match 'PSVersion\.Major -lt 7' })
+        $From.Count | Should -Be 1
+        $To.Count | Should -Be 1
+        $Checks = @($Body[$From[0]..($To[0] - 1)] | ForEach-Object { $_.Extent.Text }) -join "`n"
+        $Checks | Should -Match ([regex]::Escape('-Obfuscate with -Service needs -SubscriptionID and -ObfuscationDictionary'))
+        $Probe = Join-Path $script:Work ('early-checks-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.ps1')
+        $Bound = 'Write-Output (''BOUND '' + (ConvertTo-Json -Compress -InputObject ([ordered]@{ Names = @($PSBoundParameters.Keys); TenantID = $TenantID; SubscriptionID = [string]$SubscriptionID; Service = @($Service) })))'
+        Set-Content -LiteralPath $Probe -Value ($Wrapper.ParamBlock.Extent.Text + "`n" + $Checks + "`nWrite-Output 'PASSED'`n" + $Bound + "`n") -Encoding utf8
+        # A printed command with its placeholders filled in, as the reader runs it, through those checks.
+        $Check = {
+            param([string]$Arguments)
+            $Text = $Arguments.Replace('<tenant id>', '00000000-0000-0000-0000-0000000000aa').Replace('<subscription id>', '12345678-1234-1234-1234-123456789012').Replace('<dictionary file>', 'dictionary.json')
+            $Ast = [System.Management.Automation.Language.Parser]::ParseInput(('x ' + $Text), [ref]$null, [ref]$null)
+            $Argv = @(@($Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.CommandAst] }, $true))[0].CommandElements | Select-Object -Skip 1 | ForEach-Object {
+                    if ($_ -is [System.Management.Automation.Language.CommandParameterAst]) { '-' + $_.ParameterName }
+                    elseif ($_ -is [System.Management.Automation.Language.ArrayLiteralAst]) { (@($_.Elements | ForEach-Object { $_.Value }) -join ',') }
+                    else { [string]$_.Value } })
+            $Out = @(& $script:Pwsh -NoProfile -NonInteractive -File $Probe @Argv 2>&1 | ForEach-Object { [string]$_ })
+            [pscustomobject]@{ ExitCode = $LASTEXITCODE; Text = $Out; Bound = @($Out | Where-Object { $_.StartsWith('BOUND ', [System.StringComparison]::Ordinal) } | ForEach-Object { $_.Substring(6) | ConvertFrom-Json }) }
+        }
+        # The probe refuses what the wrapper refuses: a masked -Service command with no dictionary.
+        $Refused = & $Check "-TenantID <tenant id> -Service 'AVD' -Resume -Obfuscate"
+        $Refused.ExitCode | Should -Be 1
+        ($Refused.Text -join "`n") | Should -Match 'needs -SubscriptionID and -ObfuscationDictionary'
+
+        # A plain run with work left (a metrics sign-in skip), as the test above builds it, with -IncludeDisabled
+        # and -DeviceLogin, so its commands carry a run setting and a switch. A -Service AVD run's main summary
+        # names its collectors; the main summary of a run without -Service is the bundle's own.
+        $Skipped = @([pscustomobject]@{ Name = 'Demo Subscription'; Id = '12345678-1234-1234-1234-123456789012'; Message = 'auth' })
+        $Copy = Join-Path $script:Work ('plain-run-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        Copy-Item -LiteralPath $script:Bundle -Destination $Copy -Recurse
+        $Stamp = (Split-Path -Leaf $script:PlainRun.ZipPath) -replace '^ResourcesReport_(.+)\.zip$', '$1'
+        if ($Service.Count -gt 0)
+        {
+            New-RdaAllSubHtmlSummary -RunOutputDirectory (Join-Path $script:Work 'run') -HtmlFile (Join-Path $Copy 'MainSummary.html') -ReportFolders @("ResourcesReport$Stamp") -Service @('AVD', 'AVDUsers') -MetricsFailedSubs @($Skipped | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Id = $_.Id; Message = $_.Message; ReportFolder = "ResourcesReport$Stamp" } }) *> $null
+            (Get-Content -LiteralPath (Join-Path $Copy 'MainSummary.html') -Raw) -replace 'href="ResourcesReport', 'href="HTML' | Set-Content -LiteralPath (Join-Path $Copy 'MainSummary.html') -NoNewline
+        }
+        $RunSet = Get-RunDataSettings -Obfuscate $false -SkipMetrics $false -SkipConsumption $false -IncludeDisabled $true -IncludeNetworkResources $false
+        $Settings = Get-RetryCommandSettings -Settings $RunSet -DeviceLogin $true -SubscriptionID $SubscriptionID -Service $Service
+        $Given = [ordered]@{ ParallelStreams = 2; IncludeDisabled = [switch]::Present; DeviceLogin = [switch]::Present }
+        if ($Service.Count -gt 0) { $Given['Service'] = [string[]]$Service }
+        $Lines = Get-RunSummaryLogContent -InvocationParameters $Given -CommandSettings $Settings -WorkLeft -Version '3.2.3' -StartTime ([datetime]'2026-11-13 08:00:00') -EndTime ([datetime]'2026-11-13 09:00:00') -Visible 1 -Eligible 1 -Processed 1 -CoverageLines @('1 subscription(s) in this run (1 visible to the tenant), 1 report(s) in this zip.') -ConsumptionRecordCount 7 -MetricsFailedSubs $Skipped
+        $Lines | Set-Content -LiteralPath (Join-Path $Copy 'RunSummary.log')
+        $Out = Join-Path $script:Work ('out-' + (Split-Path -Leaf $Copy))
+        $Run = script:Invoke-Protect -Path $Copy -Out $Out
+        $Run.ExitCode | Should -Be 0 -Because ($Run.Text -join ' | ')
+        $Masked = @(([string](script:Read-Zip @(Get-ChildItem -LiteralPath $Out -Filter 'AllSubscriptions_*.zip')[0].FullName)['RunSummary.log']) -split "`n" | ForEach-Object { $_.TrimEnd("`r") })
+        $Commands = @($Masked | ForEach-Object { [regex]::Match($_, '\./Run-AllSubscriptions\.ps1 (.+?) \(') } | Where-Object { $_.Success } | ForEach-Object { $_.Groups[1].Value })
+        # Run stopped part way, Retry only the retry list, Past the retry limit, Start over.
+        $Commands.Count | Should -Be 4
+
+        # The unfinished plain run's resume state, under the key and the name the wrapper gives it
+        # (Get-ResumeStateScope, Get-ResumeStatePath), with that run's settings.
+        $Root = Join-Path $script:Work ('state-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory -Path $Root | Out-Null
+        $StateScope = Get-ResumeStateScope -Tenant '00000000-0000-0000-0000-0000000000aa' -SubscriptionID $SubscriptionID -Service $Service
+        $State = [ordered]@{ TenantID = $StateScope; CompletedSubscriptionIds = @(); FailedAttempts = @([ordered]@{ Id = '12345678-1234-1234-1234-123456789012'; Name = 'Demo Subscription'; Attempts = 1; LastFailedAt = '2026-11-13T09:00:00Z'; Reason = 'Metrics incomplete: auth' }) }
+        $Record = New-ResumeRunInfo -StartedAt ([datetime]::UtcNow.AddHours(-1)) -Settings $RunSet -Window (Get-ConsumptionWindow)
+        foreach ($Key in @($Record.Keys)) { $State[$Key] = $Record[$Key] }
+        ConvertTo-Json -InputObject $State -Depth 5 | Set-Content -LiteralPath (Get-ResumeStatePath -InventoryRoot $Root -Tenant $StateScope)
+        # How the wrapper starts from that state with the parameters bound for a command (Get-RunStartView, with the
+        # settings, key and switches the wrapper takes from them).
+        $Start = {
+            param($Parsed)
+            $On = { param([string]$Name) @($Parsed.Names) -contains $Name }
+            $Scope = Get-ResumeStateScope -Tenant ([string]$Parsed.TenantID) -SubscriptionID $(if (& $On 'SubscriptionID') { [string]$Parsed.SubscriptionID } else { '' }) -Service @($Parsed.Service)
+            $Set = Get-RunDataSettings -Obfuscate (& $On 'Obfuscate') -SkipMetrics (& $On 'SkipMetrics') -SkipConsumption (& $On 'SkipConsumption') -IncludeDisabled (& $On 'IncludeDisabled') -IncludeNetworkResources (& $On 'IncludeNetworkResources')
+            (Get-RunStartView -InventoryRoot $Root -ResumeStateFile (Get-ResumeStatePath -InventoryRoot $Root -Tenant $Scope) -Key $Scope -Resume (& $On 'Resume') -ResumeFailedOnly (& $On 'ResumeFailedOnly') -Fresh (& $On 'Fresh') -Settings $Set -OneSubscription:(& $On 'SubscriptionID')).RunStart
+        }
+        foreach ($Command in $Commands)
+        {
+            $R = & $Check $Command
+            $R.ExitCode | Should -Be 0 -Because ($Command + ': ' + ($R.Text -join ' | '))
+            $R.Text | Should -Contain 'PASSED'
+            $R.Bound.Count | Should -Be 1
+            # The plain run's settings, so the command continues that run (a run with other settings stops), and
+            # -Fresh starts a new one.
+            $Go = & $Start $R.Bound[0]
+            $Want = if (@($R.Bound[0].Names) -contains 'Fresh') { 'New fresh' } else { 'Continue continue' }
+            ('{0} {1}' -f $Go.Mode, $Go.Reason) | Should -Be $Want -Because ($Command + ': ' + (@($Go.Lines | ForEach-Object { $_.Text }) -join ' | '))
+            $Command | Should -Not -Match '-Obfuscate'
+        }
+        # The same check stops a command of that run with -Obfuscate: the resume state holds it off.
+        $Masking = & $Check $Commands[0]
+        $Masking.Bound[0].Names = @($Masking.Bound[0].Names) + 'Obfuscate'
+        $Stop = & $Start $Masking.Bound[0]
+        ('{0} {1} {2}' -f $Stop.Mode, $Stop.Reason, $Stop.ExitCode) | Should -Be 'Stop settings-differ 1'
+        $Sub = if ($SubscriptionID) { ' -SubscriptionID <subscription id>' } else { '' }
+        $Svc = if ($Service.Count -gt 0) { " -Service 'AVD'" } else { '' }
+        $Commands[0] | Should -BeExactly ("-TenantID <tenant id>$Sub$Svc -Resume -IncludeDisabled -DeviceLogin")
+        $Masked | Should -Contain '  Settings: a run that continues this one must use the settings of the unfinished run (-IncludeDisabled); the commands above carry them. To change them, start over with -Fresh.'
+        $Masked | Should -Contain '  Masked after the run: this run did not use -Obfuscate, and the commands above continue it as it ran. When it is complete, mask its consolidated zip again: ./Protect-RdaReport.ps1 -Path <AllSubscriptions_ResourcesReport_*.zip>'
+        ($Masked -join "`n") | Should -Not -Match '12345678-1234-1234-1234-123456789012|Demo Subscription'
+        # The offline mask's guide says so.
+        $Doc = (Get-Content -LiteralPath (Join-Path $script:RepoRoot 'docs/offline-obfuscate.md') -Raw) -replace '\s+', ' '
+        $Doc.Contains('The `Which flag to use` guide in the masked `RunSummary.log` keeps the plain run''s own commands, without `-Obfuscate`, so they continue that run', [System.StringComparison]::Ordinal) | Should -BeTrue
+    }
+
+    It 'refuses a plain -Service bundle whose run summary names a collector this code does not have' {
+        $Copy = Join-Path $script:Work ('service-x-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        Copy-Item -LiteralPath $script:Bundle -Destination $Copy -Recurse
+        # As the run writes it: the guide's commands carry the same -Service.
+        $Settings = Get-RetryCommandSettings -Settings (Get-RunDataSettings -Obfuscate $false -SkipMetrics $false -SkipConsumption $false -IncludeDisabled $false -IncludeNetworkResources $false) -DeviceLogin $false -Service @('Avdx')
+        $Lines = Get-RunSummaryLogContent -InvocationParameters ([ordered]@{ ParallelStreams = 2; Service = [string[]]@('Avdx') }) -CommandSettings $Settings -WorkLeft -Version '3.2.3' -StartTime ([datetime]'2026-11-13 08:00:00') -EndTime ([datetime]'2026-11-13 09:00:00') -Visible 1 -Eligible 1 -Processed 1 -CoverageLines @('1 subscription(s) in this run (1 visible to the tenant), 1 report(s) in this zip.') -ConsumptionRecordCount 7 -MetricsFailedSubs @([pscustomobject]@{ Name = 'Demo Subscription'; Id = '12345678-1234-1234-1234-123456789012'; Message = 'auth' })
+        $Lines | Set-Content -LiteralPath (Join-Path $Copy 'RunSummary.log')
+        $Out = Join-Path $script:Work ('out-' + (Split-Path -Leaf $Copy))
+        $Run = script:Invoke-Protect -Path $Copy -Out $Out
+        $Run.ExitCode | Should -Not -Be 0
+        ($Run.Text -join "`n") | Should -Match 'RunSummary.log names a -Service collector this code does not have'
+        @(Get-ChildItem -LiteralPath $Out -Recurse -File -Force -ErrorAction SilentlyContinue).Count | Should -Be 0
+    }
+
     It 'refuses an output folder that links into the report folder it masks (exit 2)' {
         $Link = Join-Path $script:Work 'out-link'
         New-Item -ItemType Directory -Path (Join-Path $script:Bundle 'inside') | Out-Null
@@ -1864,6 +2131,15 @@ Describe 'Protect-RdaReport.ps1 masks what a plain report holds only in part as 
     AfterAll {
         Remove-RdaTestReportZip $script:PlainRun
         if ($script:Work) { Remove-Item -LiteralPath $script:Work -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
+    It 'keeps the partly collected banner of the plain page on the masked page, never as missing' {
+        $Banner = '<div class="coverage-banner"><span class="coverage-icon">&#9888;</span><div><b>Partly collected:</b> 1 collector(s) could not read all of their rows after their retries (throttling, a timeout, a server error or a partial answer): <code>AVDUsers</code>. The rows they read are in the inventory file of this report (Inventory_*.json); collect the subscription again for the rest.</div></div>'
+        $M = & $script:Masked (& $script:Change @{ 'ResourcesReport_*.html' = { param($T) $T -replace '<body>', ('<body>' + $Banner) }.GetNewClosure() })
+        $Page = $M.Members[@($M.Members.Keys | Where-Object { $_ -like '*.html' })[0]]
+        @(Get-RdaPagePartialCollector -Html $Page) | Should -Be @('AVDUsers')
+        @(Get-RdaPageFailedCollector -Html $Page).Count | Should -Be 0
+        $Page | Should -Not -MatchExactly 'MISSING'
     }
 
     It 'gives a metric record of a resource no inventory row holds the group token of its own id' {

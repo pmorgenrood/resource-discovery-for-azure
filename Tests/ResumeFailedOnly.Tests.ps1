@@ -75,7 +75,9 @@ $Global:ResourceCount = 1
     $OwedAt = script:Find-TopIndex -After $MainSummaryAt -What 'the retry-owed count' -Match { param($s) $s.Extent.Text.StartsWith('$RetryOwedCount = ') }
     $ClearStartAt = script:Find-TopIndex -After $OwedAt -What 'the start of the resume-state clear' -Match { param($s) $s.Extent.Text -eq '$CleanRun = $false' }
     $ClearAt = script:Find-TopIndex -After $ClearStartAt -What 'the clean-run resume-state clear' -Match { param($s) $s -is [System.Management.Automation.Language.IfStatementAst] -and $s.Extent.Text.Contains('Resume state cleared (clean run).') }
-    $CleanupText = (script:Join-Top -From ($MainSummaryAt + 1) -To $OwedAt) + "`n" + (script:Join-Top -From $ClearStartAt -To $ClearAt)
+    # The clear reads its condition from $ClearStateDue, which the wrapper sets above the clear, with the exit code.
+    $ClearDueText = @($Top | Where-Object { $_.Extent.Text.StartsWith('$ClearStateDue = ') } | ForEach-Object { $_.Extent.Text }) -join "`n"
+    $CleanupText = (script:Join-Top -From ($MainSummaryAt + 1) -To $OwedAt) + "`n" + $ClearDueText + "`n" + (script:Join-Top -From $ClearStartAt -To $ClearAt)
 
     # The summary's retry advice: from the failed-subscriptions block to the execution time.
     $AdviceAt = script:Find-TopIndex -After $OwedAt -What 'the failed-subscriptions summary' -Match { param($s) $s -is [System.Management.Automation.Language.IfStatementAst] -and $s.Clauses[0].Item1.Extent.Text -eq '$FailedSubscriptions.Count -gt 0' -and $s.Extent.Text.Contains('Subscriptions Failed:') }

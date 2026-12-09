@@ -1147,7 +1147,7 @@ Describe 'Run-AllSubscriptions.ps1 up-front role check' {
         )
     }
 
-    It 'stops with exit 1 when none is readable without -Resume, even with completed subscriptions recorded' {
+    It 'stops with exit 1 when none is readable on a run that does not continue the unfinished run (-Resume not in effect), even with completed subscriptions recorded' {
         $script:CompletedIds = @('sub-b')
         $script:Subscriptions = @([pscustomobject]@{ Id = 'sub-b'; Name = 'Bravo' }, [pscustomobject]@{ Id = 'sub-c'; Name = 'Charlie' })
         { . $script:GateBlock } | Should -Throw 'EXIT 1'
@@ -1648,7 +1648,9 @@ Describe 'Write-PendingRetrySkippedSummary (skipped subscriptions on the retry l
 
     It 'is called in the wrapper between the Pending Retries line and its advice' {
         $Wrapper = Get-Content -Path (Join-Path $script:RepoRoot 'Run-AllSubscriptions.ps1') -Raw
-        $Wrapper | Should -Match ('"Pending Retries: [^\r\n]*\r?\n(\s*#[^\n]*\n)*\s*' + [regex]::Escape('Write-PendingRetrySkippedSummary -FailedAttempts $FailedAttempts -Decision $AccessDecision') + '\r?\n(\s*' + [regex]::Escape('Write-NotCountedRetrySummary -FailedAttempts $FailedAttempts') + '\r?\n)?\s*' + [regex]::Escape('Write-Host "Re-run with -ResumeFailedOnly to retry them."'))
+        # The advice is the -ResumeFailedOnly line, or the -Fresh command when a
+        # run that continues this one is not safe.
+        $Wrapper | Should -Match ('"Pending Retries: [^\r\n]*\r?\n(\s*#[^\n]*\n)*\s*' + [regex]::Escape('Write-PendingRetrySkippedSummary -FailedAttempts $FailedAttempts -Decision $AccessDecision') + '[^\r\n]*\r?\n(\s*' + [regex]::Escape('Write-NotCountedRetrySummary -FailedAttempts $FailedAttempts') + '[^\r\n]*\r?\n)?\s*' + [regex]::Escape('if ($ContinueUnsafe) { Write-Host ("Start a new run to retry them: ') + '[^\r\n]*\r?\n\s*' + [regex]::Escape('else { Write-Host "Re-run with -ResumeFailedOnly to retry them."'))
     }
 }
 
@@ -1682,6 +1684,36 @@ Describe 'Resume-state helpers: the retry list and an unreadable per-stream file
         $None = Add-RoleCheckRetryAttempts -FailedAttempts @() -CompletedIds 'sub-a' -Decision $null
         @($None.Added) | Should -BeNullOrEmpty
         @($None.CompletedIds) | Should -Be @('sub-a')
+    }
+
+    It 'says what Add-RoleCheckRetryAttempts adds once, right above it, and above Remove-NoRoleRetryAttempts only what that one takes off' {
+        $Lines = @(Get-Content -LiteralPath (Join-Path $script:RepoRoot 'Functions/RunAllSubscriptions.Functions.ps1'))
+        # The comment lines right above a function, up to the first line above them that is no comment.
+        $Above = {
+            param([string]$Name)
+            $At = @(0..($Lines.Count - 1) | Where-Object { $Lines[$_] -ceq ('function ' + $Name) })
+            $At.Count | Should -Be 1
+            $From = $At[0]
+            while ($From -gt 0 -and $Lines[$From - 1] -match '^\s*#') { $From-- }
+            (@($Lines[$From..($At[0] - 1)] | ForEach-Object { $_ -replace '^\s*#\s?', '' }) -join ' ') -replace '\s+', ' '
+        }
+        $Lead = 'The subscriptions the up-front role check skipped for a cause that can pass on a later run'
+        $AllComments = (@($Lines | Where-Object { $_ -match '^\s*#' } | ForEach-Object { $_ -replace '^\s*#\s?', '' }) -join ' ') -replace '\s+', ' '
+        ([regex]::Matches($AllComments, [regex]::Escape($Lead))).Count | Should -Be 1
+        $Adds = & $Above 'Add-RoleCheckRetryAttempts'
+        $Adds.StartsWith($Lead, [System.StringComparison]::Ordinal) | Should -BeTrue -Because $Adds
+        $Adds | Should -Match 'put on the retry list as a failed run'
+        $Removes = & $Above 'Remove-NoRoleRetryAttempts'
+        $Removes.StartsWith('The retry-list entries ($FailedAttempts) of the subscriptions the up-front role check ($Decision) skipped because the identity has no read role on them (State NoAccess)', [System.StringComparison]::Ordinal) | Should -BeTrue -Because $Removes
+        $Removes | Should -Not -Match 'put on the retry list'
+        # And that one does what its comment says: it takes off the entries with no read role and keeps the others.
+        $Decision = Resolve-AccessPreflight -Probed @(
+            [pscustomobject]@{ Id = 'sub-b'; Name = 'Bravo'; State = 'NoAccess'; Reason = 'no role grants read access (roles visible: none)' }
+            [pscustomobject]@{ Id = 'sub-c'; Name = 'Charlie'; State = 'Unknown'; Reason = 'role check inconclusive after retries (caller permissions: HTTP 429)' }
+        )
+        $R = Remove-NoRoleRetryAttempts -FailedAttempts @([pscustomobject]@{ Id = 'sub-b'; Attempts = 1 }, [pscustomobject]@{ Id = 'sub-c'; Attempts = 1 }) -Decision $Decision
+        @($R.Removed | ForEach-Object { $_.Id }) | Should -Be @('sub-b')
+        @($R.FailedAttempts | ForEach-Object { $_.Id }) | Should -Be @('sub-c')
     }
 
     It 'Update-ResumeStateRetryList changes the retry list and completed ids and keeps every other key' {
