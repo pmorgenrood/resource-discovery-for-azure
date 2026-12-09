@@ -18,6 +18,13 @@ BeforeAll {
     $script:Subs = @([pscustomobject]@{ id = $script:DocGuid; Name = 'sub-placeholder' })
 
     function Get-AzComputeResourceSku { }
+    # The size lookup (Get-RdaVmSizeSkus), when a test file that ran earlier in the session has loaded it, reads the
+    # Azure context before it asks for sizes. No sign-in is needed here, so a made-up context answers; the command that
+    # was there is put back in AfterAll.
+    $script:GetAzContextAtStart = $null
+    $Found = Get-Command -Name Get-AzContext -CommandType Function -ErrorAction SilentlyContinue
+    if ($null -ne $Found) { $script:GetAzContextAtStart = $Found.ScriptBlock }
+    function global:Get-AzContext { [pscustomobject]@{ Name = 'made-up context'; Environment = $null; Account = $null } }
 
     # One Uniform scale set whose imageReference is built from -ImageReference
     # (a hashtable; $null leaves imageReference out, as for a custom image
@@ -50,6 +57,11 @@ BeforeAll {
     }
 
     $script:Ubuntu = @{ publisher = 'Canonical'; offer = '0001-com-ubuntu-server-jammy'; sku = '22_04-lts-gen2' }
+}
+
+AfterAll {
+    Remove-Item -Path 'Function:\Get-AzContext' -ErrorAction SilentlyContinue
+    if ($null -ne $script:GetAzContextAtStart) { Set-Item -Path 'Function:\global:Get-AzContext' -Value $script:GetAzContextAtStart }
 }
 
 Describe 'VMSS collector ImageVersion' {

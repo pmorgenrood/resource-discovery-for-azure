@@ -53,8 +53,8 @@ BeforeAll {
 }
 
 AfterAll {
-    if ($script:MadeRoleStub) { Remove-Item function:global:Get-AzRoleAssignment -ErrorAction SilentlyContinue }
-    if ($script:MadeDefStub) { Remove-Item function:global:Get-AzRoleDefinition -ErrorAction SilentlyContinue }
+    if ($script:MadeRoleStub) { Remove-Item -Path 'Function:\Get-AzRoleAssignment' -ErrorAction SilentlyContinue }
+    if ($script:MadeDefStub) { Remove-Item -Path 'Function:\Get-AzRoleDefinition' -ErrorAction SilentlyContinue }
 }
 
 Describe 'PowerShell version' {
@@ -647,7 +647,7 @@ Describe 'A side that still uses the Azure CLI, without the subscription in its 
 }
 
 Describe 'Read access of the Azure CLI sign-in' {
-    AfterEach { Remove-Item function:global:az -ErrorAction SilentlyContinue }
+    AfterEach { Remove-Item -Path 'Function:\az' -ErrorAction SilentlyContinue }
 
     It 'reads <Want> from the permissions the Azure CLI gets back' -TestCases @(
         @{ Json = '{"value":[{"actions":["*/read"],"notActions":[]}]}'; Rc = 0; Want = 'ok' }
@@ -686,7 +686,7 @@ Describe 'Read access of the Azure CLI sign-in' {
 }
 
 Describe 'Round 3: resource-group Reader, paged replies, a subscription of another tenant' {
-    AfterEach { Remove-Item function:global:az -ErrorAction SilentlyContinue }
+    AfterEach { Remove-Item -Path 'Function:\az' -ErrorAction SilentlyContinue }
 
     It 'warns, not stops, when only a resource group can be read (Az PowerShell)' {
         Mock Invoke-AzRestMethod { [pscustomobject]@{ StatusCode = 200; Content = '{"value":[]}' } } -ParameterFilter { $Path -like '*Microsoft.Authorization/permissions*' }
@@ -830,7 +830,7 @@ Describe 'End notes about the current release' {
 }
 
 Describe 'Round 6: replies that are not conclusive' {
-    AfterEach { Remove-Item function:global:az -ErrorAction SilentlyContinue }
+    AfterEach { Remove-Item -Path 'Function:\az' -ErrorAction SilentlyContinue }
 
     It 'Az PowerShell: <Case> gives unknown' -TestCases @(
         @{ Case = 'a null permissions list'; Perm = '{"value":null}'; Rg = '{"value":[]}'; Res = '{"value":[]}' }

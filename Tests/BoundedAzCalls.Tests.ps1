@@ -120,7 +120,7 @@ namespace RDA_NAMESPACE
 AfterAll {
     if ($null -ne $script:Open) { $script:Open.Set() }
     if ($null -ne $script:StuckModule) { Remove-Module -ModuleInfo $script:StuckModule -Force -ErrorAction SilentlyContinue }
-    Remove-Item -Path 'Function:global:Get-AzContext' -ErrorAction SilentlyContinue
+    Remove-Item -Path 'Function:\Get-AzContext' -ErrorAction SilentlyContinue
     if (-not $IsWindows -and $null -ne $script:ModuleDirectory) { Remove-Item -LiteralPath $script:ModuleDirectory -Recurse -Force -ErrorAction SilentlyContinue }
     $env:RDA_BOUNDED_CALLS = $script:SavedBoundedCalls
     $Global:RdaNetworkDown = $false
@@ -208,7 +208,7 @@ Describe 'The subscription list when Get-AzSubscription goes on past an error' {
     }
 
     AfterAll {
-        Remove-Item -Path 'Function:global:Get-AzSubscription' -ErrorAction SilentlyContinue
+        Remove-Item -Path 'Function:\Get-AzSubscription' -ErrorAction SilentlyContinue
     }
 
     It 'keeps the subscriptions it listed and names the error' {

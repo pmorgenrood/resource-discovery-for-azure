@@ -152,10 +152,19 @@ Describe 'Masking the collector rows under -Obfuscate' {
         $Global:Subscriptions = @([pscustomobject]@{ id = $script:Sub; name = $script:SubName }, [pscustomobject]@{ id = '22222222-2222-2222-2222-222222222222'; name = $script:SubName })
         $Global:ObfuscationSubscriptionIndex = $null
         $script:Warned = [System.Collections.Generic.List[string]]::new()
+        # A Write-Log that is in the session already (the tool's own, loaded by a test file that ran
+        # first) is put back after the stand-in, so the test files that follow still find it.
+        # Its script block is kept, not the command: the command object follows the stand-in.
+        $WriteLogCommand = Get-Command -Name Write-Log -CommandType Function -ErrorAction SilentlyContinue
+        $WriteLogAtStart = if ($null -ne $WriteLogCommand) { $WriteLogCommand.ScriptBlock } else { $null }
         function global:Write-Log { param($Message, $Severity) if ($Severity -eq 'Warning') { $script:Warned.Add([string]$Message) } }
         $script:RdaNoIdNameIndex = $null
         try { $null = Invoke-RowMasking -Result @((New-Row -Id ''), (New-Row -Id '' -Name 'plan-b'), (New-Row -Id '' -Name 'plan-c')) -ModName 'AppServicePlan' }
-        finally { Remove-Item -Path function:global:Write-Log -ErrorAction SilentlyContinue }
+        finally
+        {
+            Remove-Item -Path 'Function:\Write-Log' -ErrorAction SilentlyContinue
+            if ($null -ne $WriteLogAtStart) { Set-Item -Path 'Function:\global:Write-Log' -Value $WriteLogAtStart }
+        }
         ($script:Warned -join "`n") | Should -Match 'which 2 subscriptions share'
         @($script:Warned | Where-Object { $_ -match 'which 2 subscriptions share' }).Count | Should -Be 1 -Because 'it is said once per name'
     }

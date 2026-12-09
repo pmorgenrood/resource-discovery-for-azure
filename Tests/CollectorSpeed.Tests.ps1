@@ -33,6 +33,13 @@ BeforeAll {
     {
         function global:Get-AzComputeResourceSku { param($Location) }
     }
+    # The size lookup (Get-RdaVmSizeSkus), when a test file that ran earlier in the session has loaded it, reads the
+    # Azure context before it asks for sizes. No sign-in is needed here, so a made-up context answers; the command that
+    # was there is put back in AfterAll.
+    $script:GetAzContextAtStart = $null
+    $Found = Get-Command -Name Get-AzContext -CommandType Function -ErrorAction SilentlyContinue
+    if ($null -ne $Found) { $script:GetAzContextAtStart = $Found.ScriptBlock }
+    function global:Get-AzContext { [pscustomobject]@{ Name = 'made-up context'; Environment = $null; Account = $null } }
 
     function Invoke-TestCollector
     {
@@ -101,6 +108,11 @@ BeforeAll {
             $Actual[$Key] | Should -Be $Expected[$Key] -Because "field '$Key'"
         }
     }
+}
+
+AfterAll {
+    Remove-Item -Path 'Function:\Get-AzContext' -ErrorAction SilentlyContinue
+    if ($null -ne $script:GetAzContextAtStart) { Set-Item -Path 'Function:\global:Get-AzContext' -Value $script:GetAzContextAtStart }
 }
 
 Describe 'VirtualMachines OS-disk lookup' {

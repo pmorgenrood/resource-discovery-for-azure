@@ -36,9 +36,14 @@ BeforeAll {
     $script:RepoRoot = Split-Path $PSScriptRoot -Parent
     . (Join-Path (Split-Path $PSScriptRoot -Parent) 'Functions/Common.Functions.ps1')
     . (Join-Path (Split-Path $PSScriptRoot -Parent) 'Functions/RunAllSubscriptions.Functions.ps1')
+    # A stand-in on a host without Az.Accounts, so the cases below can mock the command. Only when this file
+    # made it ($script:MadeRestStandIn) is it taken away in AfterAll, so the test files that follow in the
+    # session find what was there at the start.
+    $script:MadeRestStandIn = $false
     if (-not (Get-Command -Name Invoke-AzRestMethod -ErrorAction SilentlyContinue))
     {
         function global:Invoke-AzRestMethod { param($Uri, $ResourceId, $Path, $Method) }
+        $script:MadeRestStandIn = $true
     }
     function script:New-DnsFailure
     {
@@ -61,6 +66,7 @@ BeforeAll {
 AfterAll {
     $Global:RdaNetworkDown = $false
     Remove-Variable -Name RdaTestFabricDown, RdaTestFabricCalls -Scope Global -ErrorAction SilentlyContinue
+    if ($script:MadeRestStandIn) { Remove-Item -Path 'Function:\Invoke-AzRestMethod' -ErrorAction SilentlyContinue }
 }
 
 Describe 'An up-front check that fails for network loss' {
@@ -152,7 +158,7 @@ function Get-AzContext { [CmdletBinding()] param() $null }
         $env:PSModulePath = $Mods + [System.IO.Path]::PathSeparator + $env:PSModulePath
         # The file's own main-thread stand-in would hide the module's, and a real
         # Az.Accounts loaded in this session would answer the main thread's token call.
-        Remove-Item -Path 'Function:global:Invoke-AzRestMethod' -ErrorAction SilentlyContinue
+        Remove-Item -Path 'Function:\Invoke-AzRestMethod' -ErrorAction SilentlyContinue
         Remove-Module -Name Az.Accounts -Force -ErrorAction SilentlyContinue
         Import-Module (Join-Path $Dir 'Az.Accounts.psd1') -Force -Global
     }
@@ -166,6 +172,7 @@ function Get-AzContext { [CmdletBinding()] param() $null }
         if (-not (Get-Command -Name Invoke-AzRestMethod -ErrorAction SilentlyContinue))
         {
             function global:Invoke-AzRestMethod { param($Uri, $ResourceId, $Path, $Method) }
+            $script:MadeRestStandIn = $true
         }
     }
 

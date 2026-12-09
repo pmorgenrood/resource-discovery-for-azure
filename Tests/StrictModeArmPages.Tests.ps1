@@ -20,7 +20,7 @@ BeforeAll {
 }
 
 AfterAll {
-    Remove-Item -Path 'Function:global:Invoke-AzRestMethod' -ErrorAction SilentlyContinue
+    Remove-Item -Path 'Function:\Invoke-AzRestMethod' -ErrorAction SilentlyContinue
 }
 
 Describe 'Reading an ARM page without nextLink under Set-StrictMode -Version Latest' {
