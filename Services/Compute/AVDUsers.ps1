@@ -17,7 +17,10 @@ param($Sub, $Resources, $Task, $ResourceIdDictionary)
 # A call that fails for a passing reason (408, 429, a 5xx answer, a 200 answer that holds an error, as the Logs
 # query API marks a partial answer with PartialError, or a call that throws for a failure of the network or a
 # timeout) is made again, up to 4 times in all, waiting what Retry-After asks (at most 60 seconds) or 1, 2, then 4
-# seconds. No part of a partial answer is used. A pool still not read after that is named in $CollectorIncomplete, a list ResourceInventory.ps1 gives each
+# seconds. No part of a partial answer is used. In a run (Functions/Common.Functions.ps1 loaded) each call has the
+# time limit of a Resource Graph page, and a failure of the network waits for Azure and makes the same call again
+# without using one of those tries (at most 5 waits for the subscription); once that wait gives up, no further
+# call is made. A pool still not read after that is named in $CollectorIncomplete, a list ResourceInventory.ps1 gives each
 # collector: the run then counts this collector as failed for the subscription and keeps the subscription on the
 # retry list, so the next run collects it again. The rows of the pools that were read are written.
 
@@ -84,8 +87,12 @@ if ($Task -eq 'Processing')
         # passing reason.
         $MaxAttempts = 4
         $MaxRetryAfterSeconds = 60
+        # The network waits of this subscription's AVD user count calls, as the Fabric capacity step counts its own.
+        $AvdUsersNetwork = @{ NetworkWaits = 0; TimeoutWaits = 0 }
         function Invoke-AvdUsersCall([hashtable]$Request)
         {
+            # The network wait gave up earlier in this run: no call is sent, as for every other call of the run.
+            if ((Get-Command -Name 'Test-RdaNetworkDown' -ErrorAction SilentlyContinue) -and (Test-RdaNetworkDown)) { return [pscustomobject]@{ Status = 'QueryFailed'; Body = $null; Transient = $true } }
             for ($Attempt = 1; ; $Attempt++)
             {
                 $Word = $null
@@ -93,23 +100,50 @@ if ($Task -eq 'Processing')
                 try
                 {
                     # Debug and verbose off: under -Debug, Az would print the request, which holds ids.
-                    $Response = Invoke-AzRestMethod @Request -ErrorAction Stop -Debug:$false -Verbose:$false 5>$null 4>$null
+                    # Bounded (Invoke-RdaBoundedCommand, which a run has loaded): a call that does not answer within
+                    # the time limit is given up, so a dead connection cannot hang the run; it is a network failure below.
+                    $Response = if (Get-Command -Name 'Invoke-RdaBoundedCommand' -ErrorAction SilentlyContinue) { Invoke-RdaBoundedCommand -CommandName 'Invoke-AzRestMethod' -Parameters (@{ Debug = $false; Verbose = $false } + $Request) -TimeoutSeconds (Get-RdaCallTimeoutSeconds -Kind Graph) 5>$null 4>$null }
+                    else { Invoke-AzRestMethod @Request -ErrorAction Stop -Debug:$false -Verbose:$false 5>$null 4>$null }
                 }
                 catch
                 {
+                    # A failure of the network is read first: a token refresh that the network did not carry
+                    # throws an exception whose own text names the sign-in (Azure.Identity wraps the error as
+                    # '<credential> authentication failed: ...'; MSAL's timeout keeps the timeout inside it,
+                    # https://github.com/AzureAD/microsoft-authentication-library-for-dotnet/blob/main/src/client/Microsoft.Identity.Client/Http/HttpManager.cs),
+                    # and that is not a missing right.
+                    $NetworkFailed = (Get-Command -Name 'Test-RdaNetworkFailure' -ErrorAction SilentlyContinue) -and (Test-RdaNetworkFailure -Exception $_.Exception)
                     # An HTTP status the thrown error carries is read before its text: a token request that the
                     # sign-in service answers with 429 or a 5xx is thrown with that status inside it (MSAL's
                     # MsalServiceException.StatusCode, wrapped by Azure PowerShell in an error whose text names the
                     # credentials), and it may pass as the same answer of the call itself does (below). 401 and 403
                     # stay a refusal.
                     # https://learn.microsoft.com/en-us/entra/msal/dotnet/advanced/exceptions/confidential-client-troubleshoot
-                    $ThrownStatus = if (Get-Command -Name 'Get-ConsumptionErrorStatusCode' -ErrorAction SilentlyContinue) { Get-ConsumptionErrorStatusCode -Exception $_.Exception } else { $null }
+                    $ThrownStatus = if (-not $NetworkFailed -and (Get-Command -Name 'Get-ConsumptionErrorStatusCode' -ErrorAction SilentlyContinue)) { Get-ConsumptionErrorStatusCode -Exception $_.Exception } else { $null }
                     $Busy = $null -ne $ThrownStatus -and ($ThrownStatus -eq 408 -or $ThrownStatus -eq 429 -or $ThrownStatus -ge 500)
                     # A sign-in or rights failure does not pass, so it is not tried again. Only a failure of the
                     # network or a timeout (the exception or one inside it), or an answer above that may pass, is
                     # tried again; any other exception is not.
-                    if (-not $Busy -and [regex]::IsMatch($_.Exception.Message, 'token|AADSTS|login|sign.?in|unauthori[sz]ed|forbidden|credential', 'IgnoreCase, CultureInvariant')) { return [pscustomobject]@{ Status = 'NoAccess'; Body = $null; Transient = $false } }
-                    $Passing = $Busy
+                    if (-not $NetworkFailed -and -not $Busy -and [regex]::IsMatch($_.Exception.Message, 'token|AADSTS|login|sign.?in|unauthori[sz]ed|forbidden|credential', 'IgnoreCase, CultureInvariant')) { return [pscustomobject]@{ Status = 'NoAccess'; Body = $null; Transient = $false } }
+                    # A network failure (DNS, a dropped connection, no answer within the time limit) waits for Azure
+                    # (Wait-RdaNetworkRecovery) and makes the same call again, counting no try, at most 5 waits for
+                    # this subscription. A call that only ran out of its time limit waits so once: a slow answer does
+                    # not prove the network was down. When the wait gives up it marks the network down: no further
+                    # try is made, the pool is not read, and the subscription is collected again.
+                    if ($NetworkFailed)
+                    {
+                        $OwnTimeout = [bool](Get-Command -Name 'Test-RdaBoundedTimeout' -ErrorAction SilentlyContinue) -and (Test-RdaBoundedTimeout -Exception $_.Exception)
+                        if ($AvdUsersNetwork.NetworkWaits -lt 5 -and -not ($OwnTimeout -and $AvdUsersNetwork.TimeoutWaits -ge 1) -and (Wait-RdaNetworkRecovery -Activity 'an AVD user count call' -Exception $_.Exception))
+                        {
+                            $AvdUsersNetwork.NetworkWaits++
+                            if ($OwnTimeout) { $AvdUsersNetwork.TimeoutWaits++ }
+                            $Attempt--
+                            continue
+                        }
+                        if (Test-RdaNetworkDown) { return [pscustomobject]@{ Status = 'QueryFailed'; Body = $null; Transient = $true } }
+                    }
+                    # A network failure whose waits are used up is one of the tries, as is the answer above.
+                    $Passing = $Busy -or $NetworkFailed
                     for ($Ex = $_.Exception; $null -ne $Ex -and -not $Passing; $Ex = $Ex.InnerException)
                     {
                         $Passing = $Ex -is [System.Net.Http.HttpRequestException] -or $Ex -is [System.TimeoutException] -or $Ex -is [System.OperationCanceledException] -or $Ex -is [System.Net.Sockets.SocketException] -or $Ex -is [System.IO.IOException] -or $Ex -is [System.Net.WebException]

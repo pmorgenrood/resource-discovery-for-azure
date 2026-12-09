@@ -9,13 +9,16 @@ param()
 
 BeforeAll {
     $script:Collector = Join-Path $PSScriptRoot '../Services/Compute/AVDUsers.ps1'
+    # The collector sends its calls through the run's time limit and network wait when the run has loaded them
+    # (Functions/Common.Functions.ps1). Loaded here, so these tests run the same on their own and after a test
+    # file that loaded them; the wait itself is a stand-in (Invoke-TestCollector).
     . (Join-Path (Split-Path $PSScriptRoot -Parent) 'Functions/Common.Functions.ps1')
     # Only the stand-ins this file makes are removed in AfterAll, so a later test file in the same session
     # reads the real command, not an empty stand-in.
     $script:MadeStandIns = [System.Collections.Generic.List[string]]::new()
     if (-not (Get-Command -Name Invoke-AzRestMethod -ErrorAction SilentlyContinue))
     {
-        function global:Invoke-AzRestMethod { param($Uri, $ResourceId, $Path, $Method, $Payload) }
+        function global:Invoke-AzRestMethod { [CmdletBinding()] param($Uri, $ResourceId, $Path, $Method, $Payload) }
         $script:MadeStandIns.Add('Invoke-AzRestMethod')
     }
     if (-not (Get-Command -Name Get-AzContext -ErrorAction SilentlyContinue))
@@ -88,7 +91,10 @@ BeforeAll {
     # answers in turn, the last one again for every later call.
     function Use-TestRoute([System.Collections.Specialized.OrderedDictionary]$Routes)
     {
-        $global:AvdUsersTest = @{ Routes = $Routes; Calls = [System.Collections.Generic.List[object]]::new(); Sleeps = [System.Collections.Generic.List[double]]::new() }
+        # NetworkWaits: the network waits the collector asked for; NetworkAnswer: what each one answers ($true: Azure
+        # answers again; $false: the wait gave up, which marks the network down, as Wait-RdaNetworkRecovery does).
+        $global:AvdUsersTest = @{ Routes = $Routes; Calls = [System.Collections.Generic.List[object]]::new(); Sleeps = [System.Collections.Generic.List[double]]::new(); NetworkWaits = [System.Collections.Generic.List[string]]::new(); NetworkAnswer = $true }
+        $Global:RdaNetworkDown = $false
     }
 
     function New-TestSequence([object[]]$Answers)
@@ -134,12 +140,19 @@ BeforeAll {
         }
         # The waits between tries, recorded instead of waited.
         Mock Start-Sleep { $global:AvdUsersTest.Sleeps.Add([double]$Seconds) }
+        # The network wait, recorded instead of waited.
+        Mock Wait-RdaNetworkRecovery {
+            $global:AvdUsersTest.NetworkWaits.Add([string]$Activity)
+            if (-not $global:AvdUsersTest.NetworkAnswer) { $Global:RdaNetworkDown = $true }
+            [bool]$global:AvdUsersTest.NetworkAnswer
+        }
         @(& (Join-Path (Split-Path $PSScriptRoot -Parent) 'Services/Compute/AVDUsers.ps1') -Sub $script:Subs -Resources $Resources -Task 'Processing' -ResourceIdDictionary $IdDictionary)
     }
 }
 
 AfterAll {
     Remove-Variable -Name AvdUsersTest, AvdUsersLog -Scope Global -ErrorAction SilentlyContinue
+    $Global:RdaNetworkDown = $false
     foreach ($Name in $script:MadeStandIns) { Remove-Item -LiteralPath "Function:\$Name" -ErrorAction SilentlyContinue }
 }
 
@@ -507,9 +520,7 @@ Describe 'AVDUsers collector' {
         @{ Case = 'a throttled answer (429)'; First = { Get-TestResponse 429 } }
         @{ Case = 'a server error (503)'; First = { Get-TestResponse 503 } }
         @{ Case = 'a timeout (408)'; First = { Get-TestResponse 408 } }
-        @{ Case = 'a call that fails on the network'; First = { { throw [System.Net.Http.HttpRequestException]::new('An error occurred while sending the request.') } } }
-        @{ Case = 'a call that times out'; First = { { throw [System.Threading.Tasks.TaskCanceledException]::new('The request was canceled due to the configured HttpClient.Timeout of 100 seconds elapsing.', [System.TimeoutException]::new('The operation was canceled.')) } } }
-        @{ Case = 'a network failure inside another exception'; First = { { throw [System.Management.Automation.RuntimeException]::new('Invoke-AzRestMethod failed.', [System.Net.Sockets.SocketException]::new(10054)) } } }
+        @{ Case = 'a call that fails with an HTTP client error that names no network cause'; First = { { throw [System.Net.Http.HttpRequestException]::new('An error occurred while sending the request.') } } }
         @{ Case = 'a partial answer (200 with PartialError)'; First = { Get-TestPartialAnswer } }
     ) {
         $Routes = Get-TestDefaultRoute
@@ -524,6 +535,103 @@ Describe 'AVDUsers collector' {
         @($global:AvdUsersTest.Sleeps) | Should -Be @(1)
         $global:AvdUsersLog.Count | Should -Be 0
         $CollectorIncomplete.Count | Should -Be 0
+    }
+
+    It 'waits for the network after <Case> and asks again without using a try or a retry wait' -ForEach @(
+        @{ Case = 'a call that times out'; First = { { throw [System.Threading.Tasks.TaskCanceledException]::new('The request was canceled due to the configured HttpClient.Timeout of 100 seconds elapsing.', [System.TimeoutException]::new('The operation was canceled.')) } } }
+        @{ Case = 'a connection reset inside another exception'; First = { { throw [System.Management.Automation.RuntimeException]::new('Invoke-AzRestMethod failed.', [System.Net.Sockets.SocketException]::new(10054)) } } }
+        @{ Case = 'a name that does not resolve'; First = { { throw [System.Net.Http.HttpRequestException]::new('No such host is known. (api.loganalytics.io:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound)) } } }
+    ) {
+        $Routes = Get-TestDefaultRoute
+        $Routes['/v1/workspaces/.+/query$'] = New-TestSequence @((& $First), $Routes['/v1/workspaces/.+/query$'])
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' }).Count | Should -Be 2
+        @($global:AvdUsersTest.NetworkWaits) | Should -Be @('an AVD user count call')
+        $global:AvdUsersTest.Sleeps.Count | Should -Be 0 -Because 'the network wait is not one of the tries'
+        $Rows.Count | Should -Be 4
+        $Rows[0].MonthlyUsers | Should -Be 7
+        $global:AvdUsersLog.Count | Should -Be 0
+        $CollectorIncomplete.Count | Should -Be 0
+    }
+
+    It 'reads a token refresh the network did not carry as a network failure, though its text names the sign-in, and asks again' {
+        # The shape of a sign-in library error over a lost network: its own text names the credential and the
+        # authentication, and the network error is inside it.
+        $Refresh = { throw [System.Exception]::new('ClientSecretCredential authentication failed: No such host is known. (login.microsoftonline.com:443)', [System.Net.Http.HttpRequestException]::new('No such host is known. (login.microsoftonline.com:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound))) }
+        $Routes = Get-TestDefaultRoute
+        $Routes['/v1/workspaces/.+/query$'] = New-TestSequence @($Refresh, $Routes['/v1/workspaces/.+/query$'])
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        @($global:AvdUsersTest.NetworkWaits) | Should -Be @('an AVD user count call')
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' }).Count | Should -Be 2
+        $Rows.Count | Should -Be 4 -Because 'the pool is read once Azure answers, not marked as not readable'
+        $CollectorIncomplete.Count | Should -Be 0
+    }
+
+    It 'reads a token request that got no answer as a network failure, though the sign-in library gives it a status of 0: <Case>' -ForEach @(
+        @{ Case = 'Azure answers again, so the call is made again and the pool is read'; Answer = $true }
+        @{ Case = 'the wait gives up, so the pool is named in the incomplete list'; Answer = $false }
+    ) {
+        # The shape the sign-in libraries give a token request that ran out of time: the credential's error, over
+        # an error with an int StatusCode of 0 (no HTTP answer set it), over the timeout. A stand-in with that
+        # shape; Tests/AVDUsersSignInTimeout.Tests.ps1 builds it from the libraries' own types.
+        $NoAnswer = {
+            $Inner = [System.Exception]::new('Request to the endpoint timed out.', [System.Threading.Tasks.TaskCanceledException]::new('The operation was canceled.'))
+            $Inner | Add-Member -NotePropertyName StatusCode -NotePropertyValue ([int]0) -Force
+            throw [System.Exception]::new('AzurePowerShellCredential authentication failed: Request to the endpoint timed out.', $Inner)
+        }
+        $Routes = Get-TestDefaultRoute
+        $Routes['/v1/workspaces/.+/query$'] = New-TestSequence @($NoAnswer, $Routes['/v1/workspaces/.+/query$'])
+        Use-TestRoute $Routes
+        $global:AvdUsersTest.NetworkAnswer = $Answer
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        @($global:AvdUsersTest.NetworkWaits) | Should -Be @('an AVD user count call') -Because 'a status of 0 is not an answer of Azure, so the timeout inside the error is read'
+        @($global:AvdUsersLog | Where-Object { $_.Contains('NoAccess', [System.StringComparison]::Ordinal) }).Count | Should -Be 0 -Because 'no answer is not a missing right'
+        if ($Answer)
+        {
+            @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' }).Count | Should -Be 2
+            $Rows.Count | Should -Be 4
+            $CollectorIncomplete.Count | Should -Be 0
+        }
+        else
+        {
+            @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' }).Count | Should -Be 1 -Because 'no try follows a wait that gave up'
+            $Rows.Count | Should -Be 0
+            @($CollectorIncomplete) | Should -Be @('AVD user counts: 1 of 1 host pool(s) not read after their retries (QueryFailed).')
+        }
+        $Global:RdaNetworkDown = $false
+    }
+
+    It 'refuses a sign-in error with an HTTP status of <Status> at once, though a timeout is inside it' -ForEach @(
+        @{ Status = 401 }
+        @{ Status = 403 }
+    ) {
+        # The same shape with an answer of Azure in it: the status is above 0, so the error is a refusal, and the
+        # timeout inside it is not read.
+        $Refused = {
+            $Inner = [System.Exception]::new('AADSTS700016: the application was not found in the directory.', [System.Threading.Tasks.TaskCanceledException]::new('The operation was canceled.'))
+            $Inner | Add-Member -NotePropertyName StatusCode -NotePropertyValue ([int]$Status) -Force
+            throw [System.Exception]::new('AzurePowerShellCredential authentication failed: AADSTS700016: the application was not found in the directory.', $Inner)
+        }.GetNewClosure()
+        $Routes = Get-TestDefaultRoute
+        $Routes['/v1/workspaces/.+/query$'] = New-TestSequence @($Refused, $Routes['/v1/workspaces/.+/query$'])
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        $global:AvdUsersTest.NetworkWaits.Count | Should -Be 0 -Because 'a refusal is not waited on'
+        $global:AvdUsersTest.Sleeps.Count | Should -Be 0 -Because 'a refusal is not tried again'
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' }).Count | Should -Be 1
+        $Rows.Count | Should -Be 0
+        @($global:AvdUsersLog | Where-Object { $_.Contains('host pool pool-a not read: NoAccess.', [System.StringComparison]::Ordinal) }).Count | Should -Be 1
+        $CollectorIncomplete.Count | Should -Be 0 -Because 'a missing right is not a count to collect again'
     }
 
     It 'asks again after a token request that the sign-in service answers with <Status> (<Case>), and reads the pool' -ForEach @(
@@ -546,6 +654,7 @@ Describe 'AVDUsers collector' {
 
         @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' }).Count | Should -Be 2 -Because 'an answer of the sign-in service that may pass is one of the tries'
         @($global:AvdUsersTest.Sleeps) | Should -Be @(1)
+        $global:AvdUsersTest.NetworkWaits.Count | Should -Be 0 -Because 'an HTTP answer is not a failure of the network'
         $Rows.Count | Should -Be 4
         @($global:AvdUsersLog | Where-Object { $_.Contains('NoAccess', [System.StringComparison]::Ordinal) }).Count | Should -Be 0 -Because 'a busy sign-in service is not a missing right'
         $CollectorIncomplete.Count | Should -Be 0
@@ -570,6 +679,26 @@ Describe 'AVDUsers collector' {
         $CollectorIncomplete.Count | Should -Be 0
     }
 
+    It 'uses a try for a network failure known by its text only once the five network waits are used: <Case>' -ForEach @(
+        @{ Case = 'six failures, then the answer: the pool is read'; Failures = 6; Calls = 7; Sleeps = @(1); WantRows = 4; Incomplete = @() }
+        @{ Case = 'a failure on every call: the pool is named incomplete'; Failures = 20; Calls = 9; Sleeps = @(1, 2, 4); WantRows = 0; Incomplete = @('AVD user counts: 1 of 1 host pool(s) not read after their retries (QueryFailed).') }
+    ) {
+        # No exception type in the chain says "network": only the text does (Test-RdaNetworkFailure reads it).
+        $Net = { throw [System.Exception]::new('No such host is known. (api.loganalytics.io:443)') }
+        $Routes = Get-TestDefaultRoute
+        $Routes['/v1/workspaces/.+/query$'] = New-TestSequence @(@(1..$Failures | ForEach-Object { $Net }) + @($Routes['/v1/workspaces/.+/query$']))
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        $global:AvdUsersTest.NetworkWaits.Count | Should -Be 5
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' }).Count | Should -Be $Calls -Because 'after the five waits a network failure is one of the tries'
+        @($global:AvdUsersTest.Sleeps) | Should -Be $Sleeps
+        $Rows.Count | Should -Be $WantRows
+        $CollectorIncomplete.Count | Should -Be @($Incomplete).Count
+        if (@($Incomplete).Count -gt 0) { @($CollectorIncomplete) | Should -Be $Incomplete }
+    }
+
     It 'names the pool in the incomplete list when every try meets a token request answered with <Status>' -ForEach @(
         @{ Status = 503; Word = 'QueryFailed' }
         @{ Status = 429; Word = 'Throttled' }
@@ -590,6 +719,115 @@ Describe 'AVDUsers collector' {
         $Rows.Count | Should -Be 0
         @($CollectorIncomplete) | Should -Be @(('AVD user counts: 1 of 1 host pool(s) not read after their retries ({0}).' -f $Word)) -Because 'the subscription is collected again'
         @($global:AvdUsersLog | Where-Object { $_.Contains('NoAccess', [System.StringComparison]::Ordinal) }).Count | Should -Be 0
+    }
+
+    It 'waits for the network once for the subscription after a call ran out of its own time limit: a second one uses a try' {
+        # Two calls that run out of the time limit Invoke-RdaBoundedCommand puts on them, then the answer.
+        $OwnTimeout = { $E = [System.TimeoutException]::new('The call did not answer within its time limit.'); $E.Data['RdaBoundedTimeout'] = $true; throw $E }
+        $Routes = Get-TestDefaultRoute
+        $Routes['/v1/workspaces/.+/query$'] = New-TestSequence @($OwnTimeout, $OwnTimeout, $Routes['/v1/workspaces/.+/query$'])
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        @($global:AvdUsersTest.NetworkWaits) | Should -Be @('an AVD user count call') -Because 'a slow answer does not prove the network was down, so it waits so once'
+        @($global:AvdUsersTest.Sleeps) | Should -Be @(1) -Because 'the second time limit is one of the tries, with its wait'
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' }).Count | Should -Be 3
+        $Rows.Count | Should -Be 4
+        $CollectorIncomplete.Count | Should -Be 0
+    }
+
+    It 'still has its 4 tries after 5 network waits: five network failures, three throttled answers, then the answer' {
+        $Net = { throw [System.Net.Http.HttpRequestException]::new('No such host is known. (api.loganalytics.io:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound)) }
+        $Routes = Get-TestDefaultRoute
+        $Routes['/v1/workspaces/.+/query$'] = New-TestSequence @($Net, $Net, $Net, $Net, $Net, (Get-TestResponse 429), (Get-TestResponse 429), (Get-TestResponse 429), $Routes['/v1/workspaces/.+/query$'])
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' }).Count | Should -Be 9
+        $global:AvdUsersTest.NetworkWaits.Count | Should -Be 5
+        @($global:AvdUsersTest.Sleeps) | Should -Be @(1, 2, 4)
+        $Rows.Count | Should -Be 4
+        $CollectorIncomplete.Count | Should -Be 0
+    }
+
+    It 'waits for the network at most 5 times for the subscription: a sixth network failure is one of the tries' {
+        $Net = { throw [System.Net.Http.HttpRequestException]::new('No such host is known. (api.loganalytics.io:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound)) }
+        $Routes = Get-TestDefaultRoute
+        $Routes['/v1/workspaces/.+/query$'] = New-TestSequence @($Net, $Net, $Net, $Net, $Net, $Net, $Routes['/v1/workspaces/.+/query$'])
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        $global:AvdUsersTest.NetworkWaits.Count | Should -Be 5
+        @($global:AvdUsersTest.Sleeps) | Should -Be @(1) -Because 'the sixth failure is retried as a try, with its wait'
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' }).Count | Should -Be 7
+        $Rows.Count | Should -Be 4
+        $CollectorIncomplete.Count | Should -Be 0
+    }
+
+    It 'counts the network waits for the subscription over all its calls: three network failures on the diagnostic settings call and three on the Logs query are five waits and one try' {
+        $Net = { throw [System.Net.Http.HttpRequestException]::new('No such host is known. (management.azure.com:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound)) }
+        $Routes = Get-TestDefaultRoute
+        $Settings = 'hostpools/pool-a/providers/microsoft.insights/diagnosticSettings'
+        $Routes[$Settings] = New-TestSequence @($Net, $Net, $Net, $Routes[$Settings])
+        $Routes['/v1/workspaces/.+/query$'] = New-TestSequence @($Net, $Net, $Net, $Routes['/v1/workspaces/.+/query$'])
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        $global:AvdUsersTest.NetworkWaits.Count | Should -Be 5 -Because 'the three waits of the first call count for the later call too'
+        @($global:AvdUsersTest.Sleeps) | Should -Be @(1) -Because 'the sixth failure, on the Logs query, is one of its tries, with its wait'
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Target -like '*diagnosticSettings*' }).Count | Should -Be 4
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' }).Count | Should -Be 4
+        $Rows.Count | Should -Be 4
+        $CollectorIncomplete.Count | Should -Be 0
+    }
+
+    It 'waits for the network once for the subscription over all its calls after a call ran out of its own time limit: a second one, on another call, uses a try' {
+        $OwnTimeout = { $E = [System.TimeoutException]::new('The call did not answer within its time limit.'); $E.Data['RdaBoundedTimeout'] = $true; throw $E }
+        $Routes = Get-TestDefaultRoute
+        $Routes['workspaces/law-one\?api-version'] = New-TestSequence @($OwnTimeout, $Routes['workspaces/law-one\?api-version'])
+        $Routes['/v1/workspaces/.+/query$'] = New-TestSequence @($OwnTimeout, $Routes['/v1/workspaces/.+/query$'])
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        @($global:AvdUsersTest.NetworkWaits) | Should -Be @('an AVD user count call') -Because 'the wait after the workspace call is the one such wait of the subscription'
+        @($global:AvdUsersTest.Sleeps) | Should -Be @(1) -Because 'the time limit on the Logs query is one of its tries, with its wait'
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' }).Count | Should -Be 2
+        $Rows.Count | Should -Be 4
+        $CollectorIncomplete.Count | Should -Be 0
+    }
+
+    It 'when the network wait gives up, sends no further call, writes the rows it read and names the pools not read in the incomplete list' {
+        # Pool B's workspace is read first; then the query of pool A's workspace meets the network loss, and the wait gives up.
+        $Routes = [ordered]@{}
+        $Routes["/v1/workspaces/$($script:CustOne)/query$"] = { throw [System.Net.Http.HttpRequestException]::new('No such host is known. (api.loganalytics.io:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound)) }
+        $Routes['hostpools/pool-b/providers/microsoft.insights/diagnosticSettings'] = Get-TestSetting @($script:WsTwo)
+        $Routes['workspaces/law-two\?api-version'] = Get-TestResponse 200 @{ properties = @{ customerId = $script:CustTwo } }
+        $Routes["/v1/workspaces/$($script:CustTwo)/query$"] = Get-TestAnswer @(, @('HostPool', $script:PoolB, '', 3, 2, 9))
+        $Default = Get-TestDefaultRoute
+        foreach ($K in $Default.Keys) { if (-not $Routes.Contains($K)) { $Routes[$K] = $Default[$K] } }
+        Use-TestRoute $Routes
+        $global:AvdUsersTest.NetworkAnswer = $false
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (@(Get-TestPoolB) + @(Get-TestResource)))
+
+        @($global:AvdUsersTest.NetworkWaits) | Should -Be @('an AVD user count call')
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Target -like "*/workspaces/$($script:CustOne)/query" }).Count | Should -Be 1 -Because 'no try follows a wait that gave up'
+        $global:AvdUsersTest.Sleeps.Count | Should -Be 0
+        @($Rows | Where-Object { $_.ID -eq $script:PoolB })[0].MonthlyUsers | Should -Be 3
+        @($Rows | Where-Object { $_.ID -eq $script:PoolA }).Count | Should -Be 0
+        @($CollectorIncomplete) | Should -Be @('AVD user counts: 1 of 2 host pool(s) not read after their retries (QueryFailed).')
+        # A collector that runs after the wait gave up sends no call at all.
+        $Before = $global:AvdUsersTest.Calls.Count
+        $global:AvdUsersLog = [System.Collections.Generic.List[string]]::new()
+        $Again = @(& (Join-Path (Split-Path $PSScriptRoot -Parent) 'Services/Compute/AVDUsers.ps1') -Sub $script:Subs -Resources (Get-TestResource) -Task 'Processing' -ResourceIdDictionary $null)
+        $Again.Count | Should -Be 0
+        $global:AvdUsersTest.Calls.Count | Should -Be $Before
+        $Global:RdaNetworkDown = $false
     }
 
     It 'asks again after a failure that may pass on the <Call> call too' -ForEach @(

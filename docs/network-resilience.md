@@ -43,7 +43,9 @@ network did not carry it:
 - the call did not answer within this tool's own time limit for it (metric
   requests aside, see below). A slow answer does not prove the network is down,
   so such a call waits for the network only once; a second time limit on the
-  same call uses the call's own retries.
+  same call uses the call's own retries. For the AVD user count calls that once
+  is for the whole AVD user count step of the subscription, which waits for the
+  network at most 5 times in all.
 
 These failures do **not** start the network wait. Each keeps the retries its call already has:
 
@@ -70,6 +72,7 @@ out of time is given up and the run goes on.
 | Up-front role and usage checks | 120 s | up to 5 |
 | Sign-in token checks, tenant lookup, tenant switches, subscription lists | 120 s | up to 5 |
 | Microsoft Fabric capacity calls | 120 s | up to 5 for the subscription's Fabric step |
+| AVD user count calls (diagnostic settings, workspaces, Logs query) | 120 s | up to 5 for the subscription's AVD user count step |
 | VM size list for one region | 300 s | 1 |
 | Azure Monitor metric request, per resource (one attempt) | 120 s | up to 3 for the requests of one batch of resources |
 | Azure Monitor batch metric request (`-UseMetricsBatch`, one attempt) | 120 s | 1 |
