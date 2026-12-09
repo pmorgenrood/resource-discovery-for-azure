@@ -3600,7 +3600,11 @@ function Global:Test-RdaBoundedTimeout
 # cut off before its end, or no answer in time). A TLS handshake that failed on
 # a certificate, trust or protocol rule is not one.
 # False when the exception carries an HTTP status (401, 403, 429, 5xx: the API
-# retry code handles those) or for any other failure. Read from the exception types and their
+# retry code handles those) or for any other failure. A status of 0 is not an
+# HTTP answer: the sign-in library's MsalServiceException has an int StatusCode
+# (https://learn.microsoft.com/en-us/dotnet/api/microsoft.identity.client.msalserviceexception.statuscode),
+# which is 0 for a token request that got no answer, so the rest of the chain
+# is still read. Read from the exception types and their
 # codes, which are the same on every OS; the message, which is not (macOS:
 # "nodename nor servname provided", Linux: "Name or service not known",
 # Windows: "No such host is known"), is read only when no exception in the
@@ -3612,8 +3616,16 @@ function Global:Test-RdaNetworkFailure
     foreach ($Ex in $Chain)
     {
         $Props = $Ex.PSObject.Properties
-        if ($null -ne $Props['StatusCode'] -and $null -ne $Ex.StatusCode) { return $false }
-        if ($null -ne $Props['Response'] -and $null -ne $Ex.Response -and $null -ne $Ex.Response.PSObject.Properties['StatusCode'] -and $null -ne $Ex.Response.StatusCode) { return $false }
+        $Statuses = @()
+        if ($null -ne $Props['StatusCode']) { $Statuses += , $Ex.StatusCode }
+        if ($null -ne $Props['Response'] -and $null -ne $Ex.Response -and $null -ne $Ex.Response.PSObject.Properties['StatusCode']) { $Statuses += , $Ex.Response.StatusCode }
+        foreach ($Status in $Statuses)
+        {
+            if ($null -eq $Status) { continue }
+            # A value that is no number is read as a status.
+            try { $Number = [int]$Status } catch { $Number = 1 }
+            if ($Number -gt 0) { return $false }
+        }
     }
     $SocketCodes = @('HostNotFound', 'TryAgain', 'NoData', 'NetworkDown', 'NetworkUnreachable', 'NetworkReset', 'HostDown', 'HostUnreachable', 'ConnectionAborted', 'ConnectionReset', 'ConnectionRefused', 'TimedOut', 'NotConnected', 'Shutdown')
     $HasCode = $false

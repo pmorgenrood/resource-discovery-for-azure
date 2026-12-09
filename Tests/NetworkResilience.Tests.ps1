@@ -413,6 +413,9 @@ Describe 'Test-RdaNetworkFailure' {
         @{ Case = 'a DNS message with no code (macOS wording)'; Make = { [System.Exception]::new('request failed: nodename nor servname provided, or not known') } }
         # Read without regard to case and without the culture: under tr-TR a case-blind match that uses the culture reads I and i apart.
         @{ Case = 'a DNS message with no code, in capitals'; Make = { [System.Exception]::new('NO SUCH HOST IS KNOWN.') } }
+        # A status of 0 is not an answer of Azure: a sign-in library error has it when its token request got no answer.
+        @{ Case = 'a timeout inside an error with a status of 0'; Make = { New-StatusFailure -Status 0 -Message 'Request to the endpoint timed out.' -Inner ([System.Threading.Tasks.TaskCanceledException]::new('The operation was canceled.')) } }
+        @{ Case = 'a DNS failure inside an error whose response has a status of 0'; Make = { $Ex = [System.Exception]::new('request failed', (New-SocketFailure -Code HostNotFound)); $Ex | Add-Member -NotePropertyName Response -NotePropertyValue ([pscustomobject]@{ StatusCode = 0 }) -Force; $Ex } }
     ) {
         Test-RdaNetworkFailure -Exception (& $Make) | Should -BeTrue
     }
@@ -445,6 +448,7 @@ Describe 'Test-RdaNetworkFailure' {
         @{ Case = 'HTTP 429 (throttled)'; Make = { New-StatusFailure -Status 429 -Message 'Too many requests' } }
         @{ Case = 'HTTP 503 (Azure failed)'; Make = { New-StatusFailure -Status 503 -Message 'Service unavailable' } }
         @{ Case = 'a timeout text inside an HTTP 504 answer'; Make = { New-StatusFailure -Status 504 -Message 'The operation has timed out' -Inner ([System.TimeoutException]::new('x')) } }
+        @{ Case = 'a status of 0 with no network failure inside'; Make = { New-StatusFailure -Status 0 -Message 'AADSTS50076: You must use multi-factor authentication.' } }
         @{ Case = 'a socket code that is not a network loss'; Make = { (New-SocketFailure -Code AccessDenied -Message 'no such host is known') } }
         @{ Case = 'an error that names no network failure'; Make = { [System.Exception]::new('The usage service returned an error for this page') } }
         @{ Case = 'no exception'; Make = { $null } }
