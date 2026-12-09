@@ -766,6 +766,36 @@ Describe 'Move-WrongShapeResumeStateFile' {
         @($Lines | Where-Object { $_ -like "  Remove-Item -LiteralPath '*' -Force" }) | Should -Be @($Files | ForEach-Object { "  Remove-Item -LiteralPath '{0}' -Force" -f $_.Path })
     }
 
+    It 'when a run that continues this one is not safe, the stop names the new run with -Fresh and its reason in place of the same command again, with and without -ResumeFailedOnly' -TestCases @(
+        @{ Rfo = $false }, @{ Rfo = $true }
+    ) {
+        Mock Exit-Wrapper { throw ('Exit-Wrapper {0}' -f $Code) }
+        $File = [pscustomobject]@{ Kind = 'Stream'; Name = '.resume-state-e3b98a4da31a-stream-3.json'; MovedTo = $null; Path = (Join-Path $script:Dir '.resume-state-e3b98a4da31a-stream-3.json'); Problem = 'Completed is not a list'; Reason = 'stand-in reason'; NotMoved = $true }
+        $Lines = [System.Collections.Generic.List[string]]::new()
+        { Stop-WrongShapeStateNotMoved -Files @($File) -AfterCollection -ResumeFailedOnly:$Rfo -FreshCommand './Run-AllSubscriptions.ps1 -TenantID T -Fresh' -Reason 'stand-in reason text' 6>&1 | ForEach-Object { $Lines.Add([string]$_.MessageData) } } | Should -Throw 'Exit-Wrapper 1'
+        $Lines[$Lines.Count - 1] | Should -Be '  Then start a new run: ./Run-AllSubscriptions.ps1 -TenantID T -Fresh. It collects every subscription: stand-in reason text.'
+        @($Lines | Where-Object { $_ -like '*Then run the same command*' }).Count | Should -Be 0
+    }
+
+    It 'the three stops after the collection give the new run when the wrapper reads that a run that continues this one is not safe' {
+        # Each call is taken from the wrapper as it is written and run, with the wrapper's own variables.
+        $Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:RepoRoot 'Run-AllSubscriptions.ps1'), [ref]$null, [ref]$null)
+        $Calls = @($Ast.FindAll({ param($Node) $Node -is [System.Management.Automation.Language.CommandAst] -and $Node.GetCommandName() -eq 'Stop-WrongShapeStateNotMoved' -and @($Node.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq 'AfterCollection' }).Count -eq 1 }, $true))
+        $Calls.Count | Should -Be 3
+        $File = [pscustomobject]@{ Kind = 'Stream'; Name = '.resume-state-e3b98a4da31a-stream-3.json'; MovedTo = $null; Path = (Join-Path $script:Dir '.resume-state-e3b98a4da31a-stream-3.json'); Problem = 'Completed is not a list'; Reason = 'stand-in reason'; NotMoved = $true }
+        foreach ($Call in $Calls)
+        {
+            $Block = [scriptblock]::Create("param(`$StreamStateNotMoved, `$ResumeFailedOnly, `$ContinueUnsafe, `$FreshCommand)`n" + $Call.Extent.Text)
+            $Where = 'the call at line {0}' -f $Call.Extent.StartLineNumber
+            $Unsafe = @(& $Block @($File) $false $true './Run-AllSubscriptions.ps1 -TenantID T -Fresh' 6>&1 | ForEach-Object { [string]$_.MessageData })
+            $Unsafe[$Unsafe.Count - 1] | Should -Be ('  Then start a new run: ./Run-AllSubscriptions.ps1 -TenantID T -Fresh. It collects every subscription: {0}.' -f (Get-FreshOnlyReason)) -Because $Where
+            @($Unsafe | Where-Object { $_ -like '*Then run the same command*' }).Count | Should -Be 0 -Because $Where
+            $Safe = @(& $Block @($File) $false $false './Run-AllSubscriptions.ps1 -TenantID T -Fresh' 6>&1 | ForEach-Object { [string]$_.MessageData })
+            @($Safe | Where-Object { $_ -like '*Then run the same command*' }).Count | Should -Be 1 -Because $Where
+            @($Safe | Where-Object { $_ -like '*Then start a new run*' }).Count | Should -Be 0 -Because $Where
+        }
+    }
+
     # chmod makes the folder read-only here; Windows has no chmod.
     It 'after the collection, a file that cannot be moved aside is left as it is and returned, with a notice, and the run is not stopped yet' -Skip:$IsWindows {
         Mock Exit-Wrapper { throw ('Exit-Wrapper {0}' -f $Code) }

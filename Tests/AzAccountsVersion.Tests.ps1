@@ -689,7 +689,7 @@ Describe 'Entry points stop before any Azure call on an old Az.Accounts' {
         # Scenarios: <installed versions>/<loaded version>, e.g. '5.5.3/' or '5.5.4/5.5.3'.
         $script:Harness = Join-Path $script:WorkDir 'run.ps1'
         @'
-param([string]$Tree, [string]$Out, [string]$CallLog, [string]$Installed, [string]$Loaded, [string]$Entry)
+param([string]$Tree, [string]$Out, [string]$CallLog, [string]$Installed, [string]$Loaded, [string]$Entry, [string]$Service = '', [switch]$Obfuscate)
 $PSStyle.OutputRendering = 'PlainText'
 $Global:RdaSessionInitialized = $true
 $Global:PlatformOS = 'PowerShell Unix'
@@ -780,7 +780,11 @@ Set-Location $Tree
 $global:LASTEXITCODE = 0
 if ($Entry -eq 'wrapper')
 {
-    & (Join-Path $Tree 'Run-AllSubscriptions.ps1') -TenantID '00000000-0000-0000-0000-000000000001' -SkipMetrics -SkipConsumption -ParallelStreams 1
+    # -Service (names split by ';') and -Obfuscate, for the wrapper's own argument checks.
+    $WrapperExtra = @{}
+    if ($Service) { $WrapperExtra.Service = @($Service -split ';') }
+    if ($Obfuscate) { $WrapperExtra.Obfuscate = $true }
+    & (Join-Path $Tree 'Run-AllSubscriptions.ps1') -TenantID '00000000-0000-0000-0000-000000000001' -SkipMetrics -SkipConsumption -ParallelStreams 1 @WrapperExtra
 }
 else
 {
@@ -791,7 +795,7 @@ exit $LASTEXITCODE
 
         function Invoke-AzvRun
         {
-            param([string]$Entry, [string]$Installed, [string]$Loaded, [switch]$Interactive, [string]$Install = 'fails', [string]$ImportLoads = '', [string]$ImportMin = '', [switch]$Preloaded, [string]$SubLoads = '', [string]$Removed = '')
+            param([string]$Entry, [string]$Installed, [string]$Loaded, [switch]$Interactive, [string]$Install = 'fails', [string]$ImportLoads = '', [string]$ImportMin = '', [switch]$Preloaded, [string]$SubLoads = '', [string]$Removed = '', [string]$Service = '', [switch]$Obfuscate)
             $Name = [guid]::NewGuid().ToString('N')
             $Out = Join-Path $script:WorkDir ('out_' + $Name)
             New-Item -ItemType Directory -Path $Out -Force | Out-Null
@@ -813,12 +817,17 @@ exit $LASTEXITCODE
                     # A pseudo-terminal from util-linux 'script' makes the wrapper see an
                     # interactive session, so it takes the install path.
                     $Cmd = "'{0}' -NoProfile -File '{1}' -Tree '{2}' -Out '{3}' -CallLog '{4}' -Installed '{5}' -Loaded '{6}' -Entry '{7}'" -f $Pwsh, $script:Harness, $script:Tree, $Out, $CallLog, $Installed, $Loaded, $Entry
+                    if ($Service) { $Cmd += " -Service '{0}'" -f $Service }
+                    if ($Obfuscate) { $Cmd += ' -Obfuscate' }
                     $Output = & script -qec $Cmd /dev/null 2>&1 | Out-String
                 }
                 else
                 {
                     # Piped input makes the wrapper see a non-interactive session: it must not prompt.
-                    $Output = '' | & $Pwsh -NoProfile -NonInteractive -File $script:Harness -Tree $script:Tree -Out $Out -CallLog $CallLog -Installed $Installed -Loaded $Loaded -Entry $Entry *>&1 | Out-String
+                    $Extra = @()
+                    if ($Service) { $Extra += @('-Service', $Service) }
+                    if ($Obfuscate) { $Extra += '-Obfuscate' }
+                    $Output = '' | & $Pwsh -NoProfile -NonInteractive -File $script:Harness -Tree $script:Tree -Out $Out -CallLog $CallLog -Installed $Installed -Loaded $Loaded -Entry $Entry @Extra *>&1 | Out-String
                 }
                 $Code = $LASTEXITCODE
             }
@@ -933,6 +942,20 @@ exit $LASTEXITCODE
         $Run.Installs | Should -Be @('install Az.Accounts min=5.5.4')
         $Run.Imports | Should -Contain 'import Az.Accounts'
         $Run.ExitCode | Should -Not -Be 1 -Because 'the second check sees the new version and the run goes on'
+    }
+
+    It 'wrapper, interactive: <Case> stops the run with exit 1 before any install is offered, on Az.Accounts 5.5.3' -Skip:(-not $IsLinux -or -not (Get-Command script -ErrorAction SilentlyContinue)) -ForEach @(
+        @{ Case = 'a -Service name that is no collector'; Service = 'AVD;Avdx'; Obfuscate = $false; Line = 'ERROR: -Service cannot be used: these names are no collector: Avdx.' }
+        @{ Case = '-Obfuscate -Service without the earlier run''s dictionary'; Service = 'AVD'; Obfuscate = $true; Line = 'ERROR: -Obfuscate with -Service needs -SubscriptionID and -ObfuscationDictionary:' }
+    ) {
+        $Run = Invoke-AzvRun -Entry 'wrapper' -Installed '5.5.3' -Interactive -Install 'works' -Service $Service -Obfuscate:$Obfuscate
+
+        $Run.ExitCode | Should -Be 1
+        $Run.Output | Should -Match ([regex]::Escape($Line))
+        $Run.Prompts | Should -BeNullOrEmpty -Because 'no install is offered for a command that cannot run'
+        $Run.Installs | Should -BeNullOrEmpty
+        $Run.Imports | Should -BeNullOrEmpty
+        $Run.AzureCalls | Should -BeNullOrEmpty
     }
 
     It 'wrapper, interactive: stops with exit 1 after one install that still leaves an old Az.Accounts (no retry loop)' -Skip:(-not $IsLinux -or -not (Get-Command script -ErrorAction SilentlyContinue)) {

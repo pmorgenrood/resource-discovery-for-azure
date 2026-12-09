@@ -948,7 +948,7 @@ Start-Sleep -Seconds 600
         $Fatal.Count | Should -Be 2 -Because ($Result.Text -join ' | ')
         foreach ($Line in $Fatal)
         {
-            $Line | Should -BeLike ('*({0}), so its Az context snapshot was not imported: importing it would write the token cache to the user''s Az profile files. Its subscriptions are reported as failed and stay on the retry list; the next run that continues this one collects them with one stream, which needs no Az context snapshot.' -f $Detail)
+            $Line | Should -BeLike ('*({0}), so its Az context snapshot was not imported: importing it would write the token cache to the user''s Az profile files. Its subscriptions are reported as failed and stay on the retry list; the end of the run says how to collect them.' -f $Detail)
         }
         @($Result.Text | Where-Object { $_ -like '`[stream-?`] stream status: failed-to-start - Az context autosave could not be turned off*' }).Count | Should -Be 2
 

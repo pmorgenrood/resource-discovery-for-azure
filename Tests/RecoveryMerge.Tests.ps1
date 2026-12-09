@@ -209,6 +209,35 @@ Describe 'Merge-RecoveryData -Service selection and fail-loud guards' {
         $Merged.PSObject.Properties.Name | Should -Not -Contain 'StorageAcc' -Because 'a service not named in -Service must not be spliced'
     }
 
+    It 'takes AVDUsers with -Service AVD, as -Service AVD collects both' {
+        $C = New-Case
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')); AVD = @() })
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{
+                Version  = '3.2.3'
+                AVD      = @((New-Record 'hp01'))
+                AVDUsers = @([ordered]@{ ID = '/subscriptions/12345678-1234-1234-1234-123456789012/resourcegroups/rg-app/providers/microsoft.desktopvirtualization/hostpools/hp01'; Name = 'hp01'; Level = 'HostPool'; MonthlyUsers = 7; PeakConcurrentSessions = 4; ConnectionCount = 52 })
+            })
+
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -Service 'AVD'
+
+        @($Result.MergedServiceKeys) | Should -Be @('AVD', 'AVDUsers')
+        $Merged = Get-Content -Path $Result.OutputInventory -Raw | ConvertFrom-Json
+        @($Merged.AVDUsers).Count | Should -Be 1
+        $Merged.AVDUsers[0].MonthlyUsers | Should -Be 7
+        @($Merged.AVD).Count | Should -Be 1
+        @($Merged.VirtualMachines).Count | Should -Be 1
+    }
+
+    It 'merges -Service AVD of a recovery run that holds no AVDUsers key, as before' {
+        $C = New-Case
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) })
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AVD = @((New-Record 'hp01')) })
+
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -Service 'AVD'
+
+        @($Result.MergedServiceKeys) | Should -Be @('AVD')
+    }
+
     It 'throws when a named -Service is absent from the recovery inventory (partial miss)' {
         $C = New-Case
         New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) })

@@ -163,6 +163,9 @@ $Global:ResourceCount = 1
         "param(`$RealScriptRoot, `$InventoryRoot, `$RunStartTime, `$SubResourceCounts, `$SkippedSubscriptions, `$CompletedReports, `$Resume, `$Obfuscate, `$ResumeStateFile, `$TenantID)`n`$ResumeScope = `$TenantID`n" +
         "function Exit-Wrapper { param([int]`$Code) throw ('Exit-Wrapper ' + `$Code) }`n" +
         "`$WrapperTranscriptStarted = `$false; `$FailedSubscriptions = @(); `$FailedSubscriptionDetail = @(); `$StreamSummaryFailed = @(); `$StreamSummaryCompletedIds = @(); `$UnreadableStreamSummaries = @(); `$Detailed = `$false`n" +
+        "# The two flags the wrapper sets at its start: no stream left records in no file here, and the flag of a failed`n" +
+        "# save is the one Save-CompletedSubscriptionIds keeps (down until a save fails).`n" +
+        "`$StreamRecordsUnsaved = [bool](Get-Variable -Name RdaCarryTestStreamRecordsUnsaved -Scope Global -ValueOnly -ErrorAction SilentlyContinue); if (`$null -eq (Get-Variable -Name ResumeStateSaveFailed -ValueOnly -ErrorAction SilentlyContinue)) { `$ResumeStateSaveFailed = `$false }`n" +
         "# This run's own report records: the report zips the test wrote for this run.`n" +
         "# A run writes no zip and no record for a subscription it skips, so a zip a skipped`n" +
         "# subscription's record names is not one of them, whatever its time (clock skew).`n" +
@@ -558,6 +561,28 @@ Describe 'Sequential path, end to end: interrupted run, then -Resume' {
         $Post.Bundles.Count | Should -Be 0
         @(Get-CompletedSubscriptionIds -Path $script:State -Tenant 't') | Should -Not -Contain 'sub-a'
         @(Get-FailedAttempts -Path $script:State -Tenant 't' | ForEach-Object { $_.Id }) | Should -Contain 'sub-a'
+    }
+
+    It 'a skipped subscription whose recorded zip is gone, when a run that continues this one is not safe, names only the -Fresh command, and a new run collects the subscription again' {
+        Get-ChildItem -LiteralPath $script:Root -Recurse -Filter 'ResourcesReport_*.zip' | Remove-Item -Force
+        $Run2 = & $script:SequentialBlock $script:FakeRoot @($script:A, $script:B) $true @(Get-CompletedSubscriptionIds -Path $script:State -Tenant 't') @() @(script:Read-StateReports -Path $script:State) $script:Root $script:State 't' $false 6>$null
+        # A stream's record of this run is in no file: the wrapper reads that a run that continues this one is not safe.
+        $Global:RdaCarryTestStreamRecordsUnsaved = $true
+        try { $Post = script:Invoke-PostToStop -Run $Run2 }
+        finally { Remove-Variable -Name RdaCarryTestStreamRecordsUnsaved -Scope Global -ErrorAction SilentlyContinue }
+        $Post.ExitCode | Should -Be 2
+        $Text = $Post.Text -join "`n"
+        $Text | Should -Match ([regex]::Escape(('They are back on the retry list, but {0}. Start a new run with -Fresh to collect every subscription again:' -f (Get-FreshOnlyReason)))) -Because $Text
+        $Text | Should -Not -Match ([regex]::Escape('the next run of the same command collects them again')) -Because $Text
+        @($Post.Text | Where-Object { $_ -match '^  \./Run-AllSubscriptions\.ps1 -TenantID t -Fresh' }).Count | Should -Be 1 -Because $Text
+        # The new run the stop names: with nothing completed, it collects both subscriptions and ships both reports.
+        Get-ChildItem -LiteralPath $script:Root -Filter 'AllSubscriptions_*.zip' -File | Remove-Item -Force
+        $Run3 = & $script:SequentialBlock $script:FakeRoot @($script:A, $script:B) $false @() @() @() $script:Root $script:State 't' $false 6>$null
+        @($Run3.SkippedSubscriptions).Count | Should -Be 0
+        @($Run3.SubResourceCounts | ForEach-Object Id | Sort-Object) | Should -Be @('sub-a', 'sub-b')
+        $Post3 = script:Invoke-Post -Root $script:Root -Since $script:Since -ThisRun $Run3.SubResourceCounts -Skipped $Run3.SkippedSubscriptions -Reports $Run3.CompletedReports
+        @($Post3.Result.Uncarried).Count | Should -Be 0
+        @(script:Get-InnerZipNames -OuterZip $Post3.Result.OuterZipFile).Count | Should -BeGreaterOrEqual 2
     }
 
     It 'a -Resume run with -Obfuscate does not carry the earlier non-obfuscated report, and stops with exit 2 before the consolidated zip' {
@@ -1262,6 +1287,8 @@ Describe 'A failed attempt, or a run that leaves no zip, clears the completed re
         }
     }
 
+    # The way on the banner names is the command with -Resume: a run without -Resume continues the unfinished
+    # run too, but not one that is past -ResumeMaxAgeDays, or whose start time cannot be read or is dated ahead.
     It 'a failed save of the resume state after a subscription fails is named at the end, with a run without -Resume as the way on' {
         # Run 1 (BeforeEach) completed sub-a. This run saves the write-ahead count
         # of sub-a (#68), which takes its completion out, then fails it, and the
@@ -1284,9 +1311,19 @@ Describe 'A failed attempt, or a run that leaves no zip, clears the completed re
         Set-Variable -Name ResumeStateSaveFailed -Value $true
         Set-Variable -Name ResumeStateFile -Value $script:State
         Set-Variable -Name TenantID -Value 't'
+        Set-Variable -Name FreshCommand -Value './Run-AllSubscriptions.ps1 -TenantID t -Fresh'
+        # The file on disk is the write-ahead record this run saved and read back: it lists as completed
+        # nothing this run did not complete, so a run that continues this one is safe (Get-ContinueUnsafe), and
+        # the way on is the command with -Resume, which continues the run whatever its age and collects sub-a again.
+        Set-Variable -Name ContinueUnsafe -Value (Get-ContinueUnsafe -StreamRecordsUnsaved $false -ResumeStateSaveFailed $true -ResumeStateFile $script:State -Tenant 't' -CompletedIds @() -Reports @() -InventoryRoot $script:Root)
+        $ContinueUnsafe | Should -BeFalse
+        $Lines = @(& ([scriptblock]::Create($Banner[0].Extent.Text)) 6>&1 | ForEach-Object { [string]$_ })
+        @($Lines | Where-Object { $_ -like ('The last save of the resume state file {0} this run could not be written*a run that continues this one skips only those and collects the others again.' -f $script:State) }).Count | Should -Be 1
+        @($Lines | Where-Object { $_ -eq 'Fix the cause (for example, free up disk space), then run the same command with -Resume, which continues this run at any age: ./Run-AllSubscriptions.ps1 -TenantID t -Resume' }).Count | Should -Be 1
+        # A file that can list a subscription this run did not complete as completed: the way on is a new run (-Fresh).
+        Set-Variable -Name ContinueUnsafe -Value $true
         $Lines = @(& ([scriptblock]::Create($Banner[0].Extent.Text)) 6>&1 | ForEach-Object { [string]$_ })
         @($Lines | Where-Object { $_ -like ('The resume state file {0} could not be written at least once this run*a -Resume or -ResumeFailedOnly run would skip it and carry its old report.' -f $script:State) }).Count | Should -Be 1
-        # A run continues the unfinished run by default, so the way on is a new run (-Fresh).
         @($Lines | Where-Object { $_ -like '*then start a new run: ./Run-AllSubscriptions.ps1 -TenantID t -Fresh. It collects every subscription.' }).Count | Should -Be 1
     }
 

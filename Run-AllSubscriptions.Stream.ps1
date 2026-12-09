@@ -6,7 +6,7 @@
 # Each instance of this worker:
 #   - Runs as a separate `pwsh` background job (fresh process, fresh AppDomain).
 #   - Owns its own slice of the subscription list.
-#   - Owns its own resume-state file (.resume-state-<tenant key>-stream-<N>.json),
+#   - Owns its own resume-state file (.resume-state-<key>-stream-<N>.json),
 #     so the streams cannot race on a shared file.
 #   - Imports an Az PowerShell context from its own snapshot file written by
 #     the parent wrapper, so authentication is not re-prompted per stream,
@@ -72,8 +72,16 @@ param (
     [string] $RunRecordJson = '',
     # The parent's -UseMetricsBatch preflight: subscriptions whose metrics stay
     # on the per-resource path this run (Microsoft.Insights not registered).
+    # After the parameters above, so the position of every earlier one stays.
+    [string[]] $MetricsBatchPerCallSubscriptionIds = @(),
+    # The parent's -Service collectors and -ObfuscationDictionary, forwarded
+    # to every ResourceInventory.ps1.
+    [string[]] $Service = @(),
+    [string]   $ObfuscationDictionary = '',
+    # The key of the parent's resume state (Get-ResumeStateScope), which names
+    # this stream's state file: a -Service run has its own. Empty: the tenant.
     # Last, so the position of every earlier parameter stays as it was.
-    [string[]] $MetricsBatchPerCallSubscriptionIds = @()
+    [string]   $ResumeScope = ''
 )
 
 # ---------------------------------------------------------------------------
@@ -120,6 +128,9 @@ if (-not [string]::IsNullOrWhiteSpace($RunRecordJson))
 {
     try { $script:StreamRunRecord = $RunRecordJson | ConvertFrom-Json -ErrorAction Stop } catch { $script:StreamRunRecord = $null }
 }
+
+# The key that names this stream's state file: the parent's resume state key.
+$StateKey = if ([string]::IsNullOrWhiteSpace($ResumeScope)) { $TenantID } else { $ResumeScope }
 
 # Tag used to prefix all stdout lines so the parent wrapper can demultiplex
 # interleaved output across streams.
@@ -209,7 +220,7 @@ catch
     $Reason = $_.Exception.Message
     if ($ImportStep -eq 'autosave')
     {
-        Write-Stream ("FATAL: {0} Its subscriptions are reported as failed and stay on the retry list; the next run that continues this one collects them with one stream, which needs no Az context snapshot." -f $Reason) 'Red'
+        Write-Stream ("FATAL: {0} Its subscriptions are reported as failed and stay on the retry list; the end of the run says how to collect them." -f $Reason) 'Red'
         $SubReason = 'stream did not start: Az context autosave could not be turned off'
     }
     elseif ($ImportStep -eq 'module')
@@ -219,7 +230,7 @@ catch
     }
     else
     {
-        Write-Stream ("FATAL: could not import Az context from {0}: {1}. Its subscriptions are reported as failed and stay on the retry list; the next run that continues this one collects them with one stream, which needs no Az context snapshot." -f $AzContextPath, $Reason.TrimEnd().TrimEnd('.')) 'Red'
+        Write-Stream ("FATAL: could not import Az context from {0}: {1}. Its subscriptions are reported as failed and stay on the retry list; the end of the run says how to collect them." -f $AzContextPath, $Reason.TrimEnd().TrimEnd('.')) 'Red'
         $SubReason = 'stream did not start: Az context import failed'
     }
     # Under -Resume the stream would have skipped the subscriptions its own
@@ -229,7 +240,7 @@ catch
     $PriorDone = @()
     if ($Resume)
     {
-        $PriorDone = @((Read-StreamState -Path (Get-ResumeStatePath -InventoryRoot $InventoryRoot -Tenant $TenantID -Stream $StreamId) -RunId $RunId).Completed)
+        $PriorDone = @((Read-StreamState -Path (Get-ResumeStatePath -InventoryRoot $InventoryRoot -Tenant $StateKey -Stream $StreamId) -RunId $RunId).Completed)
     }
     # Write a minimum stream summary so the parent doesn't think the stream
     # disappeared silently. -ErrorAction Stop, so a failed write is named.
@@ -283,7 +294,7 @@ finally
 # ---- Per-stream resume state -------------------------------------------------
 #
 # Each stream owns a separate file. No races, no locking, simple semantics.
-$StreamStateFile = Get-ResumeStatePath -InventoryRoot $InventoryRoot -Tenant $TenantID -Stream $StreamId
+$StreamStateFile = Get-ResumeStatePath -InventoryRoot $InventoryRoot -Tenant $StateKey -Stream $StreamId
 
 
 
@@ -335,6 +346,8 @@ if ($UseMetricsBatch -and @($MetricsBatchPerCallSubscriptionIds).Count -gt 0) { 
 $InventoryPassthrough['ConcurrencyLimit'] = $ConcurrencyLimit
 if (-not [string]::IsNullOrEmpty($ConsumptionWindowStart)) { $InventoryPassthrough['ConsumptionWindowStart'] = $ConsumptionWindowStart }
 if (-not [string]::IsNullOrEmpty($ConsumptionWindowEnd)) { $InventoryPassthrough['ConsumptionWindowEnd'] = $ConsumptionWindowEnd }
+if (@($Service | Where-Object { $_ }).Count -gt 0) { $InventoryPassthrough['Service'] = [string[]]@($Service | Where-Object { $_ }) }
+if (-not [string]::IsNullOrEmpty($ObfuscationDictionary)) { $InventoryPassthrough['ObfuscationDictionary'] = $ObfuscationDictionary }
 
 # ---- Per-sub iteration -------------------------------------------------------
 #
@@ -462,6 +475,7 @@ for ($i = 0; $i -lt $PairCount; $i++)
         # Counted before the call, so Get-IncompleteDataReason sees only what this call appends.
         $MetricsGapsBefore = @($Global:MetricsFailedSubs | Where-Object { $null -ne $_ }).Count
         $ConsumptionGapsBefore = @($Global:ConsumptionFailedSubs | Where-Object { $null -ne $_ }).Count
+        $CollectorGapsBefore = @($Global:CollectorFailures | Where-Object { $null -ne $_ }).Count
         & (Join-Path $ScriptRoot 'ResourceInventory.ps1') -TenantID $TenantID -SubscriptionID $SubId @InventoryPassthrough -RunAllSubs
         # Only treat as failure if the inner script set a non-zero exit code.
         # Some completion paths in ResourceInventory.ps1 leave $LASTEXITCODE
@@ -514,7 +528,7 @@ for ($i = 0; $i -lt $PairCount; $i++)
             $Reports = @(@($Reports | Where-Object { $null -ne $_ -and [string]$_.Id -ne $SubId }) + $NewReport)
             $RunReports = @(@($RunReports) + $NewReport)
         }
-        $IncompleteReason = Get-IncompleteDataReason -MetricsEntries $Global:MetricsFailedSubs -MetricsBefore $MetricsGapsBefore -ConsumptionEntries $Global:ConsumptionFailedSubs -ConsumptionBefore $ConsumptionGapsBefore
+        $IncompleteReason = Get-IncompleteDataReason -MetricsEntries $Global:MetricsFailedSubs -MetricsBefore $MetricsGapsBefore -ConsumptionEntries $Global:ConsumptionFailedSubs -ConsumptionBefore $ConsumptionGapsBefore -CollectorEntries $Global:CollectorFailures -CollectorBefore $CollectorGapsBefore
         # A run whose network wait gave up while it was collected, and that still wrote
         # its report, is incomplete, with the same rule as the sequential run
         # (Get-NetworkStopIncompleteReason).

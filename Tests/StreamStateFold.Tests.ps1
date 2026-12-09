@@ -1,15 +1,19 @@
 # Run-AllSubscriptions.ps1 at the start of a run: the per-stream resume state
-# files (.resume-state-<tenant>-stream-<N>.json) an interrupted parallel run left.
+# files (.resume-state-<key>-stream-<N>.json) an interrupted parallel run left.
 #
-#   - -Resume and -ResumeFailedOnly fold their records into the unified file and
-#     then remove them, once the unified file on disk holds every record they
-#     gave. Left in place, a run that does not reach the streams merge
-#     (sequential, one subscription, or nothing left) would keep them, and every
-#     later -Resume would fold the same old records in again.
+#   - A run that continues the unfinished run ($Resume, which the wrapper sets
+#     when Resolve-RunStart chooses Continue, with or without -Resume) and
+#     -ResumeFailedOnly fold their records into the unified file and then remove
+#     them, once the unified file on disk holds every record they gave. Left in
+#     place, a run that does not reach the streams merge (sequential, one
+#     subscription, or nothing left) would keep them, and every later run that
+#     continues would fold the same old records in again.
 #   - A file whose records are not all in the unified file afterwards is kept,
 #     and the run says so.
-#   - A run without either switch collects every subscription and writes its own
-#     state, so such files are stale and are removed.
+#   - A new run (Resolve-RunStart chooses New: $Resume and $ResumeFailedOnly both
+#     off) collects every subscription and writes its own state, so such files
+#     are stale and are removed. The tests set $Resume as the wrapper does, so a
+#     test name's 'without -Resume or -ResumeFailedOnly' is that new run.
 #
 # The startup block is taken from the wrapper's parsed source and run as
 # written, with the real state helpers. Offline; placeholder ids only.
@@ -236,6 +240,7 @@ Describe 'The per-stream resume state files at the start of a run' {
         @($R.Lines | Where-Object { $_ -like 'WARNING: The per-stream state file .resume-state-e3b98a4da31a-stream-4.json from an interrupted parallel run could not be read, so its records are not used: the subscriptions it lists are not counted as completed and this run collects them again. It was moved aside to .resume-state-e3b98a4da31a-stream-4.json.unreadable-*.' }).Count | Should -Be 1
     }
 
+    # $Resume and $ResumeFailedOnly off: a new run (see the head of this file).
     It 'are removed as stale by a run without -Resume or -ResumeFailedOnly' {
         $null = script:New-StreamFile -Root $script:Root -N 0 -Completed @('sub-a')
         $R = script:Invoke-Fold -Root $script:Root -Resume $false
@@ -479,9 +484,34 @@ Describe 'Retry-list entries this run leaves out' {
         @($RetryOwedNotInRun | ForEach-Object Id) | Should -Be @('sub-off')
         $Out = @(. ([scriptblock]::Create($script:OwedIf[0].Extent.Text)) 6>&1 | ForEach-Object { [string]$_ })
         @($Out | Where-Object { $_ -like 'Not In This Run:*Sub Off (sub-off)*' }).Count | Should -Be 1
-        @($Out | Where-Object { $_ -like '*delete the resume state files .resume-state-t.json*' }).Count | Should -Be 1
+        # The name is kept from main; the file is named with the run's key (e3b98a4da31a for the tenant 't').
+        @($Out | Where-Object { $_ -like '*delete the resume state files .resume-state-e3b98a4da31a.json and .resume-state-e3b98a4da31a-stream-`*.json in the inventory folder*' }).Count | Should -Be 1
         $script:WrapperSource | Should -Match ([regex]::Escape('if (@($RetryOwedNotInRun).Count -gt 0) { $ExitTwoReasons += '))
         $script:WrapperSource | Should -Match ([regex]::Escape('-ReportsMissing ($ExitTwoReasons.Count -gt 0)'))
+    }
+
+    It 'name the run''s own resume state files to delete, for a run of <Case>, under Not In This Run and Not Listed' -ForEach @(
+        @{ Case = 'the tenant'; Sub = ''; Service = @() }
+        @{ Case = 'one subscription'; Sub = 'aaaaaaaa-0000-4000-8000-000000000001'; Service = @() }
+        @{ Case = 'the tenant with -Service AVD'; Sub = ''; Service = @('AVD') }
+    ) {
+        $NotListedIf = @($script:TopStatements | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -eq '$RetryNotListed.Count -gt 0' })
+        $NotListedIf.Count | Should -Be 1
+        $TenantID = 't'
+        # As Run-AllSubscriptions.ps1 makes them: the key, then the run's state file.
+        $ResumeScope = Get-ResumeStateScope -Tenant $TenantID -SubscriptionID $Sub -Service $Service
+        $ResumeStateFile = Get-ResumeStatePath -InventoryRoot $TestDrive -Tenant $ResumeScope
+        $RetryOwedNotInRun = @([pscustomobject]@{ Id = 'sub-off'; Name = 'Sub Off' })
+        $RetryNotListed = @([pscustomobject]@{ Id = 'sub-gone'; Name = 'Sub Gone' })
+        $null = $TenantID, $ResumeScope, $RetryOwedNotInRun, $RetryNotListed
+        $Names = '{0} and {1}' -f (Split-Path -Leaf $ResumeStateFile), (Split-Path -Leaf (Get-ResumeStatePath -InventoryRoot $TestDrive -Tenant $ResumeScope -Stream '*'))
+        foreach ($If in @($script:OwedIf[0], $NotListedIf[0]))
+        {
+            $Out = @(. ([scriptblock]::Create($If.Extent.Text)) 6>&1 | ForEach-Object { [string]$_ })
+            $Delete = @($Out | Where-Object { $_ -like '*delete the resume state files*' })
+            $Delete.Count | Should -Be 1
+            $Delete[0].Contains("delete the resume state files $Names in the inventory folder", [System.StringComparison]::Ordinal) | Should -BeTrue -Because $Delete[0]
+        }
     }
 
     It 'are named in the run summary, before the wrapper transcript stops, so the transcript says why the run ends with exit 2' {
@@ -567,6 +597,7 @@ Describe 'The run''s exit code and stream summaries around a resume state that w
 
     It 'ends with exit 2 while a resume state that could not be saved is still on disk' {
         $script:Src | Should -Match ([regex]::Escape('if ((Test-Path -LiteralPath $ResumeStateFile -PathType Leaf) -and $ResumeStateSaveFailed) { $ExitTwoReasons += '))
+        $script:Src | Should -Match ([regex]::Escape('if (& $ClearStateDue)'))
         $script:Src | Should -Match ([regex]::Escape('-ReportsMissing ($ExitTwoReasons.Count -gt 0)'))
     }
 
@@ -619,5 +650,176 @@ Describe '-ResumeFailedOnly with an empty retry list and a per-stream file it co
         $ResumeStateFile = '/x/.resume-state-t.json'
         $null = $ResumeFailedOnly, $FailedAttempts, $UnreadableStreamFiles, $ResumeStateFile
         { . ([scriptblock]::Create($Block[0].Extent.Text)) 6>$null } | Should -Throw 'Exit-Wrapper 2'
+    }
+}
+
+Describe 'The README name of the stream resume state file a run writes when its resume state cannot be written' {
+    It 'is the name Save-StreamSummaryOnlyState writes, with the run''s key, for a run of <Case>' -ForEach @(
+        @{ Case = 'the whole tenant'; SubscriptionID = ''; Service = @() }
+        @{ Case = 'one subscription'; SubscriptionID = '00000000-0000-0000-0000-000000000001'; Service = @() }
+        @{ Case = 'the whole tenant with -Service AVD'; SubscriptionID = ''; Service = @('AVD') }
+    ) {
+        # The wrapper passes its run's key ($ResumeScope, Get-ResumeStateScope) as -Tenant.
+        $Scope = Get-ResumeStateScope -Tenant 't' -SubscriptionID $SubscriptionID -Service $Service
+        $Dir = Join-Path $script:TestBase ('summary-name-' + [guid]::NewGuid().ToString().Substring(0, 8))
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+        $Written = Save-StreamSummaryOnlyState -InventoryRoot $Dir -Tenant $Scope -RunId 'test-run' -CompletedIds @('a')
+        $Written | Should -Not -BeNullOrEmpty
+        $Readme = Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'README.md') -Raw
+        $Named = @([regex]::Matches($Readme, '`(\.resume-state-<[^>]+>-stream-summary-<run id>\.json)`') | ForEach-Object { $_.Groups[1].Value })
+        $Named.Count | Should -Be 1
+        # The file name holds the key's hash (Get-TenantFileKey), never the tenant id.
+        $Named[0].Replace('<key>', (Get-TenantFileKey -Tenant $Scope)).Replace('<run id>', 'test-run') | Should -BeExactly (Split-Path -Leaf $Written)
+        $Readme | Should -Not -Match '\.resume-state-<TenantID>'
+    }
+}
+
+Describe 'The comments that name the per-stream files of a parallel run' {
+    It 'name them as the run writes them: a stream''s resume state file with the key of the run''s resume state, its summary with the run key first' {
+        $RepoRoot = Split-Path $PSScriptRoot -Parent
+        # A stream's resume state file, as Get-ResumeStatePath names it for the key a run passes ($ResumeScope, from
+        # Get-ResumeStateScope; here of a -SubscriptionID -Service run, whose key is not the tenant's).
+        $Scope = Get-ResumeStateScope -Tenant 't' -SubscriptionID '00000000-0000-0000-0000-000000000001' -Service @('AVD')
+        $Leaf = Split-Path -Leaf (Get-ResumeStatePath -InventoryRoot '/x' -Tenant $Scope -Stream '7')
+        $Leaf | Should -BeExactly ('.resume-state-{0}-stream-7.json' -f (Get-TenantFileKey -Tenant $Scope))
+        $ResumeName = $Leaf.Replace((Get-TenantFileKey -Tenant $Scope), '<key>').Replace('-7.json', '-<N>.json')
+        # A stream's summary, as the parallel parent names it: its format and the variables it is filled with, in order.
+        $Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'Run-AllSubscriptions.ps1'), [ref]$null, [ref]$null)
+        $At = @($Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.AssignmentStatementAst] -and $N.Left.Extent.Text -ceq '$SummaryPath' }, $true))
+        $At.Count | Should -Be 1
+        $Format = @($At[0].Right.FindAll({ param($N) $N -is [System.Management.Automation.Language.BinaryExpressionAst] -and $N.Operator -eq 'Format' }, $true))
+        $Format.Count | Should -Be 1
+        $Parts = @{ RunKey = '<run key>'; S = '<N>' }
+        $SummaryName = $Format[0].Left.Value -f @($Format[0].Right.Elements | ForEach-Object { $Parts[$_.VariablePath.UserPath] })
+        $SummaryName | Should -BeExactly '.rda-stream-<run key>-<N>-summary.json'
+        # The comment on what each stream owns names both.
+        $Lines = @(Get-Content -LiteralPath (Join-Path $RepoRoot 'Run-AllSubscriptions.ps1'))
+        $From = @(0..($Lines.Count - 1) | Where-Object { $Lines[$_] -ceq '    # Each stream owns:' })
+        $To = @(0..($Lines.Count - 1) | Where-Object { $Lines[$_] -ceq '    # All streams share:' })
+        $From.Count | Should -Be 1
+        $To.Count | Should -Be 1
+        $Owns = (@($Lines[$From[0]..$To[0]] | ForEach-Object { $_ -replace '^\s*#\s?', '' }) -join ' ') -replace '\s+', ' '
+        $Owns.Contains('$InventoryRoot/' + $ResumeName, [System.StringComparison]::Ordinal) | Should -BeTrue -Because $Owns
+        $Owns.Contains('(' + $SummaryName + ')', [System.StringComparison]::Ordinal) | Should -BeTrue -Because $Owns
+        # No comment of the wrapper, the stream worker or their functions names a stream's resume state file with
+        # another part than that key, or a stream's summary with its number first.
+        $Comments = foreach ($File in 'Run-AllSubscriptions.ps1', 'Run-AllSubscriptions.Stream.ps1', 'Functions/RunAllSubscriptions.Functions.ps1')
+        {
+            $Tokens = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot $File), [ref]$Tokens, [ref]$null)
+            @($Tokens | Where-Object { $_.Kind -eq 'Comment' } | ForEach-Object { $_.Text })
+        }
+        $Text = @($Comments) -join "`n"
+        $Keys = @([regex]::Matches($Text, '\.resume-state-<([^>]+)>-stream-') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+        $Keys | Should -Be @('key')
+        $Text | Should -Not -Match '\.rda-stream-<N>-summary-'
+    }
+}
+
+Describe 'The README and comments that say how a run''s resume state files are named' {
+    BeforeAll {
+        $script:Root = Split-Path $PSScriptRoot -Parent
+        $script:Readme = @(Get-Content -LiteralPath (Join-Path $script:Root 'README.md'))
+        # The text of the comment lines right above the one line of $File that starts with $Code (after its
+        # indent), up to the first line above them that is no comment.
+        $script:CommentAbove = {
+            param([string]$File, [string]$Code)
+            $Lines = @(Get-Content -LiteralPath (Join-Path $script:Root $File))
+            $At = @(0..($Lines.Count - 1) | Where-Object { $Lines[$_].TrimStart().StartsWith($Code, [System.StringComparison]::Ordinal) })
+            $At.Count | Should -Be 1 -Because ('{0} has one line that starts with {1}' -f $File, $Code)
+            $From = $At[0]
+            while ($From -gt 0 -and $Lines[$From - 1] -match '^\s*#') { $From-- }
+            $From | Should -BeLessThan $At[0] -Because ('a comment is right above {0} in {1}' -f $Code, $File)
+            (@($Lines[$From..($At[0] - 1)] | ForEach-Object { $_ -replace '^\s*#\s?', '' }) -join ' ') -replace '\s+', ' '
+        }
+    }
+
+    It 'names them with the key of the run: the tenant key only for a run of the whole tenant' {
+        $TenantKey = Get-TenantFileKey -Tenant 't'
+        Split-Path -Leaf (Get-ResumeStatePath -InventoryRoot '/x' -Tenant (Get-ResumeStateScope -Tenant 't')) | Should -BeExactly ('.resume-state-{0}.json' -f $TenantKey)
+        foreach ($Case in @(
+                @{ SubscriptionID = '00000000-0000-0000-0000-000000000001'; Service = @() }
+                @{ SubscriptionID = ''; Service = @('AVD') }
+                @{ SubscriptionID = '00000000-0000-0000-0000-000000000001'; Service = @('AVD') }
+            ))
+        {
+            $Scope = Get-ResumeStateScope -Tenant 't' -SubscriptionID $Case.SubscriptionID -Service $Case.Service
+            Split-Path -Leaf (Get-ResumeStatePath -InventoryRoot '/x' -Tenant $Scope) | Should -Not -BeExactly ('.resume-state-{0}.json' -f $TenantKey)
+        }
+        # The README's form of the key of such a run, as the code makes it from those placeholders.
+        Get-ResumeStateScope -Tenant '<tenant id>' -SubscriptionID '<subscription id>' -Service @('<names>') | Should -BeExactly '<tenant id>/subscriptions/<subscription id>/service/<names>'
+        $From = [array]::IndexOf($script:Readme, '#### File names in the inventory folder')
+        $To = [array]::IndexOf($script:Readme, '#### One run at a time for each tenant')
+        $From | Should -BeGreaterThan 0
+        $To | Should -BeGreaterThan $From
+        $Section = $script:Readme[$From..$To] -join ' '
+        $Section.Contains('the run lock and the resume state files of a run of the whole tenant, are named with the **tenant key**') | Should -BeTrue -Because 'the README section on file names says which files the tenant key names'
+        $Section.Contains('`<tenant id>`, then `/subscriptions/<subscription id>` for `-SubscriptionID` and `/service/<names>` for `-Service`') | Should -BeTrue -Because 'the README section on file names gives the key of a -SubscriptionID or -Service run'
+    }
+
+    It 'uses the placeholder key in every resume state file name in the README, and says what the key is made of where it names one' {
+        $Text = $script:Readme -join "`n"
+        @([regex]::Matches($Text, '\.resume-state-<([^>]+)>') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique) | Should -Be @('key')
+        # The section on resuming says what <key> is made of.
+        $From = [array]::IndexOf($script:Readme, '#### Resuming an interrupted run')
+        $From | Should -BeGreaterThan 0
+        $To = $From + 1
+        while ($To -lt $script:Readme.Count -and -not $script:Readme[$To].StartsWith('#')) { $To++ }
+        ($script:Readme[$From..($To - 1)] -join ' ').Contains('The `<key>` is made from the tenant, the subscription of a `-SubscriptionID` run and the names of a `-Service` run') | Should -BeTrue
+        $Named = 0
+        for ($I = 0; $I -lt $script:Readme.Count; $I++)
+        {
+            $Line = $script:Readme[$I]
+            if (-not $Line.Contains('.resume-state-<key>')) { continue }
+            $Named++
+            # Where a line says what the key is made of, it names all of it.
+            foreach ($Made in [regex]::Matches($Line, 'made from the tenant[^.;)]*'))
+            {
+                $Made.Value | Should -Match 'subscription' -Because $Line
+                $Made.Value | Should -Match '`-Service`' -Because $Line
+            }
+            # Outside that section, a line that names such a file says what the key is made of, or links to the section.
+            if ($I -gt $From -and $I -lt $To) { continue }
+            ($Line.Contains('(#resuming-an-interrupted-run)') -or $Line -match 'made from the tenant, the subscription[^.;)]*`-Service`') | Should -BeTrue -Because $Line
+        }
+        $Named | Should -BeGreaterThan 3
+    }
+
+    It 'says in the comments of the wrapper and its functions that the key of a -SubscriptionID or -Service run names its files' {
+        foreach ($Site in @(
+                @{ File = 'Functions/RunAllSubscriptions.Functions.ps1'; Code = '$StateKey = Get-Variable -Name ''ResumeScope''' }
+                @{ File = 'Functions/RunAllSubscriptions.Functions.ps1'; Code = 'function Get-TenantFileKey' }
+                @{ File = 'Run-AllSubscriptions.ps1'; Code = '$TenantKeyProblem = $null' }
+                @{ File = 'Run-AllSubscriptions.ps1'; Code = '$WorkerArgs = @{' }
+            ))
+        {
+            $Said = & $script:CommentAbove $Site.File $Site.Code
+            $Said | Should -Match '-SubscriptionID' -Because $Said
+            $Said | Should -Match '-Service' -Because $Said
+        }
+        foreach ($Site in @(
+                @{ File = 'Functions/RunAllSubscriptions.Functions.ps1'; Code = '$Path = Get-ResumeStatePath -InventoryRoot $InventoryRoot -Tenant $Tenant -Stream (''summary-' }
+                @{ File = 'Functions/RunAllSubscriptions.Functions.ps1'; Code = 'function Get-ResumeStatePath' }
+                @{ File = 'Run-AllSubscriptions.ps1'; Code = '$ResumeScope = Get-ResumeStateScope' }
+            ))
+        {
+            $Said = & $script:CommentAbove $Site.File $Site.Code
+            $Said | Should -Match 'Get-ResumeStateScope' -Because $Said
+            $Said | Should -Not -Match 'tenant key' -Because $Said
+            $Said | Should -Not -Match 'Without -SubscriptionID the key is the tenant' -Because $Said
+        }
+        # A file 'named for the tenant' (a parameter's help, and the README) is named for the subscription and
+        # the -Service names too.
+        $Clauses = @(foreach ($Code in '[string]$SubscriptionID,', '[string[]]$Service,')
+            {
+                [regex]::Matches((& $script:CommentAbove 'Run-AllSubscriptions.ps1' $Code), 'named for the tenant[^)]*\)') | ForEach-Object { $_.Value }
+            })
+        $Clauses += @([regex]::Matches(($script:Readme -join ' '), 'named for the tenant[^)]*\)') | ForEach-Object { $_.Value })
+        $Clauses.Count | Should -Be 3
+        foreach ($Clause in $Clauses)
+        {
+            $Clause | Should -Match 'subscription' -Because $Clause
+            $Clause | Should -Match 'names' -Because $Clause
+        }
     }
 }

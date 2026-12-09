@@ -6,16 +6,23 @@
 
 .DESCRIPTION
     The consolidated zip a customer/operator hands you contains one
-    per-subscription .zip per subscription (NOT extracted folders) and carries no
-    aggregate summary, so you cannot just unzip it and open a main report. This
-    script reconstructs the per-subscription report folders from the inner zips
-    and builds MainSummary.html against them, so its links to each subscription's
-    report resolve.
+    per-subscription .zip per subscription (NOT extracted folders). A zip this
+    version writes also holds MainSummary.html at its root; a zip from an
+    earlier version, or one whose main summary could not be built (the run
+    warns and ships the zip without it), holds none. This script reconstructs
+    the per-subscription report folders from the inner zips and builds
+    MainSummary.html against them, so its links to each subscription's report
+    resolve. A -Service run's summary keeps its scope: from the zip's
+    MainSummary.html, or else from its RunSummary.log (a plain log names the
+    collectors; a masked log names them only in the guide of a run with work
+    left). A masked zip of a finished -Service run that holds no MainSummary.html
+    names them nowhere, so the rebuild stops and says so instead of showing a
+    scope it cannot read.
 
     It delegates to New-RdaAllSubHtmlSummaryFromZip in
     Functions/AllSubHtmlSummary.Functions.ps1. No Azure calls - it works purely
     from the zip you already have, so it runs against any consolidated zip, old
-    or new.
+    or new, except the masked one named above.
 
     Each rebuilt file is written under a private name (<file>.rda-<id>.partial)
     and the file it replaces is moved aside (<file>.rda-<id>.bak) until every

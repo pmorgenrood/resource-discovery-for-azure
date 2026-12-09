@@ -69,6 +69,7 @@ function Merge-RecoveryData
         # Optional: which collector key(s) to take from the recovery inventory.
         # Defaults to every service key present in the recovery inventory (i.e.
         # exactly what the scoped recovery run collected), excluding 'Version'.
+        # AVD also takes AVDUsers, as -Service AVD collects both.
         [string[]]$Service,
 
         # Whole-file replace the CONSUMPTION CSV with the recovery bundle's copy
@@ -363,7 +364,13 @@ function Merge-RecoveryData
     $RecoveryKeys = @($RecoveryInventory.PSObject.Properties.Name | Where-Object { $_ -ne 'Version' })
     if ($Service -and @($Service).Count -gt 0)
     {
-        $MergeKeys = @($RecoveryKeys | Where-Object { $_ -in $Service })
+        # AVD also takes AVDUsers when the recovery inventory holds it: -Service AVD collects both (the AVD user
+        # counts of the same host pools; Select-RdaServiceCollector in Common.Functions.ps1, which this file does
+        # not load), so the merge of that run takes both. It is not a name the caller gave, so a recovery
+        # inventory without it (an earlier version's run) is merged without it, as before.
+        $Wanted = @($Service)
+        if (@($Wanted | Where-Object { $_ -eq 'AVD' }).Count -gt 0 -and $RecoveryKeys -contains 'AVDUsers') { $Wanted += 'AVDUsers' }
+        $MergeKeys = @($RecoveryKeys | Where-Object { $_ -in $Wanted })
     }
     else
     {

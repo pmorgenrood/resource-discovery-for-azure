@@ -54,6 +54,7 @@ Describe 'Run-AllSubscriptions.ps1 reports only the subscriptions that failed' -
         $script:SubA = [pscustomobject]@{ Id = [guid]::new(('0' * 31) + 'a').ToString(); Name = 'Sub A' }
         $script:SubB = [pscustomobject]@{ Id = [guid]::new(('0' * 31) + 'b').ToString(); Name = 'Sub B' }
         $script:SubC = [pscustomobject]@{ Id = [guid]::new(('0' * 31) + 'c').ToString(); Name = 'Sub C' }
+        $script:SubD = [pscustomobject]@{ Id = [guid]::new(('0' * 31) + 'd').ToString(); Name = 'Sub D' }
 
         $script:Tool = Join-Path $script:WorkDir 'tool'
         New-Item -ItemType Directory -Path $script:Tool -Force | Out-Null
@@ -245,6 +246,26 @@ if ((Get-RdaStandInScenario).UnifiedStateOnce -and -not $Global:RdaStandInStateB
         if (-not (Test-Path -LiteralPath $Tmp)) { New-Item -ItemType Directory -Path $Tmp -Force | Out-Null }
     }
 }
+# With FinalSaveFailSub, a folder with a file in it is put at the resume state's
+# temp path once the wrapper's sequential loop has collected that subscription
+# (when it records the report zip the run wrote), so the save of its good
+# result fails (as on a full disk), and every later save; its write-ahead
+# record was saved and read back before it was collected.
+if ((Get-RdaStandInScenario).FinalSaveFailSub -and -not $Global:RdaStandInFinalSaveBreakpoint)
+{
+    $Global:RdaStandInFinalSaveBreakpoint = $true
+    $null = Set-PSBreakpoint -Variable NewReport -Mode Write -Action {
+        $Current = Get-Variable -Name Sub -ValueOnly -ErrorAction SilentlyContinue
+        if ($null -ne $Current -and [string]$Current.Id -eq [string](Get-RdaStandInScenario).FinalSaveFailSub)
+        {
+            foreach ($StateFile in @(Get-ChildItem -LiteralPath (Join-Path $HOME 'InventoryReports') -Filter '.resume-state-*.json' -File -Force | Where-Object { $_.Name -notlike '*-stream-*' }))
+            {
+                $Blocked = New-Item -ItemType Directory -Path ($StateFile.FullName + '.tmp') -Force
+                Set-Content -LiteralPath (Join-Path $Blocked.FullName 'keep') -Value 'x'
+            }
+        }
+    }
+}
 # With CarryStopStateBlocked, a folder with a file in it sits at the resume
 # state's temp path from the moment the wrapper works out which skipped
 # subscriptions it can carry, so the write that puts them on the retry list
@@ -409,13 +430,20 @@ function Invoke-AzRestMethod
     if (-not $Path) { $Path = $Uri }
     $Answer = { param([int]$Status, $Body) [pscustomobject]@{ StatusCode = $Status; Content = (ConvertTo-Json -InputObject $Body -Depth 10 -Compress); Headers = @{} } }
     if ($Path -match '/subscriptions/([^/?]+)/resourcegroups\?') { return & $Answer 200 @{ value = @() } }
+    # NoRoleSub: the identity holds no role on these subscriptions, so the role check skips them as not readable.
+    $NoRole = @((Get-RdaStandInScenario).NoRoleSub | Where-Object { $_ })
     if ($Path -match '/subscriptions/([^/?]+)/providers/Microsoft\.Authorization/roleAssignments\?')
     {
         $Id = $Matches[1]
+        if ($NoRole -contains $Id) { return & $Answer 200 @{ value = @() } }
         return & $Answer 200 @{ value = @(@{ properties = @{ scope = "/subscriptions/$Id"; principalId = 'stand-in-caller'; roleDefinitionId = "/subscriptions/$Id/providers/Microsoft.Authorization/roleDefinitions/stand-in-reader" } }) }
     }
     if ($Path -match '/providers/Microsoft\.Authorization/roleDefinitions/[^/?]+\?') { return & $Answer 200 @{ properties = @{ roleName = 'Reader'; type = 'BuiltInRole'; permissions = @(@{ actions = @('*/read'); notActions = @() }) } } }
-    if ($Path -match '/subscriptions/([^/?]+)/providers/Microsoft\.Authorization/permissions\?') { return & $Answer 200 @{ value = @(@{ actions = @('*/read'); notActions = @() }) } }
+    if ($Path -match '/subscriptions/([^/?]+)/providers/Microsoft\.Authorization/permissions\?')
+    {
+        if ($NoRole -contains $Matches[1]) { return & $Answer 200 @{ value = @(@{ actions = @(); notActions = @() }) } }
+        return & $Answer 200 @{ value = @(@{ actions = @('*/read'); notActions = @() }) }
+    }
     # The up-front consumption data check reads the usage API by REST: no
     # usage rows, which the role check above lets through as NoUsage.
     if ($Path -match '/subscriptions/([^/?]+)/providers/Microsoft\.Commerce/UsageAggregates\?') { return & $Answer 200 @{ value = @() } }
@@ -531,7 +559,7 @@ function Get-UsageAggregates
         # value, as when a native command failed at the prompt before the run.
         function script:Invoke-CarryOverRun
         {
-            param([object[]]$Subs, [string[]]$FailSub = @(), [int]$Streams = 1, [int]$PriorExitCode = -1, [string]$CollectorFailSub = '', [switch]$CorruptStreamSummary, [string]$StreamSummaryJson = '', [switch]$MissingStreamSummary, [string]$Stream1SummaryJson = '', [switch]$Resume, [string[]]$Stream0Completed = @(), [switch]$RemoveRoot, [string]$StaleStreamSummaryJson = '', [switch]$StreamSummaryFolderBeforeRun, [string]$ImportFailStream = '', [switch]$NarrationFail, [switch]$VerboseFail, [switch]$FailuresLogFail, [switch]$OtherRun, [switch]$PinnedCompute, [switch]$StreamNarrationFail, [switch]$ResumeRemoveFail, [switch]$ConsumptionPageFail, [switch]$MetricsTokenFail, [switch]$ResumeFailedOnly, [object]$SeedState = $null, [string]$ReuseHome = '', [switch]$ConsumptionTokenFail, [switch]$StreamStateBlocked, [switch]$UnifiedStateBlocked, [string[]]$Stream1Failed = @(), [string[]]$Stream7FailedUnreadable = @(), [switch]$UnifiedStateUnreadable, [string]$HomeName = 'home', [switch]$StandInInventory, [switch]$Stream7Unparseable, [string[]]$Stream7LockedDuringRun = @(), [switch]$SummaryStateBlocked, [switch]$ResumeRemoveSoftFail, [switch]$BracketTool, [switch]$SnapshotPartialFail, [switch]$Stream0Unparseable, [string]$Stream1StateJson = '', [switch]$Fresh, [string]$GoneBy = '', [string]$GoneSub = '', [switch]$CarryStopStateBlocked, [switch]$StreamFileStuck, [switch]$StreamFileRewriteBlocked, [switch]$GoneAfterProbe)
+            param([object[]]$Subs, [string[]]$FailSub = @(), [int]$Streams = 1, [int]$PriorExitCode = -1, [string]$CollectorFailSub = '', [switch]$CorruptStreamSummary, [string]$StreamSummaryJson = '', [switch]$MissingStreamSummary, [string]$Stream1SummaryJson = '', [switch]$Resume, [string[]]$Stream0Completed = @(), [switch]$RemoveRoot, [string]$StaleStreamSummaryJson = '', [switch]$StreamSummaryFolderBeforeRun, [string]$ImportFailStream = '', [switch]$NarrationFail, [switch]$VerboseFail, [switch]$FailuresLogFail, [switch]$OtherRun, [switch]$PinnedCompute, [switch]$StreamNarrationFail, [switch]$ResumeRemoveFail, [switch]$ConsumptionPageFail, [switch]$MetricsTokenFail, [switch]$ResumeFailedOnly, [object]$SeedState = $null, [string]$ReuseHome = '', [switch]$ConsumptionTokenFail, [switch]$StreamStateBlocked, [switch]$UnifiedStateBlocked, [string[]]$Stream1Failed = @(), [string[]]$Stream7FailedUnreadable = @(), [switch]$UnifiedStateUnreadable, [string]$HomeName = 'home', [switch]$StandInInventory, [switch]$Stream7Unparseable, [string[]]$Stream7LockedDuringRun = @(), [switch]$SummaryStateBlocked, [switch]$ResumeRemoveSoftFail, [switch]$BracketTool, [switch]$SnapshotPartialFail, [switch]$Stream0Unparseable, [string]$Stream1StateJson = '', [switch]$Fresh, [string]$GoneBy = '', [string]$GoneSub = '', [switch]$CarryStopStateBlocked, [switch]$StreamFileStuck, [switch]$StreamFileRewriteBlocked, [switch]$GoneAfterProbe, [string[]]$NoRoleSub = @(), [string]$FinalSaveFailSub = '')
             $CaseDir = Join-Path $script:WorkDir ([guid]::NewGuid().ToString('N').Substring(0, 8))
             # ReuseHome: the next run on the same machine, with the resume
             # state the run before left.
@@ -571,7 +599,10 @@ function Get-UsageAggregates
                 [pscustomobject]@{
                     TenantID                 = $script:Tenant
                     CompletedSubscriptionIds = @($SeedState.Completed)
-                    FailedAttempts           = @(@($SeedState.Failed) | ForEach-Object { [pscustomobject]@{ Id = $_; Name = 'earlier'; LastFailedAt = '2026-01-01T00:00:00Z'; Reason = 'earlier failure'; Attempts = 1 } })
+                    # Attempts: the failed runs each entry counts (1 unless given).
+                    FailedAttempts           = @(@($SeedState.Failed) | ForEach-Object { [pscustomobject]@{ Id = $_; Name = 'earlier'; LastFailedAt = '2026-01-01T00:00:00Z'; Reason = 'earlier failure'; Attempts = $(if ($null -ne $SeedState.PSObject.Properties['Attempts']) { [int]$SeedState.Attempts } else { 1 }) } })
+                    # NotReadable: the subscriptions an earlier access check skipped as not readable.
+                    NotReadableSubscriptionIds = @(if ($null -ne $SeedState.PSObject.Properties['NotReadable']) { @($SeedState.NotReadable) })
                     LastUpdated              = '2026-01-01T00:00:00Z'
                 } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $Reports.FullName ('.resume-state-{0}.json' -f $script:TenantKey)) -Encoding utf8
             }
@@ -708,7 +739,7 @@ function Get-UsageAggregates
             }
             $RunWrapper = Join-Path $RunTool 'Run-AllSubscriptions.ps1'
             $Scenario = Join-Path $CaseDir 'scenario.json'
-            [pscustomobject]@{ Tenant = $script:Tenant; Subscriptions = @($Subs); FailSub = @($FailSub); CollectorFailSub = $CollectorFailSub; RemoveRoot = [bool]$RemoveRoot; Plant = @($Plant); ImportFailStream = $ImportFailStream; NarrationFail = [bool]$NarrationFail; VerboseFail = [bool]$VerboseFail; FailuresLogFail = [bool]$FailuresLogFail; StreamNarrationFail = [bool]$StreamNarrationFail; ResumeRemoveFail = [bool]$ResumeRemoveFail; ResumeRemoveSoftFail = [bool]$ResumeRemoveSoftFail; SummaryFolderAtStart = [bool]$StreamSummaryFolderBeforeRun; ConsumptionPageFail = [bool]$ConsumptionPageFail; MetricsTokenFail = [bool]$MetricsTokenFail; ConsumptionTokenFail = [bool]$ConsumptionTokenFail; UnifiedStateOnce = [bool]$UnifiedStateBlocked; SummaryStateFail = [bool]$SummaryStateBlocked; SnapshotPartialFail = [bool]$SnapshotPartialFail; GoneBy = $GoneBy; GoneSub = $GoneSub; CarryStopStateBlocked = [bool]$CarryStopStateBlocked; StreamFileStuck = [bool]$StreamFileStuck; GoneAfterProbe = [bool]$GoneAfterProbe } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Scenario -Encoding utf8
+            [pscustomobject]@{ Tenant = $script:Tenant; Subscriptions = @($Subs); FailSub = @($FailSub); CollectorFailSub = $CollectorFailSub; RemoveRoot = [bool]$RemoveRoot; Plant = @($Plant); ImportFailStream = $ImportFailStream; NarrationFail = [bool]$NarrationFail; VerboseFail = [bool]$VerboseFail; FailuresLogFail = [bool]$FailuresLogFail; StreamNarrationFail = [bool]$StreamNarrationFail; ResumeRemoveFail = [bool]$ResumeRemoveFail; ResumeRemoveSoftFail = [bool]$ResumeRemoveSoftFail; SummaryFolderAtStart = [bool]$StreamSummaryFolderBeforeRun; ConsumptionPageFail = [bool]$ConsumptionPageFail; MetricsTokenFail = [bool]$MetricsTokenFail; ConsumptionTokenFail = [bool]$ConsumptionTokenFail; UnifiedStateOnce = [bool]$UnifiedStateBlocked; SummaryStateFail = [bool]$SummaryStateBlocked; SnapshotPartialFail = [bool]$SnapshotPartialFail; GoneBy = $GoneBy; GoneSub = $GoneSub; CarryStopStateBlocked = [bool]$CarryStopStateBlocked; StreamFileStuck = [bool]$StreamFileStuck; GoneAfterProbe = [bool]$GoneAfterProbe; NoRoleSub = @($NoRoleSub); FinalSaveFailSub = $FinalSaveFailSub } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Scenario -Encoding utf8
 
             # ConsumptionPageFail runs the consumption phase (see
             # Get-UsageAggregates in the stand-in), MetricsTokenFail the
@@ -1042,7 +1073,7 @@ function Get-UsageAggregates
         $Run = Invoke-CarryOverRun -Subs @($script:SubA, $script:SubB, $script:SubC) -Streams 2 -Resume -Stream0Completed @($script:SubA.Id) -ImportFailStream '0'
         $Run.Console | Should -Match '\[stream-0\] FATAL: could not import Az context' -Because $Run.Console
         # The advice is the one of a stream whose autosave could not be turned off.
-        $Run.Console | Should -Match ([regex]::Escape('Its subscriptions are reported as failed and stay on the retry list; the next run that continues this one collects them with one stream, which needs no Az context snapshot.')) -Because $Run.Console
+        $Run.Console | Should -Match ([regex]::Escape('Its subscriptions are reported as failed and stay on the retry list; the end of the run says how to collect them.')) -Because $Run.Console
         $Run.Console | Should -Match '\[stream-1\] done: Sub C' -Because $Run.Console
         # Sub A has no report to carry (the earlier run is not there): under
         # ruling 1 that is a missing report, so the run stops with exit 2
@@ -2123,7 +2154,7 @@ function Get-UsageAggregates
         $Last.ExitCode | Should -Be 1
     }
 
-    It 'two streams: when a stream state file cannot be opened when the streams are done and the resume state cannot be written either, the stream summaries are kept, the stop names the subscription of the stream that could not start and says a plain run runs it; that run does, and the run after has nothing to retry' {
+    It 'two streams: when a stream state file cannot be opened when the streams are done and the resume state cannot be written either, the stream summaries are kept, the stop names the subscription of the stream that could not start and says to run it with -Fresh; that -Fresh run does, and the run after has nothing to retry' {
         # As above (Sub C's failure is only in stream 1's summary, stream 7's
         # state file cannot be opened), and the write of Sub C's failure to
         # the resume state fails too, and so does its write to a stream
@@ -2135,7 +2166,11 @@ function Get-UsageAggregates
         $Run.Console | Should -Not -Match ([regex]::Escape('and in the resume state, but no consolidated zip was made')) -Because 'the resume state could not be written'
         $Run.Console | Should -Match ([regex]::Escape(('{0} ({1}): failed in this run' -f $script:SubC.Name, $script:SubC.Id))) -Because $Run.Console
         $Run.Console | Should -Match ([regex]::Escape('-ResumeFailedOnly does not retry them')) -Because $Run.Console
-        $Run.Console | Should -Match ([regex]::Escape('a plain run runs every subscription')) -Because $Run.Console
+        # The stop names only a new run with -Fresh: a run that continues this
+        # one can skip a subscription an earlier record lists as completed.
+        $Run.Console | Should -Match ([regex]::Escape('-ResumeFailedOnly does not retry them, and a run that continues this one, with or without -Resume, can skip one that a resume state file still lists as completed and carry its earlier report, so once the file can be opened, run again with -Fresh: a new run collects every subscription, these too.')) -Because $Run.Console
+        $Run.Console | Should -Match ([regex]::Escape('then run again with -Fresh (see above).')) -Because $Run.Console
+        $Run.Console | Should -Not -Match ([regex]::Escape('a plain run runs every subscription')) -Because $Run.Console
         $Run.StateKept | Should -BeFalse -Because 'the resume state could not be written'
         $Run.ZipCount | Should -Be 0 -Because $Run.Console
         Test-Path -LiteralPath $Stream7 -PathType Leaf | Should -BeTrue -Because 'the file that could not be opened is kept'
@@ -2158,18 +2193,16 @@ function Get-UsageAggregates
         $Blocked.Console | Should -Not -Match 'Processing subscription' -Because $Blocked.Console
         $Blocked.StateKept | Should -BeFalse -Because $Blocked.Console
 
-        # Its permissions are fixed. The plain run the stop named continues the
-        # run (a run continues the unfinished run by default, eb328a35): it runs
-        # Sub A and Sub C, carries the report of Sub B, completed in the kept
-        # stream state file, and all work.
+        # Its permissions are fixed. The -Fresh run the stop names starts a new
+        # run: it runs Sub A, Sub B and Sub C, and all work.
         [System.IO.File]::SetUnixFileMode($Stream7, [System.IO.UnixFileMode]'UserRead, UserWrite')
-        $Plain = Invoke-CarryOverRun -Subs @($script:SubA, $script:SubB, $script:SubC) -Streams 2 -ReuseHome $Run.Home
-        $Plain.Console | Should -Match '(Processing subscription|done): Sub A' -Because $Plain.Console
-        $Plain.Console | Should -Match 'Skipping \(already completed\): Sub B' -Because $Plain.Console
-        $Plain.Console | Should -Match ([regex]::Escape('Resume: carrying 1 report(s) of subscription(s) completed by an earlier run into the consolidated zip.')) -Because $Plain.Console
-        $Plain.Console | Should -Match '(Processing subscription|done): Sub C' -Because $Plain.Console
-        $Plain.ExitCode | Should -Be 0 -Because $Plain.Console
-        $Plain.StateKept | Should -BeFalse -Because 'a clean run clears the resume state'
+        $FreshRun = Invoke-CarryOverRun -Subs @($script:SubA, $script:SubB, $script:SubC) -Streams 2 -Fresh -ReuseHome $Run.Home
+        $FreshRun.Console | Should -Match '(Processing subscription|done): Sub A' -Because $FreshRun.Console
+        $FreshRun.Console | Should -Match '(Processing subscription|done): Sub B' -Because $FreshRun.Console
+        $FreshRun.Console | Should -Not -Match 'Skipping \(already completed\)' -Because $FreshRun.Console
+        $FreshRun.Console | Should -Match '(Processing subscription|done): Sub C' -Because $FreshRun.Console
+        $FreshRun.ExitCode | Should -Be 0 -Because $FreshRun.Console
+        $FreshRun.StateKept | Should -BeFalse -Because 'a clean run clears the resume state'
         @(Get-ChildItem -LiteralPath $Run.Root -Filter ('.resume-state-{0}-stream-*.json' -f $script:TenantKey) -File -Force).Count | Should -Be 0
         @(Get-ChildItem -LiteralPath $Run.Root -Filter '.rda-stream-*-summary.json' -File -Force).Count | Should -Be 2 -Because 'no run reads or removes the kept summaries: the stop says to remove them'
 
@@ -2274,13 +2307,13 @@ function Get-UsageAggregates
         $Done.StateKept | Should -BeFalse -Because $Done.Console
     }
 
-    It 'two streams: at the end of the run, when neither the resume state nor the stream resume state file of its own can be written, the stream summaries are kept and the warning names the subscription they alone hold; a plain run runs it, and the run after has nothing to retry' {
+    It 'two streams: at the end of the run, when neither the resume state nor the stream resume state file of its own can be written, the stream summaries are kept and the warning names the subscription they alone hold; a -Fresh run runs it, and the run after has nothing to retry' {
         $Run = Invoke-CarryOverRun -Subs @($script:SubB, $script:SubC) -Streams 2 -ImportFailStream '1' -UnifiedStateBlocked -SummaryStateBlocked
         $Run.ExitCode | Should -Be 2 -Because $Run.Console
         $Run.StateKept | Should -BeFalse -Because 'the resume state could not be written'
         @(Get-ChildItem -LiteralPath $Run.Root -Filter ('.resume-state-{0}-stream-summary-*' -f $script:TenantKey) -Force).Count | Should -Be 0 -Because 'that write failed, and leaves no temp file'
         $Run.Console | Should -Match ([regex]::Escape(('{0} ({1}): failed in this run' -f $script:SubC.Name, $script:SubC.Id))) -Because $Run.Console
-        $Run.Console | Should -Match ([regex]::Escape('-ResumeFailedOnly does not retry them, so run again without -Resume and -ResumeFailedOnly')) -Because $Run.Console
+        $Run.Console | Should -Match ([regex]::Escape('-ResumeFailedOnly does not retry them, and a run that continues this one, with or without -Resume, can skip one that a resume state file still lists as completed and carry its earlier report, so run again with -Fresh: a new run collects every subscription, these too.')) -Because $Run.Console
         $Kept = @(Get-ChildItem -LiteralPath $Run.Root -Filter '.rda-stream-*-summary.json' -File -Force)
         $Kept.Count | Should -Be 2 -Because 'the stream summaries are the only record of Sub C''s failure, so both are kept'
         foreach ($K in $Kept)
@@ -2290,12 +2323,17 @@ function Get-UsageAggregates
             $Run.Console | Should -Match ([regex]::Escape(('The stream summary {0} is kept; no run reads it.' -f $K.FullName))) -Because $Run.Console
         }
         $Run.Console | Should -Not -Match 'that holds them' -Because 'stream 0''s summary holds none of the unsaved rows'
+        # The end of the run names the same way on for the failed subscription.
+        $Run.Console | Should -Match ([regex]::Escape(('Start a new run to retry them: ./Run-AllSubscriptions.ps1 -TenantID {0} -Fresh -SkipMetrics -SkipConsumption. It collects every subscription' -f $script:Tenant))) -Because $Run.Console
+        $Run.Console | Should -Not -Match ([regex]::Escape('Run the same command again (without -Fresh), or with -Resume')) -Because $Run.Console
+        $Run.Console | Should -Not -Match ([regex]::Escape('Or re-run with -ResumeFailedOnly')) -Because $Run.Console
 
-        # The plain run the warning named runs every subscription, Sub C too.
-        $Plain = Invoke-CarryOverRun -Subs @($script:SubB, $script:SubC) -Streams 2 -ReuseHome $Run.Home
-        $Plain.Console | Should -Match '(Processing subscription|done): Sub C' -Because $Plain.Console
-        $Plain.ExitCode | Should -Be 0 -Because $Plain.Console
-        $Plain.StateKept | Should -BeFalse -Because 'a clean run clears the resume state'
+        # The -Fresh run the warning names starts a new run and runs Sub B and Sub C.
+        $FreshRun = Invoke-CarryOverRun -Subs @($script:SubB, $script:SubC) -Streams 2 -Fresh -ReuseHome $Run.Home
+        $FreshRun.Console | Should -Match '(Processing subscription|done): Sub B' -Because $FreshRun.Console
+        $FreshRun.Console | Should -Match '(Processing subscription|done): Sub C' -Because $FreshRun.Console
+        $FreshRun.ExitCode | Should -Be 0 -Because $FreshRun.Console
+        $FreshRun.StateKept | Should -BeFalse -Because 'a clean run clears the resume state'
         @(Get-ChildItem -LiteralPath $Run.Root -Filter ('.resume-state-{0}-stream-*.json' -f $script:TenantKey) -File -Force).Count | Should -Be 0
 
         $After = Invoke-CarryOverRun -Subs @($script:SubB, $script:SubC) -Streams 2 -ResumeFailedOnly -ReuseHome $Run.Home
@@ -2305,6 +2343,236 @@ function Get-UsageAggregates
         $After.Console | Should -Match ([regex]::Escape('ResumeFailedOnly: stopped (exit 1): there is no unfinished run to retry.')) -Because $After.Console
         $After.Console | Should -Not -Match 'Processing subscription|\[stream-\d+\] done' -Because $After.Console
         $After.ExitCode | Should -Be 1
+    }
+
+    It 'two streams: a -Fresh run that can write neither its start, nor the resume state, nor the stream resume state file of its own names only -Fresh, since the earlier run''s resume state still lists the failed subscription as completed and a run that continues it skips that subscription; -Fresh collects it' {
+        # The earlier run: Sub C is completed and Sub B failed, so its resume
+        # state is kept with Sub C on its completed list.
+        $Earlier = Invoke-CarryOverRun -Subs @($script:SubB, $script:SubC) -Streams 2 -FailSub $script:SubB.Id
+        $Earlier.ExitCode | Should -Be 2 -Because $Earlier.Console
+        $StateFile = Join-Path $Earlier.Root ('.resume-state-{0}.json' -f $script:TenantKey)
+        @((Get-Content -LiteralPath $StateFile -Raw | ConvertFrom-Json).CompletedSubscriptionIds) | Should -Contain $script:SubC.Id
+        # Its consolidated zip goes, so the one left after the next run is that run's (Invoke-CarryOverRun reads one).
+        Get-ChildItem -LiteralPath $Earlier.Root -Filter 'AllSubscriptions_ResourcesReport_*.zip' -File | Remove-Item -Force
+
+        # A -Fresh run in which Sub C fails (its stream cannot start), and no
+        # write of the resume state reaches the disk: not its start, not the
+        # end-of-run merge, not the stream resume state file of its own.
+        $Run = Invoke-CarryOverRun -Subs @($script:SubB, $script:SubC) -Streams 2 -Fresh -ImportFailStream '1' -UnifiedStateBlocked -SummaryStateBlocked -ReuseHome $Earlier.Home
+        $Run.ExitCode | Should -Be 2 -Because $Run.Console
+        $Run.Console | Should -Match ([regex]::Escape(('{0} ({1}): failed in this run' -f $script:SubC.Name, $script:SubC.Id))) -Because $Run.Console
+        # The resume state on disk is still the earlier run's, with Sub C completed.
+        @((Get-Content -LiteralPath $StateFile -Raw | ConvertFrom-Json).CompletedSubscriptionIds) | Should -Contain $script:SubC.Id
+        # So the advice names only -Fresh: no run that continues this one, and no -ResumeFailedOnly.
+        $Run.Console | Should -Match ([regex]::Escape('-ResumeFailedOnly does not retry them, and a run that continues this one, with or without -Resume, can skip one that a resume state file still lists as completed and carry its earlier report, so run again with -Fresh: a new run collects every subscription, these too.')) -Because $Run.Console
+        $Run.Console | Should -Match ([regex]::Escape(('Start a new run to retry them: ./Run-AllSubscriptions.ps1 -TenantID {0} -Fresh -SkipMetrics -SkipConsumption. It collects every subscription' -f $script:Tenant))) -Because $Run.Console
+        $Run.Console | Should -Not -Match ([regex]::Escape('Run the same command again (without -Fresh), or with -Resume')) -Because $Run.Console
+        $Run.Console | Should -Not -Match ([regex]::Escape('Or re-run with -ResumeFailedOnly')) -Because $Run.Console
+        $Run.Console | Should -Not -Match ([regex]::Escape('a plain run runs every subscription')) -Because $Run.Console
+        $Run.Console | Should -Not -Match ([regex]::Escape('a run that continues this one collects every subscription its state does not list as completed')) -Because $Run.Console
+        # RunSummary.log in the consolidated zip names only the -Fresh command,
+        # and so does the log the offline mask writes from it.
+        . (Join-Path $script:RepoRoot 'Functions/Common.Functions.ps1')
+        . (Join-Path $script:RepoRoot 'Functions/RunAllSubscriptions.Functions.ps1')
+        . (Join-Path $script:RepoRoot 'Functions/OfflineObfuscation.Functions.ps1')
+        $Run.ZipCount | Should -Be 1 -Because $Run.Console
+        $Summary = @($Run.RunSummary -split '\r?\n')
+        while ($Summary.Count -gt 0 -and $Summary[-1] -eq '') { $Summary = @($Summary[0..($Summary.Count - 2)]) }
+        $GuideOf = {
+            param([string[]]$Log)
+            $At = [array]::IndexOf($Log, 'Which flag to use (this run is not complete):')
+            $At | Should -BeGreaterThan 0 -Because ($Log -join "`n")
+            $End = $At + 1
+            while ($End -lt $Log.Count -and $Log[$End] -ne '') { $End++ }
+            , @($Log[($At + 1)..($End - 1)])
+        }
+        $FreshLine = '  Start over: ./Run-AllSubscriptions.ps1 -TenantID <tenant id> -Fresh -SkipMetrics -SkipConsumption (collects everything this run covers again: {0})' -f (Get-FreshOnlyReason)
+        (& $GuideOf $Summary) | Should -Be @($FreshLine)
+        ($Summary -join "`n").Replace((Get-FreshOnlyReason), '') | Should -Not -Match '\./Run-AllSubscriptions\.ps1[^\n]* -Resume' -Because 'no command in the log continues this run'
+        $Read = ConvertFrom-RdaRunSummaryText -Lines $Summary
+        $RsArgs = $Read.Arguments
+        $Masked = @(Get-RunSummaryLogContent @RsArgs -Obfuscated)
+        (& $GuideOf $Masked) | Should -Be @($FreshLine, '  Masked after the run: this run did not use -Obfuscate, and the command above runs it again as it ran. When it is complete, mask its consolidated zip again: ./Protect-RdaReport.ps1 -Path <AllSubscriptions_ResourcesReport_*.zip>')
+        ($Masked -join "`n").Replace((Get-FreshOnlyReason), '') | Should -Not -Match '\./Run-AllSubscriptions\.ps1[^\n]* -Resume'
+
+        # Why: on a copy of that folder, a run that continues (no switch) skips
+        # Sub C as completed by the earlier run.
+        $CopyHome = Join-Path (Split-Path -Parent $Run.Home) 'home-copy'
+        Copy-Item -LiteralPath $Run.Home -Destination $CopyHome -Recurse -Force
+        $Plain = Invoke-CarryOverRun -Subs @($script:SubB, $script:SubC) -Streams 2 -ReuseHome $CopyHome
+        $Plain.Console | Should -Match ('Skipping \(already completed\): ' + [regex]::Escape($script:SubC.Name)) -Because $Plain.Console
+
+        # The -Fresh run the advice names collects Sub B and Sub C and ends clean.
+        $Fresh = Invoke-CarryOverRun -Subs @($script:SubB, $script:SubC) -Streams 2 -Fresh -ReuseHome $Run.Home
+        $Fresh.Console | Should -Match '(Processing subscription|done): Sub B' -Because $Fresh.Console
+        $Fresh.Console | Should -Match '(Processing subscription|done): Sub C' -Because $Fresh.Console
+        $Fresh.Console | Should -Not -Match 'Skipping \(already completed\)' -Because $Fresh.Console
+        $Fresh.ExitCode | Should -Be 0 -Because $Fresh.Console
+        $Fresh.StateKept | Should -BeFalse -Because 'a clean run clears the resume state'
+    }
+
+    It 'two streams: a -Fresh run whose save of the resume state fails while a stream leaves neither a summary nor a state file names only -Fresh at the end, since a run that continues it skips that stream''s subscription; -Fresh collects it' {
+        # The earlier run: Sub B is completed and Sub C failed, so its resume
+        # state is kept with Sub B on its completed list.
+        $Earlier = Invoke-CarryOverRun -Subs @($script:SubB, $script:SubC) -Streams 2 -FailSub $script:SubC.Id
+        $Earlier.ExitCode | Should -Be 2 -Because $Earlier.Console
+        $StateFile = Join-Path $Earlier.Root ('.resume-state-{0}.json' -f $script:TenantKey)
+        @((Get-Content -LiteralPath $StateFile -Raw | ConvertFrom-Json).CompletedSubscriptionIds) | Should -Contain $script:SubB.Id
+
+        # A -Fresh run: stream 0 (Sub B) can write neither its summary nor its
+        # stream resume state file, and the first saves of the resume state
+        # fail, so nothing on disk holds this run's record of Sub B.
+        $Run = Invoke-CarryOverRun -Subs @($script:SubB, $script:SubC) -Streams 2 -Fresh -MissingStreamSummary -StreamStateBlocked -UnifiedStateBlocked -ReuseHome $Earlier.Home
+        $Run.ExitCode | Should -Be 2 -Because $Run.Console
+        $Run.Console | Should -Match ([regex]::Escape('============== FAILED (resume state not saved) ==============')) -Because $Run.Console
+        @((Get-Content -LiteralPath $StateFile -Raw | ConvertFrom-Json).CompletedSubscriptionIds) | Should -Contain $script:SubB.Id -Because 'the resume state on disk is still the earlier run''s'
+        # Every way on the end of the run names is the -Fresh command.
+        $Run.Console | Should -Match ([regex]::Escape(('Start a new run to retry them: ./Run-AllSubscriptions.ps1 -TenantID {0} -Fresh -SkipMetrics -SkipConsumption. It collects every subscription' -f $script:Tenant))) -Because $Run.Console
+        $Run.Console | Should -Not -Match ([regex]::Escape('Run the same command again (without -Fresh), or with -Resume')) -Because $Run.Console
+        $Run.Console | Should -Not -Match ([regex]::Escape('Or re-run with -ResumeFailedOnly')) -Because $Run.Console
+        $Run.Console | Should -Not -Match ([regex]::Escape('Re-run with -Resume to collect any subscription of that stream')) -Because $Run.Console
+
+        # Why: once the disk is fixed, on a copy of that folder, the command the
+        # parent printed before (the same command again, which continues the
+        # unfinished run) skips Sub B as completed by the earlier run.
+        foreach ($Blocked in @(Get-ChildItem -LiteralPath $Run.Root -Filter ('.resume-state-{0}-stream-0.json' -f $script:TenantKey) -Directory -Force)) { Remove-Item -LiteralPath $Blocked.FullName -Recurse -Force }
+        $CopyHome = Join-Path (Split-Path -Parent $Run.Home) 'home-copy-unsaved'
+        Copy-Item -LiteralPath $Run.Home -Destination $CopyHome -Recurse -Force
+        $Plain = Invoke-CarryOverRun -Subs @($script:SubB, $script:SubC) -Streams 2 -ReuseHome $CopyHome
+        $Plain.Console | Should -Match ('Skipping \(already completed\): ' + [regex]::Escape($script:SubB.Name)) -Because $Plain.Console
+
+        # The -Fresh command collects Sub B and Sub C and ends clean.
+        $Fresh = Invoke-CarryOverRun -Subs @($script:SubB, $script:SubC) -Streams 2 -Fresh -ReuseHome $Run.Home
+        $Fresh.Console | Should -Match '(Processing subscription|done): Sub B' -Because $Fresh.Console
+        $Fresh.Console | Should -Match '(Processing subscription|done): Sub C' -Because $Fresh.Console
+        $Fresh.Console | Should -Not -Match 'Skipping \(already completed\)' -Because $Fresh.Console
+        $Fresh.ExitCode | Should -Be 0 -Because $Fresh.Console
+    }
+
+    It 'two streams, a run whose stream records are in no file: <Case> names only the -Fresh command, and that command collects <Affected> again' -ForEach @(
+        @{ Case = 'the output verification stop'; Affected = 'Sub B'; Kind = 'Gap' }
+        @{ Case = 'the retry-limit reason in RunSummary.log and MainSummary.html'; Affected = 'Sub A'; Kind = 'Limit' }
+        @{ Case = 'the role-check skip summary'; Affected = 'Sub D'; Kind = 'Role' }
+    ) {
+        # Each run: stream 1 cannot start, the first save of the resume state fails and the stream resume state
+        # file of its own cannot be written, so the records only the stream summaries hold are in no file.
+        $Unsafe = @{ Streams = 2; ImportFailStream = '1'; UnifiedStateBlocked = $true; SummaryStateBlocked = $true }
+        $Subs = @($script:SubB, $script:SubC)
+        switch ($Kind)
+        {
+            # Sub B's report zip is gone (an antivirus quarantine) after the output check listed it.
+            'Gap' { $Run = Invoke-CarryOverRun -Subs $Subs @Unsafe -GoneAfterProbe -GoneSub $script:SubB.Id }
+            # Sub A has failed 3 runs in a row and fails this new run too; Sub C's report makes the zip.
+            'Limit'
+            {
+                $Subs = @($script:SubA, $script:SubB, $script:SubC)
+                $Run = Invoke-CarryOverRun -Subs $Subs @Unsafe -Fresh -FailSub $script:SubA.Id -SeedState ([pscustomobject]@{ Completed = @(); Failed = @($script:SubA.Id); Attempts = 3 })
+            }
+            # The identity holds no role on Sub D (an earlier run's access check skipped it too).
+            'Role'
+            {
+                $Subs = @($script:SubB, $script:SubC, $script:SubD)
+                $Run = Invoke-CarryOverRun -Subs $Subs @Unsafe -Fresh -NoRoleSub $script:SubD.Id -SeedState ([pscustomobject]@{ Completed = @(); Failed = @(); NotReadable = @($script:SubD.Id) })
+            }
+        }
+        $Run.ExitCode | Should -Be 2 -Because $Run.Console
+        $Run.Console | Should -Match ([regex]::Escape('so run again with -Fresh: a new run collects every subscription, these too.')) -Because 'the records of Sub C are in no file'
+        $Fresh = './Run-AllSubscriptions.ps1 -TenantID {0} -Fresh -SkipMetrics -SkipConsumption' -f $script:Tenant
+        $Why = 'the resume state on disk may not hold this run''s records, so a run that continues it can skip one of them and carry its earlier report, and -ResumeFailedOnly can leave one of them out'
+        $Texts = @($Run.Console) + @(if ($Run.RunSummary) { $Run.RunSummary }) + @(if ($Run.MainSummary) { $Run.MainSummary })
+        # The end-of-run lines that name a run that continues this one (the role check's own lines at the start
+        # of the run come before anything is known about the saves).
+        foreach ($Way in 'Re-running with -Resume', 'To include them, fix the access as the start of the run says, then re-run.', 'Re-run for these subscriptions', 'Run the same command again', 'run the same command with -Resume -RetryLimitReached', 'a run that continues this one puts it into a new consolidated zip')
+        {
+            foreach ($Text in $Texts) { $Text | Should -Not -Match ([regex]::Escape($Way)) -Because $Text }
+        }
+        switch ($Kind)
+        {
+            'Gap'
+            {
+                $Run.Console | Should -Match ([regex]::Escape('ERROR: Per-subscription output verification failed.'))
+                $Run.Console | Should -Match ([regex]::Escape(('Locate the missing per-sub directory under the inventory root and inspect why its zip is absent. Then start a new run: {0}. It collects every subscription: {1}.' -f $Fresh, $Why)))
+            }
+            'Limit'
+            {
+                $Run.ZipCount | Should -Be 1 -Because $Run.Console
+                $Reason = 'retry limit reached \(failed 4 runs in a row; to try it again, start a new run with -Fresh\)'
+                $Run.RunSummary | Should -Match ([regex]::Escape(('{0} ({1}): ' -f $script:SubA.Name, $script:SubA.Id)) + $Reason)
+                $Run.MainSummary | Should -Match $Reason
+            }
+            'Role'
+            {
+                $Run.Console | Should -Match ([regex]::Escape('Subscriptions skipped (not readable by the signed-in identity): 1 - they are not in this report:'))
+                $Run.Console | Should -Match ([regex]::Escape(('To include them, fix the access as the start of the run says, then start a new run: {0}. It collects every subscription: {1}.' -f $Fresh, $Why)))
+            }
+        }
+
+        # The -Fresh command, once the cause is gone, collects the subscription each line is about, and ends clean.
+        $Next = Invoke-CarryOverRun -Subs $Subs -Streams 2 -Fresh -ReuseHome $Run.Home
+        $Next.Console | Should -Match ('(Processing subscription|done): ' + [regex]::Escape($Affected)) -Because $Next.Console
+        $Next.Console | Should -Not -Match 'Skipping \(already completed\)' -Because $Next.Console
+        $Next.ExitCode | Should -Be 0 -Because $Next.Console
+    }
+
+    It 'sequential: a save of a good result that fails after its write-ahead record was saved names the run that continues, which collects only what that save did not record, and ends clean' {
+        # Sub B fails (the first subscription, the one the stand-in Az.Compute fails to load for), Sub A works,
+        # Sub C works but the save of its result fails: the file on disk is the write-ahead record of Sub C
+        # (Sub A completed; Sub B and Sub C on the retry list).
+        $Run = Invoke-CarryOverRun -Subs @($script:SubB, $script:SubA, $script:SubC) -FailSub $script:SubB.Id -FinalSaveFailSub $script:SubC.Id
+        $Run.ExitCode | Should -Be 2 -Because $Run.Console
+        $Run.Console | Should -Match ([regex]::Escape('============== FAILED (resume state not saved) =============='))
+        $Run.Console | Should -Match ([regex]::Escape('That save lists as completed only subscriptions this run completed, with their reports, so a run that continues this one skips only those and collects the others again.'))
+        $Run.Console | Should -Match ([regex]::Escape(('then run the same command with -Resume, which continues this run at any age: ./Run-AllSubscriptions.ps1 -TenantID {0} -Resume -SkipMetrics -SkipConsumption' -f $script:Tenant)))
+        $Run.Console | Should -Match ([regex]::Escape('Run the same command again (without -Fresh), or with -Resume, to retry failed and any unprocessed subscriptions'))
+        $Run.Console | Should -Not -Match ([regex]::Escape('so a run that continues it can skip one of them and carry its earlier report')) -Because 'a run that continues this one is safe'
+        $Run.Console | Should -Not -Match ([regex]::Escape('Start a new run to retry them:'))
+        $Run.RunSummary | Should -Match ([regex]::Escape('  Run stopped part way, or not everything done: ./Run-AllSubscriptions.ps1 -TenantID <tenant id> -Resume -SkipMetrics -SkipConsumption'))
+        $Run.RunSummary | Should -Not -Match ([regex]::Escape('  Start over: ./Run-AllSubscriptions.ps1 -TenantID <tenant id> -Fresh -SkipMetrics -SkipConsumption (collects everything this run covers again: the resume state on disk'))
+        $StateFile = Join-Path $Run.Root ('.resume-state-{0}.json' -f $script:TenantKey)
+        $State = Get-Content -LiteralPath $StateFile -Raw | ConvertFrom-Json
+        @($State.CompletedSubscriptionIds) | Should -Be @($script:SubA.Id)
+        @($State.FailedAttempts | ForEach-Object { [string]$_.Id } | Sort-Object) | Should -Be @($script:SubB.Id, $script:SubC.Id)
+
+        # Once the disk is fixed, the run that continues collects Sub B and Sub C only, carries Sub A's report and ends clean.
+        Remove-Item -LiteralPath ($StateFile + '.tmp') -Recurse -Force
+        # Its consolidated zip goes, so the one left after the next run is that run's (Invoke-CarryOverRun reads one).
+        Get-ChildItem -LiteralPath $Run.Root -Filter 'AllSubscriptions_ResourcesReport_*.zip' -File | Remove-Item -Force
+        $Next = Invoke-CarryOverRun -Subs @($script:SubB, $script:SubA, $script:SubC) -Resume -ReuseHome $Run.Home
+        $Next.Console | Should -Match ('Skipping \(already completed\): ' + [regex]::Escape($script:SubA.Name)) -Because $Next.Console
+        $Next.Console | Should -Match ('Processing subscription: ' + [regex]::Escape($script:SubB.Name)) -Because $Next.Console
+        $Next.Console | Should -Match ('Processing subscription: ' + [regex]::Escape($script:SubC.Name)) -Because $Next.Console
+        $Next.Console | Should -Not -Match ('Processing subscription: ' + [regex]::Escape($script:SubA.Name)) -Because $Next.Console
+        $Next.ExitCode | Should -Be 0 -Because $Next.Console
+        @($Next.InnerZips).Count | Should -Be 3 -Because 'Sub A''s report is carried into the consolidated zip'
+        $Next.StateKept | Should -BeFalse
+    }
+
+    It 'sequential: a run that collects every subscription and fails only the last save of the resume state clears the state and ends 2, and the log in the zip names the failed save as the last lines do' {
+        # Sub C works and the save of its result fails, so the file on disk is the
+        # write-ahead record of Sub C; nothing else went wrong, so the run clears it.
+        # The failed save is read before RunSummary.log goes into the zip, so the log,
+        # the last lines of the console and the exit code say the same.
+        $Run = Invoke-CarryOverRun -Subs @($script:SubA, $script:SubB, $script:SubC) -FinalSaveFailSub $script:SubC.Id
+        $Run.ExitCode | Should -Be 2 -Because $Run.Console
+        $Run.Console | Should -Match ([regex]::Escape('Resume state cleared (clean run).')) -Because $Run.Console
+        $Run.Console | Should -Match ([regex]::Escape('Exit code 2: the resume state could not be saved (see the FAILED banner above).')) -Because $Run.Console
+        $Run.Console | Should -Not -Match ([regex]::Escape('Exit code 0')) -Because $Run.Console
+        $Run.RunSummary | Should -Match ([regex]::Escape('Exit code 2: the resume state could not be saved (see the FAILED banner above).')) -Because $Run.RunSummary
+        $Run.RunSummary | Should -Not -Match ([regex]::Escape('Exit code 0')) -Because $Run.RunSummary
+        $Run.StateKept | Should -BeFalse
+        @($Run.InnerZips).Count | Should -Be 3
+    }
+
+    It 'sequential: a run that fails only its last save of the resume state, and cannot remove the state file, ends 2 and prints the FAILED banner that the exit code names' {
+        # The same run, with a state file that cannot be removed (a locked file).
+        $Run = Invoke-CarryOverRun -Subs @($script:SubA, $script:SubB, $script:SubC) -FinalSaveFailSub $script:SubC.Id -ResumeRemoveSoftFail
+        $Run.ExitCode | Should -Be 2 -Because $Run.Console
+        $Run.Console | Should -Not -Match ([regex]::Escape('Resume state cleared (clean run).')) -Because $Run.Console
+        $Run.Console | Should -Match ([regex]::Escape('============== FAILED (resume state not saved) ==============')) -Because $Run.Console
+        $Run.Console | Should -Match ([regex]::Escape('the resume state could not be saved (see the FAILED banner above)')) -Because $Run.Console
+        # The log in the zip was written before the clear was tried: it names the failed save too.
+        $Run.RunSummary | Should -Match ([regex]::Escape('Exit code 2: the resume state could not be saved (see the FAILED banner above).')) -Because $Run.RunSummary
+        $Run.RunSummary | Should -Not -Match ([regex]::Escape('Exit code 0')) -Because $Run.RunSummary
     }
 
     It '<Case>: a stream state file that opens but is not valid JSON is named once in a warning, saying its records are not used, and is moved aside' -ForEach @(

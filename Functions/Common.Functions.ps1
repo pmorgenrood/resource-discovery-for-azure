@@ -1185,9 +1185,11 @@ function Write-AccessPreflightReport
 # because the identity cannot read them, so a report without them is not
 # taken for a complete one. Shared by Run-AllSubscriptions.ps1 and direct
 # runs of ResourceInventory.ps1. Prints nothing when none was skipped.
+# -FreshCommand: a run that continues this one is not safe (the wrapper's
+# Get-ContinueUnsafe, with -Reason its reason), so the way named is that new run.
 function Write-SkippedSubscriptionSummary
 {
-    param($Decision)
+    param($Decision, [string]$FreshCommand = '', [string]$Reason = '')
     $Skipped = @(if ($null -ne $Decision) { @($Decision.Inaccessible) | Where-Object { $null -ne $_ } })
     if ($Skipped.Count -eq 0) { return }
     Write-Host ''
@@ -1197,7 +1199,8 @@ function Write-SkippedSubscriptionSummary
         $Label = if (-not [string]::IsNullOrEmpty([string]$Sub.Reason)) { [string]$Sub.Reason } else { 'not readable' }
         Write-Host ('  - {0} ({1}) - {2}' -f $Sub.Name, $Sub.Id, $Label) -ForegroundColor Yellow
     }
-    Write-Host '  To include them, fix the access as the start of the run says, then re-run.' -ForegroundColor Yellow
+    if ($FreshCommand) { Write-Host ('  To include them, fix the access as the start of the run says, then start a new run: {0}. It collects every subscription: {1}.' -f $FreshCommand, $Reason) -ForegroundColor Yellow }
+    else { Write-Host '  To include them, fix the access as the start of the run says, then re-run.' -ForegroundColor Yellow }
 }
 
 # Under the end-of-run "Pending Retries" line: the subscriptions on the retry
@@ -1205,9 +1208,11 @@ function Write-SkippedSubscriptionSummary
 # reason, and the fix for each cause (Write-AccessRemedyLines).
 # -ResumeFailedOnly runs the same check before it retries, so it skips them
 # until the cause is fixed. Prints nothing when none of them was skipped.
+# -ReRun: the way on each fix ends in (a new run with -Fresh when a run that
+# continues this one is not safe).
 function Write-PendingRetrySkippedSummary
 {
-    param($FailedAttempts, $Decision)
+    param($FailedAttempts, $Decision, [string]$ReRun = 'run -ResumeFailedOnly')
     $RetryIds = @(@($FailedAttempts) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.Id })
     $Skipped = @(if ($null -ne $Decision) { @($Decision.Inaccessible) | Where-Object { $null -ne $_ -and $RetryIds -contains [string]$_.Id } })
     if ($Skipped.Count -eq 0) { return }
@@ -1217,7 +1222,7 @@ function Write-PendingRetrySkippedSummary
         $Label = if (-not [string]::IsNullOrEmpty([string]$Sub.Reason)) { [string]$Sub.Reason } else { 'not readable' }
         Write-Host ('    - {0} ({1}) - {2}' -f $Sub.Name, $Sub.Id, $Label) -ForegroundColor Yellow
     }
-    $null = Write-AccessRemedyLines -Inaccessible $Skipped -Lead '  To retry them:' -ReRun 'run -ResumeFailedOnly' -Colour Yellow
+    $null = Write-AccessRemedyLines -Inaccessible $Skipped -Lead '  To retry them:' -ReRun $ReRun -Colour Yellow
 }
 
 # After a consumption data check refusal, say per failing subscription what the
@@ -2082,9 +2087,43 @@ function Format-RunDataSwitches
 {
     param([System.Collections.IDictionary]$Settings)
     if ($null -eq $Settings) { return '' }
-    # SubscriptionID is a value, not a switch: the command that takes it names
-    # it itself (Get-WrapperRunCommand, Get-DirectRunRetryCommand).
-    return -join @(foreach ($Name in @($Settings.Keys)) { if ([string]$Name -ne 'SubscriptionID' -and $Settings[$Name]) { ' -' + $Name } })
+    # SubscriptionID, Service and ObfuscationDictionary are values, not
+    # switches: the command that takes them names them itself
+    # (Get-WrapperRunCommand, Get-DirectRunRetryCommand).
+    return -join @(foreach ($Name in @($Settings.Keys)) { if ([string]$Name -notin @('SubscriptionID', 'Service', 'ObfuscationDictionary') -and $Settings[$Name]) { ' -' + $Name } })
+}
+
+# The collectors a -Service list picks, from $Names (the base names of the
+# Services/*/*.ps1 files): each one named in $Service, in any letter case, and
+# AVDUsers whenever AVD is named, because the user counts belong to the host
+# pools the AVD collector lists (-Service AVDUsers alone picks only the
+# counts). A $Service entry may hold several names split by commas, as a
+# command run with 'pwsh -File' passes them. Returns { Requested; Selected;
+# Unmatched }: the names asked for, trimmed and each once; the picked
+# collectors in the order of $Names; the names asked for that are no
+# collector. ResourceInventory.ps1 (its pre-flight and its collector loop) and
+# Run-AllSubscriptions.ps1 (its check before any work) all pick with this.
+function Select-RdaServiceCollector
+{
+    param([string[]]$Names = @(), [string[]]$Service = @())
+    $Requested = [System.Collections.Generic.List[string]]::new()
+    $Seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($Entry in @($Service))
+    {
+        foreach ($Part in @(([string]$Entry).Split(',')))
+        {
+            $One = $Part.Trim()
+            if ($One.Length -gt 0 -and $Seen.Add($One)) { $Requested.Add($One) }
+        }
+    }
+    $Known = [System.Collections.Generic.HashSet[string]]::new([string[]]@($Names), [System.StringComparer]::OrdinalIgnoreCase)
+    $Pick = [System.Collections.Generic.HashSet[string]]::new([string[]]$Requested.ToArray(), [System.StringComparer]::OrdinalIgnoreCase)
+    if ($Pick.Contains('AVD')) { [void]$Pick.Add('AVDUsers') }
+    return [pscustomobject]@{
+        Requested = [string[]]$Requested.ToArray()
+        Selected  = [string[]]@($Names | Where-Object { $Pick.Contains([string]$_) })
+        Unmatched = [string[]]@($Requested | Where-Object { -not $Known.Contains($_) })
+    }
 }
 
 # A value as a printed command gives it: in single quotes, escaped by
@@ -2113,6 +2152,10 @@ function Get-DirectRunRetryCommand
 {
     param([string]$TenantID, [string]$SubscriptionID, [string]$ResourceGroup, [System.Collections.IDictionary]$Settings,
         [string]$Appid, [string[]]$Service, [string]$OutputDirectory, [string]$ObfuscationDictionary)
+    # The wrapper keeps its -Service and -ObfuscationDictionary in $Settings
+    # (Get-RetryCommandSettings), so its printed direct-run commands carry them.
+    if (@(@($Service) | Where-Object { -not [string]::IsNullOrEmpty($_) }).Count -eq 0 -and $null -ne $Settings -and $Settings.Contains('Service')) { $Service = [string[]]@($Settings['Service']) }
+    if ([string]::IsNullOrEmpty($ObfuscationDictionary) -and $null -ne $Settings -and $Settings.Contains('ObfuscationDictionary')) { $ObfuscationDictionary = [string]$Settings['ObfuscationDictionary'] }
     $TenantArg = if (-not [string]::IsNullOrEmpty($TenantID)) { ' -TenantID {0}' -f $TenantID }
     elseif (-not [string]::IsNullOrEmpty($Appid)) { " -TenantID (Read-Host -Prompt 'Tenant ID')" }
     else { '' }

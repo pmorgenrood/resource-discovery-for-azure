@@ -1,9 +1,15 @@
 # A subscription that keeps failing is on the retry list (FailedAttempts in the
 # resume state), and every -Resume or -ResumeFailedOnly run collected it again,
-# however many runs in a row it had failed. After 3 failed runs in a row, -Resume
-# and -ResumeFailedOnly skip it, name it with its last reason before the work
-# starts, and the summary and RunSummary.log keep it as incomplete. A run without
-# -Resume still collects it. The run ends with exit 2, since its report is missing.
+# however many runs in a row it had failed. After 3 failed runs in a row, a run
+# that continues the unfinished run and -ResumeFailedOnly skip it, name it with
+# its last reason before the work starts, and the summary and RunSummary.log keep
+# it as incomplete. A new run still collects it. The run ends with exit 2, since
+# its report is missing.
+#
+# The tests set the wrapper's $Resume and $ResumeFailedOnly as Resolve-RunStart
+# leaves them: -Resume here is a run that continues the unfinished run, and
+# -ResumeFailedOnly continues it too, retrying only its failures; a new run has
+# both off (the tests that name it say -Resume not in effect).
 #
 # The wrapper code is lifted from its AST and run as written: the startup reads of
 # the resume state, the -Resume and -ResumeFailedOnly blocks, the sequential loop,
@@ -179,7 +185,9 @@ Export-ModuleMember -Function Get-AzMetric
     # state folded in, or that its streams wrote, when the wrapper has one.
     $FoldedAt = $ClearAt + 1
     if ($FoldedAt -lt $Top.Count -and $Top[$FoldedAt] -is [System.Management.Automation.Language.IfStatementAst] -and $Top[$FoldedAt].Extent.Text.Contains('Invoke-FoldedStreamStateCleanup')) { $ClearAt = $FoldedAt }
-    $CleanupText = (script:Join-Top -From ($MainSummaryAt + 1) -To $OwedAt) + "`n" + (script:Join-Top -From $ClearStartAt -To $ClearAt)
+    # The clear reads its condition from $ClearStateDue, which the wrapper sets above the clear, with the exit code.
+    $ClearDueText = @($Top | Where-Object { $_.Extent.Text.StartsWith('$ClearStateDue = ') } | ForEach-Object { $_.Extent.Text }) -join "`n"
+    $CleanupText = (script:Join-Top -From ($MainSummaryAt + 1) -To $OwedAt) + "`n" + $ClearDueText + "`n" + (script:Join-Top -From $ClearStartAt -To $ClearAt)
 
     # The summary: from the failed-subscriptions block to the execution time.
     $AdviceAt = script:Find-TopIndex -After $OwedAt -What 'the failed-subscriptions summary' -Match { param($s) $s -is [System.Management.Automation.Language.IfStatementAst] -and $s.Clauses[0].Item1.Extent.Text -eq '$FailedSubscriptions.Count -gt 0' -and $s.Extent.Text.Contains('Subscriptions Failed:') }
@@ -451,7 +459,7 @@ Describe 'Retry limit on the sequential path' {
         ($Obf -join "`n") | Should -Not -Match 'sub-x|Sub X|stand-in failure'
     }
 
-    It 'a run without -Resume still collects it and keeps counting' {
+    It 'a new run (-Resume not in effect) still collects it and keeps counting' {
         $Global:RdaRlFailIds = @('sub-x')
         $Subs = @($script:A, $script:B, $script:X)
         $null = script:Invoke-Run -Subs $Subs
@@ -514,7 +522,9 @@ Describe 'Following the retry-limit advice' {
         $Command = @(script:Get-Lines -Run $Run4 -Like '    ./Run-AllSubscriptions.ps1 *')
         $Command | Should -HaveCount 1
         $Command[0] | Should -Be '    ./Run-AllSubscriptions.ps1 -TenantID t -Resume -RetryLimitReached'
-        @($Run4.Result.RunSummary | Where-Object { $_ -like 'Retry limit reached (detail;*' }) | Should -Be @('Retry limit reached (detail; to try them again, run the same command with -Resume -RetryLimitReached in place of -Fresh or -ResumeFailedOnly (it keeps what the unfinished run completed), or start a new run with -Fresh):')
+        @($Run4.Result.RunSummary | Where-Object { $_ -like 'Retry limit reached (detail;*' }) | Should -Be @('Retry limit reached (detail; to try them again, see Which flag to use above):')
+        # The guide names the -Resume -RetryLimitReached command.
+        @($Run4.Result.RunSummary | Where-Object { $_ -like '  Past the retry limit (3 failed runs in a row): ./Run-AllSubscriptions.ps1 -TenantID <tenant id> -Resume -RetryLimitReached *' }) | Should -HaveCount 1
 
         # The cause is gone. Follow the advice: -Resume -RetryLimitReached.
         $Global:RdaRlFailIds = @()
@@ -1125,10 +1135,10 @@ Describe 'A subscription past the retry limit that is no longer listed' {
         $R2.ExitCode | Should -Be 2 -Because 'the cause is not fixed yet'
     }
 
-    # A run without -Resume reads and writes the same retry list, so it drops the
-    # entry of a subscription a complete listing no longer has; else that entry
-    # would end every such run with exit 2 and advise the same run again.
-    It 'is dropped by the next run without -Resume, which exits 0, and the run after it starts clean (<Streams> stream(s))' -ForEach @(@{ Streams = 1 }, @{ Streams = 2 }) {
+    # A new run (-Resume not in effect) reads and writes the same retry list, so it
+    # drops the entry of a subscription a complete listing no longer has; else that
+    # entry would end every such run with exit 2 and advise the same run again.
+    It 'is dropped by the next new run (-Resume not in effect), which exits 0, and the run after it starts clean (<Streams> stream(s))' -ForEach @(@{ Streams = 1 }, @{ Streams = 2 }) {
         $Global:RdaRlFailIds = @('sub-x')
         $Subs = @($script:A, $script:B, $script:X)
         $null = script:Invoke-Run -Subs $Subs -Streams $Streams
@@ -1312,7 +1322,7 @@ Describe 'A resume state that lists exactly one completed subscription' {
     # Get-CompletedSubscriptionIds returns one id as a bare string. Joined with
     # the streams' ids, it became one text that matches no id, so the retry entry
     # of a subscription the run completed was never removed.
-    It 'a run without -Resume that collects the subscription past the limit takes it off the retry list, and the next -Resume ends 0 (<Streams> stream(s))' -ForEach @(@{ Streams = 1 }, @{ Streams = 2 }) {
+    It 'a new run (-Resume not in effect) that collects the subscription past the limit takes it off the retry list, and the next -Resume ends 0 (<Streams> stream(s))' -ForEach @(@{ Streams = 1 }, @{ Streams = 2 }) {
         $Global:RdaRlFailIds = @('sub-x')
         $Subs = @($script:A, $script:X)
         $null = script:Invoke-Run -Subs $Subs
@@ -1358,7 +1368,8 @@ Describe 'A subscription past the retry limit that the access check finds not re
         $Global:RdaRlUnreadableIds = @('sub-x')
         $Global:RdaRlAllowPartialAccess = $true
 
-        # The run the advice names, without -Resume: the access check skips Sub X.
+        # A new run (-Resume not in effect), the other way the advice names
+        # (-Fresh): the access check skips Sub X.
         $R = script:Invoke-Run -Subs $Subs -Streams $Streams
         @($R.Calls) | Should -Not -Contain 'sub-x'
         @($R.Calls) | Should -Contain 'sub-a'
@@ -1371,7 +1382,7 @@ Describe 'A subscription past the retry limit that the access check finds not re
         @($R.Text | Where-Object { $_ -match 'IncludeDisabled' }) | Should -BeNullOrEmpty
         Test-Path -LiteralPath $script:State | Should -BeTrue
 
-        # Access fixed: the same run collects it and ends clean.
+        # Access fixed: another new run collects it and ends clean.
         $Global:RdaRlUnreadableIds = @()
         $R2 = script:Invoke-Run -Subs $Subs -Streams $Streams
         @($R2.Calls) | Should -Contain 'sub-x'

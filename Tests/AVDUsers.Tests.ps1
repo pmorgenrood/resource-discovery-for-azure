@@ -1,0 +1,985 @@
+# AVD user counts collector tests
+# Runs Services/Compute/AVDUsers.ps1 on fake Resource Graph rows with the diagnostic settings, workspace and
+# Log Analytics query calls mocked. No Azure sign-in is needed.
+# Run with: Invoke-Pester ./Tests/AVDUsers.Tests.ps1 -Output Detailed
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidGlobalVars', '', Justification = 'A Pester mock body does not share this file''s script scope, so the fake API state is global and removed in AfterAll.')]
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'Stand-ins for Az and the tool''s Write-Log only need the parameter names the collector passes.')]
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseDeclaredVarsMoreThanAssignments', 'ConsumptionWindow', Justification = 'The collector reads the run window from its caller''s scope, where ResourceInventory.ps1 sets it.')]
+param()
+
+BeforeAll {
+    $script:Collector = Join-Path $PSScriptRoot '../Services/Compute/AVDUsers.ps1'
+    . (Join-Path (Split-Path $PSScriptRoot -Parent) 'Functions/Common.Functions.ps1')
+    # Only the stand-ins this file makes are removed in AfterAll, so a later test file in the same session
+    # reads the real command, not an empty stand-in.
+    $script:MadeStandIns = [System.Collections.Generic.List[string]]::new()
+    if (-not (Get-Command -Name Invoke-AzRestMethod -ErrorAction SilentlyContinue))
+    {
+        function global:Invoke-AzRestMethod { param($Uri, $ResourceId, $Path, $Method, $Payload) }
+        $script:MadeStandIns.Add('Invoke-AzRestMethod')
+    }
+    if (-not (Get-Command -Name Get-AzContext -ErrorAction SilentlyContinue))
+    {
+        function global:Get-AzContext { param() }
+        $script:MadeStandIns.Add('Get-AzContext')
+    }
+    if (-not (Get-Command -Name Write-Log -ErrorAction SilentlyContinue))
+    {
+        function global:Write-Log { param([string]$Message, [string]$Severity, [switch]$NoConsole, [switch]$ToDebugLog) }
+        $script:MadeStandIns.Add('Write-Log')
+    }
+
+    $script:SubId = '00000000-1111-2222-3333-444444444444'
+    $script:Subs = @([pscustomobject]@{ id = $script:SubId; Name = 'sub-vdi-prod' })
+    $script:Rg = "/subscriptions/$script:SubId/resourcegroups/rg-vdi"
+    $script:PoolA = "$script:Rg/providers/microsoft.desktopvirtualization/hostpools/pool-a"
+    $script:PoolB = "$script:Rg/providers/microsoft.desktopvirtualization/hostpools/pool-b"
+    $script:WsOne = "$script:Rg/providers/microsoft.operationalinsights/workspaces/law-one"
+    $script:WsTwo = "/subscriptions/99999999-1111-2222-3333-444444444444/resourcegroups/rg-logs/providers/microsoft.operationalinsights/workspaces/law-two"
+    $script:CustOne = 'aaaaaaaa-0000-0000-0000-000000000001'
+    $script:CustTwo = 'aaaaaaaa-0000-0000-0000-000000000002'
+    $script:Vm0 = "$script:Rg/providers/microsoft.compute/virtualmachines/avd-0"
+    $script:Vm1 = "$script:Rg/providers/microsoft.compute/virtualmachines/avd-1"
+    $script:SecretUser = 'jane.secret@contoso.example'
+
+    function Get-TestResource([string]$PoolType = 'Pooled')
+    {
+        @(
+            [pscustomobject]@{ ID = $script:PoolA; NAME = 'pool-a'; TYPE = 'microsoft.desktopvirtualization/hostpools'; LOCATION = 'westeurope'; RESOURCEGROUP = 'rg-vdi'; subscriptionId = $script:SubId; PROPERTIES = [pscustomobject]@{ hostPoolType = $PoolType } }
+            [pscustomobject]@{ ID = "$script:PoolA/sessionhosts/avd-0.corp.example"; TYPE = 'microsoft.desktopvirtualization/hostpools/sessionhosts'; properties = [pscustomobject]@{ resourceId = $script:Vm0 } }
+            [pscustomobject]@{ ID = "$script:PoolA/sessionhosts/avd-1.corp.example"; TYPE = 'microsoft.desktopvirtualization/hostpools/sessionhosts'; properties = [pscustomobject]@{ resourceId = $script:Vm1 } }
+            [pscustomobject]@{ ID = $script:Vm0; NAME = 'avd-0'; TYPE = 'microsoft.compute/virtualmachines' }
+            [pscustomobject]@{ ID = $script:Vm1; NAME = 'avd-1'; TYPE = 'microsoft.compute/virtualmachines' }
+        )
+    }
+
+    function Get-TestPoolB
+    {
+        [pscustomobject]@{ ID = $script:PoolB; NAME = 'pool-b'; TYPE = 'microsoft.desktopvirtualization/hostpools'; LOCATION = 'westeurope'; RESOURCEGROUP = 'rg-vdi'; subscriptionId = $script:SubId; PROPERTIES = [pscustomobject]@{ hostPoolType = 'Pooled' } }
+    }
+
+    function Get-TestResponse([int]$Code, $Body = $null)
+    {
+        [pscustomobject]@{ StatusCode = $Code; Content = if ($null -eq $Body) { '' } elseif ($Body -is [string]) { $Body } else { $Body | ConvertTo-Json -Depth 10 -Compress } }
+    }
+
+    function Get-TestSetting([string[]]$Workspaces, [string]$Category = 'Connection', [bool]$Enabled = $true)
+    {
+        Get-TestResponse 200 @{ value = @($Workspaces | ForEach-Object { @{ name = 'to-law'; properties = @{ workspaceId = $_; logs = @(@{ category = $Category; enabled = $Enabled }, @{ category = 'Error'; enabled = $true }) } } }) }
+    }
+
+    function Get-TestAnswer([object[]]$Rows, [string[]]$Columns = @('Level', 'Pool', 'Host', 'MonthlyUsers', 'PeakConcurrentSessions', 'ConnectionCount'))
+    {
+        Get-TestResponse 200 @{ tables = @(@{ name = 'PrimaryResult'; columns = @($Columns | ForEach-Object { @{ name = $_; type = 'string' } }); rows = @($Rows) }) }
+    }
+
+    # A 200 answer that holds an error: the Logs query API's partial answer (PartialError, its details as the
+    # service gives them), here with a table whose rows look whole. None of it may be used.
+    # https://learn.microsoft.com/en-us/azure/azure-monitor/logs/api/response-format
+    function Get-TestPartialAnswer
+    {
+        Get-TestResponse 200 @{
+            tables = @(@{ name = 'PrimaryResult'; columns = @(@('Level', 'Pool', 'Host', 'MonthlyUsers', 'PeakConcurrentSessions', 'ConnectionCount') | ForEach-Object { @{ name = $_; type = 'string' } }); rows = @(, @('HostPool', $script:PoolA, '', 1, 1, 1)) })
+            error  = @{ code = 'PartialError'; message = 'There were some errors when processing your query.'; details = @(@{ code = 'EngineError'; message = 'Something went wrong processing your query on the server.'; innererror = @{ code = '-2133196797'; message = 'Query execution has exceeded the allowed limits.'; severity = 2; severityName = 'Error' } }) }
+        }
+    }
+
+    # Route table: first matching regex wins, on the call's Path or Uri. A route whose value is a queue gives its
+    # answers in turn, the last one again for every later call.
+    function Use-TestRoute([System.Collections.Specialized.OrderedDictionary]$Routes)
+    {
+        $global:AvdUsersTest = @{ Routes = $Routes; Calls = [System.Collections.Generic.List[object]]::new(); Sleeps = [System.Collections.Generic.List[double]]::new() }
+    }
+
+    function New-TestSequence([object[]]$Answers)
+    {
+        $Queue = [System.Collections.Queue]::new()
+        foreach ($Answer in $Answers) { $Queue.Enqueue($Answer) }
+        , $Queue
+    }
+
+    function Get-TestDefaultRoute
+    {
+        $Routes = [ordered]@{}
+        $Routes['hostpools/pool-a/providers/microsoft.insights/diagnosticSettings'] = Get-TestSetting @($script:WsOne)
+        $Routes['workspaces/law-one\?api-version'] = Get-TestResponse 200 @{ properties = @{ customerId = $script:CustOne } }
+        $Routes['/v1/workspaces/.+/query$'] = Get-TestAnswer @(
+            , @('HostPool', $script:PoolA, '', 7, 4, 52)
+            , @('SessionHost', $script:PoolA, 'avd-0.corp.example', 5, 3, 30)
+            , @('SessionHost', $script:PoolA, 'avd-1', 4, 2, 20)
+            , @('SessionHost', $script:PoolA, 'avd-9.corp.example', 1, 1, 2)
+        )
+        $Routes
+    }
+
+    function Invoke-TestCollector($Resources, $IdDictionary = $null)
+    {
+        $global:AvdUsersLog = [System.Collections.Generic.List[string]]::new()
+        Mock Write-Log { $global:AvdUsersLog.Add([string]$Message) }
+        Mock Get-AzContext { [pscustomobject]@{ Environment = [pscustomobject]@{ AzureOperationalInsightsEndpoint = 'https://api.loganalytics.io/v1'; AzureOperationalInsightsEndpointResourceId = 'https://api.loganalytics.io' } } }
+        Mock Invoke-AzRestMethod {
+            $Target = if ($Uri) { [string]$Uri } else { [string]$Path }
+            $global:AvdUsersTest.Calls.Add([pscustomobject]@{ Target = $Target; Method = $Method; Payload = $Payload; ResourceId = $ResourceId })
+            foreach ($Key in $global:AvdUsersTest.Routes.Keys)
+            {
+                if ([regex]::IsMatch($Target, $Key, 'IgnoreCase, CultureInvariant'))
+                {
+                    $Value = $global:AvdUsersTest.Routes[$Key]
+                    if ($Value -is [System.Collections.Queue]) { $Value = if ($Value.Count -gt 1) { $Value.Dequeue() } else { $Value.Peek() } }
+                    if ($Value -is [scriptblock]) { & $Value }
+                    return $Value
+                }
+            }
+            [pscustomobject]@{ StatusCode = 404; Content = '' }
+        }
+        # The waits between tries, recorded instead of waited.
+        Mock Start-Sleep { $global:AvdUsersTest.Sleeps.Add([double]$Seconds) }
+        @(& (Join-Path (Split-Path $PSScriptRoot -Parent) 'Services/Compute/AVDUsers.ps1') -Sub $script:Subs -Resources $Resources -Task 'Processing' -ResourceIdDictionary $IdDictionary)
+    }
+}
+
+AfterAll {
+    Remove-Variable -Name AvdUsersTest, AvdUsersLog -Scope Global -ErrorAction SilentlyContinue
+    foreach ($Name in $script:MadeStandIns) { Remove-Item -LiteralPath "Function:\$Name" -ErrorAction SilentlyContinue }
+}
+
+Describe 'AVDUsers collector' {
+    It 'writes a host pool row and one row per session host, with counts from the query' {
+        Use-TestRoute (Get-TestDefaultRoute)
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        $Rows.Count | Should -Be 4
+        $Pool = $Rows[0]
+        $Pool.Level | Should -Be 'HostPool'
+        $Pool.ID | Should -Be $script:PoolA
+        $Pool.Name | Should -Be 'pool-a'
+        $Pool.Subscription | Should -Be 'sub-vdi-prod'
+        $Pool.ResourceGroup | Should -Be 'rg-vdi'
+        $Pool.HostPoolType | Should -Be 'Pooled'
+        $Pool.MonthlyUsers | Should -Be 7
+        $Pool.PeakConcurrentSessions | Should -Be 4
+        $Pool.ConnectionCount | Should -Be 52
+        $Pool.WorkspaceCount | Should -Be 1
+        $Pool.HostId | Should -BeNullOrEmpty
+        $Pool.WindowDays | Should -Be 30
+        $Pool.WindowStart | Should -Match '^\d{4}-\d{2}-\d{2}T00:00:00Z$'
+
+        $Hosts = @($Rows | Where-Object { $_.Level -eq 'SessionHost' })
+        $Hosts.Count | Should -Be 3
+        # Matched by full name, and by short name; the host gone from the inventory keeps its counts, no name.
+        $Hosts[0].HostId | Should -Be $script:Vm0
+        $Hosts[0].Hostname | Should -Be 'avd-0'
+        $Hosts[0].MonthlyUsers | Should -Be 5
+        $Hosts[1].HostId | Should -Be $script:Vm1
+        $Hosts[1].MonthlyUsers | Should -Be 4
+        $Hosts[2].HostId | Should -BeNullOrEmpty
+        $Hosts[2].Hostname | Should -BeNullOrEmpty
+        $Hosts[2].ConnectionCount | Should -Be 2
+        $global:AvdUsersLog.Count | Should -Be 0
+    }
+
+    It 'asks for distinct users of Connected rows and returns counts only, no user name' {
+        Use-TestRoute (Get-TestDefaultRoute)
+        $null = Invoke-TestCollector (Get-TestResource)
+
+        $Query = @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' })
+        $Query.Count | Should -Be 1
+        $Query[0].Target | Should -BeExactly "https://api.loganalytics.io/v1/workspaces/$($script:CustOne)/query"
+        ([string]$Query[0].ResourceId).TrimEnd('/') | Should -Be 'https://api.loganalytics.io'
+        $Body = $Query[0].Payload | ConvertFrom-Json
+        # Exact distinct users (one row per pool and user, then a count); dcount() is an estimate above about 1000.
+        # A user name is compared in lower case, so one user written in two letter cases counts once.
+        ([string]$Body.query).Contains("let Connected = Rows | where State == 'Connected' | extend User = tolower(UserName);", [System.StringComparison]::Ordinal) | Should -BeTrue
+        ([string]$Body.query).Contains('| where isnotempty(User) | summarize by Pool, User | summarize MonthlyUsers = count() by Pool', [System.StringComparison]::Ordinal) | Should -BeTrue
+        ([string]$Body.query).Contains('| where isnotempty(User) | summarize by Pool, Host, User | summarize MonthlyUsers = count() by Pool, Host', [System.StringComparison]::Ordinal) | Should -BeTrue
+        $Body.query | Should -Not -Match 'by Pool, (Host, )?UserName'
+        $Body.query | Should -Not -Match 'dcount\('
+        $Body.query | Should -Match "where State == 'Connected'"
+        ([string]$Body.query).Contains("dynamic(['$script:PoolA'])", [System.StringComparison]::Ordinal) | Should -BeTrue
+        # The only output columns: the two project lines name no user column.
+        @([regex]::Matches($Body.query, '(?m)^\| project Level = .*$') | ForEach-Object { $_.Value }) | ForEach-Object { $_ | Should -Not -Match 'UserName' }
+        $Body.query | Should -MatchExactly '(?m)^union PoolRows, HostRows$'
+        $Body.timespan | Should -Match '^\d{4}-\d{2}-\d{2}T00:00:00Z/\d{4}-\d{2}-\d{2}T00:00:00Z$'
+        # Every call is a read: GET, or the query POST.
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Method -notin @('GET', 'POST') }).Count | Should -Be 0
+    }
+
+    It 'refuses an answer that holds any other column, so a user name cannot reach the report' {
+        $Routes = Get-TestDefaultRoute
+        $Routes['/v1/workspaces/.+/query$'] = Get-TestAnswer -Columns @('Level', 'Pool', 'Host', 'MonthlyUsers', 'PeakConcurrentSessions', 'ConnectionCount', 'UserName') -Rows @(, @('HostPool', $script:PoolA, '', 1, 1, 1, $script:SecretUser))
+        Use-TestRoute $Routes
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        $Rows.Count | Should -Be 0
+        ([string[]]@($Rows | ConvertTo-Json -Depth 5) -join '').IndexOf($script:SecretUser, [System.StringComparison]::OrdinalIgnoreCase) | Should -Be -1
+        ([string[]]$global:AvdUsersLog -join "`n").IndexOf($script:SecretUser, [System.StringComparison]::OrdinalIgnoreCase) | Should -Be -1
+        ([string[]]$global:AvdUsersLog -join "`n") | Should -MatchExactly 'host pool pool-a not read: QueryFailed'
+    }
+
+    It 'refuses a cell that is not a whole number' {
+        $Routes = Get-TestDefaultRoute
+        $Routes['/v1/workspaces/.+/query$'] = Get-TestAnswer @(, @('HostPool', $script:PoolA, '', $script:SecretUser, 1, 1))
+        Use-TestRoute $Routes
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+        $Rows.Count | Should -Be 0
+        ([string[]]$global:AvdUsersLog -join "`n") | Should -MatchExactly 'QueryFailed'
+    }
+
+    It 'reads an empty count cell as 0 and writes the row, as the comments say' {
+        $Routes = Get-TestDefaultRoute
+        $Routes['/v1/workspaces/.+/query$'] = Get-TestAnswer @(, @('HostPool', $script:PoolA, '', $null, 1, $null))
+        Use-TestRoute $Routes
+        $Rows = @(Invoke-TestCollector (Get-TestResource) | Where-Object { $_.Level -eq 'HostPool' })
+        $Rows.Count | Should -Be 1
+        $Rows[0].MonthlyUsers | Should -Be 0
+        $Rows[0].PeakConcurrentSessions | Should -Be 1
+        $Rows[0].ConnectionCount | Should -Be 0
+        ([string[]]$global:AvdUsersLog -join "`n") | Should -Not -Match 'QueryFailed'
+        $Source = Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'Services/Compute/AVDUsers.ps1') -Raw
+        $Source | Should -Match ([regex]::Escape('An empty cell (null) is 0, a'))
+        $Source | Should -Match ([regex]::Escape('empty (read as 0, Get-AvdUsersCount) nor a whole number is not used'))
+        $Source | Should -Not -Match ([regex]::Escape('(JSON number or numeric text), else $null.'))
+    }
+
+    It 'uses the run''s consumption window, the one the bill read uses' {
+        Use-TestRoute (Get-TestDefaultRoute)
+        # ResourceInventory.ps1 sets this before any collector runs (from -ConsumptionWindowStart/-ConsumptionWindowEnd).
+        # A window in the past, never the default one of the day the test runs.
+        $ConsumptionWindow = [pscustomobject]@{ Start = [datetime]::new(2025, 10, 1); End = [datetime]::new(2025, 10, 31) }
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        $Rows.Count | Should -Be 4
+        @($Rows | ForEach-Object { $_.WindowStart } | Sort-Object -Unique -Culture iv) | Should -Be @('2025-10-01T00:00:00Z')
+        @($Rows | ForEach-Object { $_.WindowEnd } | Sort-Object -Unique -Culture iv) | Should -Be @('2025-10-31T00:00:00Z')
+        @($Rows | ForEach-Object { $_.WindowDays } | Sort-Object -Unique) | Should -Be @(30)
+        $Body = @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' })[0].Payload | ConvertFrom-Json
+        ([string]$Body.query).Contains('let WindowStart = datetime(2025-10-01T00:00:00Z);', [System.StringComparison]::Ordinal) | Should -BeTrue
+        ([string]$Body.query).Contains('let WindowEnd = datetime(2025-10-31T00:00:00Z);', [System.StringComparison]::Ordinal) | Should -BeTrue
+        # The query also reads the days before the window, only to find the sessions open at its start: as far back as
+        # the workspace keeps logs, 730 days for this workspace, which does not say.
+        ([string]$Body.query).Contains('let LookbackStart = datetime(2023-10-02T00:00:00Z);', [System.StringComparison]::Ordinal) | Should -BeTrue
+        $Body.timespan | Should -BeExactly '2023-10-02T00:00:00Z/2025-10-31T00:00:00Z'
+    }
+
+    It 'warns once per pool when its workspace keeps fewer days than the window goes back, and writes the same rows' {
+        $Routes = Get-TestDefaultRoute
+        $Routes['workspaces/law-one\?api-version'] = Get-TestResponse 200 @{ properties = @{ customerId = $script:CustOne; retentionInDays = 30 } }
+        Use-TestRoute $Routes
+        $ConsumptionWindow = [pscustomobject]@{ Start = [datetime]::UtcNow.Date.AddDays(-31); End = [datetime]::UtcNow.Date.AddDays(-1) }
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        $Rows.Count | Should -Be 4
+        $Rows[0].MonthlyUsers | Should -Be 7
+        $Lines = @($global:AvdUsersLog | Where-Object { $_.Contains('keeps 30 day(s) of logs by default', [System.StringComparison]::Ordinal) })
+        $Lines.Count | Should -Be 1
+        $Lines[0] | Should -BeLike 'AVD user counts: host pool pool-a: its Log Analytics workspace keeps 30 day(s) of logs by default, and the window starts *, so the oldest days can be gone and its counts can be low.'
+    }
+
+    It 'writes no retention line when <Case>' -ForEach @(
+        @{ Case = 'the workspace keeps the whole window'; Body = @{ customerId = 'aaaaaaaa-0000-0000-0000-000000000001'; retentionInDays = 90 } }
+        @{ Case = 'the workspace does not say how long it keeps logs'; Body = @{ customerId = 'aaaaaaaa-0000-0000-0000-000000000001' } }
+        @{ Case = 'the retention is not a whole number'; Body = @{ customerId = 'aaaaaaaa-0000-0000-0000-000000000001'; retentionInDays = 'thirty' } }
+    ) {
+        $Routes = Get-TestDefaultRoute
+        $Routes['workspaces/law-one\?api-version'] = Get-TestResponse 200 @{ properties = $Body }
+        Use-TestRoute $Routes
+        $ConsumptionWindow = [pscustomobject]@{ Start = [datetime]::UtcNow.Date.AddDays(-31); End = [datetime]::UtcNow.Date.AddDays(-1) }
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+        $Rows.Count | Should -Be 4
+        @($global:AvdUsersLog | Where-Object { $_.Contains('day(s) of logs', [System.StringComparison]::Ordinal) }).Count | Should -Be 0
+    }
+
+    It 'uses the longest retention of a pool''s two workspaces, and says nothing for a pool it could not read' {
+        $Routes = Get-TestDefaultRoute
+        $Routes['hostpools/pool-a/providers/microsoft.insights/diagnosticSettings'] = Get-TestSetting @($script:WsOne, $script:WsTwo)
+        $Routes['workspaces/law-one\?api-version'] = Get-TestResponse 200 @{ properties = @{ customerId = $script:CustOne; retentionInDays = 30 } }
+        $Routes['workspaces/law-two\?api-version'] = Get-TestResponse 200 @{ properties = @{ customerId = $script:CustTwo; retentionInDays = 120 } }
+        Use-TestRoute $Routes
+        $ConsumptionWindow = [pscustomobject]@{ Start = [datetime]::UtcNow.Date.AddDays(-31); End = [datetime]::UtcNow.Date.AddDays(-1) }
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+        $Rows.Count | Should -Be 4
+        @($global:AvdUsersLog | Where-Object { $_.Contains('day(s) of logs', [System.StringComparison]::Ordinal) }).Count | Should -Be 0
+        # The query reads back 120 days from the window start, the longer of the two.
+        $Lookback = $ConsumptionWindow.Start.AddDays(-120).ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture) + 'T00:00:00Z'
+        $Body = @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' })[0].Payload | ConvertFrom-Json
+        ([string]$Body.query).Contains("let LookbackStart = datetime($Lookback);", [System.StringComparison]::Ordinal) | Should -BeTrue
+        $Body.timespan | Should -BeLike "$Lookback/*"
+
+        $Routes['hostpools/pool-a/providers/microsoft.insights/diagnosticSettings'] = Get-TestSetting @($script:WsOne)
+        $Routes['/v1/workspaces/.+/query$'] = Get-TestResponse 403
+        Use-TestRoute $Routes
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+        $Rows.Count | Should -Be 0
+        @($global:AvdUsersLog | Where-Object { $_.Contains('day(s) of logs', [System.StringComparison]::Ordinal) }).Count | Should -Be 0
+        @($global:AvdUsersLog | Where-Object { $_.Contains('host pool pool-a not read: NoAccess.', [System.StringComparison]::Ordinal) }).Count | Should -Be 1
+    }
+
+    It 'reads back from the window start as many days as the pool''s workspace that keeps logs longest (<Case>)' -ForEach @(
+        @{ Case = '30 and 120 days'; One = 30; Two = 120; Want = '2025-06-03T00:00:00Z' }
+        @{ Case = '120 and 30 days'; One = 120; Two = 30; Want = '2025-06-03T00:00:00Z' }
+        @{ Case = '30 days and one that does not say, 730'; One = 30; Two = $null; Want = '2023-10-02T00:00:00Z' }
+        @{ Case = '900 and 30 days, at most 730'; One = 900; Two = 30; Want = '2023-10-02T00:00:00Z' }
+    ) {
+        $Routes = Get-TestDefaultRoute
+        $Routes['hostpools/pool-a/providers/microsoft.insights/diagnosticSettings'] = Get-TestSetting @($script:WsOne, $script:WsTwo)
+        $Routes['workspaces/law-one\?api-version'] = Get-TestResponse 200 @{ properties = @{ customerId = $script:CustOne; retentionInDays = $One } }
+        $TwoProps = @{ customerId = $script:CustTwo }
+        if ($null -ne $Two) { $TwoProps.retentionInDays = $Two }
+        $Routes['workspaces/law-two\?api-version'] = Get-TestResponse 200 @{ properties = $TwoProps }
+        Use-TestRoute $Routes
+        $ConsumptionWindow = [pscustomobject]@{ Start = [datetime]::new(2025, 10, 1); End = [datetime]::new(2025, 10, 31) }
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        $Rows.Count | Should -Be 4
+        $Rows[0].WorkspaceCount | Should -Be 2
+        $Query = @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' })
+        $Query.Count | Should -Be 1
+        $Body = $Query[0].Payload | ConvertFrom-Json
+        ([string]$Body.query).Contains("let LookbackStart = datetime($Want);", [System.StringComparison]::Ordinal) | Should -BeTrue
+        $Body.timespan | Should -BeExactly "$Want/2025-10-31T00:00:00Z"
+    }
+
+    It 'reads Connection logs sent by the allLogs category group' {
+        $Routes = Get-TestDefaultRoute
+        $Routes['hostpools/pool-a/providers/microsoft.insights/diagnosticSettings'] = Get-TestResponse 200 @{ value = @(@{ name = 'all'; properties = @{ workspaceId = $script:WsOne; logs = @(@{ categoryGroup = 'allLogs'; enabled = $true }) } }) }
+        Use-TestRoute $Routes
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+        $Rows.Count | Should -Be 4
+        $Rows[0].MonthlyUsers | Should -Be 7
+        $global:AvdUsersLog.Count | Should -Be 0
+    }
+
+    It 'writes a zero row for a pool with no connection in the window' {
+        $Routes = Get-TestDefaultRoute
+        $Routes['/v1/workspaces/.+/query$'] = Get-TestAnswer @()
+        Use-TestRoute $Routes
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+        $Rows.Count | Should -Be 1
+        $Rows[0].MonthlyUsers | Should -Be 0
+        $Rows[0].PeakConcurrentSessions | Should -Be 0
+        $Rows[0].ConnectionCount | Should -Be 0
+    }
+
+    It 'keeps the host pool type of a personal pool' {
+        Use-TestRoute (Get-TestDefaultRoute)
+        $Rows = @(Invoke-TestCollector (Get-TestResource -PoolType 'Personal'))
+        @($Rows | ForEach-Object { $_.HostPoolType } | Sort-Object -Unique -Culture iv) | Should -Be @('Personal')
+    }
+
+    It 'gives no row and one warning line for <Case>, and the run goes on' -ForEach @(
+        @{ Case = 'no diagnostic setting'; Route = 'hostpools/pool-a/providers/microsoft.insights/diagnosticSettings'; Response = { Get-TestResponse 200 @{ value = @() } }; Word = 'NoDiagnostics' }
+        @{ Case = 'a setting with Connection logs off'; Route = 'hostpools/pool-a/providers/microsoft.insights/diagnosticSettings'; Response = { Get-TestSetting @($script:WsOne) -Enabled $false }; Word = 'NoDiagnostics' }
+        @{ Case = 'a setting that sends only other logs'; Route = 'hostpools/pool-a/providers/microsoft.insights/diagnosticSettings'; Response = { Get-TestSetting @($script:WsOne) -Category 'Checkpoint' }; Word = 'NoDiagnostics' }
+        @{ Case = 'a setting that sends only the audit category group'; Route = 'hostpools/pool-a/providers/microsoft.insights/diagnosticSettings'; Response = { Get-TestResponse 200 @{ value = @(@{ name = 'audit'; properties = @{ workspaceId = $script:WsOne; logs = @(@{ categoryGroup = 'audit'; enabled = $true }) } }) } }; Word = 'NoDiagnostics' }
+        @{ Case = 'a setting that sends Connection logs only to storage'; Route = 'hostpools/pool-a/providers/microsoft.insights/diagnosticSettings'; Response = { Get-TestResponse 200 @{ value = @(@{ name = 'to-storage'; properties = @{ storageAccountId = "$script:Rg/providers/microsoft.storage/storageaccounts/st1"; logs = @(@{ category = 'Connection'; enabled = $true }) } }) } }; Word = 'NoDiagnostics' }
+        @{ Case = 'a query answer with no content (204)'; Route = '/v1/workspaces/.+/query$'; Response = { Get-TestResponse 204 }; Word = 'QueryFailed' }
+        @{ Case = 'a query answer of 200 with an empty body'; Route = '/v1/workspaces/.+/query$'; Response = { Get-TestResponse 200 }; Word = 'QueryFailed' }
+        @{ Case = 'no right on the diagnostic settings'; Route = 'hostpools/pool-a/providers/microsoft.insights/diagnosticSettings'; Response = { Get-TestResponse 403 @{ error = @{ code = 'AuthorizationFailed' } } }; Word = 'NoAccess' }
+        @{ Case = 'no right on the workspace'; Route = 'workspaces/law-one\?api-version'; Response = { Get-TestResponse 403 }; Word = 'NoAccess' }
+        @{ Case = 'a workspace that is gone'; Route = 'workspaces/law-one\?api-version'; Response = { Get-TestResponse 404 }; Word = 'WorkspaceNotFound' }
+        @{ Case = 'a workspace with no customer id'; Route = 'workspaces/law-one\?api-version'; Response = { Get-TestResponse 200 @{ properties = @{} } }; Word = 'QueryFailed' }
+        @{ Case = 'no right on the workspace data'; Route = '/v1/workspaces/.+/query$'; Response = { Get-TestResponse 403 @{ error = @{ code = 'InsufficientAccessError' } } }; Word = 'NoAccess' }
+        @{ Case = 'a workspace with no WVDConnections table'; Route = '/v1/workspaces/.+/query$'; Response = { Get-TestResponse 400 @{ error = @{ code = 'BadArgumentError'; innererror = @{ message = "Failed to resolve table or column expression named 'WVDConnections'" } } } }; Word = 'NoConnectionTable' }
+        @{ Case = 'a throttled query'; Route = '/v1/workspaces/.+/query$'; Response = { Get-TestResponse 429 }; Word = 'Throttled' }
+        @{ Case = 'a partial answer'; Route = '/v1/workspaces/.+/query$'; Response = { Get-TestResponse 200 @{ tables = @(@{ name = 'PrimaryResult'; columns = @(); rows = @() }); error = @{ code = 'PartialError' } } }; Word = 'QueryFailed' }
+        @{ Case = 'an answer that is not JSON'; Route = '/v1/workspaces/.+/query$'; Response = { Get-TestResponse 200 '<html>' }; Word = 'QueryFailed' }
+    ) {
+        $Routes = Get-TestDefaultRoute
+        $Routes[$Route] = & $Response
+        # A second pool, on its own workspace, is still collected.
+        $Second = [ordered]@{}
+        $Second['hostpools/pool-b/providers/microsoft.insights/diagnosticSettings'] = Get-TestSetting @($script:WsTwo)
+        $Second['workspaces/law-two\?api-version'] = Get-TestResponse 200 @{ properties = @{ customerId = $script:CustTwo } }
+        $Second["/v1/workspaces/$script:CustTwo/query$"] = Get-TestAnswer @(, @('HostPool', $script:PoolB, '', 3, 2, 9))
+        $All = [ordered]@{}
+        foreach ($K in $Second.Keys) { $All[$K] = $Second[$K] }
+        foreach ($K in $Routes.Keys) { if (-not $All.Contains($K)) { $All[$K] = $Routes[$K] } }
+        Use-TestRoute $All
+
+        $Rows = @(Invoke-TestCollector (@(Get-TestResource) + @(Get-TestPoolB)))
+
+        @($Rows | Where-Object { $_.ID -eq $script:PoolA }).Count | Should -Be 0
+        @($Rows | Where-Object { $_.ID -eq $script:PoolB }).Count | Should -Be 1
+        @($Rows | Where-Object { $_.ID -eq $script:PoolB })[0].MonthlyUsers | Should -Be 3
+        @($global:AvdUsersLog | Where-Object { $_ -match 'host pool pool-a not read' }).Count | Should -Be 1
+        ([string[]]$global:AvdUsersLog -join "`n").Contains("host pool pool-a not read: $Word.", [System.StringComparison]::Ordinal) | Should -BeTrue
+    }
+
+    It 'never fails when the Azure call throws' {
+        Use-TestRoute ([ordered]@{ 'diagnosticSettings' = { throw 'network down' } })
+        { $script:Thrown = @(Invoke-TestCollector (Get-TestResource)) } | Should -Not -Throw
+        $script:Thrown.Count | Should -Be 0
+        ([string[]]$global:AvdUsersLog -join "`n") | Should -MatchExactly 'host pool pool-a not read: QueryFailed'
+    }
+
+    It 'queries a pool that sends to two workspaces once, across both' {
+        $Routes = Get-TestDefaultRoute
+        $Routes['hostpools/pool-a/providers/microsoft.insights/diagnosticSettings'] = Get-TestSetting @($script:WsOne, $script:WsTwo, $script:WsOne.ToUpperInvariant())
+        $Routes['workspaces/law-two\?api-version'] = Get-TestResponse 200 @{ properties = @{ customerId = $script:CustTwo } }
+        Use-TestRoute $Routes
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        $Query = @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' })
+        $Query.Count | Should -Be 1
+        $Text = ($Query[0].Payload | ConvertFrom-Json).query
+        ([string]$Text).Contains("union WVDConnections, workspace('$script:CustTwo').WVDConnections", [System.StringComparison]::Ordinal) | Should -BeTrue
+        $Rows[0].WorkspaceCount | Should -Be 2
+    }
+
+    It 'fails the whole pool when one of its two workspaces cannot be read' {
+        $Routes = Get-TestDefaultRoute
+        $Routes['hostpools/pool-a/providers/microsoft.insights/diagnosticSettings'] = Get-TestSetting @($script:WsOne, $script:WsTwo)
+        $Routes['workspaces/law-two\?api-version'] = Get-TestResponse 403
+        Use-TestRoute $Routes
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+        $Rows.Count | Should -Be 0
+        ([string[]]$global:AvdUsersLog -join "`n") | Should -MatchExactly 'host pool pool-a not read: NoAccess'
+    }
+
+    It 'puts two pools on the same workspace in one query' {
+        $Routes = Get-TestDefaultRoute
+        $Routes['hostpools/pool-b/providers/microsoft.insights/diagnosticSettings'] = Get-TestSetting @($script:WsOne)
+        $Routes['/v1/workspaces/.+/query$'] = Get-TestAnswer @(@('HostPool', $script:PoolA, '', 7, 4, 52), @('HostPool', $script:PoolB, '', 2, 1, 3))
+        Use-TestRoute $Routes
+        $Rows = @(Invoke-TestCollector (@(Get-TestResource) + @(Get-TestPoolB)))
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' }).Count | Should -Be 1
+        @($global:AvdUsersTest.Calls | Where-Object { [regex]::IsMatch($_.Target, 'law-one\?api-version', 'IgnoreCase, CultureInvariant') }).Count | Should -Be 1
+        @($Rows | Where-Object { $_.ID -eq $script:PoolB })[0].MonthlyUsers | Should -Be 2
+        @($Rows | Where-Object { $_.ID -eq $script:PoolA -and $_.Level -eq 'HostPool' })[0].MonthlyUsers | Should -Be 7
+    }
+
+    It 'writes the session host tokens and names no real pool under -Obfuscate' {
+        Use-TestRoute (Get-TestDefaultRoute)
+        $IdDict = @{ $script:Vm0 = '/subscriptions/prod_s/resourcegroups/prod_g/providers/microsoft.compute/virtualmachines/prod_vm0'; $script:PoolA = '/subscriptions/prod_s/resourcegroups/prod_g/providers/microsoft.desktopvirtualization/hostpools/prod_pa' }
+        $global:ResourceNameDictionary = @{ $script:Vm0 = 'prod_vm0'; $script:PoolA = 'prod_pa' }
+        try
+        {
+            $Rows = @(Invoke-TestCollector (Get-TestResource) $IdDict)
+            $Hosts = @($Rows | Where-Object { $_.Level -eq 'SessionHost' })
+            $Hosts[0].HostId | Should -Be $IdDict[$script:Vm0]
+            $Hosts[0].Hostname | Should -Be 'prod_vm0'
+            # A VM the run did not index gets the same fallback the AVD section writes.
+            $Hosts[1].HostId | Should -Be 'obfuscated'
+            $Hosts[1].Hostname | Should -Be 'obfuscated'
+
+            $Routes = Get-TestDefaultRoute
+            $Routes['hostpools/pool-a/providers/microsoft.insights/diagnosticSettings'] = Get-TestResponse 403
+            Use-TestRoute $Routes
+            $null = Invoke-TestCollector (Get-TestResource) $IdDict
+            ([string[]]$global:AvdUsersLog -join "`n") | Should -MatchExactly 'host pool prod_pa not read: NoAccess'
+            ([string[]]$global:AvdUsersLog -join "`n").IndexOf('pool-a', [System.StringComparison]::OrdinalIgnoreCase) | Should -Be -1
+        }
+        finally { Remove-Variable -Name ResourceNameDictionary -Scope Global -ErrorAction SilentlyContinue }
+    }
+
+    It 'writes every session host row of a large answer (the query API has no pages: one answer, or a PartialError)' {
+        $Count = 1200
+        $Resources = [System.Collections.Generic.List[object]]::new()
+        $Resources.Add(@(Get-TestResource)[0])
+        $Answer = [System.Collections.Generic.List[object]]::new()
+        $Answer.Add(@('HostPool', $script:PoolA, '', $Count, $Count, $Count))
+        for ($i = 0; $i -lt $Count; $i++)
+        {
+            $Vm = "$script:Rg/providers/microsoft.compute/virtualmachines/vm$i"
+            $Resources.Add([pscustomobject]@{ ID = "$script:PoolA/sessionhosts/vm$i.corp.example"; TYPE = 'microsoft.desktopvirtualization/hostpools/sessionhosts'; properties = [pscustomobject]@{ resourceId = $Vm } })
+            $Resources.Add([pscustomobject]@{ ID = $Vm; NAME = "vm$i"; TYPE = 'microsoft.compute/virtualmachines' })
+            $Answer.Add(@('SessionHost', $script:PoolA, "vm$i.corp.example", 1, 1, 1))
+        }
+        $Routes = Get-TestDefaultRoute
+        $Routes['/v1/workspaces/.+/query$'] = Get-TestAnswer $Answer.ToArray()
+        Use-TestRoute $Routes
+        $Rows = @(Invoke-TestCollector $Resources.ToArray())
+
+        $Hosts = @($Rows | Where-Object { $_.Level -eq 'SessionHost' })
+        $Hosts.Count | Should -Be $Count
+        @($Hosts | Where-Object { [string]::IsNullOrEmpty([string]$_.HostId) }).Count | Should -Be 0
+        @($Hosts | ForEach-Object { $_.HostId } | Sort-Object -Unique -Culture iv).Count | Should -Be $Count
+    }
+
+    It 'makes no call when the scope has no host pool' {
+        Use-TestRoute (Get-TestDefaultRoute)
+        $Rows = @(Invoke-TestCollector @([pscustomobject]@{ ID = $script:Vm0; TYPE = 'microsoft.compute/virtualmachines' }))
+        $Rows.Count | Should -Be 0
+        $global:AvdUsersTest.Calls.Count | Should -Be 0
+    }
+
+    It 'asks again after <Case> on the query, and writes the rows of the answer that follows' -ForEach @(
+        @{ Case = 'a throttled answer (429)'; First = { Get-TestResponse 429 } }
+        @{ Case = 'a server error (503)'; First = { Get-TestResponse 503 } }
+        @{ Case = 'a timeout (408)'; First = { Get-TestResponse 408 } }
+        @{ Case = 'a call that fails on the network'; First = { { throw [System.Net.Http.HttpRequestException]::new('An error occurred while sending the request.') } } }
+        @{ Case = 'a call that times out'; First = { { throw [System.Threading.Tasks.TaskCanceledException]::new('The request was canceled due to the configured HttpClient.Timeout of 100 seconds elapsing.', [System.TimeoutException]::new('The operation was canceled.')) } } }
+        @{ Case = 'a network failure inside another exception'; First = { { throw [System.Management.Automation.RuntimeException]::new('Invoke-AzRestMethod failed.', [System.Net.Sockets.SocketException]::new(10054)) } } }
+        @{ Case = 'a partial answer (200 with PartialError)'; First = { Get-TestPartialAnswer } }
+    ) {
+        $Routes = Get-TestDefaultRoute
+        $Routes['/v1/workspaces/.+/query$'] = New-TestSequence @((& $First), $Routes['/v1/workspaces/.+/query$'])
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' }).Count | Should -Be 2
+        $Rows.Count | Should -Be 4
+        $Rows[0].MonthlyUsers | Should -Be 7
+        @($global:AvdUsersTest.Sleeps) | Should -Be @(1)
+        $global:AvdUsersLog.Count | Should -Be 0
+        $CollectorIncomplete.Count | Should -Be 0
+    }
+
+    It 'asks again after a token request that the sign-in service answers with <Status> (<Case>), and reads the pool' -ForEach @(
+        @{ Status = 503; Case = 'the error text names the credential'; Outer = 'AzurePowerShellCredential authentication failed: Service is unavailable to process the request.' }
+        @{ Status = 429; Case = 'the error text names the credential'; Outer = 'AzurePowerShellCredential authentication failed: AADSTS50196: The server terminated an operation because it encountered a client request loop.' }
+        @{ Status = 503; Case = 'no sign-in word in the error text'; Outer = 'Service is unavailable to process the request.' }
+    ) {
+        # The shape the sign-in libraries throw when the token service answers 429 or a 5xx: an error over an error
+        # that carries that HTTP status, with no network failure inside. An answer of the service that may pass.
+        $Busy = {
+            $Inner = [System.Exception]::new('Service is unavailable to process the request.')
+            $Inner | Add-Member -NotePropertyName StatusCode -NotePropertyValue ([int]$Status) -Force
+            throw [System.Exception]::new($Outer, $Inner)
+        }.GetNewClosure()
+        $Routes = Get-TestDefaultRoute
+        $Routes['/v1/workspaces/.+/query$'] = New-TestSequence @($Busy, $Routes['/v1/workspaces/.+/query$'])
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' }).Count | Should -Be 2 -Because 'an answer of the sign-in service that may pass is one of the tries'
+        @($global:AvdUsersTest.Sleeps) | Should -Be @(1)
+        $Rows.Count | Should -Be 4
+        @($global:AvdUsersLog | Where-Object { $_.Contains('NoAccess', [System.StringComparison]::Ordinal) }).Count | Should -Be 0 -Because 'a busy sign-in service is not a missing right'
+        $CollectorIncomplete.Count | Should -Be 0
+    }
+
+    It 'asks again after a token request of the diagnostic-settings call answered with 503, and reads the pool' {
+        $Busy = {
+            $Inner = [System.Exception]::new('Service is unavailable to process the request.')
+            $Inner | Add-Member -NotePropertyName StatusCode -NotePropertyValue ([int]503) -Force
+            throw [System.Exception]::new('AzurePowerShellCredential authentication failed: Service is unavailable to process the request.', $Inner)
+        }
+        $Routes = Get-TestDefaultRoute
+        $Settings = 'hostpools/pool-a/providers/microsoft.insights/diagnosticSettings'
+        $Routes[$Settings] = New-TestSequence @($Busy, $Routes[$Settings])
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Target -like '*diagnosticSettings*' }).Count | Should -Be 2
+        @($global:AvdUsersTest.Sleeps) | Should -Be @(1)
+        $Rows.Count | Should -Be 4
+        $CollectorIncomplete.Count | Should -Be 0
+    }
+
+    It 'names the pool in the incomplete list when every try meets a token request answered with <Status>' -ForEach @(
+        @{ Status = 503; Word = 'QueryFailed' }
+        @{ Status = 429; Word = 'Throttled' }
+    ) {
+        $Busy = {
+            $Inner = [System.Exception]::new('Service is unavailable to process the request.')
+            $Inner | Add-Member -NotePropertyName StatusCode -NotePropertyValue ([int]$Status) -Force
+            throw [System.Exception]::new('AzurePowerShellCredential authentication failed: Service is unavailable to process the request.', $Inner)
+        }.GetNewClosure()
+        $Routes = Get-TestDefaultRoute
+        $Routes['/v1/workspaces/.+/query$'] = $Busy
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' }).Count | Should -Be 4
+        @($global:AvdUsersTest.Sleeps) | Should -Be @(1, 2, 4)
+        $Rows.Count | Should -Be 0
+        @($CollectorIncomplete) | Should -Be @(('AVD user counts: 1 of 1 host pool(s) not read after their retries ({0}).' -f $Word)) -Because 'the subscription is collected again'
+        @($global:AvdUsersLog | Where-Object { $_.Contains('NoAccess', [System.StringComparison]::Ordinal) }).Count | Should -Be 0
+    }
+
+    It 'asks again after a failure that may pass on the <Call> call too' -ForEach @(
+        @{ Call = 'diagnostic settings'; Route = 'hostpools/pool-a/providers/microsoft.insights/diagnosticSettings' }
+        @{ Call = 'workspace'; Route = 'workspaces/law-one\?api-version' }
+    ) {
+        $Routes = Get-TestDefaultRoute
+        $Routes[$Route] = New-TestSequence @((Get-TestResponse 429), (Get-TestResponse 500), $Routes[$Route])
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        @($global:AvdUsersTest.Calls | Where-Object { [regex]::IsMatch($_.Target, $Route, 'IgnoreCase, CultureInvariant') }).Count | Should -Be 3
+        $Rows.Count | Should -Be 4
+        @($global:AvdUsersTest.Sleeps) | Should -Be @(1, 2)
+        $CollectorIncomplete.Count | Should -Be 0
+    }
+
+    It 'stops after 4 tries, keeps the other pool''s rows, and names the pool in the collector''s incomplete list' {
+        # Pool A's workspace answers 429 to every query; pool B, on its own workspace, is read. The first route
+        # that matches wins, so these come before the default ones.
+        $Routes = [ordered]@{}
+        $Routes["/v1/workspaces/$($script:CustOne)/query$"] = Get-TestResponse 429
+        $Routes['hostpools/pool-b/providers/microsoft.insights/diagnosticSettings'] = Get-TestSetting @($script:WsTwo)
+        $Routes['workspaces/law-two\?api-version'] = Get-TestResponse 200 @{ properties = @{ customerId = $script:CustTwo } }
+        $Routes["/v1/workspaces/$($script:CustTwo)/query$"] = Get-TestAnswer @(, @('HostPool', $script:PoolB, '', 3, 2, 9))
+        $Default = Get-TestDefaultRoute
+        foreach ($K in $Default.Keys) { if (-not $Routes.Contains($K)) { $Routes[$K] = $Default[$K] } }
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (@(Get-TestResource) + @(Get-TestPoolB)))
+
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Target -like "*/workspaces/$($script:CustOne)/query" }).Count | Should -Be 4
+        @($global:AvdUsersTest.Sleeps) | Should -Be @(1, 2, 4)
+        @($Rows | Where-Object { $_.ID -eq $script:PoolA }).Count | Should -Be 0
+        @($Rows | Where-Object { $_.ID -eq $script:PoolB })[0].MonthlyUsers | Should -Be 3
+        ([string[]]$global:AvdUsersLog -join "`n") | Should -MatchExactly 'host pool pool-a not read: Throttled\.'
+        @($CollectorIncomplete) | Should -Be @('AVD user counts: 1 of 2 host pool(s) not read after their retries (Throttled).')
+        # Throttling spent its retries: the advice is to run again, not to set up diagnostics or rights.
+        $global:AvdUsersLog | Should -Contain 'AVD user counts: 1 of 2 host pool(s) not read after their retries (Throttled). Those pools have no AVDUsers row; run the same command again later to read them (Run-AllSubscriptions.ps1 keeps the subscription on its retry list).'
+        @($global:AvdUsersLog | Where-Object { $_ -like '*diagnostic settings*' -or $_ -like '*Log Analytics Reader*' }) | Should -BeNullOrEmpty
+        # Counts and reason words only: no pool name in the line that goes to the retry list.
+        $CollectorIncomplete[0] | Should -Not -Match 'pool-a'
+    }
+
+    It 'uses no part of a partial answer: after 4 of them it keeps the other pool''s rows and names the pool in the collector''s incomplete list' {
+        # Pool A's workspace gives a partial answer (200 with PartialError, rows that look whole) to every query;
+        # pool B, on its own workspace, is read.
+        $Routes = [ordered]@{}
+        $Routes["/v1/workspaces/$($script:CustOne)/query$"] = Get-TestPartialAnswer
+        $Routes['hostpools/pool-b/providers/microsoft.insights/diagnosticSettings'] = Get-TestSetting @($script:WsTwo)
+        $Routes['workspaces/law-two\?api-version'] = Get-TestResponse 200 @{ properties = @{ customerId = $script:CustTwo } }
+        $Routes["/v1/workspaces/$($script:CustTwo)/query$"] = Get-TestAnswer @(, @('HostPool', $script:PoolB, '', 3, 2, 9))
+        $Default = Get-TestDefaultRoute
+        foreach ($K in $Default.Keys) { if (-not $Routes.Contains($K)) { $Routes[$K] = $Default[$K] } }
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (@(Get-TestResource) + @(Get-TestPoolB)))
+
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Target -like "*/workspaces/$($script:CustOne)/query" }).Count | Should -Be 4
+        @($global:AvdUsersTest.Sleeps) | Should -Be @(1, 2, 4)
+        @($Rows | Where-Object { $_.ID -eq $script:PoolA }).Count | Should -Be 0
+        @($Rows | Where-Object { $_.ID -eq $script:PoolB }).Count | Should -Be 1
+        @($Rows | Where-Object { $_.ID -eq $script:PoolB })[0].MonthlyUsers | Should -Be 3
+        ([string[]]$global:AvdUsersLog -join "`n") | Should -MatchExactly 'host pool pool-a not read: QueryFailed\.'
+        @($CollectorIncomplete) | Should -Be @('AVD user counts: 1 of 2 host pool(s) not read after their retries (QueryFailed).')
+        $global:AvdUsersLog | Should -Contain 'AVD user counts: 1 of 2 host pool(s) not read after their retries (QueryFailed). Those pools have no AVDUsers row; run the same command again later to read them (Run-AllSubscriptions.ps1 keeps the subscription on its retry list).'
+        @($global:AvdUsersLog | Where-Object { $_ -like '*diagnostic settings*' -or $_ -like '*Log Analytics Reader*' }) | Should -BeNullOrEmpty
+    }
+
+    It 'does not ask again after <Case>, and leaves the incomplete list empty' -ForEach @(
+        @{ Case = 'no right on the workspace data (403)'; Route = '/v1/workspaces/.+/query$'; Response = { Get-TestResponse 403 }; Word = 'NoAccess' }
+        @{ Case = 'a workspace that is gone (404)'; Route = 'workspaces/law-one\?api-version'; Response = { Get-TestResponse 404 }; Word = 'WorkspaceNotFound' }
+        @{ Case = 'a bad query (400)'; Route = '/v1/workspaces/.+/query$'; Response = { Get-TestResponse 400 @{ error = @{ code = 'BadArgumentError' } } }; Word = 'QueryFailed' }
+        @{ Case = 'a sign-in failure that throws'; Route = 'hostpools/pool-a/providers/microsoft.insights/diagnosticSettings'; Response = { { throw 'AADSTS70043: The refresh token has expired' } }; Word = 'NoAccess' }
+        @{ Case = 'a call that throws for a reason that is not the network or a timeout'; Route = 'hostpools/pool-a/providers/microsoft.insights/diagnosticSettings'; Response = { { throw 'stand-in: the request is not valid' } }; Word = 'QueryFailed' }
+        @{ Case = 'an answer that is not JSON'; Route = '/v1/workspaces/.+/query$'; Response = { Get-TestResponse 200 '<html>' }; Word = 'QueryFailed' }
+    ) {
+        $Routes = Get-TestDefaultRoute
+        $Routes[$Route] = & $Response
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        $Rows.Count | Should -Be 0
+        @($global:AvdUsersTest.Calls | Where-Object { [regex]::IsMatch($_.Target, $Route, 'IgnoreCase, CultureInvariant') }).Count | Should -Be 1
+        $global:AvdUsersTest.Sleeps.Count | Should -Be 0
+        ([string[]]$global:AvdUsersLog -join "`n").Contains("host pool pool-a not read: $Word.", [System.StringComparison]::Ordinal) | Should -BeTrue
+        $CollectorIncomplete.Count | Should -Be 0
+    }
+
+    It 'reads no counts and writes one line for a run window that holds no day, never another window' {
+        Use-TestRoute (Get-TestDefaultRoute)
+        $ConsumptionWindow = [pscustomobject]@{ Start = [datetime]::new(2025, 10, 1); End = [datetime]::new(2025, 10, 1) }
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        $Rows.Count | Should -Be 0
+        $global:AvdUsersTest.Calls.Count | Should -Be 0
+        @($global:AvdUsersLog) | Should -Be @('AVD user counts: the run''s window 2025-10-01 to 2025-10-01 holds no day (the end day is not included), so no counts were read and no AVDUsers row is written.')
+    }
+
+    It 'has offline mask rules for the session host fields, as the AVD section has' {
+        . (Join-Path $PSScriptRoot '../Functions/OfflineObfuscation.Functions.ps1')
+        $Rules = @(Get-RdaOfflineFieldRule | Where-Object { $_.Section -eq 'AVDUsers' })
+        @($Rules | Where-Object { $_.Field -eq 'HostId' -and $_.Kind -eq 'IdRef' -and $_.Target -eq 'VirtualMachines' }).Count | Should -Be 1
+        @($Rules | Where-Object { $_.Field -eq 'Hostname' -and $_.Kind -eq 'NameOfId' -and $_.IdField -eq 'HostId' }).Count | Should -Be 1
+    }
+}
+
+Describe 'AVDUsers waits what Retry-After asks' {
+    BeforeAll {
+        # The helper the run loads (Get-AzGraphRetryAfterSeconds reads the header).
+        . (Join-Path (Split-Path $PSScriptRoot -Parent) 'Functions/ResourceInventory.Functions.ps1')
+    }
+
+    It 'waits <Want> second(s) for a 429 with Retry-After <Header>' -ForEach @(
+        @{ Header = '7'; Want = 7 }
+        @{ Header = '600'; Want = 60 }
+    ) {
+        $Routes = Get-TestDefaultRoute
+        $Throttled = [pscustomobject]@{ StatusCode = 429; Content = ''; Headers = @{ 'Retry-After' = $Header } }
+        $Routes['/v1/workspaces/.+/query$'] = New-TestSequence @($Throttled, $Routes['/v1/workspaces/.+/query$'])
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        $Rows.Count | Should -Be 4
+        @($global:AvdUsersTest.Sleeps) | Should -Be @($Want)
+        $CollectorIncomplete.Count | Should -Be 0
+    }
+}
+
+Describe 'The AVDUsers README text' {
+    It 'says MonthlyUsers counts the WindowDays days of the window, 30 by default, not a calendar month' {
+        $Readme = Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'README.md') -Raw
+        $Section = [regex]::Match($Readme, '(?s)#### Azure Virtual Desktop user counts \(optional\)(.*?)\n#{2,4} ').Groups[1].Value
+        $Section | Should -Not -BeNullOrEmpty
+        $Section | Should -Match '`MonthlyUsers` \(the exact number of distinct user names on `Connected` rows in the window: the window is `WindowDays` days long, 30 by default, so this is not a calendar month\)'
+    }
+
+    It 'says the same exit code only for a pool a new try would not read, and to run again for one not read after its retries' {
+        $Readme = Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'README.md') -Raw
+        $Section = [regex]::Match($Readme, '(?s)#### Azure Virtual Desktop user counts \(optional\)(.*?)\n#{2,4} ').Groups[1].Value
+        $Same = @([regex]::Matches($Section, '[^.]*the same exit code[^.]*\.') | ForEach-Object { $_.Value })
+        $Same.Count | Should -Be 1
+        $Same[0] | Should -Match 'When a new try would not read it'
+        $Same[0] | Should -Not -Match 'Throttled'
+        $Section.Contains('A pool still not read after its retries (`Throttled`, or `QueryFailed` for a timeout, a server error or a partial answer) changes the exit code', [System.StringComparison]::Ordinal) | Should -BeTrue
+        $Section.Contains('The log line for those pools says to run the same command again later.', [System.StringComparison]::Ordinal) | Should -BeTrue
+    }
+
+    It 'says a session open at the window start is found as far back as the workspaces keep logs, not in WindowDays days' {
+        $Readme = Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'README.md') -Raw
+        $Section = [regex]::Match($Readme, '(?s)#### Azure Virtual Desktop user counts \(optional\)(.*?)\n#{2,4} ').Groups[1].Value
+        $Section.Contains('The query looks for it as far back before the window start as the pool''s workspaces keep logs (the longest of their default retentions, or 730 days', [System.StringComparison]::Ordinal) | Should -BeTrue
+        $Section | Should -Not -Match 'found in the `WindowDays` days before the window start'
+        # The retention is counted back from the day of the run, with a worked example: 30 days kept, read on
+        # 2025-11-01, can keep no row from before 2025-10-01 (30 days back is 2025-10-02; Azure can keep a row for 31 days).
+        $Section.Contains('That retention is counted back from the day of the run, not from the window start, and an older row can be gone: a workspace that keeps 30 days, read on 2025-11-01, can hold no row from before 2025-10-01 (30 days back is 2025-10-02, and Azure can keep the rows of a 30-day workspace for 31 days, unless the workspace removes them right after 30 days), so for the window 2025-10-01 to 2025-10-31 it can show no session that connected before the window start.', [System.StringComparison]::Ordinal) | Should -BeTrue
+        # Azure can keep a 30-day workspace's rows for 31 days, so the README makes no absolute claim.
+        $Section | Should -Not -Match 'an older row is gone|holds no row from before|it shows no session that connected before'
+        $Section | Should -Not -Match 'found as far back before the window start as'
+        ([datetime]::new(2025, 11, 1)).AddDays(-30) | Should -Be ([datetime]::new(2025, 10, 2))
+    }
+
+    It 'the collector''s comments say a row older than the retention can be gone, not that it is, as the README does' {
+        $Tokens = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path (Split-Path $PSScriptRoot -Parent) 'Services/Compute/AVDUsers.ps1'), [ref]$Tokens, [ref]$null)
+        $Said = ((@($Tokens | Where-Object { $_.Kind -eq 'Comment' } | ForEach-Object { $_.Text -replace '^#\s?', '' })) -join ' ') -replace '\s+', ' '
+        $Said | Should -Not -Match 'a row older than that on the run day is gone|A workspace deletes rows older than its retention|no row from before the window start is left'
+        $Said.Contains('a row older than that on the run day can be gone (Azure can keep the rows of a 30-day workspace for 31 days, unless the workspace removes them right after 30 days)', [System.StringComparison]::Ordinal) | Should -BeTrue -Because $Said
+        $Said.Contains('A workspace can remove rows older than its retention (properties.retentionInDays of the workspace, 30 days unless changed; Azure can keep the rows of a 30-day workspace for 31 days)', [System.StringComparison]::Ordinal) | Should -BeTrue -Because $Said
+        # The README line the name says the comments agree with: an older row can be gone, with the same 31-day caveat.
+        $Readme = (Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'README.md') -Raw) -replace '\s+', ' '
+        $Readme.Contains('an older row can be gone') | Should -BeTrue
+        $Readme.Contains('Azure can keep the rows of a 30-day workspace for 31 days, unless the workspace removes them right after 30 days') | Should -BeTrue
+        $Readme | Should -Not -Match 'a row older than that on the run day is gone|no row from before the window start is left'
+    }
+
+    It 'says a session host has its row when it had a session open in the window, in the README and the collector''s header' {
+        # A session that connected before the window start and is still open at it gives its host a row with a peak
+        # and no connection in the window, so the row is for a session open in the window, not for a connection.
+        $Readme = Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'README.md') -Raw
+        $Section = [regex]::Match($Readme, '(?s)#### Azure Virtual Desktop user counts \(optional\)(.*?)\n#{2,4} ').Groups[1].Value
+        $Section.Contains('one `HostPool` row per host pool and one `SessionHost` row per session host that had a session open in the window.', [System.StringComparison]::Ordinal) | Should -BeTrue
+        $Header = (Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'Services/Compute/AVDUsers.ps1') -Raw) -replace '\r?\n# ', ' '
+        $Header.Contains("then one Level 'SessionHost' row per session host that had a session open in the window.", [System.StringComparison]::Ordinal) | Should -BeTrue
+        $Section | Should -Not -Match 'session host that had a connection'
+        $Header | Should -Not -Match 'session host that had a connection'
+    }
+
+    It 'says a partial answer is asked again, and none of it is used' {
+        $Readme = Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'README.md') -Raw
+        $Section = [regex]::Match($Readme, '(?s)#### Azure Virtual Desktop user counts \(optional\)(.*?)\n#{2,4} ').Groups[1].Value
+        $Section.Contains('a `200` answer that the Log Analytics query API marks as partial with a `PartialError`, or a call that throws for a failure of the network or a timeout) is made again', [System.StringComparison]::Ordinal) | Should -BeTrue
+        $Section.Contains('No part of a partial answer is used: its rows can be cut short or wrong.', [System.StringComparison]::Ordinal) | Should -BeTrue
+    }
+
+    It 'says a collector named partly collected wrote the rows it read, where the README says a failed collector''s type is missing' {
+        $Readme = Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'README.md') -Raw
+        $Lines = @($Readme -split "`n")
+        $Missing = @($Lines | Where-Object { $_ -match 'missing \(not empty\)|\*\*missing because the collector errored\*\*' })
+        $Missing.Count | Should -Be 3
+        # Each exit code 4 row says it in the same row; the troubleshooting point in the point after it.
+        foreach ($Row in @($Missing | Where-Object { $_.StartsWith('| `4` |', [System.StringComparison]::Ordinal) })) { $Row | Should -Match 'partly collected' }
+        @($Missing | Where-Object { $_.StartsWith('| `4` |', [System.StringComparison]::Ordinal) }).Count | Should -Be 2
+        $At = [array]::IndexOf([string[]]$Lines, @($Missing | Where-Object { $_ -match 'missing because the collector errored' })[0])
+        $Lines[$At + 1].StartsWith('- A collector named `(partly collected)` (the AVD user counts, for example) did not throw: it wrote the rows it read,', [System.StringComparison]::Ordinal) | Should -BeTrue -Because $Lines[$At + 1]
+        # The recovery guide's recipe for a failed collector, and its account of the Diagnostics log, say it too.
+        $Docs = Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'docs/recovery-and-diagnostics.md') -Raw
+        ($Docs -replace '\s+', ' ').Contains('A collector named **partly collected** (for example the AVD user counts, after their retries) did not fail outright: its key holds the rows it read', [System.StringComparison]::Ordinal) | Should -BeTrue
+        ($Docs -replace '\s+', ' ').Contains('one-line health entries for collector failures (one that wrote some of its rows is marked `(partly collected)`)', [System.StringComparison]::Ordinal) | Should -BeTrue
+    }
+
+    It 'says in the README that the rows a partly collected collector read are in the inventory file of the report' {
+        $Readme = Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'README.md') -Raw
+        $Lines = @($Readme -split "`n")
+        $Point = @($Lines | Where-Object { $_.StartsWith('- A collector named `(partly collected)`', [System.StringComparison]::Ordinal) })
+        $Point.Count | Should -Be 1
+        $Point[0].Contains('The rows it read are in the inventory file of the report (`Inventory_*.json`)', [System.StringComparison]::Ordinal) | Should -BeTrue
+        $Rows = @($Lines | Where-Object { $_.StartsWith('| `4` |', [System.StringComparison]::Ordinal) })
+        $Rows.Count | Should -Be 2
+        foreach ($Row in $Rows) { $Row | Should -Match 'partly collected[^|]*inventory file of the report' }
+        $Readme | Should -Not -Match 'Its type is in the report|its rows are in the report\.'
+    }
+}
+
+Describe 'The AVD user counts query test text' {
+    # A run of Tests/AVDUsersKql.Tests.ps1 without RDA_KUSTO_URI reads the engine's recorded answers, so the file
+    # says so wherever it says what answers the query.
+    It 'says the query is answered by a Kusto engine live or from its recording, in its first line and its Describe' {
+        $Text = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'AVDUsersKql.Tests.ps1') -Raw
+        ($Text -split "`n")[0].TrimEnd() | Should -BeExactly '# The AVD user counts query, answered by a Kusto engine on fixture rows: live, or from the engine''s recorded answer'
+        $Ast = [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$null, [ref]$null)
+        $Names = @($Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.CommandAst] -and $N.GetCommandName() -eq 'Describe' }, $true) | ForEach-Object { $_.CommandElements[1].Value })
+        $Names | Should -Be @('The AVD user counts query, answered by a Kusto engine live or from its recording')
+        $Text | Should -Not -Match 'run by a Kusto engine'
+    }
+}
+
+Describe 'AVDUsers window on a host in another time zone' {
+    # Run in a new pwsh with TZ set, so the host's local date differs from the UTC date: at any UTC hour one of the two
+    # zones (UTC-12 and UTC+14) is on another calendar day. With no run window, the window is the UTC one.
+    It 'takes UTC day -31 to day -1 when no run window is set, under TZ <Zone>' -ForEach @(@{ Zone = 'Etc/GMT+12' }, @{ Zone = 'Pacific/Kiritimati' }) {
+        $Child = Join-Path $TestDrive ('tz_' + [guid]::NewGuid().ToString('N') + '.ps1')
+        Set-Content -LiteralPath $Child -Encoding utf8 -Value @'
+param([string]$Collector)
+$ErrorActionPreference = 'Stop'
+function Write-Log { param([string]$Message, [string]$Severity, [switch]$NoConsole, [switch]$ToDebugLog) }
+function Get-AzContext { param() $null }
+function Invoke-AzRestMethod
+{
+    param($Uri, $ResourceId, $Path, $Method, $Payload)
+    $Target = if ($Uri) { [string]$Uri } else { [string]$Path }
+    if ($Target.Contains('/diagnosticSettings', [System.StringComparison]::Ordinal)) { return [pscustomobject]@{ StatusCode = 200; Content = '{"value":[{"name":"s","properties":{"workspaceId":"/subscriptions/00000000-1111-2222-3333-444444444444/resourcegroups/rg-vdi/providers/microsoft.operationalinsights/workspaces/law-one","logs":[{"category":"Connection","enabled":true}]}}]}' } }
+    if ($Target.Contains('workspaces/law-one?', [System.StringComparison]::Ordinal)) { return [pscustomobject]@{ StatusCode = 200; Content = '{"properties":{"customerId":"aaaaaaaa-0000-0000-0000-000000000001"}}' } }
+    return [pscustomobject]@{ StatusCode = 200; Content = '{"tables":[{"name":"PrimaryResult","columns":[{"name":"Level"},{"name":"Pool"},{"name":"Host"},{"name":"MonthlyUsers"},{"name":"PeakConcurrentSessions"},{"name":"ConnectionCount"}],"rows":[]}]}' }
+}
+$Before = [datetime]::UtcNow.Date
+$Pool = [pscustomobject]@{ ID = '/subscriptions/00000000-1111-2222-3333-444444444444/resourcegroups/rg-vdi/providers/microsoft.desktopvirtualization/hostpools/pool-a'; NAME = 'pool-a'; TYPE = 'microsoft.desktopvirtualization/hostpools'; LOCATION = 'westeurope'; RESOURCEGROUP = 'rg-vdi'; subscriptionId = '00000000-1111-2222-3333-444444444444'; PROPERTIES = [pscustomobject]@{ hostPoolType = 'Pooled' } }
+$Rows = @(& $Collector -Sub @([pscustomobject]@{ id = '00000000-1111-2222-3333-444444444444'; Name = 's' }) -Resources @($Pool) -Task 'Processing' -ResourceIdDictionary $null)
+$After = [datetime]::UtcNow.Date
+$Inv = [System.Globalization.CultureInfo]::InvariantCulture
+'LOCALDATE:' + [datetime]::Now.ToString('yyyy-MM-dd', $Inv) + ' UTCDATE:' + $After.ToString('yyyy-MM-dd', $Inv)
+'GOT:' + $Rows[0].WindowStart + '/' + $Rows[0].WindowEnd
+foreach ($Day in @($Before, $After)) { 'WANT:' + $Day.AddDays(-31).ToString('yyyy-MM-dd', $Inv) + 'T00:00:00Z/' + $Day.AddDays(-1).ToString('yyyy-MM-dd', $Inv) + 'T00:00:00Z' }
+'@
+        $OldTz = $env:TZ
+        try
+        {
+            $env:TZ = $Zone
+            $Out = @(& (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $Child -Collector (Join-Path $PSScriptRoot '../Services/Compute/AVDUsers.ps1') 2>&1 | ForEach-Object { [string]$_ })
+        }
+        finally { $env:TZ = $OldTz }
+        $LASTEXITCODE | Should -Be 0 -Because ([string[]]$Out -join "`n")
+        $Got = @($Out | Where-Object { $_.StartsWith('GOT:', [System.StringComparison]::Ordinal) })[0].Substring(4)
+        $Want = [string[]]@($Out | Where-Object { $_.StartsWith('WANT:', [System.StringComparison]::Ordinal) } | ForEach-Object { $_.Substring(5) })
+        $Want | Should -Contain $Got -Because ([string[]]$Out -join "`n")
+    }
+}
+
+Describe 'HTML reports leave AVD user counts out of the resource counts' {
+
+    BeforeAll {
+        $script:Root = Join-Path $PSScriptRoot '..'
+        . (Join-Path (Split-Path $PSScriptRoot -Parent) 'Functions/AllSubHtmlSummary.Functions.ps1')
+        . (Join-Path (Split-Path $PSScriptRoot -Parent) 'Functions/Common.Functions.ps1')
+        $script:Work = Join-Path ([System.IO.Path]::GetTempPath()) ('AVDUsersHtml_' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $script:Work -Force | Out-Null
+        # A host pool row and a session host row: counts about the pool, not resources of their own.
+        $script:Counts = @(
+            [ordered]@{ ID = '/subscriptions/00000000-1111-2222-3333-444444444444/resourcegroups/rg-vdi/providers/microsoft.desktopvirtualization/hostpools/pool-a'; Subscription = 'Demo Subscription'; ResourceGroup = 'rg-vdi'; Name = 'pool-a'; Location = 'westeurope'; HostPoolType = 'Pooled'; Level = 'HostPool'; HostId = $null; Hostname = $null; MonthlyUsers = 7; PeakConcurrentSessions = 4; ConnectionCount = 52 }
+            [ordered]@{ ID = '/subscriptions/00000000-1111-2222-3333-444444444444/resourcegroups/rg-vdi/providers/microsoft.desktopvirtualization/hostpools/pool-a'; Subscription = 'Demo Subscription'; ResourceGroup = 'rg-vdi'; Name = 'pool-a'; Location = 'westeurope'; HostPoolType = 'Pooled'; Level = 'SessionHost'; HostId = '/subscriptions/00000000-1111-2222-3333-444444444444/resourcegroups/rg-vdi/providers/microsoft.compute/virtualmachines/avd-0'; Hostname = 'avd-0'; MonthlyUsers = 5; PeakConcurrentSessions = 3; ConnectionCount = 30 }
+        )
+    }
+
+    AfterAll { if ($script:Work -and (Test-Path -LiteralPath $script:Work)) { Remove-Item -LiteralPath $script:Work -Recurse -Force -ErrorAction SilentlyContinue } }
+
+    It 'the subscription report counts the same resources with and without the section' {
+        $Vm = [ordered]@{ Name = 'avd-0'; Subscription = 'Demo Subscription'; Location = 'westeurope'; ResourceGroup = 'rg-vdi' }
+        $Json = Join-Path $script:Work 'inv.json'
+        $Html = Join-Path $script:Work 'rpt.html'
+        Set-Content -LiteralPath $Json -Value ([string]([ordered]@{ Version = '3.2.4'; VirtualMachines = @($Vm); AVDUsers = $script:Counts } | ConvertTo-Json -Depth 8)) -Encoding utf8
+        & (Join-Path (Split-Path $PSScriptRoot -Parent) 'Extension/Summary.ps1') -JsonFile $Json -HtmlFile $Html 6>&1 | Out-Null
+        $Page = Get-Content -LiteralPath $Html -Raw
+        $Page | Should -MatchExactly '<b>Total Resources:</b> 1</div>'
+        $Page | Should -MatchExactly '<b>Service Types:</b> 1'
+        $Page | Should -Not -Match 'AVDUsers'
+    }
+
+    It 'the main summary counts a subscription with only AVD user counts as empty' {
+        $Run = Join-Path $script:Work ('run_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        $Dir = Join-Path $Run 'ResourcesReport0123456789ab'
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $Dir 'Inventory_0123456789ab.json') -Value ([string]([ordered]@{ Version = '3.2.4'; AVDUsers = $script:Counts } | ConvertTo-Json -Depth 8)) -Encoding utf8
+        '<!DOCTYPE html><html><body>stub</body></html>' | Out-File -FilePath (Join-Path $Dir 'ResourcesReport_0123456789ab.html') -Encoding utf8
+        $Out = Join-Path $Run 'main.html'
+        New-RdaAllSubHtmlSummary -RunOutputDirectory $Run -HtmlFile $Out | Out-Null
+        $Page = Get-Content -LiteralPath $Out -Raw
+        ([regex]::Match($Page, '<div class="n">([0-9,]+)</div><div class="l">Total resources')).Groups[1].Value | Should -Be '0'
+        ([regex]::Match($Page, '<div class="n">([0-9,]+)</div><div class="l">Empty')).Groups[1].Value | Should -Be '1'
+    }
+
+    It 'labels a report that holds only AVD user counts by their names: obfuscated when masked, identifiable when plain, in the subscription report and the main summary' {
+        # A masked -Service AVDUsers run: each row's names are tokens (Get-RdaObfuscationTokenPattern).
+        $Token = { 'prod_' + [guid]::NewGuid().ToString() }
+        $SubToken = & $Token
+        $Masked = @(foreach ($Row in $script:Counts) { $M = [ordered]@{}; foreach ($K in $Row.Keys) { $M[$K] = $Row[$K] }; $M.Name = & $Token; $M.Subscription = $SubToken; $M.ResourceGroup = & $Token; $M })
+        foreach ($Case in @(@{ Rows = $Masked; Label = 'obfuscated'; Not = 'identifiable' }, @{ Rows = $script:Counts; Label = 'identifiable'; Not = 'obfuscated' }))
+        {
+            $Json = Join-Path $script:Work ('inv-' + $Case.Label + '.json')
+            $Html = Join-Path $script:Work ('rpt-' + $Case.Label + '.html')
+            Set-Content -LiteralPath $Json -Value ([string]([ordered]@{ Version = '3.2.4'; AVDUsers = $Case.Rows } | ConvertTo-Json -Depth 8)) -Encoding utf8
+            & (Join-Path (Split-Path $PSScriptRoot -Parent) 'Extension/Summary.ps1') -JsonFile $Json -HtmlFile $Html 6>&1 | Out-Null
+            $Page = Get-Content -LiteralPath $Html -Raw
+            $Page | Should -Match ('<div class="privacy-banner {0}">' -f $Case.Label)
+            $Page | Should -Not -Match ('<div class="privacy-banner {0}">' -f $Case.Not)
+            # The subscription is the one the rows name, plain or masked, not a fallback label.
+            $ExpectSub = [string]@($Case.Rows)[0].Subscription
+            $ExpectSub | Should -Not -BeNullOrEmpty
+            $Page | Should -Match ([regex]::Escape($ExpectSub))
+            $Page | Should -Not -Match ([regex]::Escape('(unknown)'))
+
+            $Run = Join-Path $script:Work ('run_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+            $Dir = Join-Path $Run 'ResourcesReport0123456789ad'
+            New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+            Copy-Item -LiteralPath $Json -Destination (Join-Path $Dir 'Inventory_0123456789ad.json')
+            '<!DOCTYPE html><html><body>stub</body></html>' | Out-File -FilePath (Join-Path $Dir 'ResourcesReport_0123456789ad.html') -Encoding utf8
+            $Out = Join-Path $Run 'main.html'
+            New-RdaAllSubHtmlSummary -RunOutputDirectory $Run -HtmlFile $Out | Out-Null
+            $Main = Get-Content -LiteralPath $Out -Raw
+            $Main | Should -Match ('<div class="privacy-banner {0}">' -f $Case.Label)
+            $Main | Should -Not -Match ('<div class="privacy-banner {0}">' -f $Case.Not)
+            $Main | Should -Match ([regex]::Escape($ExpectSub))
+            $Main | Should -Not -Match ([regex]::Escape('(name unavailable - 0 resources)'))
+            # The counts are still not resources.
+            ([regex]::Match($Main, '<div class="n">([0-9,]+)</div><div class="l">Total resources')).Groups[1].Value | Should -Be '0'
+        }
+    }
+
+    It 'a report folder with no rows after an AVD-only one does not take that subscription''s name in the main summary' {
+        $Run = Join-Path $script:Work ('run_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        $First = Join-Path $Run 'ResourcesReport0123456789ad'
+        $Second = Join-Path $Run 'ResourcesReport0123456789ae'
+        New-Item -ItemType Directory -Path $First, $Second -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $First 'Inventory_0123456789ad.json') -Value ([string]([ordered]@{ Version = '3.2.4'; AVDUsers = $script:Counts } | ConvertTo-Json -Depth 8)) -Encoding utf8
+        Set-Content -LiteralPath (Join-Path $Second 'Inventory_0123456789ae.json') -Value '{ "Version": "3.2.4" }' -Encoding utf8
+        $Out = Join-Path $Run 'main.html'
+        New-RdaAllSubHtmlSummary -RunOutputDirectory $Run -HtmlFile $Out 6>&1 | Out-Null
+        $Main = Get-Content -LiteralPath $Out -Raw
+        $Main | Should -Match ([regex]::Escape([string]$script:Counts[0].Subscription))
+        $Main | Should -Match ([regex]::Escape('(name unavailable - 0 resources)')) -Because 'the second folder holds no row that names a subscription'
+    }
+
+    It 'the main summary of a -Service AVD run says the counts are of its collectors only, for a subscription with no host pool' {
+        # A -Service AVD run of a subscription that holds a VM and no host pool: its report has the two sections,
+        # both empty, and no VirtualMachines section, since that collector did not run.
+        $Run = Join-Path $script:Work ('run_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        $Dir = Join-Path $Run 'ResourcesReport0123456789ac'
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $Dir 'Inventory_0123456789ac.json') -Value ([string]([ordered]@{ Version = '3.2.4'; AVD = @(); AVDUsers = @() } | ConvertTo-Json -Depth 8)) -Encoding utf8
+        '<!DOCTYPE html><html><body>stub</body></html>' | Out-File -FilePath (Join-Path $Dir 'ResourcesReport_0123456789ac.html') -Encoding utf8
+        $Out = Join-Path $Run 'main.html'
+        New-RdaAllSubHtmlSummary -RunOutputDirectory $Run -HtmlFile $Out -Service @('AVD', 'AVDUsers') | Out-Null
+        $Page = Get-Content -LiteralPath $Out -Raw
+
+        $Page | Should -Match ([regex]::Escape('This run collected only these collectors (-Service): AVD, AVDUsers.'))
+        $Page | Should -Match ([regex]::Escape('They hold none of the resource types of the collectors this run collected (AVD, AVDUsers); other resources are not in this run.'))
+        $Page | Should -Match ([regex]::Escape('<div class="l">Total resources (AVD, AVDUsers only)</div>'))
+        $Page | Should -Not -Match 'or none at all'
+        ([regex]::Match($Page, '<div class="n">([0-9,]+)</div><div class="l">Empty')).Groups[1].Value | Should -Be '1'
+    }
+}

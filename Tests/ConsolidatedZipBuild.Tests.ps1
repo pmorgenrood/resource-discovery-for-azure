@@ -216,15 +216,18 @@ Describe 'Run-AllSubscriptions.ps1: building the consolidated zip' {
         Remove-Item -LiteralPath $Gone -Force
         $R = Invoke-BundleBlock -Root $Root
         $R.BundleBuildError | Should -BeLike ('*1 report zip(s) found by the output check are gone now: {0}*' -f $Gone)
-        # A -Resume run skips the subscriptions this run completed, so it would not collect them.
-        $R.BundleBuildError | Should -BeLike '*Run again without -Resume or -ResumeFailedOnly*'
+        # A run that continues this one, with or without -Resume, skips the subscriptions this run completed, so
+        # it would not collect them; -Fresh does.
+        $R.BundleBuildError | Should -BeLike '*Start a new run with -Fresh to collect them again*'
+        $R.BundleBuildError | Should -Not -BeLike '*Run again without -Resume*'
         $R.OuterZipFile | Should -BeNullOrEmpty
         @(Get-ChildItem -LiteralPath $Root -File -Force | Where-Object { $_.Name -like 'AllSubscriptions_*' -or $_.Name -like 'rda-build-*' }) | Should -BeNullOrEmpty
         # Every zip gone: no consolidated zip, and the run says so with exit 2 too.
         Remove-Item -LiteralPath $Kept -Force
         $R2 = Invoke-BundleBlock -Root $Root
         $R2.BundleBuildError | Should -BeLike '*report zip(s) found by the output check are all gone now*'
-        $R2.BundleBuildError | Should -BeLike '*Run again without -Resume or -ResumeFailedOnly*'
+        $R2.BundleBuildError | Should -BeLike '*Start a new run with -Fresh to collect them again*'
+        $R2.BundleBuildError | Should -Not -BeLike '*Run again without -Resume*'
     }
 
     It 'the list of zips the output check found is set before that check, so the build can read it when the check does not run' {
@@ -540,7 +543,7 @@ Describe 'Run-AllSubscriptions.ps1: the end of a run without a consolidated zip'
         $ExitIf = Find-WrapperIf -Condition '$null -ne $BundleBuildError -or $InventoryFolderGone' -Contains 'exit 2'
         # The exit code is worked out before the bundle fold (#66): those
         # statements, then from the exit-2 check to the end of the wrapper, as they run.
-        $ExitCodeStatements = @($script:WrapperAst.EndBlock.Statements | Where-Object { $_.Extent.Text -match '^\$(AuthSkipped|CollectorsFailed|SubscriptionsFailed|ExitTwoReasons|ConsumptionIncomplete|MetricsIncompleteRun|WrapperExitCode) = ' -or ($_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Extent.Text -match '\$ExitTwoReasons \+= ') } | ForEach-Object { $_.Extent.Text })
+        $ExitCodeStatements = @($script:WrapperAst.EndBlock.Statements | Where-Object { $_.Extent.Text -match '^\$(AuthSkipped|CollectorsFailed|SubscriptionsFailed|ExitTwoReasons|ConsumptionIncomplete|MetricsIncompleteRun|ClearStateDue|WrapperExitCode) = ' -or ($_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Extent.Text -match '\$ExitTwoReasons \+= ') } | ForEach-Object { $_.Extent.Text })
         $script:TailText = ($ExitCodeStatements -join "`n") + "`n" + $script:WrapperAst.Extent.Text.Substring($ExitIf.Extent.StartOffset - $script:WrapperAst.Extent.StartOffset)
         $script:Pwsh = (Get-Process -Id $PID).Path
 
@@ -637,6 +640,28 @@ Describe 'Run-AllSubscriptions.ps1: the end of a run without a consolidated zip'
         $None = @(. $script:BannerBlock 6>&1 | ConvertTo-Lines)
         $None | Should -Contain 'Fix the cause (for example, free up disk space), then run again.'
         $None | Should -Not -Contain 'Fix the cause (for example, free up disk space), then run the same command again (without -Fresh), or with -Resume: it puts these reports into a new consolidated zip without collecting them again.'
+    }
+
+    It 'the banner names only the -Fresh command, while the resume state is kept, when <Case>' -ForEach @(
+        @{ Case = 'a report zip of the run is gone'; Gone = $true; Unsafe = $false; Why = 'a report zip that is gone cannot be put into a new consolidated zip' }
+        @{ Case = 'a run that continues this one is not safe'; Gone = $false; Unsafe = $true; Why = '' }
+    ) {
+        $InventoryRoot = Join-Path $TestDrive ('inv-fresh-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        New-Item -ItemType Directory -Path $InventoryRoot -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $InventoryRoot 'kept.zip') -Value 'x'
+        $Zips = @([pscustomobject]@{ FullName = (Join-Path $InventoryRoot 'kept.zip') })
+        if ($Gone) { $Zips += [pscustomobject]@{ FullName = (Join-Path $InventoryRoot 'gone.zip') } }
+        # Set-Variable: these are read only by the lifted block.
+        Set-Variable -Name ActualSubZips -Value $Zips
+        Set-Variable -Name BundleBuildError -Value 'x was lost while the run summary was added to it: the zip is not on disk.'
+        Set-Variable -Name ContinueUnsafe -Value $Unsafe
+        Set-Variable -Name FreshCommand -Value './Run-AllSubscriptions.ps1 -TenantID t -Fresh'
+        $ResumeStateFile = Join-Path $InventoryRoot '.resume-state-e3b98a4da31a.json'
+        Set-Content -LiteralPath $ResumeStateFile -Value '{}'
+        $Printed = @(. $script:BannerBlock 6>&1 | ConvertTo-Lines)
+        $Reason = if ($Why) { $Why } else { Get-FreshOnlyReason }
+        $Printed | Should -Contain ('Fix the cause (for example, free up disk space), then start a new run: ./Run-AllSubscriptions.ps1 -TenantID t -Fresh. It collects every subscription again: {0}.' -f $Reason)
+        $Printed | Should -Not -Contain 'Fix the cause (for example, free up disk space), then run the same command again (without -Fresh), or with -Resume: it puts these reports into a new consolidated zip without collecting them again.'
     }
 
     It 'the banner says how many report zips are gone when the output check found some that are gone by then' {

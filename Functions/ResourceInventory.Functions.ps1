@@ -1033,7 +1033,11 @@ function Write-RdaShareableDiagnosticsLog
         $DiagLines.Add(('Collector failures: {0}' -f $CollectorFails.Count))
         foreach ($cfItem in $CollectorFails)
         {
-            $DiagLines.Add(('  [sub {0}] {1}: {2}' -f (Get-RdaDiagnosticSubLabel ([string]$cfItem.Id) $DiagSubMap), [string]$cfItem.Module, (Get-RdaDiagnosticMessage $cfItem)))
+            # A collector that wrote its rows but could not read some of them after its retries (Incomplete) did
+            # not throw: the rows it read are in the inventory file, so it is named partly collected, as the wrapper
+            # names it.
+            $CfPartly = if ($null -ne $cfItem.PSObject.Properties['Incomplete'] -and $cfItem.Incomplete -eq $true) { ' (partly collected)' } else { '' }
+            $DiagLines.Add(('  [sub {0}] {1}{2}: {3}' -f (Get-RdaDiagnosticSubLabel ([string]$cfItem.Id) $DiagSubMap), [string]$cfItem.Module, $CfPartly, (Get-RdaDiagnosticMessage $cfItem)))
         }
         $DiagLines.Add('')
         $DiagLines.Add(('Metrics auth-skipped subscriptions: {0}' -f $MetricsSkips.Count))

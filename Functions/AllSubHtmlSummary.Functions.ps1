@@ -493,6 +493,11 @@ function New-RdaAllSubHtmlSummary
         # Tier 2 (per-service aggregate + charts) when set; Tier 1 index-only otherwise.
         [switch]$Detailed,
 
+        # Optional: the collectors of a -Service run (Select-RdaServiceCollector's Selected). The run
+        # collected only these, so the page says so, and its counts and empty banner speak of these collectors
+        # only, not of the whole subscription. Collector names are no identifiers, so they are shown in every mode.
+        [string[]]$Service = @(),
+
         # When set, this summary is part of a shareable (obfuscated) bundle and must
         # carry NO real identifiers: the tenant id is suppressed and the run-health
         # banners are rendered as COUNTS ONLY (no subscription names). The caller
@@ -611,11 +616,29 @@ function New-RdaAllSubHtmlSummary
 
         $Total = 0
         $SubName = $null
+        $AvdSubName = $null
         foreach ($Prop in $Inv.PSObject.Properties)
         {
             if ($Prop.Name -eq 'Version') { continue }
             $Records = @($Prop.Value | Where-Object { $null -ne $_ })
             if ($Records.Count -le 0) { continue }
+            # AVD user counts are counts about host pools, not resources (as in
+            # Extension/Summary.ps1), but their names are sampled for the privacy
+            # label, so a report of only those rows is labelled by them.
+            if ($Prop.Name -eq 'AVDUsers')
+            {
+                if (-not $AvdSubName)
+                {
+                    $AvdNamed = $Records | Where-Object { ($_.PSObject.Properties.Name -contains 'Subscription') -and -not [string]::IsNullOrWhiteSpace([string]$_.Subscription) } | Select-Object -First 1
+                    if ($AvdNamed) { $AvdSubName = [string]$AvdNamed.Subscription }
+                }
+                foreach ($Rec in ($Records | Select-Object -First 4))
+                {
+                    if (($Rec.PSObject.Properties.Name -contains 'Name') -and -not [string]::IsNullOrWhiteSpace([string]$Rec.Name)) { $Samples.Add([string]$Rec.Name) }
+                    if (($Rec.PSObject.Properties.Name -contains 'Subscription') -and -not [string]::IsNullOrWhiteSpace([string]$Rec.Subscription)) { $Samples.Add([string]$Rec.Subscription) }
+                }
+                continue
+            }
             $Total += $Records.Count
             if (-not $ServiceAgg.Contains($Prop.Name)) { $ServiceAgg[$Prop.Name] = 0 }
             $ServiceAgg[$Prop.Name] += $Records.Count
@@ -630,6 +653,8 @@ function New-RdaAllSubHtmlSummary
                 if (($Rec.PSObject.Properties.Name -contains 'Subscription') -and -not [string]::IsNullOrWhiteSpace([string]$Rec.Subscription)) { $Samples.Add([string]$Rec.Subscription) }
             }
         }
+        # A report of only AVD user counts takes its subscription from those rows.
+        if (-not $SubName) { $SubName = $AvdSubName }
         if (-not $SubName) { $SubName = '(name unavailable - 0 resources)' }
 
         # The report folder itself, relative to the summary and URL-encoded, so it
@@ -742,7 +767,17 @@ function New-RdaAllSubHtmlSummary
         $StateText = if ($Stream.Reason -eq 'Missing') { 'is missing' } else { 'could not be read' }
         [void]$Banners.AppendFormat('<div class="banner err"><b>The summary of stream {0} {1}.</b> Its {2} subscription(s) are not confirmed; check the consolidated zip for their reports.</div>', [int]$Stream.StreamId, $StateText, [int]$Stream.SubCount)
     }
-    if ($EmptyCount -gt 0)
+    $Scope = @(@($Service) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { [string]$_ })
+    $ScopeSafe = ConvertTo-HtmlSafe ($Scope -join ', ')
+    if ($Scope.Count -gt 0)
+    {
+        [void]$Banners.AppendFormat('<div class="banner warn"><b>This run collected only these collectors (-Service): {0}.</b> The resource counts below are of their resource types only, not of everything in each subscription.</div>', $ScopeSafe)
+    }
+    if ($EmptyCount -gt 0 -and $Scope.Count -gt 0)
+    {
+        [void]$Banners.AppendFormat('<div class="banner warn"><b>{0} subscription(s) have 0 resources in their report.</b> They hold none of the resource types of the collectors this run collected ({1}); other resources are not in this run.</div>', $EmptyCount, $ScopeSafe)
+    }
+    elseif ($EmptyCount -gt 0)
     {
         # A report lists only the types a collector covers, so 0 here is not the
         # subscription's Resource Graph count. Read access is not the cause: a
@@ -798,9 +833,21 @@ function New-RdaAllSubHtmlSummary
             [void]$Banners.AppendFormat('<div class="banner warn"><b>VM sizes incomplete: {0} subscription(s).</b> Compute VM size lookups still failed after their retries for: {1}</div>', $SizesIncompleteList.Count, (ConvertTo-HtmlSafe (($SizesIncompleteList | ForEach-Object { [string]$_.Name }) -join ', ')))
         }
     }
-    if ($CollectorList.Count -gt 0)
+    # An entry with Incomplete = $true is a collector that wrote its rows but could not read some of them after
+    # its retries (the AVD user counts): the rows it read are in the inventory file of its report, so it is not
+    # counted as one that threw. Its banner comes first, then the one of the collectors that threw.
+    $PartialCollectorList = @($CollectorList | Where-Object { $null -ne $_.PSObject.Properties['Incomplete'] -and $_.Incomplete -eq $true })
+    $ThrewCollectorCount = $CollectorList.Count - $PartialCollectorList.Count
+    if ($PartialCollectorList.Count -gt 0)
     {
-        [void]$Banners.AppendFormat('<div class="banner warn"><b>{0} collector failure(s)</b> across the run (individual resource types that threw during collection).</div>', $CollectorList.Count)
+        # One entry per subscription and collector: counted as collectors and as the subscriptions they are in.
+        $PartialCollectors = [System.Collections.Generic.HashSet[string]]::new([string[]]@($PartialCollectorList | ForEach-Object { [string]$_.Module }), [System.StringComparer]::OrdinalIgnoreCase).Count
+        $PartialSubscriptions = [System.Collections.Generic.HashSet[string]]::new([string[]]@($PartialCollectorList | ForEach-Object { [string]$_.Id }), [System.StringComparer]::OrdinalIgnoreCase).Count
+        [void]$Banners.AppendFormat('<div class="banner warn"><b>{0} collector(s) partly collected</b> in {1} subscription(s) across the run (collectors that could not read all of their rows after their retries: throttling, a timeout, a server error or a partial answer; the rows they read are in the inventory files of the reports).</div>', $PartialCollectors, $PartialSubscriptions)
+    }
+    if ($ThrewCollectorCount -gt 0)
+    {
+        [void]$Banners.AppendFormat('<div class="banner warn"><b>{0} collector failure(s)</b> across the run (individual resource types that threw during collection).</div>', $ThrewCollectorCount)
     }
 
     # Tier 2 charts (only when -Detailed and there is data).
@@ -890,9 +937,9 @@ footer{color:var(--muted);font-size:12px;margin-top:20px}
 $PrivacyBanner
 $($Banners.ToString())
 <div class="cards">
-  <div class="card"><div class="n">$('{0:N0}' -f $RunTotalResources)</div><div class="l">Total resources</div></div>
+  <div class="card"><div class="n">$('{0:N0}' -f $RunTotalResources)</div><div class="l">Total resources$(if ($Scope.Count -gt 0) { " ($ScopeSafe only)" })</div></div>
   <div class="card"><div class="n">$SubCount</div><div class="l">Subscriptions</div></div>
-  <div class="card"><div class="n">$EmptyCount</div><div class="l">Empty (0 resources)</div></div>
+  <div class="card"><div class="n">$EmptyCount</div><div class="l">Empty (0 resources$(if ($Scope.Count -gt 0) { " of $ScopeSafe" }))</div></div>
   <div class="card"><div class="n">$($FailedList.Count)</div><div class="l">Failed</div></div>
 </div>
 $ChartsHtml
@@ -1021,16 +1068,88 @@ function Copy-RdaBundleSummary
         Set-Content -LiteralPath (Join-Path $BundleStage 'MainSummary.html') -Encoding utf8 -NoNewline
 }
 
+# The collectors a -Service run covered, from the MainSummary.html at the root of
+# its consolidated zip (extracted at $Staging): the run wrote it with the names it
+# picked, in its scope banner, the same in a plain and a masked zip. A zip with
+# no MainSummary.html at its root (the run could not build it, and says so in a
+# warning, or the zip is from before the page was put in it) gives the names in
+# its RunSummary.log: a plain log in its Parameters section, as the run was
+# given them; a masked log leaves that value out, so only the commands of its
+# 'Which flag to use' guide name them. Those are picked as the run picks them
+# (AVD also picks AVDUsers), sorted by name, ignoring letter case. A log that
+# says the run had -Service but names no collector stops the rebuild, as does a
+# name that is no collector of this code (a Services/*/<name>.ps1, in any letter
+# case, as -Service takes it): a scope that cannot be read is not guessed, and a
+# scope that is no collector is not shown. Names from the page are kept as the
+# page wrote them. A zip with no such banner or line (a run of every collector,
+# or a zip from before -Service) gives none.
+function Get-RdaZipServiceScope
+{
+    param([Parameter(Mandatory = $true)][string]$Staging)
+    # The collectors of this code, read only when there is a name to check: a zip with no scope needs none. A copy
+    # of the code with no Services folder has no collector, so any name is refused.
+    $ListCollectors = {
+        $ServicesDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'Services'
+        if (-not (Test-Path -LiteralPath $ServicesDir -PathType Container)) { return , [string[]]@() }
+        , [string[]]@(Get-ChildItem -LiteralPath $ServicesDir -Filter '*.ps1' -File -Recurse | ForEach-Object { $_.BaseName })
+    }
+    $Page = Join-Path $Staging 'MainSummary.html'
+    if (Test-Path -LiteralPath $Page -PathType Leaf)
+    {
+        $Found = [regex]::Matches((Get-Content -LiteralPath $Page -Raw), '<b>This run collected only these collectors \(-Service\): ([^<]*)\.</b>')
+        if ($Found.Count -eq 0) { return [string[]]@() }
+        if ($Found.Count -gt 1) { throw 'New-RdaAllSubHtmlSummaryFromZip: the MainSummary.html of the zip names its -Service collectors twice.' }
+        $Names = [string[]]@($Found[0].Groups[1].Value -split ', ')
+        $Collectors = & $ListCollectors
+        foreach ($Name in $Names)
+        {
+            if ($Name -cnotmatch '^[A-Za-z0-9]+\z' -or $Collectors -notcontains $Name) { throw 'New-RdaAllSubHtmlSummaryFromZip: the MainSummary.html of the zip names a -Service collector this code does not have.' }
+        }
+        return $Names
+    }
+    $Log = Join-Path $Staging 'RunSummary.log'
+    if (-not (Test-Path -LiteralPath $Log -PathType Leaf)) { return [string[]]@() }
+    $Lines = [string[]]@(Get-Content -LiteralPath $Log)
+    $ParamAt = [array]::IndexOf($Lines, 'Parameters:')
+    if ($ParamAt -lt 0) { return [string[]]@() }
+    $ParamEnd = $ParamAt + 1
+    while ($ParamEnd -lt $Lines.Count -and $Lines[$ParamEnd] -ne '') { $ParamEnd++ }
+    $ServiceLines = @(@($Lines[($ParamAt + 1)..($ParamEnd - 1)]) | Where-Object { $_ -cmatch '^  -Service ' })
+    if ($ServiceLines.Count -eq 0) { return [string[]]@() }
+    if ($ServiceLines.Count -gt 1) { throw 'New-RdaAllSubHtmlSummaryFromZip: the RunSummary.log of the zip names its -Service collectors twice.' }
+    $Value = $ServiceLines[0].Substring('  -Service '.Length)
+    if ($Value -ceq '<value omitted>')
+    {
+        $Given = @($Lines | ForEach-Object { [regex]::Matches($_, '^  [^:]+: \./Run-AllSubscriptions\.ps1 -TenantID <tenant id>(?: -SubscriptionID <subscription id>)? -Service ''([A-Za-z0-9]+(?:'',''[A-Za-z0-9]+)*)'' ') } | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+        if ($Given.Count -ne 1) { throw 'New-RdaAllSubHtmlSummaryFromZip: the RunSummary.log of the zip says the run had -Service, but neither it nor a MainSummary.html names its collectors. A masked log leaves the value out, and names the collectors only in the guide of a run with work left; rebuild from the zip as the run wrote it, with its MainSummary.html.' }
+        $Requested = @($Given[0] -split ''',''')
+    }
+    else { $Requested = @($Value -split '[,\s]+' | Where-Object { $_ }) }
+    if ($Requested.Count -eq 0) { throw 'New-RdaAllSubHtmlSummaryFromZip: the RunSummary.log of the zip says the run had -Service, but neither it nor a MainSummary.html names its collectors.' }
+    $Collectors = & $ListCollectors
+    foreach ($Name in $Requested)
+    {
+        if ($Name -cnotmatch '^[A-Za-z0-9]+\z' -or $Collectors -notcontains $Name) { throw 'New-RdaAllSubHtmlSummaryFromZip: the RunSummary.log of the zip names a -Service collector this code does not have.' }
+    }
+    $Pick = [System.Collections.Generic.HashSet[string]]::new([string[]]$Requested, [System.StringComparer]::OrdinalIgnoreCase)
+    if ($Pick.Contains('AVD')) { [void]$Pick.Add('AVDUsers') }
+    $Ordered = [string[]]@($Collectors | Where-Object { $Pick.Contains($_) } | Select-Object -Unique)
+    [System.Array]::Sort($Ordered, [System.StringComparer]::OrdinalIgnoreCase)
+    return $Ordered
+}
+
 # =============================================================================
 # New-RdaAllSubHtmlSummaryFromZip
 #
 # Receiver-side convenience: build a working aggregate summary from a
 # CONSOLIDATED outer zip (AllSubscriptions_ResourcesReport_*.zip) - the artifact
 # a customer/operator hands you. That zip contains one per-subscription .zip per
-# sub (NOT extracted folders) and carries no summary, so the summary's
-# folder-relative links have nothing to resolve against until the inner zips are
-# unpacked. This function does exactly that reconstruction, then calls
-# New-RdaAllSubHtmlSummary against it:
+# sub (NOT extracted folders). A zip this version writes also holds a
+# MainSummary.html at its root (with an html copy of each report for its
+# links); a zip from an earlier version, or one whose main summary could not be
+# built (the run warns and ships the zip without it), holds no summary. This
+# function builds one either way, from the reports themselves, and calls
+# New-RdaAllSubHtmlSummary against them:
 #   1. Expand the outer zip to a temp staging dir.
 #   2. Extract each inner ResourcesReport*.zip into its own ResourcesReport*/
 #      folder under -OutputDirectory, pulling only the per-sub .html (the link
@@ -1259,6 +1378,9 @@ function Invoke-RdaAllSubHtmlSummaryFromZip
             }
         }
         Expand-Archive -LiteralPath $InputZip -DestinationPath $Staging -Force
+        # A -Service run's zip is rebuilt with its scope, so the page says which
+        # collectors its counts are of (Get-RdaZipServiceScope).
+        $ZipService = [string[]]@(Get-RdaZipServiceScope -Staging $Staging)
         # Exclude any leftover *_revealed.zip (de-obfuscated single-report archive
         # from a prior Reveal run) at SELECTION time: the reveal engine renames only
         # the OUTER zip with the _revealed suffix and rewrites the inner html/json
@@ -1576,7 +1698,7 @@ function Invoke-RdaAllSubHtmlSummaryFromZip
     $NameSeen = [System.Collections.Generic.HashSet[string]]::new((Get-RdaPathComparer -Path $OutputDirectory))
     $ReconstructedNames = @($ReconstructedDirs | ForEach-Object { Split-Path -Path $_ -Leaf } | Where-Object { $NameSeen.Add($_) })
     New-RdaAllSubHtmlSummary -RunOutputDirectory $OutputDirectory -HtmlFile $HtmlFile -Detailed:$Detailed `
-        -ReportFolders $ReconstructedNames -ReportFiles @($WrittenFiles.Values | ForEach-Object { $_ }) -TenantId $TenantId -Version $Version -PlatOS $PlatOS
+        -ReportFolders $ReconstructedNames -ReportFiles @($WrittenFiles.Values | ForEach-Object { $_ }) -TenantId $TenantId -Version $Version -PlatOS $PlatOS -Service $ZipService
 
     Write-Host ("Reconstructed {0} per-subscription report(s) into: {1}" -f $Reconstructed, $OutputDirectory) -ForegroundColor Green
     Write-Host ("Open this summary (links resolve from here): {0}" -f $HtmlFile) -ForegroundColor Green
