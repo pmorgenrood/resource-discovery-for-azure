@@ -386,6 +386,12 @@ pwsh -NoProfile -File ./Run-AllSubscriptions.ps1 -TenantID "12345678-1234-1234-1
 - The health check proves only that Azure Resource Manager answers over HTTPS.
   It says nothing about access. A call that still fails after Azure answers uses
   its own retries.
+- The Logs query of the AVD user counts goes to another host than Azure Resource
+  Manager, a host the health check does not ask. When such a query fails for the
+  network again right after a wait that ended with Azure answering, that query
+  does not wait again: it uses its own retries, and the run log says so. The
+  next Logs query waits again while its subscription has a wait left, and a
+  query that only ran out of its time limit is not read as such a failure.
 - An outage that comes and goes can start more than one wait for the same call,
   up to the caps in [Time limits on Azure calls](#time-limits-on-azure-calls).
 - The time limits can be turned off (below). A call on a dead connection can

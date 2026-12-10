@@ -20,7 +20,11 @@ param($Sub, $Resources, $Task, $ResourceIdDictionary)
 # seconds. No part of a partial answer is used. In a run (Functions/Common.Functions.ps1 loaded) each call has the
 # time limit of a Resource Graph page, and a failure of the network waits for Azure and makes the same call again
 # without using one of those tries (at most 5 waits for the subscription); once that wait gives up, no further
-# call is made. A pool still not read after that is named in $CollectorIncomplete, a list ResourceInventory.ps1 gives each
+# call is made. The wait asks Azure Resource Manager: a Logs query that fails for the network again right after
+# a wait that ended with an answer is not waited for again, and uses its tries. That holds for that one query (the
+# next Logs query waits again while its subscription has a wait left), and a query that only ran out of its time
+# limit is not read as such a failure.
+# A pool still not read after that is named in $CollectorIncomplete, a list ResourceInventory.ps1 gives each
 # collector: the run then counts this collector as failed for the subscription and keeps the subscription on the
 # retry list, so the next run collects it again. The rows of the pools that were read are written.
 
@@ -93,6 +97,11 @@ if ($Task -eq 'Processing')
         {
             # The network wait gave up earlier in this run: no call is sent, as for every other call of the run.
             if ((Get-Command -Name 'Test-RdaNetworkDown' -ErrorAction SilentlyContinue) -and (Test-RdaNetworkDown)) { return [pscustomobject]@{ Status = 'QueryFailed'; Body = $null; Transient = $true } }
+            # $true while the call being made is the one sent again right after a network wait.
+            $JustWaited = $false
+            # $true once this call, a Logs query, failed for the network again right after a wait that ended with
+            # Azure answering (see the wait below). It holds for this call only: the next call starts without it.
+            $LogsHostUnseen = $false
             for ($Attempt = 1; ; $Attempt++)
             {
                 $Word = $null
@@ -168,10 +177,23 @@ if ($Task -eq 'Processing')
                     if ($NetworkFailed)
                     {
                         $OwnTimeout = [bool](Get-Command -Name 'Test-RdaBoundedTimeout' -ErrorAction SilentlyContinue) -and (Test-RdaBoundedTimeout -Exception $_.Exception)
-                        if ($AvdUsersNetwork.NetworkWaits -lt 5 -and -not ($OwnTimeout -and $AvdUsersNetwork.TimeoutWaits -ge 1) -and (Wait-RdaNetworkRecovery -Activity 'an AVD user count call' -Exception $_.Exception))
+                        # The wait's health check asks Azure Resource Manager, not the host of the Logs query (the
+                        # one call sent to a Uri). A Logs query that fails for the network again right after a wait
+                        # that ended with Azure answering does not wait for the network again, and the failure is
+                        # one of its tries. A query that only ran out of its own time limit is not read as such a
+                        # failure.
+                        # The next Logs query waits for the network again while its subscription has a wait left.
+                        $LogsQuery = $Request.ContainsKey('Uri')
+                        if ($LogsQuery -and $JustWaited -and -not $OwnTimeout -and -not $LogsHostUnseen)
+                        {
+                            $LogsHostUnseen = $true
+                            if (Get-Command -Name Write-Log -ErrorAction SilentlyContinue) { Write-Log -Message '[network] an AVD user count Logs query got no answer again right after Azure Resource Manager answered the health check. The health check does not ask the host of the Logs query, so this query does not wait for the network again; it uses its retries.' -Severity 'Warning' }
+                        }
+                        if (-not $LogsHostUnseen -and $AvdUsersNetwork.NetworkWaits -lt 5 -and -not ($OwnTimeout -and $AvdUsersNetwork.TimeoutWaits -ge 1) -and (Wait-RdaNetworkRecovery -Activity 'an AVD user count call' -Exception $_.Exception))
                         {
                             $AvdUsersNetwork.NetworkWaits++
                             if ($OwnTimeout) { $AvdUsersNetwork.TimeoutWaits++ }
+                            $JustWaited = $true
                             $Attempt--
                             continue
                         }
@@ -187,6 +209,7 @@ if ($Task -eq 'Processing')
                     $Response = $null
                     $Word = if ($Busy -and $ThrownStatus -eq 429) { 'Throttled' } else { 'QueryFailed' }
                 }
+                $JustWaited = $false
                 if ($null -ne $Response)
                 {
                     $Code = [int]$Response.StatusCode
