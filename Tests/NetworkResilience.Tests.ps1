@@ -416,6 +416,8 @@ Describe 'Test-RdaNetworkFailure' {
         # A status of 0 is not an answer of Azure: a sign-in library error has it when its token request got no answer.
         @{ Case = 'a timeout inside an error with a status of 0'; Make = { New-StatusFailure -Status 0 -Message 'Request to the endpoint timed out.' -Inner ([System.Threading.Tasks.TaskCanceledException]::new('The operation was canceled.')) } }
         @{ Case = 'a DNS failure inside an error whose response has a status of 0'; Make = { $Ex = [System.Exception]::new('request failed', (New-SocketFailure -Code HostNotFound)); $Ex | Add-Member -NotePropertyName Response -NotePropertyValue ([pscustomobject]@{ StatusCode = 0 }) -Force; $Ex } }
+        # Nor is a status below 0.
+        @{ Case = 'a timeout inside an error with a status below 0'; Make = { New-StatusFailure -Status -1 -Message 'Request to the endpoint timed out.' -Inner ([System.Threading.Tasks.TaskCanceledException]::new('The operation was canceled.')) } }
     ) {
         Test-RdaNetworkFailure -Exception (& $Make) | Should -BeTrue
     }
@@ -449,6 +451,13 @@ Describe 'Test-RdaNetworkFailure' {
         @{ Case = 'HTTP 503 (Azure failed)'; Make = { New-StatusFailure -Status 503 -Message 'Service unavailable' } }
         @{ Case = 'a timeout text inside an HTTP 504 answer'; Make = { New-StatusFailure -Status 504 -Message 'The operation has timed out' -Inner ([System.TimeoutException]::new('x')) } }
         @{ Case = 'a status of 0 with no network failure inside'; Make = { New-StatusFailure -Status 0 -Message 'AADSTS50076: You must use multi-factor authentication.' } }
+        # A status above 0 is an answer of Azure, whatever is inside the error. Each of these holds a timeout, which
+        # with no status (or a status of 0) is a failure of the network.
+        @{ Case = 'a status under 400 (302) over a timeout'; Make = { New-StatusFailure -Status 302 -Message 'Found' -Inner ([System.Threading.Tasks.TaskCanceledException]::new('The operation was canceled.')) } }
+        @{ Case = 'a status that is no number over a timeout'; Make = { $Ex = [System.Exception]::new('request failed', [System.Threading.Tasks.TaskCanceledException]::new('The operation was canceled.')); $Ex | Add-Member -NotePropertyName StatusCode -NotePropertyValue 'not a number' -Force; $Ex } }
+        @{ Case = 'a response with status 403 over a timeout'; Make = { $Ex = [System.Exception]::new('request failed', [System.Threading.Tasks.TaskCanceledException]::new('The operation was canceled.')); $Ex | Add-Member -NotePropertyName Response -NotePropertyValue ([pscustomobject]@{ StatusCode = 403 }) -Force; $Ex } }
+        @{ Case = 'a named status (HttpStatusCode Forbidden) over a timeout'; Make = { $Ex = [System.Exception]::new('request failed', [System.Threading.Tasks.TaskCanceledException]::new('The operation was canceled.')); $Ex | Add-Member -NotePropertyName StatusCode -NotePropertyValue ([System.Net.HttpStatusCode]::Forbidden) -Force; $Ex } }
+        @{ Case = 'a status given as its name (the text Forbidden) over a timeout'; Make = { $Ex = [System.Exception]::new('request failed', [System.Threading.Tasks.TaskCanceledException]::new('The operation was canceled.')); $Ex | Add-Member -NotePropertyName StatusCode -NotePropertyValue 'Forbidden' -Force; $Ex } }
         @{ Case = 'a socket code that is not a network loss'; Make = { (New-SocketFailure -Code AccessDenied -Message 'no such host is known') } }
         @{ Case = 'an error that names no network failure'; Make = { [System.Exception]::new('The usage service returned an error for this page') } }
         @{ Case = 'no exception'; Make = { $null } }
