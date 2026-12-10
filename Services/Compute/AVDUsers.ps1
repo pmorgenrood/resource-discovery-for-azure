@@ -145,6 +145,21 @@ if ($Task -eq 'Processing')
                     # network or a timeout (the exception or one inside it), or an answer above that may pass, is
                     # tried again; any other exception is not.
                     if (-not $NetworkFailed -and -not $Busy -and [regex]::IsMatch($_.Exception.Message, 'token|AADSTS|login|sign.?in|unauthori[sz]ed|forbidden|credential', 'IgnoreCase, CultureInvariant')) { return [pscustomobject]@{ Status = 'NoAccess'; Body = $null; Transient = $false } }
+                    # Any other HTTP error status the thrown error carries (400, 401, 403, 404 and the like) is an
+                    # answer that a new try does not change, whatever the type of the error that carries it (an
+                    # HttpRequestException can hold one): it gets NoAccess for 401 and 403, WorkspaceNotFound for
+                    # 404 and QueryFailed for any other, and is not tried again.
+                    if ($null -ne $ThrownStatus -and $ThrownStatus -ge 400 -and -not $Busy)
+                    {
+                        $Final = switch ($ThrownStatus)
+                        {
+                            401 { 'NoAccess' }
+                            403 { 'NoAccess' }
+                            404 { 'WorkspaceNotFound' }
+                            default { 'QueryFailed' }
+                        }
+                        return [pscustomobject]@{ Status = $Final; Body = $null; Transient = $false }
+                    }
                     # A network failure (DNS, a dropped connection, no answer within the time limit) waits for Azure
                     # (Wait-RdaNetworkRecovery) and makes the same call again, counting no try, at most 5 waits for
                     # this subscription. A call that only ran out of its time limit waits so once: a slow answer does

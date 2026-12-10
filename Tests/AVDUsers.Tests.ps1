@@ -656,6 +656,47 @@ Describe 'AVDUsers collector' {
         $CollectorIncomplete.Count | Should -Be 0
     }
 
+    It 'does not ask again after an error of a network type that carries the HTTP status <Status>: the pool is not read, <Word>' -ForEach @(
+        @{ Status = 400; Word = 'QueryFailed' }
+        @{ Status = 401; Word = 'NoAccess' }
+        @{ Status = 403; Word = 'NoAccess' }
+        @{ Status = 404; Word = 'WorkspaceNotFound' }
+    ) {
+        # An HttpRequestException can carry the HTTP status of an answer. Its type is one the collector takes for a
+        # failure that may pass, but this status says a new try cannot help. Its text holds no sign-in word.
+        $Refused = {
+            $E = [System.Net.Http.HttpRequestException]::new(('Response status code does not indicate success: {0}.' -f $Status))
+            $E | Add-Member -NotePropertyName StatusCode -NotePropertyValue ([int]$Status) -Force
+            throw $E
+        }.GetNewClosure()
+        $Routes = Get-TestDefaultRoute
+        $Routes['/v1/workspaces/.+/query$'] = $Refused
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' }).Count | Should -Be 1 -Because 'an answer that a new try does not change is not asked again'
+        $global:AvdUsersTest.Sleeps.Count | Should -Be 0
+        $global:AvdUsersTest.NetworkWaits.Count | Should -Be 0
+        $Rows.Count | Should -Be 0
+        @($global:AvdUsersLog | Where-Object { $_.Contains(('host pool pool-a not read: {0}.' -f $Word), [System.StringComparison]::Ordinal) }).Count | Should -Be 1
+        $CollectorIncomplete.Count | Should -Be 0 -Because 'the pool is not one a later run reads without a change of setup or rights'
+    }
+
+    It 'still asks again after an error of a network type that carries no HTTP status' {
+        # The same type with no status: a failure that may pass, and is tried again.
+        $Passing = { throw [System.Net.Http.HttpRequestException]::new('The response ended before its end was read.') }
+        $Routes = Get-TestDefaultRoute
+        $Routes['/v1/workspaces/.+/query$'] = New-TestSequence @($Passing, $Routes['/v1/workspaces/.+/query$'])
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' }).Count | Should -Be 2
+        $Rows.Count | Should -Be 4
+        $CollectorIncomplete.Count | Should -Be 0
+    }
+
     It 'asks again after a token request that the sign-in service answers with <Status> (<Case>), and reads the pool' -ForEach @(
         @{ Status = 503; Case = 'the error text names the credential'; Outer = 'AzurePowerShellCredential authentication failed: Service is unavailable to process the request.' }
         @{ Status = 429; Case = 'the error text names the credential'; Outer = 'AzurePowerShellCredential authentication failed: Your app has been throttled by AAD due to too many requests.' }
