@@ -217,6 +217,41 @@ $Result = Invoke-Pester -Configuration $Config
         $Seen.AtEnd | Should -Be $Seen.AtStart
     }
 
+    It 'Tests/CollectorSpeed.Tests.ps1 leaves the VM size lookup''s cache, the list of incomplete subscriptions and Get-AzComputeResourceSku as they were: <Name>' -ForEach @(
+        @{ Name = 'a session that holds the cache and not the list'; Held = 'cache' }
+        @{ Name = 'a session that holds the list and not the cache'; Held = 'list' }
+    ) {
+        # With the size lookup loaded, the file's mock answers no size: the lookup keeps that answer for the
+        # made-up subscription and region and files the subscription as incomplete. The VM collector tests after
+        # it use the same subscription and region, so what it leaves is what they read.
+        $Child = @'
+param([string]$Root, [string]$Held)
+. (Join-Path $Root 'Functions/Common.Functions.ps1')
+if ($Held -eq 'cache') { $Global:RdaVmSizeSkuCache = @{ 'other|westeurope' = @('kept') } }
+if ($Held -eq 'list') { $Global:MetricsFailedSubs = @([pscustomobject]@{ Id = 'other'; Source = 'kept' }) }
+$Show = {
+    $Cache = if (Get-Variable -Name 'RdaVmSizeSkuCache' -Scope Global -ErrorAction SilentlyContinue) { 'holds ' + (@($Global:RdaVmSizeSkuCache.Keys | Sort-Object) -join ',') } else { 'none' }
+    $Failed = if (Get-Variable -Name 'MetricsFailedSubs' -Scope Global -ErrorAction SilentlyContinue) { 'holds ' + (@($Global:MetricsFailedSubs | ForEach-Object { '{0}/{1}' -f $_.Id, $_.Source }) -join ',') } else { 'none' }
+    'CACHE {0} | FAILED {1} | SKU {2}' -f $Cache, $Failed, (@(Get-Command -Name Get-AzComputeResourceSku -ErrorAction SilentlyContinue | ForEach-Object CommandType) -join ',')
+}
+$Start = & $Show
+$Config = New-PesterConfiguration
+$Config.Run.Path = @((Join-Path $Root 'Tests/CollectorSpeed.Tests.ps1'))
+$Config.Run.PassThru = $true
+$Config.Output.Verbosity = 'None'
+$Result = Invoke-Pester -Configuration $Config
+'RAN {0} FAILED {1}' -f $Result.TotalCount, ($Result.FailedCount + $Result.FailedContainersCount)
+'START ' + $Start
+'END ' + (& $Show)
+'@
+        $Out = @(script:Invoke-ChildSession -Script $Child -Arguments @('-Root', $script:RepoRoot, '-Held', $Held) -What 'Tests/CollectorSpeed.Tests.ps1 in a fresh session')
+        @($Out | Where-Object { $_ -like 'RAN *' })[0] | Should -Match '^RAN [1-9][0-9]* FAILED 0$' -Because ($Out -join "`n")
+        $Start = [string](@($Out | Where-Object { $_ -like 'START *' })[0] -replace '^START ', '')
+        # Get-AzComputeResourceSku is the Az.Compute cmdlet on a host that has the module, else absent.
+        $Start | Should -Match $(if ($Held -eq 'cache') { '^CACHE holds other\|westeurope \| FAILED none \| SKU (Cmdlet)?$' } else { '^CACHE none \| FAILED holds other/kept \| SKU (Cmdlet)?$' })
+        [string](@($Out | Where-Object { $_ -like 'END *' })[0] -replace '^END ', '') | Should -Be $Start
+    }
+
     It 'a Write-Log that is in the session at the start of Tests/CollectorRowObfuscation.Tests.ps1 is the same function at its end' {
         $Seen = Get-CommandsAroundTestFile -TestFile 'Tests/CollectorRowObfuscation.Tests.ps1' -Names @('Write-Log') -Preload @('Write-Log')
         $Seen.Ran | Should -BeGreaterThan 0 -Because 'the fresh session reports how many tests it ran'

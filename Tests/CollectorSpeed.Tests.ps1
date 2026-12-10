@@ -29,10 +29,21 @@ BeforeAll {
 
     # The VirtualMachines collector asks Azure for VM sizes; a stub lets the mock
     # attach on hosts without the Az.Compute module.
+    $script:MadeSkuStandIn = $false
     if (-not (Get-Command -Name Get-AzComputeResourceSku -ErrorAction SilentlyContinue))
     {
         function global:Get-AzComputeResourceSku { param($Location) }
+        $script:MadeSkuStandIn = $true
     }
+    # The size lookup keeps what it read per subscription and region ($Global:RdaVmSizeSkuCache), and files a
+    # subscription whose sizes it could not read ($Global:MetricsFailedSubs). The mock below answers no size, so
+    # without this the files after this one, with the same made-up subscription and region, would read the sizes
+    # this file left (none) and find its entry in the list. Both are put back as they were in AfterAll.
+    $script:SkuCacheAtStart = Get-Variable -Name 'RdaVmSizeSkuCache' -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+    $script:SkuCacheWasSet = $null -ne (Get-Variable -Name 'RdaVmSizeSkuCache' -Scope Global -ErrorAction SilentlyContinue)
+    $Global:RdaVmSizeSkuCache = @{}
+    $script:FailedSubsAtStart = Get-Variable -Name 'MetricsFailedSubs' -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+    $script:FailedSubsWasSet = $null -ne (Get-Variable -Name 'MetricsFailedSubs' -Scope Global -ErrorAction SilentlyContinue)
     # The size lookup (Get-RdaVmSizeSkus), when a test file that ran earlier in the session has loaded it, reads the
     # Azure context before it asks for sizes. No sign-in is needed here, so a made-up context answers; the command that
     # was there is put back in AfterAll.
@@ -113,6 +124,9 @@ BeforeAll {
 AfterAll {
     Remove-Item -Path 'Function:\Get-AzContext' -ErrorAction SilentlyContinue
     if ($null -ne $script:GetAzContextAtStart) { Set-Item -Path 'Function:\global:Get-AzContext' -Value $script:GetAzContextAtStart }
+    if ($script:MadeSkuStandIn) { Remove-Item -Path 'Function:\Get-AzComputeResourceSku' -ErrorAction SilentlyContinue }
+    if ($script:SkuCacheWasSet) { $Global:RdaVmSizeSkuCache = $script:SkuCacheAtStart } else { Remove-Variable -Name 'RdaVmSizeSkuCache' -Scope Global -ErrorAction SilentlyContinue }
+    if ($script:FailedSubsWasSet) { $Global:MetricsFailedSubs = $script:FailedSubsAtStart } else { Remove-Variable -Name 'MetricsFailedSubs' -Scope Global -ErrorAction SilentlyContinue }
 }
 
 Describe 'VirtualMachines OS-disk lookup' {
