@@ -144,11 +144,32 @@ Describe 'Test files take their stand-in functions away' {
         $Seen.AtEnd | Should -Be $Seen.AtStart
     }
 
-    It 'a fresh session that does not end is stopped at its deadline, and the call fails naming it' {
-        $Clock = [System.Diagnostics.Stopwatch]::StartNew()
-        { script:Invoke-ChildSession -Script 'Start-Sleep -Seconds 90' -TimeoutSeconds 5 -What 'Tests/Example.Tests.ps1 in a fresh session' } | Should -Throw 'Tests/Example.Tests.ps1 in a fresh session did not end within 5 seconds and was stopped.'
-        $Clock.Elapsed.TotalSeconds | Should -BeLessThan 60
-        Get-Process -Id $script:LastChildId -ErrorAction SilentlyContinue | Should -BeNullOrEmpty -Because 'the session that did not end is not left behind'
+    It 'a fresh session that does not end is stopped at its deadline, with the process it started, and the call fails naming it' {
+        # The session starts a process of its own that would outlive it, and writes that process's id to a file.
+        # It has 8 seconds for that: a host that needs longer to start one pwsh and launch another fails this test.
+        $IdFile = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath ('TestStandIns-child-{0}.txt' -f [guid]::NewGuid().ToString('N'))
+        $Script = "`$P = Start-Process -FilePath '$((Get-Process -Id $PID).Path -replace "'", "''")' -ArgumentList '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Seconds 90' -PassThru; Set-Content -LiteralPath '$($IdFile -replace "'", "''")' -Value `$P.Id; Start-Sleep -Seconds 90"
+        try
+        {
+            $Clock = [System.Diagnostics.Stopwatch]::StartNew()
+            { script:Invoke-ChildSession -Script $Script -TimeoutSeconds 8 -What 'Tests/Example.Tests.ps1 in a fresh session' } | Should -Throw 'Tests/Example.Tests.ps1 in a fresh session did not end within 8 seconds and was stopped.'
+            $Clock.Elapsed.TotalSeconds | Should -BeLessThan 60
+            Get-Process -Id $script:LastChildId -ErrorAction SilentlyContinue | Should -BeNullOrEmpty -Because 'the session that did not end is not left behind'
+            Test-Path -LiteralPath $IdFile | Should -BeTrue -Because 'the session started its own process before its deadline'
+            $Started = [int](Get-Content -LiteralPath $IdFile -Raw).Trim()
+            $Deadline = [datetime]::UtcNow.AddSeconds(10)
+            while ((Get-Process -Id $Started -ErrorAction SilentlyContinue) -and [datetime]::UtcNow -lt $Deadline) { [System.Threading.Thread]::Sleep(200) }
+            Get-Process -Id $Started -ErrorAction SilentlyContinue | Should -BeNullOrEmpty -Because 'the process the session started is stopped with it'
+        }
+        finally
+        {
+            if (Test-Path -LiteralPath $IdFile)
+            {
+                $Left = Get-Process -Id ([int](Get-Content -LiteralPath $IdFile -Raw).Trim()) -ErrorAction SilentlyContinue
+                if ($Left) { $Left.Kill() }
+                Remove-Item -LiteralPath $IdFile -Force -ErrorAction SilentlyContinue
+            }
+        }
     }
 
     It 'the collector tests that read VM sizes pass after BoundedAzCalls in one session with an empty home, and leave Get-AzContext as it was: <TestFile>' -ForEach @(
