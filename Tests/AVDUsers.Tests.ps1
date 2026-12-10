@@ -921,6 +921,39 @@ Describe 'AVDUsers collector' {
         $CollectorIncomplete.Count | Should -Be 0
     }
 
+    It 'counts the network waits for each subscription when one run of the collector reads the pools of two: <Case>' -ForEach @(
+        @{ Case = 'the second subscription has its own waits after the first one used its five'; QueryFails = $false; Waits = 6; Sleeps = @(); CFirst = $false }
+        @{ Case = 'a query for the pools of both does not wait once one of them has used its five'; QueryFails = $true; Waits = 6; Sleeps = @(1); CFirst = $false }
+        @{ Case = 'a query for the pools of both does not wait once the one listed second has used its five'; QueryFails = $true; Waits = 6; Sleeps = @(1); CFirst = $true }
+    ) {
+        # A direct run of several subscriptions runs the collector once for all of them. Pool A's subscription
+        # spends its five waits on its diagnostic settings call; pool C is in another subscription, and its
+        # diagnostic settings call fails for the network once. Both pools send to the same workspace, so one
+        # Logs query reads both.
+        $OtherSub = '55555555-1111-2222-3333-444444444444'
+        $PoolC = "/subscriptions/$OtherSub/resourcegroups/rg-vdi/providers/microsoft.desktopvirtualization/hostpools/pool-c"
+        $Net = { throw [System.Net.Http.HttpRequestException]::new('No such host is known. (management.azure.com:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound)) }
+        $Routes = Get-TestDefaultRoute
+        $SettingsA = 'hostpools/pool-a/providers/microsoft.insights/diagnosticSettings'
+        $Routes[$SettingsA] = New-TestSequence @($Net, $Net, $Net, $Net, $Net, $Routes[$SettingsA])
+        $Routes['hostpools/pool-c/providers/microsoft.insights/diagnosticSettings'] = New-TestSequence @($Net, (Get-TestSetting @($script:WsOne)))
+        if ($QueryFails) { $Routes['/v1/workspaces/.+/query$'] = New-TestSequence @($Net, $Routes['/v1/workspaces/.+/query$']) }
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $PoolCRow = [pscustomobject]@{ ID = $PoolC; NAME = 'pool-c'; TYPE = 'microsoft.desktopvirtualization/hostpools'; LOCATION = 'westeurope'; RESOURCEGROUP = 'rg-vdi'; subscriptionId = $OtherSub; PROPERTIES = [pscustomobject]@{ hostPoolType = 'Pooled' } }
+        # The query is sent for the subscriptions in the order the pools are listed.
+        $Resources = if ($CFirst) { @($PoolCRow) + @(Get-TestResource) } else { @(Get-TestResource) + @($PoolCRow) }
+        $Rows = @(Invoke-TestCollector $Resources)
+
+        $global:AvdUsersTest.NetworkWaits.Count | Should -Be $Waits -Because 'five waits of the first subscription, and one of the second'
+        $global:AvdUsersTest.Sleeps.Count | Should -Be @($Sleeps).Count -Because 'a failure that is waited for uses no try'
+        if (@($Sleeps).Count -gt 0) { @($global:AvdUsersTest.Sleeps) | Should -Be $Sleeps }
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Target -like '*pool-c/providers/microsoft.insights/diagnosticSettings*' }).Count | Should -Be 2
+        @($Rows | Where-Object { $_.ID -eq $PoolC }).Count | Should -Be 1
+        @($Rows | Where-Object { $_.ID -eq $script:PoolA }).Count | Should -Be 4
+        $CollectorIncomplete.Count | Should -Be 0
+    }
+
     It 'does not wait again for a Logs query that fails for the network right after Azure answered the health check: <Case>' -ForEach @(
         @{ Case = 'two failures, then the answer: the pool is read'; Failures = 2; Calls = 3; Sleeps = @(1); WantRows = 4; Incomplete = @() }
         @{ Case = 'a failure on every query: the pool is named incomplete'; Failures = 20; Calls = 5; Sleeps = @(1, 2, 4); WantRows = 0; Incomplete = @('AVD user counts: 1 of 1 host pool(s) not read after their retries (QueryFailed).') }
@@ -958,6 +991,160 @@ Describe 'AVDUsers collector' {
         @($global:AvdUsersTest.Sleeps) | Should -Be @(1) -Because 'the 503 is one of the tries, with its wait'
         $Rows.Count | Should -Be 4
         @($global:AvdUsersLog | Where-Object { $_.Contains('does not ask the host of the Logs query', [System.StringComparison]::Ordinal) }).Count | Should -Be 0
+        $CollectorIncomplete.Count | Should -Be 0
+    }
+
+    It 'counts a network wait of a query shared by two subscriptions for both: <Case>' -ForEach @(
+        @{ Case = 'the subscription listed first'; CFirst = $false }
+        @{ Case = 'the subscription listed second'; CFirst = $true }
+    ) {
+        # Pool C (another subscription) and pool A send to law-one: one query for both. It loses its host twice, each
+        # time with an answer of 503 in between, so each loss is waited for: two waits, counted for both subscriptions.
+        # Pool B (A's subscription, law-two) then has a query of its own. A has 2 waits used, so 3 more are made, and
+        # the fourth loss is a try: 5 waits in all, and the query ends with its tries used. The pool would be read on
+        # a sixth wait, which only a count that missed one of the two waits of the shared query would make.
+        $OtherSub = '55555555-1111-2222-3333-444444444444'
+        $PoolC = "/subscriptions/$OtherSub/resourcegroups/rg-vdi/providers/microsoft.desktopvirtualization/hostpools/pool-c"
+        $Net = { throw [System.Net.Http.HttpRequestException]::new('No such host is known. (api.loganalytics.io:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound)) }
+        $Routes = [ordered]@{}
+        $Routes["/v1/workspaces/$($script:CustOne)/query$"] = New-TestSequence @($Net, (Get-TestResponse 503), $Net, (Get-TestAnswer @(, @('HostPool', $script:PoolA, '', 7, 4, 52))))
+        $Routes["/v1/workspaces/$($script:CustTwo)/query$"] = New-TestSequence @($Net, (Get-TestResponse 503), $Net, (Get-TestResponse 503), $Net, (Get-TestResponse 503), $Net, (Get-TestAnswer @(, @('HostPool', $script:PoolB, '', 3, 2, 9))))
+        $Routes['hostpools/pool-c/providers/microsoft.insights/diagnosticSettings'] = Get-TestSetting @($script:WsOne)
+        $Routes['hostpools/pool-b/providers/microsoft.insights/diagnosticSettings'] = Get-TestSetting @($script:WsTwo)
+        $Routes['workspaces/law-two\?api-version'] = Get-TestResponse 200 @{ properties = @{ customerId = $script:CustTwo } }
+        $Default = Get-TestDefaultRoute
+        foreach ($K in $Default.Keys) { if (-not $Routes.Contains($K)) { $Routes[$K] = $Default[$K] } }
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $PoolCRow = [pscustomobject]@{ ID = $PoolC; NAME = 'pool-c'; TYPE = 'microsoft.desktopvirtualization/hostpools'; LOCATION = 'westeurope'; RESOURCEGROUP = 'rg-vdi'; subscriptionId = $OtherSub; PROPERTIES = [pscustomobject]@{ hostPoolType = 'Pooled' } }
+        # The query is sent for the subscriptions in the order the pools are listed.
+        $Resources = if ($CFirst) { @($PoolCRow) + @(Get-TestResource) + @(Get-TestPoolB) } else { @(Get-TestResource) + @($PoolCRow) + @(Get-TestPoolB) }
+        $Rows = @(Invoke-TestCollector $Resources)
+
+        $global:AvdUsersTest.NetworkWaits.Count | Should -Be 5 -Because 'two waits of the shared query, counted for A too, and the 3 that A has left'
+        @($global:AvdUsersTest.Sleeps) | Should -Be @(1, 1, 2, 4)
+        @($Rows | Where-Object { $_.ID -eq $script:PoolA }).Count | Should -BeGreaterThan 0
+        @($Rows | Where-Object { $_.ID -eq $script:PoolB }).Count | Should -Be 0 -Because 'the fourth loss of its query is a try, the tries are used, and the pool is named incomplete'
+        @($CollectorIncomplete) | Should -Be @('AVD user counts: 1 of 3 host pool(s) not read after their retries (QueryFailed).')
+    }
+
+    It 'waits for the network once for each subscription after a call ran out of its own time limit, when one run of the collector reads the pools of two' {
+        # A direct run of several subscriptions runs the collector once for all of them. The diagnostic settings
+        # call of pool A runs out of its time limit once, and so does the one of pool C, which is in another
+        # subscription: each subscription has its own one wait.
+        $OtherSub = '55555555-1111-2222-3333-444444444444'
+        $PoolC = "/subscriptions/$OtherSub/resourcegroups/rg-vdi/providers/microsoft.desktopvirtualization/hostpools/pool-c"
+        $OwnTimeout = { $E = [System.TimeoutException]::new('The call did not answer within its time limit.'); $E.Data['RdaBoundedTimeout'] = $true; throw $E }
+        $Routes = Get-TestDefaultRoute
+        $SettingsA = 'hostpools/pool-a/providers/microsoft.insights/diagnosticSettings'
+        $Routes[$SettingsA] = New-TestSequence @($OwnTimeout, $Routes[$SettingsA])
+        $Routes['hostpools/pool-c/providers/microsoft.insights/diagnosticSettings'] = New-TestSequence @($OwnTimeout, (Get-TestSetting @($script:WsOne)))
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $PoolCRow = [pscustomobject]@{ ID = $PoolC; NAME = 'pool-c'; TYPE = 'microsoft.desktopvirtualization/hostpools'; LOCATION = 'westeurope'; RESOURCEGROUP = 'rg-vdi'; subscriptionId = $OtherSub; PROPERTIES = [pscustomobject]@{ hostPoolType = 'Pooled' } }
+        $Rows = @(Invoke-TestCollector (@(Get-TestResource) + @($PoolCRow)))
+
+        $global:AvdUsersTest.NetworkWaits.Count | Should -Be 2 -Because 'the wait of the first subscription leaves the second its own'
+        $global:AvdUsersTest.Sleeps.Count | Should -Be 0 -Because 'a time limit that is waited for uses no try'
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Target -like '*pool-c/providers/microsoft.insights/diagnosticSettings*' }).Count | Should -Be 2
+        @($Rows | Where-Object { $_.ID -eq $PoolC }).Count | Should -Be 1
+        @($Rows | Where-Object { $_.ID -eq $script:PoolA }).Count | Should -Be 4
+        $CollectorIncomplete.Count | Should -Be 0
+    }
+
+    It 'counts the one wait of a query that ran out of its own time limit, shared by two subscriptions, for both: <Case>' -ForEach @(
+        @{ Case = 'the subscription listed first'; CFirst = $false }
+        @{ Case = 'the subscription listed second'; CFirst = $true }
+    ) {
+        # Pool C (another subscription) and pool A send to law-one: one query for both. It runs out of its time
+        # limit once and is waited for: the one such wait of both subscriptions. Pool B (A's subscription, law-two)
+        # then has a query of its own, which runs out of its time limit too. A has no such wait left, so that is a
+        # try. A second wait would be made only by a count that missed A in the wait of the shared query.
+        $OtherSub = '55555555-1111-2222-3333-444444444444'
+        $PoolC = "/subscriptions/$OtherSub/resourcegroups/rg-vdi/providers/microsoft.desktopvirtualization/hostpools/pool-c"
+        $OwnTimeout = { $E = [System.TimeoutException]::new('The call did not answer within its time limit.'); $E.Data['RdaBoundedTimeout'] = $true; throw $E }
+        $Routes = [ordered]@{}
+        $Routes["/v1/workspaces/$($script:CustOne)/query$"] = New-TestSequence @($OwnTimeout, (Get-TestAnswer @(, @('HostPool', $script:PoolA, '', 7, 4, 52))))
+        $Routes["/v1/workspaces/$($script:CustTwo)/query$"] = New-TestSequence @($OwnTimeout, (Get-TestAnswer @(, @('HostPool', $script:PoolB, '', 3, 2, 9))))
+        $Routes['hostpools/pool-c/providers/microsoft.insights/diagnosticSettings'] = Get-TestSetting @($script:WsOne)
+        $Routes['hostpools/pool-b/providers/microsoft.insights/diagnosticSettings'] = Get-TestSetting @($script:WsTwo)
+        $Routes['workspaces/law-two\?api-version'] = Get-TestResponse 200 @{ properties = @{ customerId = $script:CustTwo } }
+        $Default = Get-TestDefaultRoute
+        foreach ($K in $Default.Keys) { if (-not $Routes.Contains($K)) { $Routes[$K] = $Default[$K] } }
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $PoolCRow = [pscustomobject]@{ ID = $PoolC; NAME = 'pool-c'; TYPE = 'microsoft.desktopvirtualization/hostpools'; LOCATION = 'westeurope'; RESOURCEGROUP = 'rg-vdi'; subscriptionId = $OtherSub; PROPERTIES = [pscustomobject]@{ hostPoolType = 'Pooled' } }
+        # The query is sent for the subscriptions in the order the pools are listed.
+        $Resources = if ($CFirst) { @($PoolCRow) + @(Get-TestResource) + @(Get-TestPoolB) } else { @(Get-TestResource) + @($PoolCRow) + @(Get-TestPoolB) }
+        $Rows = @(Invoke-TestCollector $Resources)
+
+        @($global:AvdUsersTest.NetworkWaits) | Should -Be @('an AVD user count call') -Because 'the wait of the shared query is the one such wait of both subscriptions'
+        @($global:AvdUsersTest.Sleeps) | Should -Be @(1) -Because 'the time limit of the second query is one of its tries, with its wait'
+        @($Rows | Where-Object { $_.ID -eq $script:PoolA }).Count | Should -BeGreaterThan 0
+        @($Rows | Where-Object { $_.ID -eq $script:PoolB }).Count | Should -BeGreaterThan 0 -Because 'its query answers on the second try'
+        $CollectorIncomplete.Count | Should -Be 0
+    }
+
+    It 'waits for the network for a subscription whose id is written in capitals the same way as in lower case: <Where>' -ForEach @(
+        @{ Where = 'its calls and its Logs query share the waits' }
+    ) {
+        # Five waits on the diagnostic settings call leave none for the query. The query's answer holds a row
+        # for this pool, so the row written for it carries that row's counts.
+        $UpperSub = 'ABCDEF12-1111-2222-3333-444444444444'
+        $LowerSub = $UpperSub.ToLowerInvariant()
+        $PoolU = "/subscriptions/$LowerSub/resourcegroups/rg-vdi/providers/microsoft.desktopvirtualization/hostpools/pool-a"
+        $Net = { throw [System.Net.Http.HttpRequestException]::new('No such host is known. (management.azure.com:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound)) }
+        $Routes = Get-TestDefaultRoute
+        $SettingsA = 'hostpools/pool-a/providers/microsoft.insights/diagnosticSettings'
+        $Routes[$SettingsA] = New-TestSequence @($Net, $Net, $Net, $Net, $Net, $Routes[$SettingsA])
+        $Routes['/v1/workspaces/.+/query$'] = New-TestSequence @($Net, (Get-TestAnswer @(, @('HostPool', $PoolU, '', 6, 2, 11))))
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Resources = @([pscustomobject]@{ ID = $PoolU; NAME = 'pool-a'; TYPE = 'microsoft.desktopvirtualization/hostpools'; LOCATION = 'westeurope'; RESOURCEGROUP = 'rg-vdi'; subscriptionId = $UpperSub; PROPERTIES = [pscustomobject]@{ hostPoolType = 'Pooled' } })
+        $Rows = @(Invoke-TestCollector $Resources)
+
+        $global:AvdUsersTest.NetworkWaits.Count | Should -Be 5 -Because 'the five waits of the settings call are the subscription''s, whichever way its id is written'
+        @($global:AvdUsersTest.Sleeps) | Should -Be @(1) -Because 'the loss of the query is one of its tries'
+        $Own = @($Rows | Where-Object { $_.ID -eq $PoolU })
+        $Own.Count | Should -Be 1 -Because 'the pool is read once its query answers'
+        $Own[0].MonthlyUsers | Should -Be 6 -Because 'the row carries the counts the answer gives for this pool'
+        $Own[0].PeakConcurrentSessions | Should -Be 2
+        $Own[0].ConnectionCount | Should -Be 11
+        $CollectorIncomplete.Count | Should -Be 0
+    }
+
+    It 'counts a network wait once for a subscription whose two pools give its id in two letter cases: one Logs query for both pools' {
+        # Two pools of one subscription send to law-one, so one Logs query reads both. One pool gives the subscription
+        # id in lower case, the other in capitals. The query loses its host four times, with an answer of 503 between
+        # them, so each loss is waited for: four waits, each counted once for the one subscription.
+        $LowerSub = 'abcdef12-1111-2222-3333-444444444444'
+        $PoolL = "/subscriptions/$LowerSub/resourcegroups/rg-vdi/providers/microsoft.desktopvirtualization/hostpools/pool-a"
+        $PoolM = "/subscriptions/$LowerSub/resourcegroups/rg-vdi/providers/microsoft.desktopvirtualization/hostpools/pool-b"
+        $Net = { throw [System.Net.Http.HttpRequestException]::new('No such host is known. (api.loganalytics.io:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound)) }
+        $Routes = Get-TestDefaultRoute
+        $Routes['hostpools/pool-b/providers/microsoft.insights/diagnosticSettings'] = Get-TestSetting @($script:WsOne)
+        $Answer = Get-TestAnswer @(
+            , @('HostPool', $PoolL, '', 6, 2, 11)
+            , @('HostPool', $PoolM, '', 3, 1, 5)
+        )
+        $Routes['/v1/workspaces/.+/query$'] = New-TestSequence @($Net, (Get-TestResponse 503), $Net, (Get-TestResponse 503), $Net, (Get-TestResponse 503), $Net, $Answer)
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Resources = @(
+            [pscustomobject]@{ ID = $PoolL; NAME = 'pool-a'; TYPE = 'microsoft.desktopvirtualization/hostpools'; LOCATION = 'westeurope'; RESOURCEGROUP = 'rg-vdi'; subscriptionId = $LowerSub; PROPERTIES = [pscustomobject]@{ hostPoolType = 'Pooled' } }
+            [pscustomobject]@{ ID = $PoolM; NAME = 'pool-b'; TYPE = 'microsoft.desktopvirtualization/hostpools'; LOCATION = 'westeurope'; RESOURCEGROUP = 'rg-vdi'; subscriptionId = $LowerSub.ToUpperInvariant(); PROPERTIES = [pscustomobject]@{ hostPoolType = 'Pooled' } }
+        )
+        $Rows = @(Invoke-TestCollector $Resources)
+
+        $global:AvdUsersTest.NetworkWaits.Count | Should -Be 4 -Because 'each of the four losses is waited for, and each wait counts once for the one subscription'
+        @($global:AvdUsersTest.Sleeps) | Should -Be @(1, 2, 4) -Because 'the three answers of 503 are tries, with their waits'
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' }).Count | Should -Be 8 -Because 'one query for both pools, sent again after each of its four waits and three answers of 503'
+        $Lower = @($Rows | Where-Object { $_.ID -eq $PoolL })
+        $Upper = @($Rows | Where-Object { $_.ID -eq $PoolM })
+        $Lower.Count | Should -Be 1 -Because 'the pool whose row gives the id in lower case is read'
+        $Lower[0].MonthlyUsers | Should -Be 6
+        $Upper.Count | Should -Be 1 -Because 'the pool whose row gives the id in capitals is read'
+        $Upper[0].MonthlyUsers | Should -Be 3
         $CollectorIncomplete.Count | Should -Be 0
     }
 

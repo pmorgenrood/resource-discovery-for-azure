@@ -86,6 +86,10 @@ A network wait repeats only while each wait ends with Azure answering. When the
 cap in the table is reached, the next network failure of that call uses the
 call's own retries.
 
+A Logs query of the AVD user counts shared by the pools of several
+subscriptions (a direct run) waits only while each of those subscriptions
+has a wait left, and each wait counts for each of them.
+
 ## The ten-minute wait and its health checks
 
 After a network failure, the run pauses and checks whether Azure can be reached:
@@ -390,7 +394,7 @@ pwsh -NoProfile -File ./Run-AllSubscriptions.ps1 -TenantID "12345678-1234-1234-1
   Manager, a host the health check does not ask. When such a query fails for the
   network again right after a wait that ended with Azure answering, that query
   does not wait again: it uses its own retries, and the run log says so. The
-  next Logs query waits again while its subscription has a wait left, and a
+  next Logs query waits again while each of its subscriptions has a wait left, and a
   query that only ran out of its time limit is not read as such a failure.
 - An outage that comes and goes can start more than one wait for the same call,
   up to the caps in [Time limits on Azure calls](#time-limits-on-azure-calls).

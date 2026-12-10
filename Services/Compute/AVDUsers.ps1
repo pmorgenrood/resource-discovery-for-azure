@@ -19,11 +19,11 @@ param($Sub, $Resources, $Task, $ResourceIdDictionary)
 # timeout) is made again, up to 4 times in all, waiting what Retry-After asks (at most 60 seconds) or 1, 2, then 4
 # seconds. No part of a partial answer is used. In a run (Functions/Common.Functions.ps1 loaded) each call has the
 # time limit of a Resource Graph page, and a failure of the network waits for Azure and makes the same call again
-# without using one of those tries (at most 5 waits for the subscription); once that wait gives up, no further
+# without using one of those tries (at most 5 waits for each subscription); once that wait gives up, no further
 # call is made. The wait asks Azure Resource Manager: a Logs query that fails for the network again right after
 # a wait that ended with an answer is not waited for again, and uses its tries. That holds for that one query (the
-# next Logs query waits again while its subscription has a wait left), and a query that only ran out of its time
-# limit is not read as such a failure.
+# next Logs query waits again while each of its subscriptions has a wait left), and a query that only ran out of
+# its time limit is not read as such a failure.
 # A pool still not read after that is named in $CollectorIncomplete, a list ResourceInventory.ps1 gives each
 # collector: the run then counts this collector as failed for the subscription and keeps the subscription on the
 # retry list, so the next run collects it again. The rows of the pools that were read are written.
@@ -91,9 +91,21 @@ if ($Task -eq 'Processing')
         # passing reason.
         $MaxAttempts = 4
         $MaxRetryAfterSeconds = 60
-        # The network waits of this subscription's AVD user count calls, as the Fabric capacity step counts its own.
-        $AvdUsersNetwork = @{ NetworkWaits = 0; TimeoutWaits = 0 }
-        function Invoke-AvdUsersCall([hashtable]$Request)
+        # The network waits of the AVD user count calls, counted for each subscription: a direct run of several
+        # subscriptions runs this collector once for all of them. A call
+        # made for the pools of several subscriptions (one Logs query for the pools that send to the same
+        # workspaces) waits only while each of those subscriptions has a wait left, and counts for each of them.
+        $AvdUsersNetwork = @{}
+        function Get-AvdUsersWaitCount([string[]]$Subscription)
+        {
+            foreach ($Id in $Subscription)
+            {
+                $Key = ([string]$Id).ToLowerInvariant()
+                if (-not $AvdUsersNetwork.ContainsKey($Key)) { $AvdUsersNetwork[$Key] = @{ NetworkWaits = 0; TimeoutWaits = 0 } }
+                $AvdUsersNetwork[$Key]
+            }
+        }
+        function Invoke-AvdUsersCall([hashtable]$Request, [string[]]$Subscription = @(''))
         {
             # The network wait gave up earlier in this run: no call is sent, as for every other call of the run.
             if ((Get-Command -Name 'Test-RdaNetworkDown' -ErrorAction SilentlyContinue) -and (Test-RdaNetworkDown)) { return [pscustomobject]@{ Status = 'QueryFailed'; Body = $null; Transient = $true } }
@@ -182,17 +194,22 @@ if ($Task -eq 'Processing')
                         # that ended with Azure answering does not wait for the network again, and the failure is
                         # one of its tries. A query that only ran out of its own time limit is not read as such a
                         # failure.
-                        # The next Logs query waits for the network again while its subscription has a wait left.
+                        # The next Logs query waits for the network again while each of its subscriptions has a wait left.
                         $LogsQuery = $Request.ContainsKey('Uri')
                         if ($LogsQuery -and $JustWaited -and -not $OwnTimeout -and -not $LogsHostUnseen)
                         {
                             $LogsHostUnseen = $true
                             if (Get-Command -Name Write-Log -ErrorAction SilentlyContinue) { Write-Log -Message '[network] an AVD user count Logs query got no answer again right after Azure Resource Manager answered the health check. The health check does not ask the host of the Logs query, so this query does not wait for the network again; it uses its retries.' -Severity 'Warning' }
                         }
-                        if (-not $LogsHostUnseen -and $AvdUsersNetwork.NetworkWaits -lt 5 -and -not ($OwnTimeout -and $AvdUsersNetwork.TimeoutWaits -ge 1) -and (Wait-RdaNetworkRecovery -Activity 'an AVD user count call' -Exception $_.Exception))
+                        $Counts = @(Get-AvdUsersWaitCount $Subscription)
+                        $WaitsUsed = @($Counts | Where-Object { $_.NetworkWaits -ge 5 -or ($OwnTimeout -and $_.TimeoutWaits -ge 1) }).Count -gt 0
+                        if (-not $LogsHostUnseen -and -not $WaitsUsed -and (Wait-RdaNetworkRecovery -Activity 'an AVD user count call' -Exception $_.Exception))
                         {
-                            $AvdUsersNetwork.NetworkWaits++
-                            if ($OwnTimeout) { $AvdUsersNetwork.TimeoutWaits++ }
+                            foreach ($Count in $Counts)
+                            {
+                                $Count.NetworkWaits++
+                                if ($OwnTimeout) { $Count.TimeoutWaits++ }
+                            }
                             $JustWaited = $true
                             $Attempt--
                             continue
@@ -303,7 +320,7 @@ if ($Task -eq 'Processing')
         {
             # A host pool id goes into the query as a string literal, so it may hold no quote, backslash or line break.
             if (-not [regex]::IsMatch([string]$Pool.id, '^/subscriptions/[0-9a-fA-F-]+/resourcegroups/[^''"\\\r\n/]+/providers/microsoft\.desktopvirtualization/hostpools/[^''"\\\r\n/]+$', 'IgnoreCase, CultureInvariant')) { Add-AvdUsersMiss $Pool 'QueryFailed'; continue }
-            $Settings = Invoke-AvdUsersCall @{ Path = ('{0}/providers/microsoft.insights/diagnosticSettings?api-version=2021-05-01-preview' -f $Pool.id); Method = 'GET' }
+            $Settings = Invoke-AvdUsersCall -Request @{ Path = ('{0}/providers/microsoft.insights/diagnosticSettings?api-version=2021-05-01-preview' -f $Pool.id); Method = 'GET' } -Subscription ([string]$Pool.subscriptionId)
             if ($Settings.Status -ne 'Ok') { Add-AvdUsersMiss -Pool $Pool -Reason $(if ($Settings.Status -eq 'WorkspaceNotFound') { 'QueryFailed' } else { $Settings.Status }) -Transient $Settings.Transient; continue }
 
             $WorkspaceIds = [System.Collections.Generic.SortedSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -324,7 +341,7 @@ if ($Task -eq 'Processing')
             {
                 if (-not $WorkspaceInfo.ContainsKey($WsId))
                 {
-                    $Ws = Invoke-AvdUsersCall @{ Path = ('{0}?api-version=2022-10-01' -f $WsId); Method = 'GET' }
+                    $Ws = Invoke-AvdUsersCall -Request @{ Path = ('{0}?api-version=2022-10-01' -f $WsId); Method = 'GET' } -Subscription ([string]$Pool.subscriptionId)
                     $Customer = [string]$Ws.Body.properties.customerId
                     $WorkspaceInfo[$WsId] = if ($Ws.Status -ne 'Ok') { $Ws.Status } elseif ($Customer -cnotmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { 'QueryFailed' } else { 'Ok:' + $Customer.ToLowerInvariant() }
                     $WorkspaceTransient[$WsId] = [bool]$Ws.Transient
@@ -409,7 +426,7 @@ let HostRows = union
 union PoolRows, HostRows
 "@
             $Payload = @{ query = $Query; timespan = ('{0}/{1}' -f $LookbackStartText, $WindowEndText) } | ConvertTo-Json -Compress
-            $Answer = Invoke-AvdUsersCall @{ Uri = ('{0}/workspaces/{1}/query' -f $LogsEndpoint, $Customers[0]); ResourceId = $LogsResource; Method = 'POST'; Payload = $Payload }
+            $Answer = Invoke-AvdUsersCall -Request @{ Uri = ('{0}/workspaces/{1}/query' -f $LogsEndpoint, $Customers[0]); ResourceId = $LogsResource; Method = 'POST'; Payload = $Payload } -Subscription @($GroupPools | ForEach-Object { ([string]$_.subscriptionId).ToLowerInvariant() } | Select-Object -Unique)
 
             # Only these columns are read, by name; an answer with any other column or a count cell that is neither
             # empty (read as 0, Get-AvdUsersCount) nor a whole number is not used, so nothing but counts can reach

@@ -119,17 +119,18 @@ $Rows = @(& (Join-Path $Root 'Services/Compute/AVDUsers.ps1') -Sub @([pscustomob
         $Readme.Contains('The AVD user counts of one subscription wait so at most 5 times, and a call that only ran out of its time limit waits so once for that subscription; after that it uses one of the tries.', [System.StringComparison]::Ordinal) | Should -BeTrue
         $Readme.Contains('When a wait gives up (Azure did not answer for 10 minutes), no further call is sent and the run stops as after any other network stop: the subscription''s report is kept but incomplete (`Stopped By Network`), and the subscriptions it did not reach yet are named under `Not Collected`, with exit code `2`.', [System.StringComparison]::Ordinal) | Should -BeTrue
         $Guide = (Get-Content -LiteralPath (Join-Path $Root 'docs/network-resilience.md') -Raw) -replace '\s+', ' '
-        $Guide.Contains('For the AVD user count calls that once is for the whole AVD user count step of the subscription, which waits for the network at most 5 times in all.', [System.StringComparison]::Ordinal) | Should -BeTrue
+        # The bullet on the tool's own time limit ends with the cap of the step. The rule of a shared Logs query
+        # holds for every network wait, so it stands with the caps of the table of time limits.
+        $Guide.Contains('For the AVD user count calls that once is for the whole AVD user count step of the subscription, which waits for the network at most 5 times in all. These failures do **not** start the network wait.', [System.StringComparison]::Ordinal) | Should -BeTrue
+        $Guide.Contains('When the cap in the table is reached, the next network failure of that call uses the call''s own retries. A Logs query of the AVD user counts shared by the pools of several subscriptions (a direct run) waits only while each of those subscriptions has a wait left, and each wait counts for each of them.', [System.StringComparison]::Ordinal) | Should -BeTrue
+        $Readme.Contains('A Logs query shared by the pools of several subscriptions (a direct run) waits only while each of those subscriptions has a wait left.', [System.StringComparison]::Ordinal) | Should -BeTrue
         # The wait asks Azure Resource Manager, so a Logs query (another host) that fails again right after a wait
         # that ended with an answer does not wait again; what a run of the collector does is in Tests/AVDUsers.Tests.ps1.
         $Readme.Contains('The wait asks Azure Resource Manager whether Azure answers: a Logs query that fails for the network again right after a wait that ended with an answer is not waited for again (the wait cannot see the host of the Logs query) and uses its tries.', [System.StringComparison]::Ordinal) | Should -BeTrue
-        # That holds for the one query: the next Logs query waits again while its subscription has a wait left, and
+        # That holds for the one query: the next Logs query waits again while each of its subscriptions has a wait left, and
         # a time limit alone is no such failure.
-        $Readme.Contains('That holds for that one query: the next Logs query waits again while its subscription has a wait left, and a query that only ran out of its time limit is not read as such a failure.', [System.StringComparison]::Ordinal) | Should -BeTrue
-        $Guide.Contains('When such a query fails for the network again right after a wait that ended with Azure answering, that query does not wait again: it uses its own retries, and the run log says so. The next Logs query waits again while its subscription has a wait left, and a query that only ran out of its time limit is not read as such a failure.', [System.StringComparison]::Ordinal) | Should -BeTrue
-        # The collector counts both for the subscription's whole step: one counter, made once per run of the collector.
-        $Code = Get-Content -LiteralPath (Join-Path $Root 'Services/Compute/AVDUsers.ps1') -Raw
-        ([regex]::Matches($Code, [regex]::Escape('$AvdUsersNetwork = @{ NetworkWaits = 0; TimeoutWaits = 0 }'))).Count | Should -Be 1
-        $Code.Contains('$AvdUsersNetwork.NetworkWaits -lt 5 -and -not ($OwnTimeout -and $AvdUsersNetwork.TimeoutWaits -ge 1)', [System.StringComparison]::Ordinal) | Should -BeTrue
+        $Readme.Contains('That holds for that one query: the next Logs query waits again while each of its subscriptions has a wait left, and a query that only ran out of its time limit is not read as such a failure.', [System.StringComparison]::Ordinal) | Should -BeTrue
+        $Guide.Contains('When such a query fails for the network again right after a wait that ended with Azure answering, that query does not wait again: it uses its own retries, and the run log says so. The next Logs query waits again while each of its subscriptions has a wait left, and a query that only ran out of its time limit is not read as such a failure.', [System.StringComparison]::Ordinal) | Should -BeTrue
+        # What the collector counts for each subscription, and the caps, is run in Tests/AVDUsers.Tests.ps1.
     }
 }
