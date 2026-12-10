@@ -157,7 +157,7 @@ BeforeAll {
 }
 
 AfterAll {
-    Remove-Variable -Name AvdUsersTest, AvdUsersLog -Scope Global -ErrorAction SilentlyContinue
+    Remove-Variable -Name AvdUsersTest, AvdUsersLog, AvdUsersLimits -Scope Global -ErrorAction SilentlyContinue
     $Global:RdaNetworkDown = $false
     if ($script:DirectRunWasThere) { $Global:RdaDirectRun = $script:DirectRunBefore } else { Remove-Variable -Name 'RdaDirectRun' -Scope Global -ErrorAction SilentlyContinue }
     foreach ($Name in $script:MadeStandIns) { Remove-Item -LiteralPath "Function:\$Name" -ErrorAction SilentlyContinue }
@@ -844,6 +844,51 @@ Describe 'AVDUsers collector' {
         @($global:AvdUsersTest.Sleeps) | Should -Be @(1, 2, 4)
         $Rows.Count | Should -Be 0
         @($CollectorIncomplete) | Should -Be @('AVD user counts: 1 of 1 host pool(s) not read after their retries (Throttled).')
+    }
+
+    It 'sends every call with Debug and Verbose switched off, so that no request text with ids is printed' {
+        # Under -Debug, Az prints the request, which holds subscription and workspace ids.
+        Use-TestRoute (Get-TestDefaultRoute)
+        $global:AvdUsersLimits = [System.Collections.Generic.List[object]]::new()
+        Mock Invoke-RdaBoundedCommand {
+            $global:AvdUsersLimits.Add([pscustomobject]@{ HasDebug = $Parameters.ContainsKey('Debug'); Debug = $Parameters['Debug']; HasVerbose = $Parameters.ContainsKey('Verbose'); Verbose = $Parameters['Verbose'] })
+            $Sent = @{} + $Parameters
+            foreach ($Name in 'Debug', 'Verbose') { $Sent.Remove($Name) }
+            Invoke-AzRestMethod @Sent
+        }
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        $Rows.Count | Should -Be 4
+        $global:AvdUsersLimits.Count | Should -Be 3
+        foreach ($Call in $global:AvdUsersLimits)
+        {
+            $Call.HasDebug | Should -BeTrue
+            $Call.Debug | Should -BeExactly $false
+            $Call.HasVerbose | Should -BeTrue
+            $Call.Verbose | Should -BeExactly $false
+        }
+    }
+
+    It 'names a pool reached after the network wait gave up in the incomplete list too, and sends no call for it' {
+        # Pool A's first call meets the network loss and the wait gives up. Pool B comes after it: no call is sent
+        # for it, and it is named with pool A, so the subscription is collected again for both.
+        $Routes = [ordered]@{}
+        $Routes['hostpools/pool-a/providers/microsoft.insights/diagnosticSettings'] = { throw [System.Net.Http.HttpRequestException]::new('No such host is known. (management.azure.com:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound)) }
+        $Routes['hostpools/pool-b/providers/microsoft.insights/diagnosticSettings'] = Get-TestSetting @($script:WsTwo)
+        $Routes['workspaces/law-two\?api-version'] = Get-TestResponse 200 @{ properties = @{ customerId = $script:CustTwo } }
+        $Routes["/v1/workspaces/$($script:CustTwo)/query$"] = Get-TestAnswer @(, @('HostPool', $script:PoolB, '', 3, 2, 9))
+        Use-TestRoute $Routes
+        $global:AvdUsersTest.NetworkAnswer = $false
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (@(Get-TestResource) + @(Get-TestPoolB)))
+
+        @($global:AvdUsersTest.NetworkWaits) | Should -Be @('an AVD user count call')
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Target -like '*pool-a/providers/microsoft.insights/diagnosticSettings*' }).Count | Should -Be 1
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Target -like '*pool-b*' -or $_.Target -like '*law-two*' -or $_.Target -like "*$($script:CustTwo)*" }).Count | Should -Be 0 -Because 'no call is sent once the wait gave up'
+        $Rows.Count | Should -Be 0
+        @($CollectorIncomplete) | Should -Be @('AVD user counts: 2 of 2 host pool(s) not read after their retries (QueryFailed).') -Because 'the pool reached after the stop is one to collect again, not one to set up'
+        @($global:AvdUsersLog | Where-Object { $_ -like '*diagnostic settings*' -or $_ -like '*Log Analytics Reader*' }) | Should -BeNullOrEmpty
+        $Global:RdaNetworkDown = $false
     }
 
     It 'waits for the network once for the subscription after a call ran out of its own time limit: a second one uses a try' {
