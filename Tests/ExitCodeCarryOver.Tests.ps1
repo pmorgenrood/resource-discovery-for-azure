@@ -2555,6 +2555,8 @@ function Get-UsageAggregates
         $Run = Invoke-CarryOverRun -Subs @($script:SubA, $script:SubB, $script:SubC) -FinalSaveFailSub $script:SubC.Id
         $Run.ExitCode | Should -Be 2 -Because $Run.Console
         $Run.Console | Should -Match ([regex]::Escape('Resume state cleared (clean run).')) -Because $Run.Console
+        # The state file is gone, so the banner, which names that file, is not printed.
+        $Run.Console | Should -Not -Match ([regex]::Escape('FAILED (resume state not saved)')) -Because $Run.Console
         $Run.Console | Should -Match ([regex]::Escape('Exit code 2: the resume state could not be saved (see the FAILED banner above).')) -Because $Run.Console
         $Run.Console | Should -Not -Match ([regex]::Escape('Exit code 0')) -Because $Run.Console
         $Run.RunSummary | Should -Match ([regex]::Escape('Exit code 2: the resume state could not be saved (see the FAILED banner above).')) -Because $Run.RunSummary
