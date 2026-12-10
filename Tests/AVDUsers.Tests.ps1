@@ -16,6 +16,9 @@ BeforeAll {
     # Only the stand-ins this file makes are removed in AfterAll, so a later test file in the same session
     # reads the real command, not an empty stand-in.
     $script:MadeStandIns = [System.Collections.Generic.List[string]]::new()
+    # Put back in AfterAll, or taken away again when the session had none: Use-TestRoute sets it for each test.
+    $script:DirectRunWasThere = $null -ne (Get-Variable -Name 'RdaDirectRun' -Scope Global -ErrorAction SilentlyContinue)
+    $script:DirectRunBefore = Get-Variable -Name 'RdaDirectRun' -Scope Global -ValueOnly -ErrorAction SilentlyContinue
     if (-not (Get-Command -Name Invoke-AzRestMethod -ErrorAction SilentlyContinue))
     {
         function global:Invoke-AzRestMethod { [CmdletBinding()] param($Uri, $ResourceId, $Path, $Method, $Payload) }
@@ -95,6 +98,9 @@ BeforeAll {
         # answers again; $false: the wait gave up, which marks the network down, as Wait-RdaNetworkRecovery does).
         $global:AvdUsersTest = @{ Routes = $Routes; Calls = [System.Collections.Generic.List[object]]::new(); Sleeps = [System.Collections.Generic.List[double]]::new(); NetworkWaits = [System.Collections.Generic.List[string]]::new(); NetworkAnswer = $true }
         $Global:RdaNetworkDown = $false
+        # The collector's log line differs in a direct ResourceInventory.ps1 run; these tests are a wrapper run's
+        # collector unless a test says otherwise, whatever an earlier test file left in the session.
+        $Global:RdaDirectRun = $false
     }
 
     function New-TestSequence([object[]]$Answers)
@@ -153,6 +159,7 @@ BeforeAll {
 AfterAll {
     Remove-Variable -Name AvdUsersTest, AvdUsersLog -Scope Global -ErrorAction SilentlyContinue
     $Global:RdaNetworkDown = $false
+    if ($script:DirectRunWasThere) { $Global:RdaDirectRun = $script:DirectRunBefore } else { Remove-Variable -Name 'RdaDirectRun' -Scope Global -ErrorAction SilentlyContinue }
     foreach ($Name in $script:MadeStandIns) { Remove-Item -LiteralPath "Function:\$Name" -ErrorAction SilentlyContinue }
 }
 
@@ -1216,6 +1223,90 @@ Describe 'AVDUsers collector' {
         $CollectorIncomplete.Count | Should -Be 0
     }
 
+    It 'points to the way on in the log line for the pools not read after their retries: <Case>' -ForEach @(
+        @{ Case = 'a run of Run-AllSubscriptions.ps1 is pointed to what that run names at its end for going on with it'; Direct = $false; Want = 'to read them, run what the end of this run names for going on with it: the command printed under Retry Limit Reached when the end lists this subscription there; otherwise the same command with -Resume in place of -Fresh or -ResumeFailedOnly, or a new run with -Fresh where the end names only that (a run that stops before its end prints no command, and its next start says what to do).' }
+        @{ Case = 'a direct ResourceInventory.ps1 run is told to run its own command again'; Direct = $true; Want = 'to read them, run the same ResourceInventory.ps1 command again later.' }
+    ) {
+        # Run-AllSubscriptions.ps1 names the way on at its end, and not always the same one: a run that continues
+        # this one, a run with -ResumeFailedOnly, or a new run with -Fresh when a run that continues this one is
+        # not safe. So the collector's line must not say "the same command again"; it says to go on with the run as
+        # its end says.
+        $Routes = Get-TestDefaultRoute
+        $Routes['/v1/workspaces/.+/query$'] = Get-TestResponse 429
+        Use-TestRoute $Routes
+        $Before = Get-Variable -Name 'RdaDirectRun' -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+        $Global:RdaDirectRun = $Direct
+        try
+        {
+            $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+            $null = @(Invoke-TestCollector (Get-TestResource))
+        }
+        finally { $Global:RdaDirectRun = $Before }
+
+        # The text recorded as the collector's incomplete reason names no command: the way on is in the log line only.
+        @($CollectorIncomplete) | Should -Be @('AVD user counts: 1 of 1 host pool(s) not read after their retries (Throttled).')
+        $Line = @($global:AvdUsersLog | Where-Object { $_.StartsWith('AVD user counts: 1 of 1 host pool(s) not read after their retries (Throttled).', [System.StringComparison]::Ordinal) })
+        $Line.Count | Should -Be 1
+        $Line[0] | Should -BeExactly ('AVD user counts: 1 of 1 host pool(s) not read after their retries (Throttled). Those pools have no AVDUsers row; ' + $Want)
+        $Line[0] | Should -Not -Match 'the same command again' -Because 'the same command is not the way on when a run that continues this one is not safe'
+        # What the log line points to, as the wrapper prints it: the heading of Retry Limit Reached, the new run
+        # that a run which cannot be continued names, and the way on that continues the run.
+        $Wrapper = Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'Run-AllSubscriptions.ps1') -Raw
+        $Wrapper.Contains('Write-Host ("Start a new run to retry them: {0}. It collects every subscription: {1}." -f $FreshCommand, (Get-FreshOnlyReason))', [System.StringComparison]::Ordinal) | Should -BeTrue
+        $Wrapper.Contains('Write-Host "Run the same command again (without -Fresh), or with -Resume, to retry failed and any unprocessed subscriptions', [System.StringComparison]::Ordinal) | Should -BeTrue
+        $WrapperFunctions = Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'Functions/RunAllSubscriptions.Functions.ps1') -Raw
+        $WrapperFunctions.Contains('Write-Host ("Retry Limit Reached:     {0} ({1}) - incomplete; a run that continues this one (with or without -Resume) and -ResumeFailedOnly do not collect these without -RetryLimitReached"', [System.StringComparison]::Ordinal) | Should -BeTrue
+    }
+
+
+    It 'gives the same advice whether or not the network wait gave up when the collector ends: <Case>' -ForEach @(
+        @{ Case = 'a run of Run-AllSubscriptions.ps1'; Direct = $false; Want = 'to read them, run what the end of this run names for going on with it: the command printed under Retry Limit Reached when the end lists this subscription there; otherwise the same command with -Resume in place of -Fresh or -ResumeFailedOnly, or a new run with -Fresh where the end names only that (a run that stops before its end prints no command, and its next start says what to do).' }
+        @{ Case = 'a direct ResourceInventory.ps1 run'; Direct = $true; Want = 'to read them, run the same ResourceInventory.ps1 command again later.' }
+    ) {
+        # What Run-AllSubscriptions.ps1 names at its end is not known when the collector ends: the network can stop
+        # the run later, another subscription can end past the retry limit, and a stream can fail to save its
+        # state. So the advice is not picked by whether the wait gave up: the line of a run that is not stopped is
+        # the line of a run whose wait gave up, but for the sentence that says so.
+        $Before = Get-Variable -Name 'RdaDirectRun' -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+        # Not stopped when the collector ends: the Logs query is throttled on every try.
+        $Routes = Get-TestDefaultRoute
+        $Routes['/v1/workspaces/.+/query$'] = Get-TestResponse 429
+        Use-TestRoute $Routes
+        $Global:RdaDirectRun = $Direct
+        try
+        {
+            $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+            $null = @(Invoke-TestCollector (Get-TestResource))
+        }
+        finally { $Global:RdaDirectRun = $Before }
+        $NotStopped = @($global:AvdUsersLog | Where-Object { $_.StartsWith('AVD user counts: 1 of 1 host pool(s) not read after their retries (Throttled).', [System.StringComparison]::Ordinal) })
+
+        # The network wait gave up while the collector ran.
+        $Routes = Get-TestDefaultRoute
+        $Routes['/v1/workspaces/.+/query$'] = { throw [System.Net.Http.HttpRequestException]::new('No such host is known. (api.loganalytics.io:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound)) }
+        Use-TestRoute $Routes
+        $global:AvdUsersTest.NetworkAnswer = $false
+        $Global:RdaDirectRun = $Direct
+        try
+        {
+            $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+            $null = @(Invoke-TestCollector (Get-TestResource))
+        }
+        finally { $Global:RdaDirectRun = $Before; $Global:RdaNetworkDown = $false }
+        @($global:AvdUsersTest.NetworkWaits) | Should -Be @('an AVD user count call') -Because 'the one wait gave up'
+        @($CollectorIncomplete) | Should -Be @('AVD user counts: 1 of 1 host pool(s) not read after their retries (QueryFailed).')
+        $GaveUp = @($global:AvdUsersLog | Where-Object { $_.StartsWith('AVD user counts: 1 of 1 host pool(s) not read after their retries (QueryFailed).', [System.StringComparison]::Ordinal) })
+
+        $NotStopped.Count | Should -Be 1
+        $GaveUp.Count | Should -Be 1
+        $NotStopped[0] | Should -BeExactly ('AVD user counts: 1 of 1 host pool(s) not read after their retries (Throttled). Those pools have no AVDUsers row; ' + $Want)
+        $GaveUp[0] | Should -BeExactly ('AVD user counts: 1 of 1 host pool(s) not read after their retries (QueryFailed). The network wait gave up, so no further call was sent. Those pools have no AVDUsers row; ' + $Want)
+        if (-not $Direct)
+        {
+            $NotStopped[0].Contains('under Retry Limit Reached', [System.StringComparison]::Ordinal) | Should -BeTrue -Because 'the heading a subscription past the retry limit needs is named whether or not the wait gave up'
+        }
+    }
+
     It 'when the network wait gives up, sends no further call, writes the rows it read and names the pools not read in the incomplete list' {
         # Pool B's workspace is read first; then the query of pool A's workspace meets the network loss, and the wait gives up.
         $Routes = [ordered]@{}
@@ -1236,6 +1327,9 @@ Describe 'AVDUsers collector' {
         @($Rows | Where-Object { $_.ID -eq $script:PoolB })[0].MonthlyUsers | Should -Be 3
         @($Rows | Where-Object { $_.ID -eq $script:PoolA }).Count | Should -Be 0
         @($CollectorIncomplete) | Should -Be @('AVD user counts: 1 of 2 host pool(s) not read after their retries (QueryFailed).')
+        # The log line says that the wait gave up: the pools left were not asked for again. Its advice is the one
+        # every run of Run-AllSubscriptions.ps1 gets.
+        @($global:AvdUsersLog | Where-Object { $_ -ceq 'AVD user counts: 1 of 2 host pool(s) not read after their retries (QueryFailed). The network wait gave up, so no further call was sent. Those pools have no AVDUsers row; to read them, run what the end of this run names for going on with it: the command printed under Retry Limit Reached when the end lists this subscription there; otherwise the same command with -Resume in place of -Fresh or -ResumeFailedOnly, or a new run with -Fresh where the end names only that (a run that stops before its end prints no command, and its next start says what to do).' }).Count | Should -Be 1
         # A collector that runs after the wait gave up sends no call at all.
         $Before = $global:AvdUsersTest.Calls.Count
         $global:AvdUsersLog = [System.Collections.Generic.List[string]]::new()
@@ -1281,8 +1375,8 @@ Describe 'AVDUsers collector' {
         @($Rows | Where-Object { $_.ID -eq $script:PoolB })[0].MonthlyUsers | Should -Be 3
         ([string[]]$global:AvdUsersLog -join "`n") | Should -MatchExactly 'host pool pool-a not read: Throttled\.'
         @($CollectorIncomplete) | Should -Be @('AVD user counts: 1 of 2 host pool(s) not read after their retries (Throttled).')
-        # Throttling spent its retries: the advice is to run again, not to set up diagnostics or rights.
-        $global:AvdUsersLog | Should -Contain 'AVD user counts: 1 of 2 host pool(s) not read after their retries (Throttled). Those pools have no AVDUsers row; run the same command again later to read them (Run-AllSubscriptions.ps1 keeps the subscription on its retry list).'
+        # Throttling spent its retries: the advice is what to run, not to set up diagnostics or rights.
+        @($global:AvdUsersLog | Where-Object { $_ -ceq 'AVD user counts: 1 of 2 host pool(s) not read after their retries (Throttled). Those pools have no AVDUsers row; to read them, run what the end of this run names for going on with it: the command printed under Retry Limit Reached when the end lists this subscription there; otherwise the same command with -Resume in place of -Fresh or -ResumeFailedOnly, or a new run with -Fresh where the end names only that (a run that stops before its end prints no command, and its next start says what to do).' }).Count | Should -Be 1
         @($global:AvdUsersLog | Where-Object { $_ -like '*diagnostic settings*' -or $_ -like '*Log Analytics Reader*' }) | Should -BeNullOrEmpty
         # Counts and reason words only: no pool name in the line that goes to the retry list.
         $CollectorIncomplete[0] | Should -Not -Match 'pool-a'
@@ -1309,7 +1403,7 @@ Describe 'AVDUsers collector' {
         @($Rows | Where-Object { $_.ID -eq $script:PoolB })[0].MonthlyUsers | Should -Be 3
         ([string[]]$global:AvdUsersLog -join "`n") | Should -MatchExactly 'host pool pool-a not read: QueryFailed\.'
         @($CollectorIncomplete) | Should -Be @('AVD user counts: 1 of 2 host pool(s) not read after their retries (QueryFailed).')
-        $global:AvdUsersLog | Should -Contain 'AVD user counts: 1 of 2 host pool(s) not read after their retries (QueryFailed). Those pools have no AVDUsers row; run the same command again later to read them (Run-AllSubscriptions.ps1 keeps the subscription on its retry list).'
+        @($global:AvdUsersLog | Where-Object { $_ -ceq 'AVD user counts: 1 of 2 host pool(s) not read after their retries (QueryFailed). Those pools have no AVDUsers row; to read them, run what the end of this run names for going on with it: the command printed under Retry Limit Reached when the end lists this subscription there; otherwise the same command with -Resume in place of -Fresh or -ResumeFailedOnly, or a new run with -Fresh where the end names only that (a run that stops before its end prints no command, and its next start says what to do).' }).Count | Should -Be 1
         @($global:AvdUsersLog | Where-Object { $_ -like '*diagnostic settings*' -or $_ -like '*Log Analytics Reader*' }) | Should -BeNullOrEmpty
     }
 
@@ -1453,7 +1547,7 @@ Describe 'The AVDUsers README text' {
         $Section | Should -Match '`MonthlyUsers` \(the exact number of distinct user names on `Connected` rows in the window: the window is `WindowDays` days long, 30 by default, so this is not a calendar month\)'
     }
 
-    It 'says the same exit code only for a pool a new try would not read, and to run again for one not read after its retries' {
+    It 'says the same exit code only for a pool a new try would not read, and where the log line points for one not read after its retries' {
         $Readme = Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'README.md') -Raw
         $Section = [regex]::Match($Readme, '(?s)#### Azure Virtual Desktop user counts \(optional\)(.*?)\n#{2,4} ').Groups[1].Value
         $Same = @([regex]::Matches($Section, '[^.]*the same exit code[^.]*\.') | ForEach-Object { $_.Value })
@@ -1461,7 +1555,7 @@ Describe 'The AVDUsers README text' {
         $Same[0] | Should -Match 'When a new try would not read it'
         $Same[0] | Should -Not -Match 'Throttled'
         $Section.Contains('A pool still not read after its retries (`Throttled`, or `QueryFailed` for a timeout, a server error or a partial answer) changes the exit code', [System.StringComparison]::Ordinal) | Should -BeTrue
-        $Section.Contains('The log line for those pools says to run the same command again later.', [System.StringComparison]::Ordinal) | Should -BeTrue
+        $Section.Contains('The log line for those pools points to what the run names at its end for going on with it: the command printed under `Retry Limit Reached` when the end lists the subscription there; otherwise the same command with `-Resume` in place of `-Fresh` or `-ResumeFailedOnly`, or a new run with `-Fresh` where the end names only that (a run that stops before its end prints no command, and its next start says what to do). In a direct `ResourceInventory.ps1` run the log line points to the same command, run again later.', [System.StringComparison]::Ordinal) | Should -BeTrue
     }
 
     It 'says a session open at the window start is found as far back as the workspaces keep logs, not in WindowDays days' {

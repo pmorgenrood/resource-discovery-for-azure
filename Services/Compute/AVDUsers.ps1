@@ -559,7 +559,7 @@ union PoolRows, HostRows
         {
             foreach ($Miss in $Misses) { Write-Log -Message ('AVD user counts: host pool {0} not read: {1}.' -f $Miss.Item1, $Miss.Item2) -Severity 'Warning' }
             # The setup advice is for the pools a new try does not read; the ones not read after their retries get
-            # the advice to run again, below.
+            # the advice on what to run, below.
             $SetupMisses = $MissedIds.Count - $TransientIds.Count
             if ($SetupMisses -gt 0) { Write-Log -Message ("AVD user counts: not read for {0} of {1} host pool(s); those pools have no AVDUsers row. To read them, send the host pool's Connection logs to a Log Analytics workspace (diagnostic settings) and give the signed-in identity Reader on the host pool and Log Analytics Reader on the workspace (see README, Azure Virtual Desktop user counts)." -f $SetupMisses, $Pools.Count) -Severity 'Warning' }
         }
@@ -572,7 +572,27 @@ union PoolRows, HostRows
             $IncompleteText = 'AVD user counts: {0} of {1} host pool(s) not read after their retries ({2}).' -f $TransientIds.Count, $Pools.Count, (@($TransientWords) -join ', ')
             $Incomplete = Get-Variable -Name 'CollectorIncomplete' -ValueOnly -ErrorAction Ignore
             if ($Incomplete -is [System.Collections.Generic.List[string]]) { $Incomplete.Add($IncompleteText) }
-            if (Get-Command -Name Write-Log -ErrorAction SilentlyContinue) { Write-Log -Message ($IncompleteText + ' Those pools have no AVDUsers row; run the same command again later to read them (Run-AllSubscriptions.ps1 keeps the subscription on its retry list).') -Severity 'Warning' }
+            if (Get-Command -Name Write-Log -ErrorAction SilentlyContinue)
+            {
+                # A direct ResourceInventory.ps1 run has only its own
+                # command. Run-AllSubscriptions.ps1 keeps the subscription on its retry list and names the way on at
+                # its end, and what it names there is not known when this collector ends: the network can stop the
+                # run later, another subscription can end past the retry limit, and a stream can fail to save its
+                # state. So every such run gets the same advice, one that holds whatever comes after: go on with the
+                # run as its end says. Where the end names a run that continues this one, it names it as a re-run of
+                # the same command (with -Resume, or with no switch), and at some ends with -ResumeFailedOnly beside
+                # it; the line gives the re-run with -Resume (in place of -Fresh or
+                # -ResumeFailedOnly). The line does not give -ResumeFailedOnly: that run retries only the retry list,
+                # so it leaves out a subscription that is on no retry list. Where a run that continues this
+                # one is not safe, the end names only a new run (-Fresh), and that is the way on. Only a
+                # subscription past the retry limit needs the command printed under Retry Limit Reached.
+                # A run that stops before its end prints no command. When the network wait gave
+                # up, the line says so, as a fact of this moment.
+                $Stopped = if ((Get-Command -Name 'Test-RdaNetworkDown' -ErrorAction SilentlyContinue) -and (Test-RdaNetworkDown)) { ' The network wait gave up, so no further call was sent.' } else { '' }
+                $Advice = if ([bool](Get-Variable -Name 'RdaDirectRun' -Scope Global -ValueOnly -ErrorAction SilentlyContinue)) { 'run the same ResourceInventory.ps1 command again later' }
+                else { 'run what the end of this run names for going on with it: the command printed under Retry Limit Reached when the end lists this subscription there; otherwise the same command with -Resume in place of -Fresh or -ResumeFailedOnly, or a new run with -Fresh where the end names only that (a run that stops before its end prints no command, and its next start says what to do)' }
+                Write-Log -Message ($IncompleteText + $Stopped + ' Those pools have no AVDUsers row; to read them, ' + $Advice + '.') -Severity 'Warning'
+            }
         }
 
         $Tmp
