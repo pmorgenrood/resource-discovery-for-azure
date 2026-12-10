@@ -10,15 +10,22 @@ Describe 'The AVD user count tests leave no stand-in command behind' {
         # Tests/AVDUsers.Tests.ps1 loads the tool's own functions (Functions/Common.Functions.ps1), which stay in
         # the session as they do after every test file that loads them: there they are loaded first (PreloadCommon),
         # so the check shows only what the file leaves beyond them.
-        @{ TestFile = 'Tests/AVDUsers.Tests.ps1'; PreloadCommon = $true }
-        @{ TestFile = 'Tests/AVDUsersKql.Tests.ps1'; PreloadCommon = $false }
+        @{ TestFile = 'Tests/AVDUsers.Tests.ps1'; PreloadCommon = $true; PreloadLog = $false }
+        @{ TestFile = 'Tests/AVDUsersKql.Tests.ps1'; PreloadCommon = $false; PreloadLog = $false }
+        # A Write-Log the session has before the file (as after a test file that defined its own): the file uses
+        # it and must leave it as it was, not put another one of the same length in its place. (Tests/AVDUsers.Tests.ps1
+        # loads the tool's own Write-Log, which takes that place by design, so this case is on the other file.)
+        @{ TestFile = 'Tests/AVDUsersKql.Tests.ps1'; PreloadCommon = $false; PreloadLog = $true }
     ) {
         $Root = Split-Path $PSScriptRoot -Parent
         $Child = @'
-param([string]$TestFile, [string]$PreloadCommon)
+param([string]$TestFile, [string]$PreloadCommon, [string]$PreloadLog)
 if ($PreloadCommon) { . $PreloadCommon }
+if ($PreloadLog) { function global:Write-Log { param([string]$Message, [string]$Severity, [switch]$NoConsole, [switch]$ToDebugLog) 'kept' } }
 $Names = 'Get-AzContext', 'Invoke-AzRestMethod', 'Write-Log'
-$Show = { param($N) @(Get-Command -Name $N -ErrorAction SilentlyContinue | ForEach-Object { '{0}|{1}|{2}' -f $_.Name, $_.CommandType, $(if ($_.CommandType -eq 'Function') { ([string]$_.Definition).Length } else { '' }) }) -join ';' }
+# A function is shown with a hash of its whole text: another text of the same length is another command.
+$Sha = [System.Security.Cryptography.SHA256]::Create()
+$Show = { param($N) @(Get-Command -Name $N -ErrorAction SilentlyContinue | ForEach-Object { '{0}|{1}|{2}' -f $_.Name, $_.CommandType, $(if ($_.CommandType -eq 'Function') { [System.BitConverter]::ToString($Sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes([string]$_.Definition))) } else { '' }) }) -join ';' }
 $Before = foreach ($N in $Names) { & $Show $N }
 $Config = New-PesterConfiguration
 $Config.Run.Path = @($TestFile)
@@ -37,7 +44,7 @@ $After = foreach ($N in $Names) { & $Show $N }
         {
             Set-Content -LiteralPath $File -Value $Child -Encoding utf8
             $Info = [System.Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
-            foreach ($Arg in @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $File, '-TestFile', (Join-Path $Root $TestFile), '-PreloadCommon', $(if ($PreloadCommon) { Join-Path $Root 'Functions/Common.Functions.ps1' } else { '' }))) { $Info.ArgumentList.Add([string]$Arg) }
+            foreach ($Arg in @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $File, '-TestFile', (Join-Path $Root $TestFile), '-PreloadCommon', $(if ($PreloadCommon) { Join-Path $Root 'Functions/Common.Functions.ps1' } else { '' }), '-PreloadLog', $(if ($PreloadLog) { '1' } else { '' }))) { $Info.ArgumentList.Add([string]$Arg) }
             $Info.UseShellExecute = $false
             $Info.RedirectStandardInput = $true
             $Info.RedirectStandardOutput = $true
