@@ -24,7 +24,7 @@ Contents:
 |---|---|---|
 | Azure answers again within 10 minutes | Pauses, then sends the same failed call again and goes on. No retry is used and nothing is counted as failed. | Nothing. |
 | Azure does not answer within 10 minutes, during the checks before collection | Stops before it collects anything, with exit code `1`. | The same command again, once Azure can be reached. |
-| Azure does not answer within 10 minutes, while subscriptions are collected | Stops safely: it starts no further subscription, keeps every report it finished, and prints the command that goes on. | Exactly the command printed at the end of the run: `Run-AllSubscriptions.ps1 ... -Resume`, or `Run-AllSubscriptions.ps1 ... -Fresh` when the run says a run that continues it is not safe. For a direct run, the same `ResourceInventory.ps1` command again. |
+| Azure does not answer within 10 minutes, while subscriptions are collected | Stops safely: it starts no further subscription (with parallel streams, the stream that hit the loss starts none of its share; the others go on), keeps every report it finished, and prints the command that goes on. | Exactly the command printed at the end of the run: `Run-AllSubscriptions.ps1 ... -Resume`, or `Run-AllSubscriptions.ps1 ... -Fresh` when the run says to start a new run (a run that continues it is not safe, or a report zip that run would have to carry is gone). For a direct run, the same `ResourceInventory.ps1` command again. |
 
 The ten minutes are counted from the moment a call fails, not from the start of
 the outage. A call on a connection that hangs instead of failing first runs out
@@ -153,8 +153,8 @@ A direct `ResourceInventory.ps1` run says instead:
 `Once Azure can be reached, run the same ResourceInventory.ps1 command again.`
 
 Once the network is marked down, the process sends no further up-front check,
-switch to a subscription, usage page, metric request or VM size lookup, and it
-starts no new sign-in. The data those calls would have read is recorded as not
+switch to a subscription, usage page, metric request, VM size lookup or AVD user
+count call, and it starts no new sign-in. The data those calls would have read is recorded as not
 collected.
 
 ### During the checks before collection
@@ -310,11 +310,12 @@ user on the same machine (or Cloud Shell with the same storage). The resume stat
 is in the inventory folder: `$HOME/InventoryReports` on Linux, macOS and Cloud
 Shell, `C:\InventoryReports` on Windows.
 
-**A `Run-AllSubscriptions.ps1` run that stopped while collecting (exit `2` or `3`):**
+**A `Run-AllSubscriptions.ps1` run that stopped while collecting (exit `2`, `3` or `5`):**
 run the command it printed. It is the original command with `-Resume` (or with
 `-Fresh`, when the run says a run that continues it is not safe: the resume
 state on disk may not hold this run's records, so a run that continues it can
-skip a subscription and carry its earlier report):
+skip a subscription and carry its earlier report; or when a report zip that
+run would have to carry is gone and cannot be put into a new consolidated zip):
 
 ```powershell
 ./Run-AllSubscriptions.ps1 -TenantID "12345678-1234-1234-1234-123456789012" -Resume
@@ -350,7 +351,8 @@ Do not use these after a network stop:
   subscriptions the run never reached are left out.
 - `-Fresh`: it starts a new run and collects every subscription again, the
   completed ones included. The one exception: the run printed the `-Fresh`
-  command itself, because a run that continues it is not safe.
+  command itself, because a run that continues it is not safe, or because a
+  report zip that run would have to carry is gone.
 
 ## A process that stays open after a stop
 

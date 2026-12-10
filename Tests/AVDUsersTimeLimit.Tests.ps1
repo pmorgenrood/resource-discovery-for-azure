@@ -117,7 +117,14 @@ $Rows = @(& (Join-Path $Root 'Services/Compute/AVDUsers.ps1') -Sub @([pscustomob
         $Root = Split-Path $PSScriptRoot -Parent
         $Readme = (Get-Content -LiteralPath (Join-Path $Root 'README.md') -Raw) -replace '\s+', ' '
         $Readme.Contains('The AVD user counts of one subscription wait so at most 5 times, and a call that only ran out of its time limit waits so once for that subscription; after that it uses one of the tries.', [System.StringComparison]::Ordinal) | Should -BeTrue
-        $Readme.Contains('When a wait gives up (Azure did not answer for 10 minutes), no further call is sent and the run stops as after any other network stop: the subscription''s report is kept but incomplete (`Stopped By Network`), and the subscriptions it did not reach yet are named under `Not Collected`, with exit code `2`.', [System.StringComparison]::Ordinal) | Should -BeTrue
+        $Readme.Contains('When a wait gives up (Azure did not answer for 10 minutes), no further call is sent and the run stops as after any other network stop: the subscription''s report is kept but incomplete (`Stopped By Network`), and the subscriptions it did not reach yet are named under `Not Collected`, with exit code `2`. When no subscription is left that the run did not reach (the last or only one; with parallel streams, the last of its stream''s share), none is left to name, and the exit code is `5`: a report stopped by the network (`3`) and `AVDUsers` as a failed collector (`4`).', [System.StringComparison]::Ordinal) | Should -BeTrue
+        # The two codes, from the function that gives the wrapper its exit code: a subscription left under Not
+        # Collected is a missing report (2, which wins); with none left, a report stopped by the network and a
+        # failed collector give 5.
+        . (Join-Path $Root 'Functions/RunAllSubscriptions.Functions.ps1')
+        Get-WrapperExitCode -AuthSkipped $false -CollectorsFailed $true -NetworkStopped $true -ReportsMissing $true | Should -Be 2
+        Get-WrapperExitCode -AuthSkipped $false -CollectorsFailed $true -NetworkStopped $true | Should -Be 5
+        Get-WrapperExitCode -AuthSkipped $false -CollectorsFailed $false -NetworkStopped $true | Should -Be 3
         $Guide = (Get-Content -LiteralPath (Join-Path $Root 'docs/network-resilience.md') -Raw) -replace '\s+', ' '
         # The bullet on the tool's own time limit ends with the cap of the step. The rule of a shared Logs query
         # holds for every network wait, so it stands with the caps of the table of time limits.

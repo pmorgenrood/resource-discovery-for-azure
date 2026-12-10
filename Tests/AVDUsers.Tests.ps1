@@ -1554,7 +1554,7 @@ Describe 'The AVDUsers README text' {
         $Same.Count | Should -Be 1
         $Same[0] | Should -Match 'When a new try would not read it'
         $Same[0] | Should -Not -Match 'Throttled'
-        $Section.Contains('A pool still not read after its retries (`Throttled`, or `QueryFailed` for a timeout, a server error or a partial answer) changes the exit code', [System.StringComparison]::Ordinal) | Should -BeTrue
+        $Section.Contains('A pool still not read after its retries (`Throttled`, or `QueryFailed` for a timeout, a `408` or `5xx` answer, a partial answer, or a failure of the network that is not waited for) changes the exit code', [System.StringComparison]::Ordinal) | Should -BeTrue
         $Section.Contains('The log line for those pools points to what the run names at its end for going on with it: the command printed under `Retry Limit Reached` when the end lists the subscription there; otherwise the same command with `-Resume` in place of `-Fresh` or `-ResumeFailedOnly`, or a new run with `-Fresh` where the end names only that (a run that stops before its end prints no command, and its next start says what to do). In a direct `ResourceInventory.ps1` run the log line points to the same command, run again later.', [System.StringComparison]::Ordinal) | Should -BeTrue
     }
 
