@@ -189,6 +189,13 @@ $Result = Invoke-Pester -Configuration $Config
         (@($Out | Where-Object { $_ -like 'END *' })[0] -replace '^END ', '') | Should -Be (@($Out | Where-Object { $_ -like 'START *' })[0] -replace '^START ', '')
     }
 
+    It 'an Invoke-AzRestMethod that is in the session at the start of Tests/PreCollectionNetwork.Tests.ps1 is the same function at its end' {
+        $Seen = Get-CommandsAroundTestFile -TestFile 'Tests/PreCollectionNetwork.Tests.ps1' -Names @('Invoke-AzRestMethod') -Preload @('Invoke-AzRestMethod') -NoAzModules
+        $Seen.Ran | Should -BeGreaterThan 0 -Because 'the fresh session reports how many tests it ran'
+        $Seen.AtStart | Should -Match '^Invoke-AzRestMethod=Invoke-AzRestMethod\|Function\|[0-9A-F-]{11}$'
+        $Seen.AtEnd | Should -Be $Seen.AtStart
+    }
+
     It 'a Write-Log that is in the session at the start of Tests/CollectorRowObfuscation.Tests.ps1 is the same function at its end' {
         $Seen = Get-CommandsAroundTestFile -TestFile 'Tests/CollectorRowObfuscation.Tests.ps1' -Names @('Write-Log') -Preload @('Write-Log')
         $Seen.Ran | Should -BeGreaterThan 0 -Because 'the fresh session reports how many tests it ran'

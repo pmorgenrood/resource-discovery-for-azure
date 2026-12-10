@@ -158,6 +158,9 @@ function Get-AzContext { [CmdletBinding()] param() $null }
         $env:PSModulePath = $Mods + [System.IO.Path]::PathSeparator + $env:PSModulePath
         # The file's own main-thread stand-in would hide the module's, and a real
         # Az.Accounts loaded in this session would answer the main thread's token call.
+        # A function of that name that was in the session before this file (not the file's own stand-in) is
+        # kept here and put back in AfterAll.
+        $script:RestBefore = if (-not $script:MadeRestStandIn) { Get-Item -Path 'Function:\Invoke-AzRestMethod' -ErrorAction SilentlyContinue } else { $null }
         Remove-Item -Path 'Function:\Invoke-AzRestMethod' -ErrorAction SilentlyContinue
         Remove-Module -Name Az.Accounts -Force -ErrorAction SilentlyContinue
         Import-Module (Join-Path $Dir 'Az.Accounts.psd1') -Force -Global
@@ -168,8 +171,9 @@ function Get-AzContext { [CmdletBinding()] param() $null }
         Remove-Module -Name Az.Accounts -Force -ErrorAction SilentlyContinue
         $Global:RdaDirectRun = $false
         $Global:RdaNetworkDown = $false
-        # Back for the cases below, which mock it.
-        if (-not (Get-Command -Name Invoke-AzRestMethod -ErrorAction SilentlyContinue))
+        # Back for the cases below, which mock it: the function that was there before, else the file's own stand-in.
+        if ($null -ne $script:RestBefore) { Set-Item -Path 'Function:\global:Invoke-AzRestMethod' -Value $script:RestBefore.ScriptBlock }
+        elseif (-not (Get-Command -Name Invoke-AzRestMethod -ErrorAction SilentlyContinue))
         {
             function global:Invoke-AzRestMethod { param($Uri, $ResourceId, $Path, $Method) }
             $script:MadeRestStandIn = $true
