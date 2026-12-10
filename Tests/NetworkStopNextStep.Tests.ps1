@@ -119,9 +119,21 @@ Describe 'A network stop in a run whose records could not be saved' -Skip:$IsWin
         $Printed = @($R2.Commands | ForEach-Object { [regex]::Match($_, '\./Run-AllSubscriptions\.ps1 -TenantID \S+( -[A-Za-z]+)*').Value })
         @($Printed | Where-Object { $_ -notmatch ' -Fresh$' -or $_ -match ' -Resume' }) | Should -BeNullOrEmpty -Because $R2.Why
 
-        # Both causes are fixed and Azure answers. The printed command, as printed.
+        # Both causes are fixed and Azure answers. The printed command, as printed: its own arguments after the
+        # tenant are what the next run is given (the harness gives -TenantID and -ParallelStreams).
         foreach ($Path in @($Block, $StreamBlock)) { if (Test-Path -LiteralPath $Path -PathType Container) { Remove-Item -LiteralPath $Path -Recurse -Force } }
-        $R3 = script:Invoke-Step -CaseHome $CaseHome -Streams 2 -ExtraArguments '-Fresh'
+        $Printed = ([string]$R2.Text[$At + 2]).Trim()
+        $Tokens = $null
+        $ParseErrors = $null
+        $Ast = [System.Management.Automation.Language.Parser]::ParseInput($Printed, [ref]$Tokens, [ref]$ParseErrors)
+        $ParseErrors | Should -BeNullOrEmpty -Because $Printed
+        $Command = @($Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.CommandAst] }, $true))[0]
+        $Words = @($Command.CommandElements | Select-Object -Skip 1 | ForEach-Object { if ($_ -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $_.Value } else { $_.Extent.Text } })
+        [array]::IndexOf([string[]]$Words, '-TenantID') | Should -Be 0 -Because $Printed
+        $Words[1] | Should -Be $script:Tenant -Because $Printed
+        $NextArguments = @($Words | Select-Object -Skip 2)
+        $NextArguments | Should -Contain '-Fresh' -Because $Printed
+        $R3 = script:Invoke-Step -CaseHome $CaseHome -Streams 2 -ExtraArguments $NextArguments
         $R3.ExitCode | Should -Be 0 -Because $R3.Why
         @($R3.Called | Sort-Object) | Should -Be @('sub-a', 'sub-b', 'sub-c') -Because 'the new run collects every subscription again'
         $R3.Reports.Count | Should -Be 3 -Because $R3.Why
