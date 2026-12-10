@@ -784,6 +784,59 @@ Describe 'AVDUsers collector' {
         @($global:AvdUsersLog | Where-Object { $_.Contains('NoAccess', [System.StringComparison]::Ordinal) }).Count | Should -Be 0
     }
 
+    It 'takes a token request answered with <Status> for a passing failure: one such answer is asked again, and one on every try names the pool incomplete' -ForEach @(
+        @{ Status = 408 }
+        @{ Status = 500 }
+    ) {
+        # The two ends of the statuses that may pass: 408, and 500, the lowest of the 5xx.
+        $Busy = {
+            $Inner = [System.Exception]::new('The request could not be processed.')
+            $Inner | Add-Member -NotePropertyName StatusCode -NotePropertyValue ([int]$Status) -Force
+            throw [System.Exception]::new('AzurePowerShellCredential authentication failed: The request could not be processed.', $Inner)
+        }.GetNewClosure()
+        $Routes = Get-TestDefaultRoute
+        $Routes['/v1/workspaces/.+/query$'] = New-TestSequence @($Busy, $Routes['/v1/workspaces/.+/query$'])
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' }).Count | Should -Be 2
+        @($global:AvdUsersTest.Sleeps) | Should -Be @(1)
+        $Rows.Count | Should -Be 4
+        @($global:AvdUsersLog | Where-Object { $_.Contains('NoAccess', [System.StringComparison]::Ordinal) }).Count | Should -Be 0
+        $CollectorIncomplete.Count | Should -Be 0
+
+        $Routes = Get-TestDefaultRoute
+        $Routes['/v1/workspaces/.+/query$'] = $Busy
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' }).Count | Should -Be 4
+        @($global:AvdUsersTest.Sleeps) | Should -Be @(1, 2, 4)
+        $Rows.Count | Should -Be 0
+        @($CollectorIncomplete) | Should -Be @('AVD user counts: 1 of 1 host pool(s) not read after their retries (QueryFailed).')
+        @($global:AvdUsersLog | Where-Object { $_.Contains('NoAccess', [System.StringComparison]::Ordinal) }).Count | Should -Be 0
+    }
+
+    It 'names a thrown 429 Throttled also when an error of a network type with no sign-in word in its text carries it' {
+        $Throttled = {
+            $E = [System.Net.Http.HttpRequestException]::new('Response status code does not indicate success: 429.')
+            $E | Add-Member -NotePropertyName StatusCode -NotePropertyValue ([int]429) -Force
+            throw $E
+        }
+        $Routes = Get-TestDefaultRoute
+        $Routes['/v1/workspaces/.+/query$'] = $Throttled
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' }).Count | Should -Be 4
+        @($global:AvdUsersTest.Sleeps) | Should -Be @(1, 2, 4)
+        $Rows.Count | Should -Be 0
+        @($CollectorIncomplete) | Should -Be @('AVD user counts: 1 of 1 host pool(s) not read after their retries (Throttled).')
+    }
+
     It 'waits for the network once for the subscription after a call ran out of its own time limit: a second one uses a try' {
         # Two calls that run out of the time limit Invoke-RdaBoundedCommand puts on them, then the answer.
         $OwnTimeout = { $E = [System.TimeoutException]::new('The call did not answer within its time limit.'); $E.Data['RdaBoundedTimeout'] = $true; throw $E }
