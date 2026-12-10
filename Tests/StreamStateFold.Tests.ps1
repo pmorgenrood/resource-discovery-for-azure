@@ -484,7 +484,7 @@ Describe 'Retry-list entries this run leaves out' {
         @($RetryOwedNotInRun | ForEach-Object Id) | Should -Be @('sub-off')
         $Out = @(. ([scriptblock]::Create($script:OwedIf[0].Extent.Text)) 6>&1 | ForEach-Object { [string]$_ })
         @($Out | Where-Object { $_ -like 'Not In This Run:*Sub Off (sub-off)*' }).Count | Should -Be 1
-        # The name is kept from main; the file is named with the run's key (e3b98a4da31a for the tenant 't').
+        # The line names the run's own resume state files, named with the run's key (e3b98a4da31a for the tenant 't').
         @($Out | Where-Object { $_ -like '*delete the resume state files .resume-state-e3b98a4da31a.json and .resume-state-e3b98a4da31a-stream-`*.json in the inventory folder*' }).Count | Should -Be 1
         $script:WrapperSource | Should -Match ([regex]::Escape('if (@($RetryOwedNotInRun).Count -gt 0) { $ExitTwoReasons += '))
         $script:WrapperSource | Should -Match ([regex]::Escape('-ReportsMissing ($ExitTwoReasons.Count -gt 0)'))

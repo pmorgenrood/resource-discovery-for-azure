@@ -3600,11 +3600,15 @@ function Global:Test-RdaBoundedTimeout
 # cut off before its end, or no answer in time). A TLS handshake that failed on
 # a certificate, trust or protocol rule is not one.
 # False when the exception carries an HTTP status (401, 403, 429, 5xx: the API
-# retry code handles those) or for any other failure. A status of 0 is not an
-# HTTP answer: the sign-in library's MsalServiceException has an int StatusCode
-# (https://learn.microsoft.com/en-us/dotnet/api/microsoft.identity.client.msalserviceexception.statuscode),
-# which is 0 for a token request that got no answer, so the rest of the chain
-# is still read. Read from the exception types and their
+# retry code handles those) or for any other failure. A status that is 0, or a
+# number below 0, is no HTTP answer, so the rest of the chain is still read (a
+# status that is no number reads as an answer). The
+# sign-in library's MsalServiceException has an int StatusCode
+# (https://learn.microsoft.com/en-us/dotnet/api/microsoft.identity.client.msalserviceexception.statuscode)
+# that no HTTP answer sets when its token request timed out: the library throws
+# that error with the timeout inside it
+# (https://github.com/AzureAD/microsoft-authentication-library-for-dotnet/blob/main/src/client/Microsoft.Identity.Client/Http/HttpManager.cs).
+# Read from the exception types and their
 # codes, which are the same on every OS; the message, which is not (macOS:
 # "nodename nor servname provided", Linux: "Name or service not known",
 # Windows: "No such host is known"), is read only when no exception in the

@@ -1288,8 +1288,9 @@ Describe 'A failed attempt, or a run that leaves no zip, clears the completed re
     }
 
     # The way on the banner names is the command with -Resume: a run without -Resume continues the unfinished
-    # run too, but not one that is past -ResumeMaxAgeDays, or whose start time cannot be read or is dated ahead.
-    It 'a failed save of the resume state after a subscription fails is named at the end, with a run without -Resume as the way on' {
+    # run too, but not one that is past -ResumeMaxAgeDays, or whose start time cannot be read or is more than a
+    # day ahead.
+    It 'a failed save of the resume state after a subscription fails is named at the end, with the command with -Resume as the way on' {
         # Run 1 (BeforeEach) completed sub-a. This run saves the write-ahead count
         # of sub-a (#68), which takes its completion out, then fails it, and the
         # save of that failure does not reach the disk: the file keeps the

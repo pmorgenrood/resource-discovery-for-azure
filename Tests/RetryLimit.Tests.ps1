@@ -1136,7 +1136,7 @@ Describe 'A subscription past the retry limit that is no longer listed' {
     }
 
     # A new run (-Resume not in effect) reads and writes the same retry list, so it
-    # drops the entry of a subscription a complete listing no longer has; else that
+    # drops the entry of a subscription a complete listing does not hold; else that
     # entry would end every such run with exit 2 and advise the same run again.
     It 'is dropped by the next new run (-Resume not in effect), which exits 0, and the run after it starts clean (<Streams> stream(s))' -ForEach @(@{ Streams = 1 }, @{ Streams = 2 }) {
         $Global:RdaRlFailIds = @('sub-x')

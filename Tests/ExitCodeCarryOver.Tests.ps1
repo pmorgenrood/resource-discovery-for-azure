@@ -1072,7 +1072,8 @@ function Get-UsageAggregates
         # Sub C. Stream-0's context import fails, so it runs nothing.
         $Run = Invoke-CarryOverRun -Subs @($script:SubA, $script:SubB, $script:SubC) -Streams 2 -Resume -Stream0Completed @($script:SubA.Id) -ImportFailStream '0'
         $Run.Console | Should -Match '\[stream-0\] FATAL: could not import Az context' -Because $Run.Console
-        # The advice is the one of a stream whose autosave could not be turned off.
+        # The advice is the one of a stream that cannot start, here because its context import failed (as when
+        # its autosave could not be turned off): its subscriptions are failed and stay on the retry list.
         $Run.Console | Should -Match ([regex]::Escape('Its subscriptions are reported as failed and stay on the retry list; the end of the run says how to collect them.')) -Because $Run.Console
         $Run.Console | Should -Match '\[stream-1\] done: Sub C' -Because $Run.Console
         # Sub A has no report to carry (the earlier run is not there): under
@@ -2323,7 +2324,7 @@ function Get-UsageAggregates
             $Run.Console | Should -Match ([regex]::Escape(('The stream summary {0} is kept; no run reads it.' -f $K.FullName))) -Because $Run.Console
         }
         $Run.Console | Should -Not -Match 'that holds them' -Because 'stream 0''s summary holds none of the unsaved rows'
-        # The end of the run names the same way on for the failed subscription.
+        # The end of the run names the same -Fresh-only way on for the failed subscription.
         $Run.Console | Should -Match ([regex]::Escape(('Start a new run to retry them: ./Run-AllSubscriptions.ps1 -TenantID {0} -Fresh -SkipMetrics -SkipConsumption. It collects every subscription' -f $script:Tenant))) -Because $Run.Console
         $Run.Console | Should -Not -Match ([regex]::Escape('Run the same command again (without -Fresh), or with -Resume')) -Because $Run.Console
         $Run.Console | Should -Not -Match ([regex]::Escape('Or re-run with -ResumeFailedOnly')) -Because $Run.Console

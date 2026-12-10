@@ -543,7 +543,7 @@ Describe 'Run-AllSubscriptions.ps1: the end of a run without a consolidated zip'
         $ExitIf = Find-WrapperIf -Condition '$null -ne $BundleBuildError -or $InventoryFolderGone' -Contains 'exit 2'
         # The exit code is worked out before the bundle fold (#66): those
         # statements, then from the exit-2 check to the end of the wrapper, as they run.
-        $ExitCodeStatements = @($script:WrapperAst.EndBlock.Statements | Where-Object { $_.Extent.Text -match '^\$(AuthSkipped|CollectorsFailed|SubscriptionsFailed|ExitTwoReasons|ConsumptionIncomplete|MetricsIncompleteRun|ClearStateDue|WrapperExitCode) = ' -or ($_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Extent.Text -match '\$ExitTwoReasons \+= ') } | ForEach-Object { $_.Extent.Text })
+        $ExitCodeStatements = @($script:WrapperAst.EndBlock.Statements | Where-Object { $_.Extent.Text -match '^\$(AuthSkipped|CollectorsFailed|SubscriptionsFailed|ExitTwoReasons|ConsumptionIncomplete|MetricsIncompleteRun|WrapperExitCode) = ' -or ($_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Extent.Text -match '\$ExitTwoReasons \+= ') } | ForEach-Object { $_.Extent.Text })
         $script:TailText = ($ExitCodeStatements -join "`n") + "`n" + $script:WrapperAst.Extent.Text.Substring($ExitIf.Extent.StartOffset - $script:WrapperAst.Extent.StartOffset)
         $script:Pwsh = (Get-Process -Id $PID).Path
 
