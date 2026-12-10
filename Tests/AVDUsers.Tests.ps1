@@ -634,9 +634,31 @@ Describe 'AVDUsers collector' {
         $CollectorIncomplete.Count | Should -Be 0 -Because 'a missing right is not a count to collect again'
     }
 
+    It 'refuses the request-loop error of a user sign-in (AADSTS50196, no 429) at once' {
+        # The sign-in service ends a request loop of a user sign-in with this error and no 429: an error that asks
+        # for a new sign-in, which a new try does not change.
+        # https://learn.microsoft.com/en-us/entra/msal/dotnet/advanced/client-and-server-throttling
+        $Loop = {
+            $Inner = [System.Exception]::new('AADSTS50196: The server terminated an operation because it encountered a loop while processing a request.')
+            $Inner | Add-Member -NotePropertyName StatusCode -NotePropertyValue ([int]400) -Force
+            throw [System.Exception]::new('AzurePowerShellCredential authentication failed: AADSTS50196: The server terminated an operation because it encountered a loop while processing a request.', $Inner)
+        }
+        $Routes = Get-TestDefaultRoute
+        $Routes['/v1/workspaces/.+/query$'] = $Loop
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' }).Count | Should -Be 1
+        $global:AvdUsersTest.Sleeps.Count | Should -Be 0
+        $Rows.Count | Should -Be 0
+        @($global:AvdUsersLog | Where-Object { $_.Contains('host pool pool-a not read: NoAccess.', [System.StringComparison]::Ordinal) }).Count | Should -Be 1
+        $CollectorIncomplete.Count | Should -Be 0
+    }
+
     It 'asks again after a token request that the sign-in service answers with <Status> (<Case>), and reads the pool' -ForEach @(
         @{ Status = 503; Case = 'the error text names the credential'; Outer = 'AzurePowerShellCredential authentication failed: Service is unavailable to process the request.' }
-        @{ Status = 429; Case = 'the error text names the credential'; Outer = 'AzurePowerShellCredential authentication failed: AADSTS50196: The server terminated an operation because it encountered a client request loop.' }
+        @{ Status = 429; Case = 'the error text names the credential'; Outer = 'AzurePowerShellCredential authentication failed: Your app has been throttled by AAD due to too many requests.' }
         @{ Status = 503; Case = 'no sign-in word in the error text'; Outer = 'Service is unavailable to process the request.' }
     ) {
         # The shape the sign-in libraries throw when the token service answers 429 or a 5xx: an error over an error
@@ -941,6 +963,27 @@ Describe 'AVDUsers waits what Retry-After asks' {
     BeforeAll {
         # The helper the run loads (Get-AzGraphRetryAfterSeconds reads the header).
         . (Join-Path (Split-Path $PSScriptRoot -Parent) 'Functions/ResourceInventory.Functions.ps1')
+
+        # A token request that the sign-in service answers with 429 (or a 5xx) is thrown, not answered: the error that
+        # carries the status also carries the answer's headers (MSAL's MsalServiceException.Headers, an
+        # HttpResponseHeaders), under an error whose text names the credential. The sign-in library refuses the same
+        # token request by itself until the Retry-After time is over, so a try before that cannot pass.
+        # https://learn.microsoft.com/en-us/dotnet/api/microsoft.identity.client.msalserviceexception.headers
+        # https://learn.microsoft.com/en-us/entra/msal/dotnet/advanced/client-and-server-throttling
+        # https://github.com/AzureAD/microsoft-authentication-library-for-dotnet/blob/main/src/client/Microsoft.Identity.Client/OAuth2/Throttling/RetryAfterProvider.cs
+        # https://github.com/AzureAD/microsoft-authentication-library-for-dotnet/blob/main/src/client/Microsoft.Identity.Client/OAuth2/Throttling/ThrottleCommon.cs
+        # https://github.com/AzureAD/microsoft-authentication-library-for-dotnet/blob/main/src/client/Microsoft.Identity.Client/OAuth2/Throttling/SingletonThrottlingManager.cs
+        function Get-TestThrottledTokenRequest([int]$Status, [double]$RetryAfterSeconds)
+        {
+            {
+                $Answer = [System.Net.Http.HttpResponseMessage]::new()
+                $Answer.Headers.RetryAfter = [System.Net.Http.Headers.RetryConditionHeaderValue]::new([timespan]::FromSeconds($RetryAfterSeconds))
+                $Inner = [System.Exception]::new('Your app has been throttled by AAD due to too many requests.')
+                $Inner | Add-Member -NotePropertyName StatusCode -NotePropertyValue ([int]$Status) -Force
+                $Inner | Add-Member -NotePropertyName Headers -NotePropertyValue $Answer.Headers -Force
+                throw [System.Exception]::new('AzurePowerShellCredential authentication failed: Your app has been throttled by AAD due to too many requests.', $Inner)
+            }.GetNewClosure()
+        }
     }
 
     It 'waits <Want> second(s) for a 429 with Retry-After <Header>' -ForEach @(
@@ -957,6 +1000,55 @@ Describe 'AVDUsers waits what Retry-After asks' {
         $Rows.Count | Should -Be 4
         @($global:AvdUsersTest.Sleeps) | Should -Be @($Want)
         $CollectorIncomplete.Count | Should -Be 0
+    }
+
+    It 'waits <Want> second(s) for a token request that the sign-in service answers with <Status> and Retry-After <Header>' -ForEach @(
+        @{ Status = 429; Header = 7; Want = 7 }
+        @{ Status = 429; Header = 600; Want = 60 }
+        @{ Status = 503; Header = 5; Want = 5 }
+        @{ Status = 408; Header = 3; Want = 3 }
+    ) {
+        $Routes = Get-TestDefaultRoute
+        $Routes['/v1/workspaces/.+/query$'] = New-TestSequence @((Get-TestThrottledTokenRequest -Status $Status -RetryAfterSeconds $Header), $Routes['/v1/workspaces/.+/query$'])
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' }).Count | Should -Be 2
+        @($global:AvdUsersTest.Sleeps) | Should -Be @($Want) -Because 'the wait the sign-in service asks for is kept, up to 60 seconds'
+        $global:AvdUsersTest.NetworkWaits.Count | Should -Be 0
+        $Rows.Count | Should -Be 4
+        $CollectorIncomplete.Count | Should -Be 0
+    }
+
+    It 'waits the 7 seconds Retry-After asks before each new try of a token request answered with 429, and ends after the fourth try' {
+        $Routes = Get-TestDefaultRoute
+        $Routes['/v1/workspaces/.+/query$'] = Get-TestThrottledTokenRequest -Status 429 -RetryAfterSeconds 7
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' }).Count | Should -Be 4 -Because 'the tries end after the fourth'
+        @($global:AvdUsersTest.Sleeps) | Should -Be @(7, 7, 7)
+        $Rows.Count | Should -Be 0
+        @($CollectorIncomplete) | Should -Be @('AVD user counts: 1 of 1 host pool(s) not read after their retries (Throttled).')
+    }
+
+    It 'waits 1, 2, then 4 seconds for a token request answered with 429 whose error holds no Retry-After' {
+        $NoHeader = {
+            $Inner = [System.Exception]::new('Your app has been throttled by AAD due to too many requests.')
+            $Inner | Add-Member -NotePropertyName StatusCode -NotePropertyValue ([int]429) -Force
+            $Inner | Add-Member -NotePropertyName Headers -NotePropertyValue $null -Force
+            throw [System.Exception]::new('AzurePowerShellCredential authentication failed: Your app has been throttled by AAD due to too many requests.', $Inner)
+        }
+        $Routes = Get-TestDefaultRoute
+        $Routes['/v1/workspaces/.+/query$'] = $NoHeader
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $null = @(Invoke-TestCollector (Get-TestResource))
+
+        @($global:AvdUsersTest.Sleeps) | Should -Be @(1, 2, 4)
+        @($CollectorIncomplete) | Should -Be @('AVD user counts: 1 of 1 host pool(s) not read after their retries (Throttled).')
     }
 }
 

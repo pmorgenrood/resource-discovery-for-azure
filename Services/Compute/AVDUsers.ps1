@@ -121,6 +121,26 @@ if ($Task -eq 'Processing')
                     # https://learn.microsoft.com/en-us/entra/msal/dotnet/advanced/exceptions/confidential-client-troubleshoot
                     $ThrownStatus = if (-not $NetworkFailed -and (Get-Command -Name 'Get-ConsumptionErrorStatusCode' -ErrorAction SilentlyContinue)) { Get-ConsumptionErrorStatusCode -Exception $_.Exception } else { $null }
                     $Busy = $null -ne $ThrownStatus -and ($ThrownStatus -eq 408 -or $ThrownStatus -eq 429 -or $ThrownStatus -ge 500)
+                    # The wait the sign-in service asks for with such an answer is in the headers of the error
+                    # that carries the status (MSAL's MsalServiceException.Headers, the answer's own headers), and
+                    # is waited, up to 60 seconds, as the Retry-After of an answer of the call itself is (below).
+                    # The sign-in library refuses the same token request by itself until the time asked for is over:
+                    # after a longer Retry-After a try made before that is refused again, and a pool whose tries
+                    # all end so is not read and is named incomplete.
+                    # https://learn.microsoft.com/en-us/dotnet/api/microsoft.identity.client.msalserviceexception.headers
+                    # https://learn.microsoft.com/en-us/entra/msal/dotnet/advanced/client-and-server-throttling
+                    # https://github.com/AzureAD/microsoft-authentication-library-for-dotnet/blob/main/src/client/Microsoft.Identity.Client/OAuth2/Throttling/RetryAfterProvider.cs
+                    # https://github.com/AzureAD/microsoft-authentication-library-for-dotnet/blob/main/src/client/Microsoft.Identity.Client/OAuth2/Throttling/ThrottleCommon.cs
+                    # https://github.com/AzureAD/microsoft-authentication-library-for-dotnet/blob/main/src/client/Microsoft.Identity.Client/OAuth2/Throttling/SingletonThrottlingManager.cs
+                    if ($Busy -and (Get-Command -Name Get-AzGraphRetryAfterSeconds -ErrorAction SilentlyContinue))
+                    {
+                        $Depth = 0
+                        for ($Ex = $_.Exception; $null -ne $Ex -and $null -eq $RetryAfter -and $Depth -lt 6; $Ex = $Ex.InnerException)
+                        {
+                            if ($null -ne $Ex.PSObject.Properties['Headers'] -and $null -ne $Ex.Headers) { $RetryAfter = Get-AzGraphRetryAfterSeconds -Headers $Ex.Headers }
+                            $Depth++
+                        }
+                    }
                     # A sign-in or rights failure does not pass, so it is not tried again. Only a failure of the
                     # network or a timeout (the exception or one inside it), or an answer above that may pass, is
                     # tried again; any other exception is not.
