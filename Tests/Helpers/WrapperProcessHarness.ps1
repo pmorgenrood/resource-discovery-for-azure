@@ -24,6 +24,9 @@
 #   NetDownAfterZipIds  write the report zip, record a consumption gap (unless
 #               the id is also in NoGapIds), then let the network wait give up
 #               and return, as a run that lost the network in its last phase
+#   CollectorIncompleteIds  after the report zip is written, leave the entry of a
+#               collector that read only part of its rows (AVDUsers, Incomplete),
+#               before any network wait of NetDownAfterZipIds
 #   NetDownNoZipIds  let the network wait give up and return without a report
 #   KillIds     kill the process that runs this call at once (in a sequential
 #               run, the wrapper's own process)
@@ -158,6 +161,12 @@ Compress-Archive -Path (Join-Path $Folder '*.json') -DestinationPath $Zip -Force
 $Global:ZipOutputFile = $Zip
 $Global:Resources = @(1)
 $Global:ResourceCount = 1
+# A collector that wrote rows but could not read all of them leaves the entry ResourceInventory.ps1 adds for it.
+if (@($Scenario.CollectorIncompleteIds) -contains $SubscriptionID)
+{
+    if ($null -eq $Global:CollectorFailures) { $Global:CollectorFailures = @() }
+    $Global:CollectorFailures += [pscustomobject]@{ Id = $SubscriptionID; Module = 'AVDUsers'; Message = 'AVD user counts: 1 of 1 host pool(s) not read after their retries (QueryFailed).'; Facts = ''; Incomplete = $true }
+}
 if (@($Scenario.NetDownAfterZipIds) -contains $SubscriptionID)
 {
     if (@($Scenario.NoGapIds) -notcontains $SubscriptionID)

@@ -206,3 +206,50 @@ Describe 'A run whose network wait gave up during the sign-in or the subscriptio
         $Case.Run.ExitCode | Should -Be 1 -Because $Why
     }
 }
+
+Describe 'A subscription whose network wait gave up after a collector read only part of its rows (the AVD user counts)' -Skip:$IsWindows {
+
+    # The stand-in leaves the entry ResourceInventory.ps1 adds for a collector that wrote rows and named pools it
+    # could not read (Incomplete), then the network wait gives up. What the wrapper does with both is read here,
+    # from its own exit code and lines; the entry a run of AVDUsers.ps1 leaves is held in Tests/AvdServiceRoute.Tests.ps1.
+    BeforeAll {
+        # The line the wrapper prints for that entry (a stream puts its own name before it). A run that prints it
+        # had the entry, marked as a collector that read only part of its rows.
+        $script:EntryLine = 'AVDUsers incomplete: AVD user counts: 1 of 1 host pool(s) not read after their retries (QueryFailed). It stays in the retry list'
+    }
+
+    It 'ends with exit 5 when the stop leaves no subscription the run did not reach, naming Stopped By Network and the failed collectors, in a <Mode>' -ForEach @(
+        @{ Mode = 'sequential run stopped on its last subscription'; Streams = 1; Id = 'sub-c'; OnlyC = $false }
+        @{ Mode = 'parallel run stopped on the last subscription of stream 0'; Streams = 2; Id = 'sub-c'; OnlyC = $false }
+        @{ Mode = 'parallel run stopped on the one subscription of stream 1'; Streams = 2; Id = 'sub-b'; OnlyC = $false }
+        @{ Mode = 'parallel run of one subscription (collected in the wrapper''s own process)'; Streams = 2; Id = 'sub-c'; OnlyC = $true }
+    ) {
+        $Scenario = @{ NetDownAfterZipIds = @($Id); NoGapIds = @($Id); CollectorIncompleteIds = @($Id) }
+        if ($OnlyC) { $Scenario['Subscriptions'] = @([pscustomobject]@{ Id = 'sub-c'; Name = 'Sub C' }) }
+        $Case = script:Invoke-Case -Scenario $Scenario -Streams $Streams
+        $Why = [string[]]$Case.Run.Text -join "`n"
+        $Case.NotCollected | Should -HaveCount 0 -Because $Why
+        @($Case.Run.Text | Where-Object { ([string]$_).StartsWith('Stopped By Network:', [System.StringComparison]::OrdinalIgnoreCase) }) | Should -HaveCount 1 -Because $Why
+        @($Case.Run.Text | Where-Object { ([string]$_).Contains($script:EntryLine, [System.StringComparison]::Ordinal) }) | Should -HaveCount 1 -Because $Why
+        # The banner line itself: the exit code line names the banner too, so a line that only holds its words is not it.
+        @($Case.Run.Text | Where-Object { ([string]$_) -ceq '=================== FAILED (collectors) ===================' }) | Should -HaveCount 1 -Because $Why
+        @($Case.Run.Text | Where-Object { ([string]$_) -cmatch '^Exit code 5: ' }) | Should -HaveCount 1 -Because $Why
+        $Case.Run.ExitCode | Should -Be 5 -Because $Why
+    }
+
+    It 'ends with exit 2 and names each subscription it did not reach under Not Collected, in a <Mode> run' -ForEach @(
+        @{ Mode = 'sequential'; Streams = 1; Names = 'Sub B, Sub C' }
+        @{ Mode = 'parallel'; Streams = 2; Names = 'Sub C' }
+    ) {
+        $Scenario = @{ NetDownAfterZipIds = @('sub-a'); NoGapIds = @('sub-a'); CollectorIncompleteIds = @('sub-a') }
+        $Case = script:Invoke-Case -Scenario $Scenario -Streams $Streams
+        $Why = [string[]]$Case.Run.Text -join "`n"
+        $Case.NotCollected | Should -HaveCount 1 -Because $Why
+        $Case.NotCollected[0] | Should -MatchExactly ('^Not Collected:\s+\d+ \(' + [regex]::Escape($Names) + '\) ') -Because $Why
+        # The run had the collector's entry as well: its line, the banner, and the line that says which exit code wins.
+        @($Case.Run.Text | Where-Object { ([string]$_).Contains($script:EntryLine, [System.StringComparison]::Ordinal) }) | Should -HaveCount 1 -Because $Why
+        @($Case.Run.Text | Where-Object { ([string]$_) -ceq '=================== FAILED (collectors) ===================' }) | Should -HaveCount 1 -Because $Why
+        @($Case.Run.Text | Where-Object { ([string]$_) -cmatch '^Exit code 2 takes priority over exit code 5' }) | Should -HaveCount 1 -Because $Why
+        $Case.Run.ExitCode | Should -Be 2 -Because $Why
+    }
+}
