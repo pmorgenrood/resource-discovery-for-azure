@@ -37,6 +37,10 @@
 # (true) does the same to every up-front usage check, TokenNetDown (true) to the
 # sign-in's token check, and ListNetDown (true) to the subscription list.
 # Every call of the stand-in adds its subscription id to <home>/called.txt.
+# Each call opens the file for itself alone and tries again while another call
+# holds it. So no call is lost when two streams record at the same moment: on
+# Windows; on Linux and macOS when .NET's file locking is on (the default) and
+# the file system has locks (see the comment at the record).
 # On Windows the wrapper writes to C:\InventoryReports, whatever the home. A test
 # that runs there uses the helpers at the end of this file: it runs only with
 # RDA_TEST_WINDOWS_WRAPPER=1 and no C:\InventoryReports yet, makes that folder,
@@ -66,7 +70,32 @@ $Scenario = Get-Content -LiteralPath $env:RDA_STANDIN_AZURE -Raw | ConvertFrom-J
 $CaseHome = $env:RDA_STANDIN_HOME
 if ([string]::IsNullOrEmpty($CaseHome)) { throw 'stand-in: RDA_STANDIN_HOME is not set; the test that starts the wrapper sets it to the case folder' }
 $Root = if ($PSVersionTable.Platform -eq 'Unix') { Join-Path $HOME 'InventoryReports' } else { 'C:\InventoryReports' }
-Add-Content -LiteralPath (Join-Path $CaseHome 'called.txt') -Value $SubscriptionID
+# The record of this call: one id a line. Each stream is a process of its own, and two can record at the same
+# moment. An append that shares the file can land where another append of that moment lands, and that line is
+# lost. So the file is opened for this call alone (FileShare None), and a call that finds it held tries again.
+# On Windows any other open of the file fails until this one is closed
+# (https://learn.microsoft.com/en-us/dotnet/api/system.io.fileshare). On Linux and macOS .NET takes an
+# advisory lock on the file instead (flock, exclusive): it is not mandatory, so it holds off only an open that
+# asks for a lock too, as an open by .NET does. .NET takes no lock when its file locking is turned off, as the
+# switch DOTNET_SYSTEM_IO_DISABLEFILELOCKING does (the locking is on by default), or where the file system
+# has no locks: a line can then be lost, as with an append that shares the file
+# (https://github.com/dotnet/runtime/blob/main/src/libraries/System.Private.CoreLib/src/Microsoft/Win32/SafeHandles/SafeFileHandle.Unix.cs).
+$CalledLine = [System.Text.Encoding]::UTF8.GetBytes($SubscriptionID + [Environment]::NewLine)
+for ($CalledTry = 1; ; $CalledTry++)
+{
+    try
+    {
+        $CalledStream = [System.IO.FileStream]::new((Join-Path $CaseHome 'called.txt'), [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        try { $CalledStream.Write($CalledLine, 0, $CalledLine.Length) } finally { $CalledStream.Dispose() }
+        break
+    }
+    catch [System.IO.IOException]
+    {
+        # After 400 tries the call fails, and says so.
+        if ($CalledTry -ge 400) { throw }
+        Start-Sleep -Milliseconds 5
+    }
+}
 # One bounded call that never answers is given up and left behind in this process,
 # and the subscription is then collected as usual.
 if (@($Scenario.StuckIds) -contains $SubscriptionID)
