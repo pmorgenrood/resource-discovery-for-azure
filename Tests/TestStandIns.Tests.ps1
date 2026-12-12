@@ -15,6 +15,9 @@
 #   - Every test file that runs a collector that reads VM sizes (Services/Compute/VirtualMachines.ps1,
 #     Services/Containers/VMSS.ps1) runs after BoundedAzCalls in one session with an empty home (no
 #     saved sign-in): it must bring the Azure context it needs.
+#   - Tests/AVDUsers.Tests.ps1 runs in a fresh session with no Az module, once holding only the network stop
+#     flag and once only the direct run flag: at the end of the file the flags are as at its start, and the three variables
+#     the tests keep their own state in and the two stand-in commands the file made are gone again.
 #
 # Each fresh session is started by process handle with a deadline (Invoke-ChildSession): one
 # that does not end is stopped and fails its test, so it cannot hold the whole run.
@@ -249,6 +252,49 @@ $Result = Invoke-Pester -Configuration $Config
         $Start = [string](@($Out | Where-Object { $_ -like 'START *' })[0] -replace '^START ', '')
         # Get-AzComputeResourceSku is the Az.Compute cmdlet on a host that has the module, else absent.
         $Start | Should -Match $(if ($Held -eq 'cache') { '^CACHE holds other\|westeurope \| FAILED none \| SKU (Cmdlet)?$' } else { '^CACHE none \| FAILED holds other/kept \| SKU (Cmdlet)?$' })
+        [string](@($Out | Where-Object { $_ -like 'END *' })[0] -replace '^END ', '') | Should -Be $Start
+    }
+
+    It 'at the end of Tests/AVDUsers.Tests.ps1 the flags RdaNetworkDown and RdaDirectRun are as at its start, and the variables AvdUsersTest, AvdUsersLog and AvdUsersLimits and the commands Invoke-AzRestMethod and Get-AzContext, none of which the session had, are gone again: <Name>' -ForEach @(
+        @{ Name = 'a session that holds the network stop flag and not the direct run flag'; Held = 'RdaNetworkDown' }
+        @{ Name = 'a session that holds the direct run flag and not the network stop flag'; Held = 'RdaDirectRun' }
+    ) {
+        # The AfterAll of that file puts the two flags back, or takes them away when the session had none, and
+        # takes away the three variables the tests keep their own state in and the stand-ins the file made. The session finds no
+        # Az module, so the file makes a stand-in for each of the two commands. A flag the session holds is a
+        # text of its own, which no test of the file sets.
+        $Child = @'
+param([string]$Root, [string]$Held, [string]$PesterPath)
+Import-Module $PesterPath
+$env:PSModulePath = Join-Path $PSHOME 'Modules'
+Set-Variable -Name $Held -Scope Global -Value 'kept'
+$Show = {
+    $Seen = @(foreach ($N in 'RdaNetworkDown', 'RdaDirectRun', 'AvdUsersTest', 'AvdUsersLog', 'AvdUsersLimits')
+        {
+            $Variable = Get-Variable -Name $N -Scope Global -ErrorAction SilentlyContinue
+            '{0}={1}' -f $N, $(if ($null -eq $Variable) { 'none' } else { 'holds ' + [string]$Variable.Value })
+        })
+    $Seen += @(foreach ($N in 'Invoke-AzRestMethod', 'Get-AzContext')
+        {
+            '{0}={1}' -f $N, $(if (Get-Command -Name $N -ErrorAction SilentlyContinue) { 'there' } else { 'none' })
+        })
+    $Seen -join '; '
+}
+$Start = & $Show
+$Config = New-PesterConfiguration
+$Config.Run.Path = @((Join-Path $Root 'Tests/AVDUsers.Tests.ps1'))
+$Config.Run.PassThru = $true
+$Config.Output.Verbosity = 'None'
+$Result = Invoke-Pester -Configuration $Config
+'RAN {0} FAILED {1}' -f $Result.TotalCount, ($Result.FailedCount + $Result.FailedContainersCount)
+'START ' + $Start
+'END ' + (& $Show)
+'@
+        $Out = @(script:Invoke-ChildSession -Script $Child -Arguments @('-Root', $script:RepoRoot, '-Held', $Held, '-PesterPath', $script:PesterPath) -What 'Tests/AVDUsers.Tests.ps1 in a fresh session')
+        @($Out | Where-Object { $_ -like 'RAN *' })[0] | Should -Match '^RAN [1-9][0-9]* FAILED 0$' -Because ($Out -join "`n")
+        $Flags = if ($Held -eq 'RdaNetworkDown') { 'holds kept', 'none' } else { 'none', 'holds kept' }
+        $Start = [string](@($Out | Where-Object { $_ -like 'START *' })[0] -replace '^START ', '')
+        $Start | Should -Be ('RdaNetworkDown={0}; RdaDirectRun={1}; AvdUsersTest=none; AvdUsersLog=none; AvdUsersLimits=none; Invoke-AzRestMethod=none; Get-AzContext=none' -f $Flags)
         [string](@($Out | Where-Object { $_ -like 'END *' })[0] -replace '^END ', '') | Should -Be $Start
     }
 

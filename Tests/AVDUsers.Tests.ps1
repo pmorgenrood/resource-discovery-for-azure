@@ -19,6 +19,9 @@ BeforeAll {
     # Put back in AfterAll, or taken away again when the session had none: Use-TestRoute sets it for each test.
     $script:DirectRunWasThere = $null -ne (Get-Variable -Name 'RdaDirectRun' -Scope Global -ErrorAction SilentlyContinue)
     $script:DirectRunBefore = Get-Variable -Name 'RdaDirectRun' -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+    # The same for the network stop flag these tests set: put back in AfterAll, or taken away again.
+    $script:NetworkDownWasThere = $null -ne (Get-Variable -Name 'RdaNetworkDown' -Scope Global -ErrorAction SilentlyContinue)
+    $script:NetworkDownBefore = Get-Variable -Name 'RdaNetworkDown' -Scope Global -ValueOnly -ErrorAction SilentlyContinue
     if (-not (Get-Command -Name Invoke-AzRestMethod -ErrorAction SilentlyContinue))
     {
         function global:Invoke-AzRestMethod { [CmdletBinding()] param($Uri, $ResourceId, $Path, $Method, $Payload) }
@@ -158,7 +161,7 @@ BeforeAll {
 
 AfterAll {
     Remove-Variable -Name AvdUsersTest, AvdUsersLog, AvdUsersLimits -Scope Global -ErrorAction SilentlyContinue
-    $Global:RdaNetworkDown = $false
+    if ($script:NetworkDownWasThere) { $Global:RdaNetworkDown = $script:NetworkDownBefore } else { Remove-Variable -Name 'RdaNetworkDown' -Scope Global -ErrorAction SilentlyContinue }
     if ($script:DirectRunWasThere) { $Global:RdaDirectRun = $script:DirectRunBefore } else { Remove-Variable -Name 'RdaDirectRun' -Scope Global -ErrorAction SilentlyContinue }
     foreach ($Name in $script:MadeStandIns) { Remove-Item -LiteralPath "Function:\$Name" -ErrorAction SilentlyContinue }
 }
