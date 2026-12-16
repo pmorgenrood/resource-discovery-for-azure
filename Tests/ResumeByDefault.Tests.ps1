@@ -316,14 +316,14 @@ function global:Add-Type
     # stopped and the test fails.
     function script:Invoke-Wrapper
     {
-        param([string[]]$Arguments = @(), [int]$Streams = 1, [hashtable]$Environment = @{}, [scriptblock]$EndWhen, [int]$TimeoutSeconds = 300, [switch]$StrictMode, [switch]$KeepLock)
-        $All = @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $script:Wrapper, '-TenantID', $script:Tenant)
+        param([string[]]$Arguments = @(), [int]$Streams = 1, [hashtable]$Environment = @{}, [scriptblock]$EndWhen, [int]$TimeoutSeconds = 300, [switch]$StrictMode, [switch]$KeepLock, [string]$Wrapper = $script:Wrapper)
+        $All = @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $Wrapper, '-TenantID', $script:Tenant)
         if ($Streams -gt 0) { $All += @('-ParallelStreams', [string]$Streams) }
         $All += @($Arguments)
         $Label = ((@($All | Select-Object -Skip 7) + @(if ($StrictMode) { '(strict mode)' })) -join ' ')
         # With -StrictMode the wrapper runs under Set-StrictMode -Version Latest,
         # set by the shell that starts it.
-        if ($StrictMode) { $All = @('-NoLogo', '-NoProfile', '-NonInteractive', '-Command', ("Set-StrictMode -Version Latest; & '{0}' {1}; exit `$LASTEXITCODE" -f $script:Wrapper, (@($All | Select-Object -Skip 5) -join ' '))) }
+        if ($StrictMode) { $All = @('-NoLogo', '-NoProfile', '-NonInteractive', '-Command', ("Set-StrictMode -Version Latest; & '{0}' {1}; exit `$LASTEXITCODE" -f $Wrapper, (@($All | Select-Object -Skip 5) -join ' '))) }
         $Info = [System.Diagnostics.ProcessStartInfo]::new($script:Pwsh)
         foreach ($Arg in @($All)) { $Info.ArgumentList.Add($Arg) }
         $Info.UseShellExecute = $false
@@ -1217,6 +1217,432 @@ Describe 'Resolve-RunStart and its readers' {
         Set-ResumeStateRunId -Path $File -Tenant $Tenant -RunId 'run-2' -NewRun
         (Get-Content -LiteralPath $File -Raw | ConvertFrom-Json).CompletedSubscriptionIds | Should -BeNullOrEmpty
     }
+
+    It 'Get-RunStreamStateFiles lists the files of the run it is given and the files that cannot be read, and leaves out a readable file of another run or with a run id that is not text' {
+        $Dir = Join-Path $script:TestBase ('runfiles-' + [guid]::NewGuid().ToString().Substring(0, 6))
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+        $Tenant = 'tenant-run-files'
+        $Key = Get-TenantFileKey -Tenant $Tenant
+        $Put = { param($N, $Text) Set-Content -LiteralPath (Join-Path $Dir ('.resume-state-{0}-stream-{1}.json' -f $Key, $N)) -Value $Text -Encoding utf8 }
+        & $Put 0 '{"Tenant":"t","StreamId":"0","RunId":"run-a","Completed":[],"FailedAttempts":[],"Reports":[]}'
+        & $Put 1 '{"Tenant":"t","StreamId":"1","RunId":"run-b","Completed":[],"FailedAttempts":[],"Reports":[]}'
+        & $Put 2 '{ cut'
+        & $Put 3 '{"Tenant":"t","StreamId":"3","RunId":5,"Completed":[],"FailedAttempts":[],"Reports":[]}'
+        & $Put 4 '{"Tenant":"t","StreamId":"4","Completed":[],"FailedAttempts":[],"Reports":[]}'
+        & $Put 5 '{"Tenant":"t","StreamId":"5","RunId":"run-b"}'
+        $Of = { param($Run) @(Get-RunStreamStateFiles -InventoryRoot $Dir -Tenant $Tenant -RunId $Run | ForEach-Object { $_.Name } | Sort-Object) }
+        & $Of 'run-a' | Should -Be @(0, 2, 5 | ForEach-Object { '.resume-state-{0}-stream-{1}.json' -f $Key, $_ }) -Because 'file 2 is cut short and file 5 has no Completed list: neither can be read'
+        & $Of 'run-b' | Should -Be @(1, 2, 5 | ForEach-Object { '.resume-state-{0}-stream-{1}.json' -f $Key, $_ })
+        & $Of '' | Should -Be @(2, 4, 5 | ForEach-Object { '.resume-state-{0}-stream-{1}.json' -f $Key, $_ })
+    }
+
+    It 'a completed record is taken out of the files of this run only: a file of another run that lists the same subscription stays as it is' {
+        $Dir = Join-Path $script:TestBase ('clearfiles-' + [guid]::NewGuid().ToString().Substring(0, 6))
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+        $Tenant = 'tenant-clear-files'
+        $Key = Get-TenantFileKey -Tenant $Tenant
+        $Text = { param($Run) '{{"Tenant":"t","StreamId":"0","RunId":"{0}","Completed":["sub-a","sub-b"],"FailedAttempts":[],"Reports":[]}}' -f $Run }
+        $Own = Join-Path $Dir ('.resume-state-{0}-stream-0.json' -f $Key)
+        $Other = Join-Path $Dir ('.resume-state-{0}-stream-1.json' -f $Key)
+        Set-Content -LiteralPath $Own -Value (& $Text 'run-a') -Encoding utf8
+        Set-Content -LiteralPath $Other -Value (& $Text 'run-b') -Encoding utf8
+        $OtherBefore = (Get-FileHash -LiteralPath $Other -Algorithm SHA256).Hash
+        $Stuck = @(Clear-StreamStateCompletions -Files @(Get-RunStreamStateFiles -InventoryRoot $Dir -Tenant $Tenant -RunId 'run-a') -Ids @('sub-a'))
+        $Stuck.Count | Should -Be 0
+        @((Get-Content -LiteralPath $Own -Raw | ConvertFrom-Json).Completed) | Should -Be @('sub-b')
+        (Get-FileHash -LiteralPath $Other -Algorithm SHA256).Hash | Should -Be $OtherBefore
+    }
+
+    It 'the wrapper''s text calls Get-StreamResumeStateFiles at three places only (the fold and the two loops of a new run), and Get-RunStreamStateFiles with the run''s id at three' {
+        $Wrapper = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'Run-AllSubscriptions.ps1') -Raw
+        [regex]::Matches($Wrapper, 'Get-StreamResumeStateFiles -InventoryRoot').Count | Should -Be 3 -Because 'the fold at the start of a run that continues, and the two loops of a new run''s start'
+        [regex]::Matches($Wrapper, 'Get-RunStreamStateFiles -InventoryRoot \$InventoryRoot -Tenant \$ResumeScope -RunId \$RunId').Count | Should -Be 3 -Because 'the end-of-run merge and the two places that take completed records out of the files'
+    }
+
+    It 'Move-OtherRunStreamStateFiles names each file with the UTC time it is given and moves them in the order of their names, the same on a machine set to <Culture>' -ForEach @(
+        @{ Culture = 'en-US' }
+        @{ Culture = 'th-TH' }
+        @{ Culture = 'ar-SA' }
+        @{ Culture = 'da-DK' }
+    ) {
+        $Dir = Join-Path $script:TestBase ('moveaside-' + [guid]::NewGuid().ToString().Substring(0, 6))
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+        $Names = '.resume-state-abc-stream-summary-ab.json', '.resume-state-abc-stream-summary-aab.json', '.resume-state-abc-stream-0.json', '.resume-state-abc-stream-summary-B.json'
+        foreach ($Name in $Names) { [System.IO.File]::WriteAllText((Join-Path $Dir $Name), '{}') }
+        $Files = @($Names | ForEach-Object { [System.IO.FileInfo]::new((Join-Path $Dir $_)) })
+        $Saved = [System.Threading.Thread]::CurrentThread.CurrentCulture
+        try
+        {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo($Culture)
+            $Moves = @(Move-OtherRunStreamStateFiles -Files $Files -Now ([datetime]::new(2026, 12, 17, 15, 4, 5, [System.DateTimeKind]::Utc)))
+        }
+        finally { [System.Threading.Thread]::CurrentThread.CurrentCulture = $Saved }
+        # By character code: the digit, then the capital, then the small letters.
+        $Want = '.resume-state-abc-stream-0.json', '.resume-state-abc-stream-summary-B.json', '.resume-state-abc-stream-summary-aab.json', '.resume-state-abc-stream-summary-ab.json'
+        @($Moves | ForEach-Object { [string]$_.Name }) | Should -Be $Want
+        @($Moves | ForEach-Object { [string]$_.MovedTo }) | Should -Be @($Want | ForEach-Object { $_ + '.other-run-20261217-150405' })
+        @($Moves | Where-Object { $_.NotMoved }) | Should -BeNullOrEmpty
+        foreach ($Move in $Moves) { [System.IO.File]::Exists((Join-Path $Dir $Move.MovedTo)) | Should -BeTrue }
+    }
+
+    It 'Move-OtherRunStreamStateFiles takes the next free name when a name is taken: -2, then -3' {
+        $Dir = Join-Path $script:TestBase ('movetwice-' + [guid]::NewGuid().ToString().Substring(0, 6))
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+        $Name = '.resume-state-abc-stream-0.json'
+        $Now = [datetime]::new(2026, 12, 17, 15, 4, 5, [System.DateTimeKind]::Utc)
+        $Got = @(foreach ($N in 1, 2, 3)
+            {
+                [System.IO.File]::WriteAllText((Join-Path $Dir $Name), ('{{"n":{0}}}' -f $N))
+                Move-OtherRunStreamStateFiles -Files @([System.IO.FileInfo]::new((Join-Path $Dir $Name))) -Now $Now
+            })
+        @($Got | ForEach-Object { [string]$_.MovedTo }) | Should -Be @(($Name + '.other-run-20261217-150405'), ($Name + '.other-run-20261217-150405-2'), ($Name + '.other-run-20261217-150405-3'))
+        @($Got | Where-Object { $_.NotMoved }) | Should -BeNullOrEmpty
+        [System.IO.File]::ReadAllText((Join-Path $Dir ($Name + '.other-run-20261217-150405-3'))) | Should -Be '{"n":3}'
+    }
+
+    It 'Move-OtherRunStreamStateFiles takes the name <Want> when <Case>' -ForEach @(
+        @{ Case = 'the name and -2 to -99 are taken'; Taken = 'files'; Want = '-100' }
+        @{ Case = 'a folder has the name'; Taken = 'folder'; Want = '-2' }
+    ) {
+        $Dir = Join-Path $script:TestBase ('movenames-' + [guid]::NewGuid().ToString().Substring(0, 6))
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+        $Name = '.resume-state-abc-stream-0.json'
+        [System.IO.File]::WriteAllText((Join-Path $Dir $Name), '{"n":1}')
+        $Base = $Name + '.other-run-20261217-150405'
+        if ($Taken -eq 'folder') { New-Item -ItemType Directory -Path (Join-Path $Dir $Base) | Out-Null }
+        else
+        {
+            [System.IO.File]::WriteAllText((Join-Path $Dir $Base), 'taken')
+            foreach ($N in 2..99) { [System.IO.File]::WriteAllText((Join-Path $Dir ('{0}-{1}' -f $Base, $N)), 'taken') }
+        }
+        $Moves = @(Move-OtherRunStreamStateFiles -Files @([System.IO.FileInfo]::new((Join-Path $Dir $Name))) -Now ([datetime]::new(2026, 12, 17, 15, 4, 5, [System.DateTimeKind]::Utc)))
+        $Moves.Count | Should -Be 1
+        $Moves[0].NotMoved | Should -BeFalse
+        [string]$Moves[0].MovedTo | Should -Be ($Base + $Want)
+        [System.IO.File]::ReadAllText((Join-Path $Dir ($Base + $Want))) | Should -Be '{"n":1}'
+        [System.IO.File]::Exists((Join-Path $Dir $Name)) | Should -BeFalse
+        if ($Taken -eq 'folder') { @(Get-ChildItem -LiteralPath (Join-Path $Dir $Base) -Force) | Should -BeNullOrEmpty -Because 'nothing is put into the folder' }
+    }
+
+    It 'Move-OtherRunStreamStateFiles gives a file back as not moved when every name up to -100 is taken, under the error preference the wrapper runs with' {
+        $Dir = Join-Path $script:TestBase ('movefull-' + [guid]::NewGuid().ToString().Substring(0, 6))
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+        $Name = '.resume-state-abc-stream-0.json'
+        [System.IO.File]::WriteAllText((Join-Path $Dir $Name), '{}')
+        $Base = $Name + '.other-run-20261217-150405'
+        [System.IO.File]::WriteAllText((Join-Path $Dir $Base), 'taken')
+        foreach ($N in 2..100) { [System.IO.File]::WriteAllText((Join-Path $Dir ('{0}-{1}' -f $Base, $N)), 'taken') }
+        $Saved = $ErrorActionPreference
+        try
+        {
+            $ErrorActionPreference = 'Continue'
+            $Moves = @(Move-OtherRunStreamStateFiles -Files @([System.IO.FileInfo]::new((Join-Path $Dir $Name))) -Now ([datetime]::new(2026, 12, 17, 15, 4, 5, [System.DateTimeKind]::Utc)) 2>$null)
+        }
+        finally { $ErrorActionPreference = $Saved }
+        $Moves.Count | Should -Be 1
+        $Moves[0].NotMoved | Should -BeTrue
+        [string]$Moves[0].Reason | Should -Be ('every name from {0} to {0}-100 is taken' -f $Base)
+        [System.IO.File]::ReadAllText((Join-Path $Dir $Name)) | Should -Be '{}' -Because 'the file stays under its name'
+    }
+
+    It 'Move-OtherRunStreamStateFiles gives a file it could not move back as not moved, with the reason: <Case>' -ForEach @(
+        @{ Case = 'the rename fails without throwing'; Kind = 'renamefails' }
+        @{ Case = 'the folder of the file cannot be read from it'; Kind = 'nofolder' }
+    ) {
+        $Dir = Join-Path $script:TestBase ('movefail-' + [guid]::NewGuid().ToString().Substring(0, 6))
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+        $Good = Join-Path $Dir '.resume-state-abc-stream-9.json'
+        [System.IO.File]::WriteAllText($Good, '{}')
+        $BadPath = Join-Path $Dir '.resume-state-abc-stream-1.json'
+        [System.IO.File]::WriteAllText($BadPath, '{}')
+        if ($Kind -eq 'renamefails')
+        {
+            $Bad = [System.IO.FileInfo]::new($BadPath)
+            Mock Rename-Item { Write-Error 'stand-in: the file is held open' } -ParameterFilter { [string]$LiteralPath -like '*-stream-1.json' }
+        }
+        else { $Bad = [pscustomobject]@{ Name = '.resume-state-abc-stream-1.json'; FullName = $BadPath; DirectoryName = $null } }
+        # Under the error preference the wrapper runs with (it sets none: Continue),
+        # so a rename that fails without throwing must still come back as not moved.
+        $Saved = $ErrorActionPreference
+        try
+        {
+            $ErrorActionPreference = 'Continue'
+            $Moves = @(Move-OtherRunStreamStateFiles -Files @([System.IO.FileInfo]::new($Good), $Bad) -Now ([datetime]::new(2026, 12, 17, 15, 4, 5, [System.DateTimeKind]::Utc)) 2>$null)
+        }
+        finally { $ErrorActionPreference = $Saved }
+        $Moves.Count | Should -Be 2 -Because 'each file given comes back as one row'
+        [string]$Moves[0].Name | Should -Be '.resume-state-abc-stream-1.json'
+        $Moves[0].NotMoved | Should -BeTrue
+        [string]$Moves[0].Reason | Should -Not -BeNullOrEmpty
+        if ($Kind -eq 'renamefails') { [string]$Moves[0].Reason | Should -Be 'stand-in: the file is held open' }
+        $Moves[0].MovedTo | Should -BeNullOrEmpty
+        [System.IO.File]::Exists($BadPath) | Should -BeTrue -Because 'a file that is named as not moved is still under its name'
+        # The other file is moved all the same.
+        $Moves[1].NotMoved | Should -BeFalse
+        [System.IO.File]::Exists((Join-Path $Dir '.resume-state-abc-stream-9.json.other-run-20261217-150405')) | Should -BeTrue
+    }
+
+    It 'Move-OtherRunStreamStateFiles gives no row for a file that is gone when it is renamed, under the error preference the wrapper runs with, and moves the others' {
+        $Dir = Join-Path $script:TestBase ('movegone-' + [guid]::NewGuid().ToString().Substring(0, 6))
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+        $Good = Join-Path $Dir '.resume-state-abc-stream-9.json'
+        [System.IO.File]::WriteAllText($Good, '{}')
+        $Gone = [System.IO.FileInfo]::new((Join-Path $Dir '.resume-state-abc-stream-1.json'))
+        $Saved = $ErrorActionPreference
+        try
+        {
+            $ErrorActionPreference = 'Continue'
+            $Moves = @(Move-OtherRunStreamStateFiles -Files @([System.IO.FileInfo]::new($Good), $Gone) -Now ([datetime]::new(2026, 12, 17, 15, 4, 5, [System.DateTimeKind]::Utc)) 2>$null)
+            $OnlyGone = @(Move-OtherRunStreamStateFiles -Files @($Gone) -Now ([datetime]::new(2026, 12, 17, 15, 4, 5, [System.DateTimeKind]::Utc)) 2>$null)
+        }
+        finally { $ErrorActionPreference = $Saved }
+        $Moves.Count | Should -Be 1 -Because 'a file that is not there is no file to move'
+        [string]$Moves[0].Name | Should -Be '.resume-state-abc-stream-9.json'
+        $Moves[0].NotMoved | Should -BeFalse
+        [System.IO.File]::Exists((Join-Path $Dir '.resume-state-abc-stream-9.json.other-run-20261217-150405')) | Should -BeTrue
+        $OnlyGone | Should -BeNullOrEmpty
+        @(Get-ChildItem -LiteralPath $Dir -Force | ForEach-Object { $_.Name }) | Should -Be @('.resume-state-abc-stream-9.json.other-run-20261217-150405')
+    }
+
+    It 'Move-OtherRunStreamStateFiles gives no row for a file whose folder is gone when it is renamed, and moves the others' {
+        $Dir = Join-Path $script:TestBase ('movegonedir-' + [guid]::NewGuid().ToString().Substring(0, 6))
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+        $Good = Join-Path $Dir '.resume-state-abc-stream-9.json'
+        [System.IO.File]::WriteAllText($Good, '{}')
+        # The folder of this file is not there, so the file system answers
+        # "folder not found" for it, not "file not found".
+        $GoneDir = Join-Path $Dir 'taken-away'
+        $Gone = [System.IO.FileInfo]::new((Join-Path $GoneDir '.resume-state-abc-stream-1.json'))
+        $Saved = $ErrorActionPreference
+        try
+        {
+            $ErrorActionPreference = 'Continue'
+            $Moves = @(Move-OtherRunStreamStateFiles -Files @([System.IO.FileInfo]::new($Good), $Gone) -Now ([datetime]::new(2026, 12, 17, 15, 4, 5, [System.DateTimeKind]::Utc)) 2>$null)
+            $OnlyGone = @(Move-OtherRunStreamStateFiles -Files @($Gone) -Now ([datetime]::new(2026, 12, 17, 15, 4, 5, [System.DateTimeKind]::Utc)) 2>$null)
+        }
+        finally { $ErrorActionPreference = $Saved }
+        Test-Path -LiteralPath $GoneDir | Should -BeFalse -Because 'the case is a folder that is not there'
+        $Moves.Count | Should -Be 1 -Because 'a file whose folder is not there is no file to move'
+        [string]$Moves[0].Name | Should -Be '.resume-state-abc-stream-9.json'
+        $Moves[0].NotMoved | Should -BeFalse
+        $OnlyGone | Should -BeNullOrEmpty
+        @(Get-ChildItem -LiteralPath $Dir -Force | ForEach-Object { $_.Name }) | Should -Be @('.resume-state-abc-stream-9.json.other-run-20261217-150405')
+    }
+
+    It 'Move-OtherRunStreamStateFiles does not take a file for gone when its folder cannot be searched: the file comes back as not moved, with that reason' -Skip:($IsWindows -or [Environment]::UserName -eq 'root') {
+        $Dir = Join-Path $script:TestBase ('movenoaccess-' + [guid]::NewGuid().ToString().Substring(0, 6))
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+        $Path = Join-Path $Dir '.resume-state-abc-stream-1.json'
+        [System.IO.File]::WriteAllText($Path, '{}')
+        $File = [System.IO.FileInfo]::new($Path)
+        $Saved = $ErrorActionPreference
+        [System.IO.File]::SetUnixFileMode($Dir, [System.IO.UnixFileMode]::None)
+        try
+        {
+            $ErrorActionPreference = 'Continue'
+            $Moves = @(Move-OtherRunStreamStateFiles -Files @($File) -Now ([datetime]::new(2026, 12, 17, 15, 4, 5, [System.DateTimeKind]::Utc)) 2>$null)
+        }
+        finally
+        {
+            $ErrorActionPreference = $Saved
+            [System.IO.File]::SetUnixFileMode($Dir, [System.IO.UnixFileMode]'UserRead, UserWrite, UserExecute')
+        }
+        $Moves.Count | Should -Be 1 -Because 'the file is there; it only cannot be looked at'
+        [string]$Moves[0].Name | Should -Be '.resume-state-abc-stream-1.json'
+        $Moves[0].NotMoved | Should -BeTrue
+        $Moves[0].MovedTo | Should -BeNullOrEmpty
+        [string]$Moves[0].Reason | Should -BeLike '*denied*' -Because 'the reason is what the rename said'
+        @(Get-ChildItem -LiteralPath $Dir -Force | ForEach-Object { $_.Name }) | Should -Be @('.resume-state-abc-stream-1.json')
+    }
+
+    It 'Write-OtherRunStreamMoveLines prints the lead line and one line for each file that was moved, and none for a file that was not' {
+        $Moves = @(
+            [pscustomobject]@{ Name = 'file-1.json'; MovedTo = $null; Reason = 'it is held open'; NotMoved = $true }
+            [pscustomobject]@{ Name = 'file-9.json'; MovedTo = 'file-9.json.other-run-20261217-150405'; Reason = $null; NotMoved = $false }
+        )
+        $Lines = @(Write-OtherRunStreamMoveLines -Moves $Moves 6>&1 | ForEach-Object { [string]$_ })
+        $Lines | Should -Be @(
+            'Per-stream state files of another run were in this folder. This run does not use them: not their completed subscriptions, not their reports and not their retry counts.'
+            '  file-9.json was moved aside to file-9.json.other-run-20261217-150405, kept for inspection; no run reads it again.'
+        )
+        @(Write-OtherRunStreamMoveLines -Moves @($Moves[0]) 6>&1 | ForEach-Object { [string]$_ }) | Should -Be @($Lines[0]) -Because 'the lead line is printed also when no file could be moved'
+        @(Write-OtherRunStreamMoveLines -Moves @() 6>&1) | Should -BeNullOrEmpty -Because 'with no file of another run there is nothing to say'
+    }
+
+    It 'the name of a file that is moved aside holds the UTC time on a machine whose clock is set to another time zone' {
+        try { $null = [System.TimeZoneInfo]::FindSystemTimeZoneById('Pacific/Auckland') }
+        catch { Set-ItResult -Skipped -Because 'this system has no time zone Pacific/Auckland'; return }
+        $Dir = Join-Path $script:TestBase ('movezone-' + [guid]::NewGuid().ToString().Substring(0, 6))
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $Dir '.resume-state-abc-stream-0.json'), '{}')
+        $Script = Join-Path $Dir 'move.ps1'
+        Set-Content -LiteralPath $Script -Encoding utf8 -Value @'
+param([string]$RepoRoot, [string]$Dir)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $RepoRoot 'Functions/Common.Functions.ps1')
+. (Join-Path $RepoRoot 'Functions/RunAllSubscriptions.Functions.ps1')
+$Before = [datetime]::UtcNow
+$Move = @(Move-OtherRunStreamStateFiles -Files @([System.IO.FileInfo]::new((Join-Path $Dir '.resume-state-abc-stream-0.json'))))[0]
+[pscustomobject]@{ Zone = [System.TimeZoneInfo]::Local.Id; OffsetHours = [System.TimeZoneInfo]::Local.GetUtcOffset($Before).TotalHours; MovedTo = [string]$Move.MovedTo; Before = $Before.ToString('yyyyMMdd-HHmmss', [cultureinfo]::InvariantCulture); After = [datetime]::UtcNow.ToString('yyyyMMdd-HHmmss', [cultureinfo]::InvariantCulture) } | ConvertTo-Json -Compress
+'@
+        $OldZone = $env:TZ
+        try
+        {
+            $env:TZ = 'Pacific/Auckland'
+            $Out = & $script:Pwsh -NoLogo -NoProfile -NonInteractive -File $Script -RepoRoot $script:RepoRoot -Dir $Dir
+            $Code = $LASTEXITCODE
+        }
+        finally { if ($null -eq $OldZone) { Remove-Item -Path Env:TZ -ErrorAction SilentlyContinue } else { $env:TZ = $OldZone } }
+        $Code | Should -Be 0 -Because (@($Out) -join ' ')
+        $Got = @($Out)[-1] | ConvertFrom-Json
+        [math]::Abs([double]$Got.OffsetHours) | Should -BeGreaterThan 11 -Because 'the child ran with a clock far from UTC'
+        $Stamp = ([string]$Got.MovedTo) -replace '^.*\.other-run-', ''
+        $Stamp | Should -Match '^\d{8}-\d{6}$'
+        ([string]::CompareOrdinal($Stamp, [string]$Got.Before) -ge 0 -and [string]::CompareOrdinal($Stamp, [string]$Got.After) -le 0) | Should -BeTrue -Because ('the name holds {0}; UTC was {1} to {2}' -f $Stamp, $Got.Before, $Got.After)
+    }
+
+    It 'Test-StreamStateRunId: <Case>' -ForEach @(
+        @{ Case = 'a file with the run''s id is the run''s own'; File = '{"StreamId":"0","RunId":"run-x","Completed":[]}'; RunId = 'run-x'; Own = $true }
+        @{ Case = 'a file with another run id is another run''s'; File = '{"StreamId":"0","RunId":"run-y","Completed":[]}'; RunId = 'run-x'; Own = $false }
+        @{ Case = 'a file with no run id belongs to a resume state with no run id'; File = '{"StreamId":"0","Completed":[]}'; RunId = ''; Own = $true }
+        @{ Case = 'a file with a run id does not belong to a resume state with no run id'; File = '{"StreamId":"0","RunId":"run-y","Completed":[]}'; RunId = ''; Own = $false }
+        @{ Case = 'a file with no run id beside a run that has one is another run''s'; File = '{"StreamId":"0","Completed":[]}'; RunId = 'run-x'; Own = $false }
+        @{ Case = 'the file for rows only the stream summaries hold, with no RunId key and named after the run, is the run''s own'; File = '{"StreamId":"summary-run-x","Completed":[]}'; RunId = 'run-x'; Own = $true }
+        @{ Case = 'that file named after another run is another run''s'; File = '{"StreamId":"summary-run-y","Completed":[]}'; RunId = 'run-x'; Own = $false }
+        @{ Case = 'that file named after the run in other letter case is another run''s'; File = '{"StreamId":"summary-RUN-X","Completed":[]}'; RunId = 'run-x'; Own = $false }
+        @{ Case = 'that file with a RunId key that is null is another run''s'; File = '{"StreamId":"summary-run-x","RunId":null,"Completed":[]}'; RunId = 'run-x'; Own = $false }
+        @{ Case = 'that file with another run id in its RunId key is another run''s'; File = '{"StreamId":"summary-run-x","RunId":"run-y","Completed":[]}'; RunId = 'run-x'; Own = $false }
+        @{ Case = 'a file whose StreamId only starts like the run''s summary name is another run''s'; File = '{"StreamId":"summary-run-x-2","Completed":[]}'; RunId = 'run-x'; Own = $false }
+        @{ Case = 'a file with a run id that is a number belongs to no run'; File = '{"StreamId":"0","RunId":5,"Completed":[]}'; RunId = '5'; Own = $false }
+    ) {
+        Test-StreamStateRunId -State ($File | ConvertFrom-Json) -RunId $RunId | Should -Be $Own
+    }
+
+    It 'Save-StreamSummaryOnlyState writes the run id and the run''s record, and a start that finds no state file reads the file and a stream''s file of the run as one record' {
+        $Dir = Join-Path $script:TestBase ('summaryonly-' + [guid]::NewGuid().ToString().Substring(0, 6))
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+        $Tenant = 'tenant-summary-only'
+        $Started = [datetime]::UtcNow.AddMinutes(-5)
+        $Info = New-ResumeRunInfo -StartedAt $Started -Settings (Get-RunDataSettings) -Window (ConvertFrom-ConsumptionWindowArgument -Start '2026-10-01' -End '2026-10-31')
+        $Record = [pscustomobject]@{ RunId = 'run-summary'; Info = $Info; NewRun = $true }
+        # A stream's own file for the same run, written as a stream writes it.
+        Set-Variable -Name TenantID -Value $Tenant
+        Set-Variable -Name StreamId -Value '0'
+        Set-Variable -Name RunId -Value 'run-summary'
+        Set-Variable -Name StreamRunRecord -Value (ConvertTo-Json -InputObject $Info -Depth 4 -Compress | ConvertFrom-Json)
+        Write-StreamState -Path (Join-Path $Dir ('.resume-state-{0}-stream-0.json' -f (Get-TenantFileKey -Tenant $Tenant))) -Completed @('sub-a') -FailedAttempts @() -Reports @()
+        $Path = Save-StreamSummaryOnlyState -InventoryRoot $Dir -Tenant $Tenant -RunId 'run-summary' -RunRecord $Record -CompletedIds @('sub-b') -FailedAttempts @()
+        $Path | Should -Not -BeNullOrEmpty
+        $Obj = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+        $Obj.RunId | Should -Be 'run-summary'
+        $Obj.PSObject.Properties['RunStartedAt'] | Should -Not -BeNullOrEmpty
+        $Obj.PSObject.Properties['RunSettings'] | Should -Not -BeNullOrEmpty
+        $Obj.PSObject.Properties['ConsumptionWindowStart'] | Should -Not -BeNullOrEmpty
+        Test-StreamStateRunId -State (Read-StreamResumeStateFile -Path $Path) -RunId 'run-summary' | Should -BeTrue
+        $Read = Read-StreamRunInfo -InventoryRoot $Dir -Tenant $Tenant -MainExists $false
+        @($Read.Conflict).Count | Should -Be 0 -Because 'both files give one record, compared as text'
+        $Read.HasRecord | Should -BeTrue
+        $Read.RunId | Should -Be 'run-summary'
+        @($Read.Files).Count | Should -Be 2
+    }
+
+    It 'Save-StreamSummaryOnlyState names the reason when its write fails without throwing, under the error preference the wrapper runs with, and leaves no file' {
+        $Dir = Join-Path $script:TestBase ('summaryfail-' + [guid]::NewGuid().ToString().Substring(0, 6))
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+        Mock Set-Content { Write-Error 'stand-in: no space left on the disk' } -ParameterFilter { [string]$LiteralPath -like '*-stream-summary-*.tmp' }
+        $Saved = $ErrorActionPreference
+        try
+        {
+            $ErrorActionPreference = 'Continue'
+            $Out = @(Save-StreamSummaryOnlyState -InventoryRoot $Dir -Tenant 'tenant-summary-fail' -RunId 'run-f' -CompletedIds @('sub-a') -FailedAttempts @() 6>&1 2>$null)
+        }
+        finally { $ErrorActionPreference = $Saved }
+        @($Out | Where-Object { $_ -isnot [System.Management.Automation.InformationRecord] -and $null -ne $_ }) | Should -BeNullOrEmpty -Because 'no path comes back'
+        @($Out | Where-Object { $_ -is [System.Management.Automation.InformationRecord] } | ForEach-Object { [string]$_ } | Where-Object { $_ -like 'WARNING: Failed to write the stream resume state file *: stand-in: no space left on the disk' }).Count | Should -Be 1
+        @(Get-ChildItem -LiteralPath $Dir -Force -File) | Should -BeNullOrEmpty
+    }
+
+    It 'the file for rows that only the stream summaries hold and a stream''s file give a later start one record: <Case>, time zone <Zone>' -ForEach @(
+        @{ Case = 'the record of a new run'; Kind = 'new'; Zone = 'UTC' }
+        @{ Case = 'the record of a new run'; Kind = 'new'; Zone = 'Pacific/Auckland' }
+        @{ Case = 'the stored record of a run that continues, with four settings'; Kind = 'stored'; Zone = 'UTC' }
+        @{ Case = 'the stored record of a run that continues, with four settings'; Kind = 'stored'; Zone = 'Pacific/Auckland' }
+    ) {
+        try { $null = [System.TimeZoneInfo]::FindSystemTimeZoneById($Zone) }
+        catch { Set-ItResult -Skipped -Because ('this system has no time zone {0}' -f $Zone); return }
+        $Dir = Join-Path $script:TestBase ('summaryzone-' + [guid]::NewGuid().ToString().Substring(0, 6))
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+        # Run in a process of its own, so the time zone is that process's. The
+        # record is the one New-ResumeRunRecord makes, as the run holds it; the
+        # stream's file gets it after its trip through JSON, as a stream is given it.
+        $Script = Join-Path $Dir 'two-files.ps1'
+        Set-Content -LiteralPath $Script -Encoding utf8 -Value @'
+param([string]$RepoRoot, [string]$Dir, [string]$Kind)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $RepoRoot 'Functions/Common.Functions.ps1')
+. (Join-Path $RepoRoot 'Functions/RunAllSubscriptions.Functions.ps1')
+$Tenant = 'tenant-summary-only'
+$StatePath = Get-ResumeStatePath -InventoryRoot $Dir -Tenant $Tenant
+$Settings = Get-RunDataSettings
+if ($Kind -eq 'stored')
+{
+    $Started = [datetime]::UtcNow.AddHours(-2).ToString('o', [cultureinfo]::InvariantCulture)
+    Set-Content -LiteralPath $StatePath -Encoding utf8 -Value ('{{"TenantID":"{0}","RunId":"run-stored","RunStartedAt":"{1}","RunSettings":{{"Obfuscate":false,"SkipMetrics":false,"SkipConsumption":false,"IncludeDisabled":false}},"ConsumptionWindowStart":"2026-10-01","ConsumptionWindowEnd":"2026-10-31","CompletedSubscriptionIds":[],"FailedAttempts":[]}}' -f $Tenant, $Started)
+    $Stored = Read-ResumeRunInfo -Path $StatePath -Tenant $Tenant
+    $Record = New-ResumeRunRecord -Start ([pscustomobject]@{ Mode = 'Continue'; Reason = 'continue' }) -StoredRun $Stored -StoredRunId 'run-stored' -StartedAt (Get-Date) -Settings $Settings -Window $Stored.Window
+    Remove-Item -LiteralPath $StatePath -Force
+}
+else
+{
+    $Stored = Read-ResumeRunInfo -Path $StatePath -Tenant $Tenant
+    $Record = New-ResumeRunRecord -Start ([pscustomobject]@{ Mode = 'New'; Reason = 'none' }) -StoredRun $Stored -StoredRunId '' -StartedAt (Get-Date) -Settings $Settings -Window (ConvertFrom-ConsumptionWindowArgument -Start '2026-10-01' -End '2026-10-31')
+}
+$TenantID = $Tenant; $StreamId = '0'; $RunId = [string]$Record.RunId
+$StreamRunRecord = ConvertTo-Json -InputObject $Record.Info -Depth 4 -Compress | ConvertFrom-Json
+Write-StreamState -Path (Get-ResumeStatePath -InventoryRoot $Dir -Tenant $Tenant -Stream '0') -Completed @('sub-a') -FailedAttempts @() -Reports @()
+$Path = Save-StreamSummaryOnlyState -InventoryRoot $Dir -Tenant $Tenant -RunId $RunId -RunRecord $Record -CompletedIds @('sub-b') -FailedAttempts @()
+$Read = Read-StreamRunInfo -InventoryRoot $Dir -Tenant $Tenant -MainExists $false
+$View = Get-RunStartView -InventoryRoot $Dir -ResumeStateFile $StatePath -Key $Tenant -Resume $true -ResumeFailedOnly $false -Fresh $false -Settings $Settings
+$Own = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+[pscustomobject]@{
+    Zone         = [System.TimeZoneInfo]::Local.Id
+    RunId        = [string]$Read.RunId
+    OwnRunId     = [string]$Own.RunId
+    HasRecord    = [bool]$Read.HasRecord
+    Conflict     = @($Read.Conflict).Count
+    Files        = @($Read.Files).Count
+    Mode         = [string]$View.RunStart.Mode
+    SettingsKeys = (@($Own.RunSettings.PSObject.Properties.Name) -join ',')
+} | ConvertTo-Json -Compress
+'@
+        $OldZone = $env:TZ
+        try
+        {
+            $env:TZ = $Zone
+            $Out = & $script:Pwsh -NoLogo -NoProfile -NonInteractive -File $Script -RepoRoot $script:RepoRoot -Dir $Dir -Kind $Kind
+            $Code = $LASTEXITCODE
+        }
+        finally { if ($null -eq $OldZone) { Remove-Item -Path Env:TZ -ErrorAction SilentlyContinue } else { $env:TZ = $OldZone } }
+        $Code | Should -Be 0 -Because (@($Out) -join ' ')
+        $Got = @($Out)[-1] | ConvertFrom-Json
+        if (-not $IsWindows) { $Got.Zone | Should -Be $Zone }
+        $Got.Conflict | Should -Be 0 -Because 'both files give one record, compared as text'
+        $Got.HasRecord | Should -BeTrue
+        $Got.Files | Should -Be 2
+        $Got.RunId | Should -Be $Got.OwnRunId
+        $Got.Mode | Should -Be 'Continue' -Because 'a -Resume continues that run and stops for no conflict of records'
+        if ($Kind -eq 'stored')
+        {
+            $Got.RunId | Should -Be 'run-stored'
+            $Got.SettingsKeys | Should -Be 'Obfuscate,SkipMetrics,SkipConsumption,IncludeDisabled' -Because 'the record is the stored one as read back'
+        }
+    }
+
+    It 'the wrapper''s text passes the run''s id and record at both calls that write the file for rows that only the stream summaries hold' {
+        $Wrapper = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'Run-AllSubscriptions.ps1') -Raw
+        [regex]::Matches($Wrapper, '= Save-StreamSummaryOnlyState ').Count | Should -Be 2
+        [regex]::Matches($Wrapper, '= Save-StreamSummaryOnlyState -InventoryRoot \$InventoryRoot -Tenant \$ResumeScope -RunId \$RunId -RunRecord \$RunRecord -CompletedIds ').Count | Should -Be 2 -Because 'the record every write of the resume state carries, not one made at the call'
+    }
 }
 
 Describe 'What the README and the run say to do when a run without -Resume continues the unfinished run' {
@@ -1387,7 +1813,7 @@ Describe 'What the README and the run say to do when a run without -Resume conti
             (& $Said $File) | Should -Not -Match 'cannot be read or is ahead|be read or is ahead|or is ahead\)' -Because $File
         }
         $Functions.Contains('A new run (Resolve-RunStart chose New) writes a new id at its start; a run that continues the unfinished run, with or without -Resume, and -ResumeFailedOnly keep this one.') | Should -BeTrue
-        $Wrapper.Contains('The startup fold below reads every per-stream file of the run''s key (Get-StreamResumeStateFiles); the end-of-run merge uses only the per-stream files that carry this run''s id (Test-StreamStateRunId).') | Should -BeTrue
+        $Wrapper.Contains('The startup fold and the end-of-run merge use only the per-stream files that carry this run''s id (Test-StreamStateRunId); a file of another run is moved aside where the run begins to collect (Move-OtherRunStreamStateFilesOrStop).') | Should -BeTrue
         # As the code does: the startup fold lists every per-stream file of the key.
         $script:AdviceWrapperText | Should -Match ([regex]::Escape('$StrandedStreamFiles = @(Get-StreamResumeStateFiles -InventoryRoot $InventoryRoot -Tenant $ResumeScope)'))
     }
@@ -1742,7 +2168,7 @@ Describe 'The run record in every per-stream state file' -Skip:$IsWindows {
         # -ResumeMaxAgeDays) removes the per-stream files of an earlier run as stale at its
         # start, after it merges their retry entries; it does not name them as
         # another run's.
-        @($R2.Text | Where-Object { $_ -like 'Removed the per-stream state files*' -or $_ -like '*written by another run*' }) | Should -BeNullOrEmpty
+        @($R2.Text | Where-Object { $_ -like '* was moved aside to *' -or $_ -like '*written by another run*' }) | Should -BeNullOrEmpty
         script:Read-State | Should -BeNullOrEmpty
         @(script:Get-StreamFiles) | Should -BeNullOrEmpty
         $R3 = script:Invoke-Wrapper -Streams 1
@@ -1802,7 +2228,7 @@ Describe 'The run record in every per-stream state file' -Skip:$IsWindows {
         @(script:Get-Calls | Where-Object { $_ -notlike '*|SkipMetrics=False|*' }) | Should -BeNullOrEmpty
         # #38: removed as stale at the start of the run, without naming them as
         # another run's (see the test above).
-        @($R1.Text | Where-Object { $_ -like 'Removed the per-stream state files*' -or $_ -like '*written by another run*' }) | Should -BeNullOrEmpty
+        @($R1.Text | Where-Object { $_ -like '* was moved aside to *' -or $_ -like '*written by another run*' }) | Should -BeNullOrEmpty
         script:Read-State | Should -BeNullOrEmpty
         @(script:Get-StreamFiles) | Should -BeNullOrEmpty
         $R2 = script:Invoke-Wrapper -Streams 1
@@ -2315,5 +2741,493 @@ Describe 'Collecting the subscriptions past the retry limit with -RetryLimitReac
         $R.ExitCode | Should -Be 0
         $R.Text | Should -Contain '-RetryLimitReached: this run starts a new run, which collects every subscription, so the switch changes nothing.'
         script:Get-Collected $R | Should -Be (script:Get-Ids 'A', 'B')
+    }
+}
+
+Describe 'A run that continues takes nothing from another run''s per-stream files' -Skip:$IsWindows {
+    BeforeAll {
+        function script:Get-StreamKey { [System.Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes(([string]$script:Tenant).Trim().ToLowerInvariant()))).Substring(0, 12).ToLowerInvariant() }
+        # A per-stream state file that another run wrote: the run id, the run's
+        # record (30 days old) and the lists of a stream's file, with a report zip
+        # for each completed subscription (letters). Returns its path.
+        function script:New-OtherRunFile
+        {
+            param([int]$Stream, [string[]]$Completed = @(), [string[]]$Failed = @(), [int]$Attempts = 2, [string]$RunId = 'run-other')
+            $Name = '.resume-state-{0}-stream-{1}.json' -f (script:Get-StreamKey), $Stream
+            script:New-InterruptedStreamState -Streams @{ $Stream = @($Completed) } -Names @{ $Stream = $Name }
+            $Path = Join-Path $script:Root $Name
+            $Obj = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+            $Started = [datetime]::UtcNow.AddDays(-30)
+            $Obj | Add-Member -NotePropertyName RunId -NotePropertyValue $RunId -Force
+            $Obj | Add-Member -NotePropertyName RunStartedAt -NotePropertyValue $Started.ToString('o', [cultureinfo]::InvariantCulture) -Force
+            $Obj | Add-Member -NotePropertyName RunSettings -NotePropertyValue ([pscustomobject]@{ Obfuscate = $false; SkipMetrics = $false; SkipConsumption = $false; IncludeDisabled = $false; IncludeNetworkResources = $false }) -Force
+            $Obj | Add-Member -NotePropertyName ConsumptionWindowStart -NotePropertyValue $Started.AddDays(-31).ToString('yyyy-MM-dd', [cultureinfo]::InvariantCulture) -Force
+            $Obj | Add-Member -NotePropertyName ConsumptionWindowEnd -NotePropertyValue $Started.AddDays(-1).ToString('yyyy-MM-dd', [cultureinfo]::InvariantCulture) -Force
+            $Obj | Add-Member -NotePropertyName FailedAttempts -NotePropertyValue @($Failed | ForEach-Object { [pscustomobject]@{ Id = $script:Subs[$_].Id; Name = $script:Subs[$_].Name; LastFailedAt = (Get-Date).ToString('o'); Reason = 'another run failed it'; Attempts = $Attempts } }) -Force
+            $Obj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $Path -Encoding utf8
+            return $Path
+        }
+        # A copy of the tool. -RefuseRenameOf: the rename of a file whose path is
+        # like the pattern is refused. -GoneBeforeMove: a file of another run whose
+        # name is like the pattern is taken out right before the run moves such
+        # files aside (it was there when the run made its list). -DropFileOnCollect: while the subscription
+        # $env:RDA_TEST_DROP_FOR is collected, the file $env:RDA_TEST_DROP_SRC is
+        # copied to $env:RDA_TEST_DROP_DST (a file that comes while a run goes).
+        function script:New-ToolCopy
+        {
+            param([string]$RefuseRenameOf, [string]$GoneBeforeMove, [switch]$DropFileOnCollect)
+            $Tool = Join-Path $script:TestBase ('tool-copy-' + [guid]::NewGuid().ToString().Substring(0, 6))
+            Copy-Item -LiteralPath $script:ToolRoot -Destination $Tool -Recurse -Force
+            if ($RefuseRenameOf)
+            {
+                Add-Content -LiteralPath (Join-Path $Tool 'Functions/RunAllSubscriptions.Functions.ps1') -Encoding utf8 -Value (@'
+
+function Rename-Item
+{
+    [CmdletBinding()] param([string]$LiteralPath, [string]$NewName)
+    if ($LiteralPath -like 'PATTERN') { throw 'stand-in: the rename is refused' }
+    Microsoft.PowerShell.Management\Rename-Item -LiteralPath $LiteralPath -NewName $NewName
+}
+'@).Replace('PATTERN', $RefuseRenameOf)
+            }
+            if ($GoneBeforeMove)
+            {
+                Add-Content -LiteralPath (Join-Path $Tool 'Functions/RunAllSubscriptions.Functions.ps1') -Encoding utf8 -Value (@'
+
+$script:TestMoveOrStop = ${function:Move-OtherRunStreamStateFilesOrStop}
+function Move-OtherRunStreamStateFilesOrStop
+{
+    param([object]$Files)
+    foreach ($One in @($Files | Where-Object { $null -ne $_ -and $_.Name -like 'PATTERN' })) { Microsoft.PowerShell.Management\Remove-Item -LiteralPath $One.FullName -Force }
+    & $script:TestMoveOrStop -Files $Files
+}
+'@).Replace('PATTERN', $GoneBeforeMove)
+            }
+            if ($DropFileOnCollect)
+            {
+                $Collector = Join-Path $Tool 'ResourceInventory.ps1'
+                $Text = Get-Content -LiteralPath $Collector -Raw
+                if (-not $Text.StartsWith('param(')) { throw 'expected the stand-in collector to start with its parameter line' }
+                $Hook = "if (`$env:RDA_TEST_DROP_FOR -eq `$SubscriptionID) { Copy-Item -LiteralPath `$env:RDA_TEST_DROP_SRC -Destination `$env:RDA_TEST_DROP_DST -Force }`n"
+                Set-Content -LiteralPath $Collector -Value ($Text.Insert($Text.IndexOf("`n") + 1, $Hook)) -Encoding utf8 -NoNewline
+            }
+            return $Tool
+        }
+        # The files a run moved aside: <name>.other-run-<time>.
+        function script:Get-OtherRunAside { @(Get-ChildItem -LiteralPath $script:Root -Force -File | Where-Object { $_.Name -like '*-stream-*.other-run-*' } | Sort-Object Name) }
+        function script:Get-Hash { param([string]$Path) (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
+        $script:AsideLead = 'Per-stream state files of another run were in this folder. This run does not use them: not their completed subscriptions, not their reports and not their retry counts.'
+    }
+    BeforeEach { script:New-Case }
+    AfterEach { script:Write-FailedCaseRuns }
+
+    It 'with <Switch> it keeps no completed subscription, report or failure of the file, moves the file aside whole, and the next run is a new run' -ForEach @(@{ Switch = '-Resume' }, @{ Switch = 'no switch' }) {
+        # Run X: A and B complete, C hangs. Another run's file lists D as
+        # completed (with its report) and A as failed twice.
+        script:Invoke-InterruptedRun -Streams 1
+        $Other = script:New-OtherRunFile -Stream 7 -Completed 'D' -Failed 'A'
+        $Name = Split-Path -Path $Other -Leaf
+        $Hash = script:Get-Hash $Other
+        $R = script:Invoke-Wrapper -Arguments @(if ($Switch -eq '-Resume') { '-Resume' }) -Streams 1
+        $R.ExitCode | Should -Be 0
+        # A stays completed; D is collected by this run, under its own cost window.
+        script:Get-Collected $R | Should -Be (script:Get-Ids 'C', 'D')
+        script:Test-CleanLine $R | Should -BeTrue
+        script:Get-NewestBundleReportIds | Should -Be (script:Get-Ids 'A', 'B', 'C', 'D')
+        @(script:Get-ZipEntries | Where-Object { $_.Zip -like 'AllSubscriptions_*' -and $_.Name -like '*20260101000000000sub-d*' }) | Should -BeNullOrEmpty -Because 'the other run''s report of D is not carried into this run''s consolidated zip'
+        @($R.Text | Where-Object { $_ -like 'Recovered per-stream state*' }) | Should -BeNullOrEmpty
+        $Aside = @(script:Get-OtherRunAside)
+        $Aside.Count | Should -Be 1
+        $Aside[0].Name | Should -BeLike ($Name + '.other-run-*')
+        script:Get-Hash $Aside[0].FullName | Should -Be $Hash
+        Test-Path -LiteralPath $Other | Should -BeFalse
+        $R.Text | Should -Contain $script:AsideLead
+        $R.Text | Should -Contain ('  {0} was moved aside to {1}, kept for inspection; no run reads it again.' -f $Name, $Aside[0].Name)
+        @($R.Text | Where-Object { $_ -like '*written by another run*' }) | Should -BeNullOrEmpty
+        # The next run: nothing is unfinished, no run reads the moved file, and it stays.
+        $R2 = script:Invoke-Wrapper -Streams 1
+        $R2.ExitCode | Should -Be 0
+        script:Get-StartLines $R2 | Should -Be @('Starting a new run.')
+        script:Get-Hash $Aside[0].FullName | Should -Be $Hash
+    }
+
+    It 'the file for rows only the stream summaries hold that an earlier version wrote for this run (no RunId key, named after the run) is the run''s own: <Case>' -ForEach @(
+        @{ Case = 'a failed row only it holds is retried by -ResumeFailedOnly'; Kind = 'failed' }
+        @{ Case = 'a completed row only it holds is kept by -Resume'; Kind = 'done' }
+    ) {
+        # Run X: A and B complete, C hangs. Beside its state the file for rows
+        # only the stream summaries hold, as an earlier version wrote it.
+        script:Invoke-InterruptedRun -Streams 1
+        $RunId = [string](script:Read-StateFile).RunId
+        $RunId | Should -Not -BeNullOrEmpty
+        $Name = '.resume-state-{0}-stream-summary-{1}.json' -f (script:Get-StreamKey), $RunId
+        $Path = Join-Path $script:Root $Name
+        if ($Kind -eq 'failed')
+        {
+            [ordered]@{ Tenant = $script:Tenant; StreamId = ('summary-{0}' -f $RunId); Completed = @(); FailedAttempts = @([pscustomobject]@{ Id = $script:Subs['D'].Id; Name = $script:Subs['D'].Name; LastFailedAt = (Get-Date).ToString('o'); Reason = 'a row only the stream summary held'; Attempts = 1 }) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Path -Encoding utf8
+            $P = script:Invoke-Wrapper -Arguments '-PreflightOnly', '-Resume' -Streams 1
+            @($P.Text | Where-Object { $_ -like '*another run wrote it*' }) | Should -BeNullOrEmpty
+            $R = script:Invoke-Wrapper -Arguments '-ResumeFailedOnly' -Streams 1
+            script:Get-Collected $R | Should -Be (script:Get-Ids 'C', 'D')
+        }
+        else
+        {
+            script:New-InterruptedStreamState -Streams @{ 99 = @('D') } -Names @{ 99 = $Name }
+            $Obj = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+            $Obj.StreamId = ('summary-{0}' -f $RunId)
+            $Obj.PSObject.Properties['RunId'] | Should -BeNullOrEmpty
+            $Obj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $Path -Encoding utf8
+            $R = script:Invoke-Wrapper -Arguments '-Resume' -Streams 1
+            script:Get-Collected $R | Should -Be (script:Get-Ids 'C')
+            script:Get-NewestBundleReportIds | Should -Be (script:Get-Ids 'A', 'B', 'C', 'D')
+        }
+        @($R.Text | Where-Object { $_ -eq $script:AsideLead -or $_ -like '* was moved aside to *' }) | Should -BeNullOrEmpty
+        @(script:Get-OtherRunAside) | Should -BeNullOrEmpty
+    }
+
+    It 'the files of another run are moved aside on a machine with no language data (DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1), in the order of their names' {
+        script:Invoke-InterruptedRun -Streams 1
+        $Other = @(script:New-OtherRunFile -Stream 8 -Completed 'D'; script:New-OtherRunFile -Stream 7 -Failed 'A')
+        $Names = @($Other | ForEach-Object { Split-Path -Path $_ -Leaf } | Sort-Object)
+        $R = script:Invoke-Wrapper -Arguments '-Resume' -Streams 1 -Environment @{ DOTNET_SYSTEM_GLOBALIZATION_INVARIANT = '1' }
+        $R.ExitCode | Should -Be 0
+        script:Get-Collected $R | Should -Be (script:Get-Ids 'C', 'D')
+        $R.Text | Should -Contain $script:AsideLead
+        $Aside = @(script:Get-OtherRunAside)
+        $Aside.Count | Should -Be 2
+        $MoveLines = @($R.Text | Where-Object { $_ -like '* was moved aside to *' })
+        $MoveLines.Count | Should -Be 2
+        $MoveLines[0] | Should -BeLike ('  {0} was moved aside to *' -f $Names[0])
+        $MoveLines[1] | Should -BeLike ('  {0} was moved aside to *' -f $Names[1])
+        foreach ($Path in $Other) { Test-Path -LiteralPath $Path | Should -BeFalse }
+        # Not held here: the end of every run on such a machine prints an error
+        # of another step (its sort of the subscriptions kept for the network
+        # stop asks for en-US), which is not the move's.
+    }
+
+    It 'with -ResumeFailedOnly it retries only its own retry list and takes no completed subscription of the file' {
+        script:Invoke-InterruptedRun -Streams 1
+        $Other = script:New-OtherRunFile -Stream 7 -Completed 'D' -Failed 'A'
+        $Hash = script:Get-Hash $Other
+        $R = script:Invoke-Wrapper -Arguments '-ResumeFailedOnly' -Streams 1
+        script:Get-Collected $R | Should -Be (script:Get-Ids 'C')
+        script:Get-StateCompleted | Should -Be (script:Get-Ids 'A', 'B', 'C') -Because 'C is retried and completes; D is the other run''s, and A stays completed'
+        @(script:Get-OtherRunAside).Count | Should -Be 1
+        script:Get-Hash (script:Get-OtherRunAside)[0].FullName | Should -Be $Hash
+        @(script:Get-StreamFiles) | Should -BeNullOrEmpty
+    }
+
+    It 'a retry entry of the file adds no failed run: C fails once in this run and counts the runs of its own state only' {
+        script:Invoke-InterruptedRun -Streams 1
+        $Own = @((script:Read-StateFile).FailedAttempts | Where-Object { $_.Id -eq $script:Subs['C'].Id })
+        $Own.Count | Should -Be 1
+        $Before = [int]$Own[0].Attempts
+        $null = script:New-OtherRunFile -Stream 7 -Failed 'C' -Attempts 5
+        script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -Fail 'C'
+        $R = script:Invoke-Wrapper -Arguments '-Resume' -Streams 1
+        script:Get-Collected $R | Should -Be (script:Get-Ids 'C', 'D')
+        $After = @((script:Read-StateFile).FailedAttempts | Where-Object { $_.Id -eq $script:Subs['C'].Id })
+        [int]$After[0].Attempts | Should -Be ($Before + 1) -Because 'one more run for this run''s own collection of C'
+    }
+
+    It 'a new run (-Fresh) still takes the retry entry of every per-stream file, another run''s too, the higher count, and removes the file' {
+        script:Invoke-InterruptedRun -Streams 1
+        $Own = @((script:Read-StateFile).FailedAttempts | Where-Object { $_.Id -eq $script:Subs['C'].Id })
+        $Own.Count | Should -Be 1
+        [int]$Own[0].Attempts | Should -BeLessThan 5
+        $Other = script:New-OtherRunFile -Stream 7 -Failed 'C' -Attempts 5
+        script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -Fail 'C'
+        $R = script:Invoke-Wrapper -Arguments '-Fresh' -Streams 1
+        script:Get-Collected $R | Should -Be (script:Get-Ids 'A', 'B', 'C', 'D')
+        $After = @((script:Read-StateFile).FailedAttempts | Where-Object { $_.Id -eq $script:Subs['C'].Id })
+        $After.Count | Should -Be 1
+        [int]$After[0].Attempts | Should -Be 6 -Because 'the other run''s count of 5 is the higher one, and this run failed C once more'
+        Test-Path -LiteralPath $Other | Should -BeFalse -Because 'a new run removes the per-stream files of earlier runs as stale'
+        @(script:Get-OtherRunAside) | Should -BeNullOrEmpty -Because 'only a run that continues moves a file aside'
+    }
+
+    It 'a parallel run that continues finds no file of another run at its streams'' paths: all three are moved aside whole and none of their completed subscriptions reaches the state' {
+        script:Invoke-InterruptedRun -Streams 1
+        $Paths = @(
+            script:New-OtherRunFile -Stream 0 -Completed 'F'
+            script:New-OtherRunFile -Stream 1
+            script:New-OtherRunFile -Stream 2
+        )
+        $Hashes = @($Paths | ForEach-Object { script:Get-Hash $_ })
+        # F is not in the tenant, so only the other run's file can hold it; C fails, so the state is kept.
+        script:Set-Scenario -Subs 'A', 'B', 'C', 'D', 'E' -Fail 'C'
+        $R = script:Invoke-Wrapper -Arguments '-Resume' -Streams 2
+        script:Get-Collected $R | Should -Be (script:Get-Ids 'C', 'D', 'E')
+        script:Get-StateCompleted | Should -Not -Contain $script:Subs['F'].Id
+        $Aside = @(script:Get-OtherRunAside)
+        $Aside.Count | Should -Be 3
+        @($Aside | ForEach-Object { script:Get-Hash $_.FullName }) | Should -Be $Hashes
+        @($Paths | Where-Object { Test-Path -LiteralPath $_ }).Count | Should -Be 0 -Because 'a stream writes its own file there; the other run''s are only under their new names'
+    }
+
+    It 'the files of another run are moved aside before the first subscription is collected or the first stream starts: <Case>' -ForEach @(
+        @{ Case = 'one stream'; Streams = 1; Subs = @('A', 'B', 'C', 'D'); Marker = 'Processing subscription: *'; Collected = @('C', 'D') }
+        @{ Case = 'two streams asked, one subscription left'; Streams = 2; Subs = @('A', 'B', 'C'); Marker = 'Processing subscription: *'; Collected = @('C') }
+        @{ Case = 'two streams'; Streams = 2; Subs = @('A', 'B', 'C', 'D'); Marker = 'All streams launched*'; Collected = @('C', 'D') }
+        @{ Case = 'one stream, none left to collect'; Streams = 1; Subs = @('A', 'B', 'C', 'D'); Marker = $null; Collected = @() }
+        @{ Case = 'two streams asked, none left to collect'; Streams = 2; Subs = @('A', 'B', 'C', 'D'); Marker = $null; Collected = @() }
+    ) {
+        script:Invoke-InterruptedRun -Streams 1
+        $Other = script:New-OtherRunFile -Stream 7 -Failed 'A'
+        $Hash = script:Get-Hash $Other
+        if ($Collected.Count -eq 0)
+        {
+            # None left: a per-stream file of the run itself lists C and D as completed.
+            $Own = '.resume-state-{0}-stream-0.json' -f (script:Get-StreamKey)
+            script:New-InterruptedStreamState -Streams @{ 0 = @('C', 'D') } -Names @{ 0 = $Own }
+            $Obj = Get-Content -LiteralPath (Join-Path $script:Root $Own) -Raw | ConvertFrom-Json
+            $Obj | Add-Member -NotePropertyName RunId -NotePropertyValue ([string](script:Read-StateFile).RunId) -Force
+            $Obj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $script:Root $Own) -Encoding utf8
+        }
+        else { script:Set-Scenario -Subs $Subs }
+        $R = script:Invoke-Wrapper -Arguments '-Resume' -Streams $Streams
+        $R.ExitCode | Should -Be 0
+        if ($Collected.Count -eq 0) { script:Get-Collected $R | Should -BeNullOrEmpty } else { script:Get-Collected $R | Should -Be @(script:Get-Ids $Collected) }
+        $Moved = @($R.Text | Where-Object { $_ -like '* was moved aside to *' })
+        $Moved.Count | Should -Be 1
+        if ($Marker)
+        {
+            $First = @($R.Text | Where-Object { $_ -like $Marker })[0]
+            $First | Should -Not -BeNullOrEmpty
+            [array]::IndexOf($R.Text, $Moved[0]) | Should -BeLessThan ([array]::IndexOf($R.Text, $First))
+        }
+        $Aside = @(script:Get-OtherRunAside)
+        $Aside.Count | Should -Be 1
+        script:Get-Hash $Aside[0].FullName | Should -Be $Hash
+        Test-Path -LiteralPath $Other | Should -BeFalse
+    }
+
+    It 'a start that stops after it has listed the subscriptions and before it collects leaves the files of another run under their names and names them: <Case>; a -Fresh after it takes the retry counts a -Fresh takes at once' -ForEach @(
+        @{ Case = 'the up-front consumption check stops -Resume'; Stop = 'usage'; Arguments = @('-Resume') }
+        @{ Case = 'the up-front consumption check stops -ResumeFailedOnly'; Stop = 'usage'; Arguments = @('-ResumeFailedOnly') }
+        @{ Case = 'the role check finds no subscription it can read'; Stop = 'role'; Arguments = @('-Resume') }
+    ) {
+        # Run X: A and B complete, C hangs (one failed run). Another run's file: C failed 5 times.
+        script:Invoke-InterruptedRun -Streams 1
+        $Other = script:New-OtherRunFile -Stream 7 -Failed 'C' -Attempts 5
+        $Name = Split-Path -Path $Other -Leaf
+        $Hash = script:Get-Hash $Other
+        if ($Stop -eq 'usage') { script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -ConsumptionDenied }
+        else
+        {
+            # The role check stops a run only when it can read none of the
+            # subscriptions it checks and the run keeps none as completed.
+            $Kept = script:Read-StateFile
+            $Kept | Add-Member -NotePropertyName 'CompletedSubscriptionIds' -NotePropertyValue @() -Force
+            $Kept | Add-Member -NotePropertyName 'CompletedReports' -NotePropertyValue @() -Force
+            $Kept | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $script:State -Encoding utf8
+            script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -Denied 'A', 'B', 'C', 'D'
+        }
+        $R = script:Invoke-Wrapper -Arguments $Arguments -Streams 1
+        $R.ExitCode | Should -Not -Be 0
+        script:Get-Collected $R | Should -BeNullOrEmpty
+        Test-Path -LiteralPath $Other | Should -BeTrue
+        script:Get-Hash $Other | Should -Be $Hash
+        @(script:Get-OtherRunAside) | Should -BeNullOrEmpty
+        @($R.Text | Where-Object { $_ -like '* was moved aside to *' }) | Should -BeNullOrEmpty
+        $R.Text | Should -Contain ('The per-stream state files {0} were written by another run, so this run does not use them; they are left in place.' -f $Name)
+        # -Fresh after it: the other run's count of 5 and this run's failure.
+        script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -Fail 'C'
+        $F = script:Invoke-Wrapper -Arguments '-Fresh' -Streams 1
+        script:Get-Collected $F | Should -Be (script:Get-Ids 'A', 'B', 'C', 'D')
+        $Entry = @((script:Read-StateFile).FailedAttempts | Where-Object { $_.Id -eq $script:Subs['C'].Id })
+        $Entry.Count | Should -Be 1
+        [int]$Entry[0].Attempts | Should -Be 6 -Because 'the other run''s 5 is the higher count, and this run failed C once more'
+        Test-Path -LiteralPath $Other | Should -BeFalse -Because 'a new run removes the per-stream files of earlier runs as stale'
+    }
+
+    It 'a start that stops before it signs in leaves the files of another run under their names and names none of them: <Case>' -ForEach @(
+        @{ Case = '-Fresh with -Resume'; Arguments = @('-Fresh', '-Resume') }
+        @{ Case = 'other settings than the unfinished run''s'; Arguments = @('-SkipMetrics') }
+    ) {
+        # Run X: A and B complete, C hangs. Another run's file lists D as done and A as failed.
+        script:Invoke-InterruptedRun -Streams 1
+        $Other = script:New-OtherRunFile -Stream 7 -Completed 'D' -Failed 'A'
+        $Name = Split-Path -Path $Other -Leaf
+        $Hash = script:Get-Hash $Other
+        $R = script:Invoke-Wrapper -Arguments $Arguments -Streams 1
+        $R.ExitCode | Should -Be 1
+        # The stop comes before the sign-in: no session line, no list of subscriptions, nothing collected.
+        @($R.Text | Where-Object { $_ -like 'Existing session detected*' -or $_ -like 'Subscriptions visible:*' }) | Should -BeNullOrEmpty
+        script:Get-Collected $R | Should -BeNullOrEmpty
+        Test-Path -LiteralPath $Other | Should -BeTrue
+        script:Get-Hash $Other | Should -Be $Hash
+        @(script:Get-OtherRunAside) | Should -BeNullOrEmpty
+        # The run id is read after the list of subscriptions, so this exit names no file of another run.
+        @($R.Text | Where-Object { $_.Contains($Name) -or $_ -like '*written by another run*' -or $_ -like '* was moved aside to *' }) | Should -BeNullOrEmpty
+        # The README gives the two ends that name the files (an early stop after
+        # the list of subscriptions, and the normal end of a run that is not
+        # clean) and says that every other end names none. This stop comes
+        # before the list.
+        $Readme = (Get-Content -LiteralPath (Join-Path $script:RepoRoot 'README.md') -Raw) -replace '\s+', ' '
+        $Readme.Contains('Every other end of a run that continues leaves those files as they are, and two of them name the ones that still have their own names: an early stop after the run has listed the subscriptions (the run stops itself, or Ctrl+C stops it and it prints `Interrupted`), and the normal end of a run that is not clean. The rest name none; the next start that continues that run moves them aside when it begins to collect, and says so.') | Should -BeTrue
+    }
+
+    It 'a file that cannot be moved aside stops the run before the run''s record is written: a resume state file with no run record keeps none' {
+        # A resume state file as a version before run records wrote it: no run id,
+        # no start time. Every per-stream file with a run id is another run's.
+        script:Invoke-InterruptedRun -Streams 1
+        $State = script:Read-StateFile
+        foreach ($Key in 'RunId', 'RunStartedAt', 'RunSettings', 'ConsumptionWindowStart', 'ConsumptionWindowEnd') { $State.PSObject.Properties.Remove($Key) }
+        $State | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $script:State -Encoding utf8
+        $null = script:New-OtherRunFile -Stream 7 -Failed 'A'
+        $Tool = script:New-ToolCopy -RefuseRenameOf '*-stream-7.json'
+        $R = script:Invoke-Wrapper -Arguments '-Resume' -Streams 1 -Wrapper (Join-Path $Tool 'Run-AllSubscriptions.ps1')
+        $R.ExitCode | Should -Be 1
+        @($R.Text | Where-Object { $_ -like 'ERROR: Could not move the per-stream state file*' }).Count | Should -Be 1
+        script:Get-Collected $R | Should -BeNullOrEmpty
+        $After = script:Read-StateFile
+        foreach ($Key in 'RunId', 'RunStartedAt', 'RunSettings') { $After.PSObject.Properties[$Key] | Should -BeNullOrEmpty -Because ('the stop comes before the run''s record is written ({0})' -f $Key) }
+        # Without the refusal the same start moves the file, writes the record and
+        # collects (C fails, so the state is kept and can be read).
+        script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -Fail 'C'
+        $R2 = script:Invoke-Wrapper -Arguments '-Resume' -Streams 1
+        script:Get-Collected $R2 | Should -Be (script:Get-Ids 'C', 'D')
+        @(script:Get-OtherRunAside).Count | Should -Be 1
+        (script:Read-StateFile).PSObject.Properties['RunStartedAt'] | Should -Not -BeNullOrEmpty
+    }
+
+    It 'a run that ends clean moves aside a file of another run that came while it ran: the same bytes, the two lines, exit code 0' {
+        script:Invoke-InterruptedRun -Streams 1
+        $Path = script:New-OtherRunFile -Stream 7 -Completed 'D' -Failed 'A'
+        $Name = Split-Path -Path $Path -Leaf
+        $Hash = script:Get-Hash $Path
+        $Source = Join-Path $script:CaseHome 'came-meanwhile.json'
+        Move-Item -LiteralPath $Path -Destination $Source
+        $Tool = script:New-ToolCopy -DropFileOnCollect
+        $R = script:Invoke-Wrapper -Arguments '-Resume' -Streams 1 -Wrapper (Join-Path $Tool 'Run-AllSubscriptions.ps1') -Environment @{ RDA_TEST_DROP_FOR = $script:Subs['C'].Id; RDA_TEST_DROP_SRC = $Source; RDA_TEST_DROP_DST = $Path }
+        $R.ExitCode | Should -Be 0
+        script:Test-CleanLine $R | Should -BeTrue
+        script:Get-Collected $R | Should -Be (script:Get-Ids 'C', 'D')
+        $R.Text | Should -Contain $script:AsideLead
+        $Aside = @(script:Get-OtherRunAside)
+        $Aside.Count | Should -Be 1
+        $Aside[0].Name | Should -BeLike ($Name + '.other-run-*')
+        script:Get-Hash $Aside[0].FullName | Should -Be $Hash
+        Test-Path -LiteralPath $Path | Should -BeFalse
+        $Line = '  {0} was moved aside to {1}, kept for inspection; no run reads it again.' -f $Name, $Aside[0].Name
+        $R.Text | Should -Contain $Line
+        [array]::IndexOf($R.Text, $Line) | Should -BeGreaterThan ([array]::IndexOf($R.Text, @($R.Text | Where-Object { $_ -like 'Processing subscription: *' })[-1])) -Because 'the file came while the run went, so the end of the run moves it'
+        @($R.Text | Where-Object { $_ -like '*written by another run*' -or $_ -like 'WARNING: Could not move the per-stream state file*' }) | Should -BeNullOrEmpty
+        script:Get-NewestBundleReportIds | Should -Be (script:Get-Ids 'A', 'B', 'C', 'D')
+    }
+
+    It 'a run that ends clean and cannot move such a file aside warns with the file and the reason and keeps its exit code; the next run takes that file for the unfinished run, as the warning says' {
+        script:Invoke-InterruptedRun -Streams 1
+        $Path = script:New-OtherRunFile -Stream 7 -Completed 'D'
+        $Name = Split-Path -Path $Path -Leaf
+        # A run record an hour old, so a later start with no switch continues it.
+        $Obj = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+        $Obj.RunStartedAt = [datetime]::UtcNow.AddHours(-1).ToString('o', [cultureinfo]::InvariantCulture)
+        $Obj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $Path -Encoding utf8
+        $Dates = [regex]::Matches((Get-Content -LiteralPath $Path -Raw), '"ConsumptionWindow(?:Start|End)"\s*:\s*"(\d{4}-\d{2}-\d{2})')
+        $Window = '{0} to {1}' -f $Dates[0].Groups[1].Value, $Dates[1].Groups[1].Value
+        $Hash = script:Get-Hash $Path
+        $Source = Join-Path $script:CaseHome 'came-meanwhile.json'
+        Move-Item -LiteralPath $Path -Destination $Source
+        $Tool = script:New-ToolCopy -DropFileOnCollect -RefuseRenameOf '*-stream-7.json'
+        $R = script:Invoke-Wrapper -Arguments '-Resume' -Streams 1 -Wrapper (Join-Path $Tool 'Run-AllSubscriptions.ps1') -Environment @{ RDA_TEST_DROP_FOR = $script:Subs['C'].Id; RDA_TEST_DROP_SRC = $Source; RDA_TEST_DROP_DST = $Path }
+        $R.ExitCode | Should -Be 0
+        script:Test-CleanLine $R | Should -BeTrue
+        $R.Text | Should -Contain ('WARNING: Could not move the per-stream state file {0} of another run aside: stand-in: the rename is refused. It stays in the inventory folder. A later run can take it for an unfinished run, and would then skip the subscriptions that file lists as finished and use that file''s cost dates: move it out of the inventory folder or remove it before the next run.' -f $Name)
+        @($R.Text | Where-Object { $_ -like '* was moved aside to *' }) | Should -BeNullOrEmpty
+        script:Get-Hash $Path | Should -Be $Hash
+        @(script:Get-OtherRunAside) | Should -BeNullOrEmpty
+        Test-Path -LiteralPath $script:State | Should -BeFalse -Because 'the run ended clean'
+        # The next run, no switch: it takes the file for the unfinished run and
+        # skips D, which only that file lists as completed.
+        $R2 = script:Invoke-Wrapper -Streams 1
+        $R2.ExitCode | Should -Be 0
+        @($R2.Text | Where-Object { $_ -like 'The resume state file is not in the inventory folder, so this run checks the start time, settings and cost window that the per-stream state files of the unfinished run record (*' }).Count | Should -Be 1
+        script:Get-Collected $R2 | Should -Be (script:Get-Ids 'A', 'B', 'C')
+        $R2.Text | Should -Contain ('Cost window: {0}, recorded when the run started.' -f $Window) -Because 'the run it continues is that file''s, with that file''s cost dates'
+    }
+
+    It 'a file that cannot be moved aside stops the run where it would begin to collect, with nothing collected (exit 1): <Case>; the other files are moved all the same, and the next run goes on once the file is taken out' -ForEach @(
+        @{ Case = 'one stream'; Streams = 1 }
+        @{ Case = 'two streams'; Streams = 2 }
+    ) {
+        script:Invoke-InterruptedRun -Streams 1
+        $First = script:New-OtherRunFile -Stream 7 -Completed 'D'
+        $Second = script:New-OtherRunFile -Stream 8
+        $FirstHash = script:Get-Hash $First
+        $Before = script:Read-StateFile
+        $ReportsBefore = @(Get-ChildItem -LiteralPath $script:Root -Recurse -Force -File | Where-Object { $_.FullName -like '*ResourcesReport*' } | ForEach-Object { $_.FullName } | Sort-Object)
+        $Tool = script:New-ToolCopy -RefuseRenameOf '*-stream-7.json'
+        script:Clear-Calls
+        $R = script:Invoke-Wrapper -Arguments '-Resume' -Streams $Streams -Wrapper (Join-Path $Tool 'Run-AllSubscriptions.ps1')
+        $R.ExitCode | Should -Be 1
+        # The stop comes after the sign-in and the up-front checks: the run has
+        # listed what it would collect, and has collected none of it.
+        @($R.Text | Where-Object { $_ -like 'Subscriptions to process: *' }).Count | Should -Be 1
+        @($R.Text | Where-Object { $_ -like 'Consumption data confirmed: *' }).Count | Should -Be 1 -Because 'the up-front checks have run'
+        script:Get-Collected $R | Should -BeNullOrEmpty -Because 'no subscription is collected'
+        @($R.Text | Where-Object { $_ -like 'Processing subscription: *' -or $_ -like 'All streams launched*' }) | Should -BeNullOrEmpty -Because 'no collection and no stream starts'
+        @(Get-ChildItem -LiteralPath $script:Root -Recurse -Force -File | Where-Object { $_.FullName -like '*ResourcesReport*' } | ForEach-Object { $_.FullName } | Sort-Object) | Should -Be $ReportsBefore -Because 'no report is written'
+        @(script:Get-StreamFiles | Where-Object { $_.Name -notlike '*-stream-7.json' }) | Should -BeNullOrEmpty -Because 'no stream wrote a file'
+        $After = script:Read-StateFile
+        @($After.CompletedSubscriptionIds) | Should -Be @($Before.CompletedSubscriptionIds)
+        (ConvertTo-Json -InputObject @($After.CompletedReports) -Depth 6 -Compress) | Should -Be (ConvertTo-Json -InputObject @($Before.CompletedReports) -Depth 6 -Compress)
+        [string]$After.RunId | Should -Be ([string]$Before.RunId)
+        $R.Text | Should -Contain ('ERROR: Could not move the per-stream state file {0} of another run aside: stand-in: the rename is refused. Move it out of the inventory folder or remove it, then run again. Nothing was collected (exit 1).' -f (Split-Path -Path $First -Leaf))
+        @($R.Text | Where-Object { $_ -like 'ERROR: Could not move the per-stream state file*' }).Count | Should -Be 1
+        Test-Path -LiteralPath $First | Should -BeTrue
+        script:Get-Hash $First | Should -Be $FirstHash
+        Test-Path -LiteralPath $Second | Should -BeFalse
+        @(script:Get-OtherRunAside).Count | Should -Be 1
+        # The exit names the file that is left under its name.
+        $R.Text | Should -Contain ('The per-stream state files {0} were written by another run, so this run does not use them; they are left in place.' -f (Split-Path -Path $First -Leaf))
+        # The file is taken out, as the ERROR says: the next run goes on.
+        Remove-Item -LiteralPath $First -Force
+        $R2 = script:Invoke-Wrapper -Arguments '-Resume' -Streams 1
+        $R2.ExitCode | Should -Be 0
+        script:Get-Collected $R2 | Should -Be (script:Get-Ids 'C', 'D')
+        @(script:Get-OtherRunAside).Count | Should -Be 1 -Because 'the file that was taken out is not moved; the other one was moved by the run that stopped'
+    }
+
+    It 'two files that cannot be moved aside and one that can: the stop prints the lead line, the line of the file that was moved, one ERROR line for each stuck file in the order of their names, and the line that names the files left; no other line follows' {
+        script:Invoke-InterruptedRun -Streams 1
+        $Seven = Split-Path -Path (script:New-OtherRunFile -Stream 7 -Completed 'D') -Leaf
+        $Eight = Split-Path -Path (script:New-OtherRunFile -Stream 8) -Leaf
+        $Nine = Split-Path -Path (script:New-OtherRunFile -Stream 9) -Leaf
+        $Tool = script:New-ToolCopy -RefuseRenameOf '*-stream-[79].json'
+        $R = script:Invoke-Wrapper -Arguments '-Resume' -Streams 1 -Wrapper (Join-Path $Tool 'Run-AllSubscriptions.ps1')
+        $R.ExitCode | Should -Be 1
+        script:Get-Collected $R | Should -BeNullOrEmpty
+        $Aside = @(script:Get-OtherRunAside)
+        $Aside.Count | Should -Be 1
+        $Aside[0].Name | Should -BeLike ($Eight + '.other-run-*')
+        $At = [array]::IndexOf($R.Text, $script:AsideLead)
+        $At | Should -BeGreaterThan -1
+        $Stop = 'ERROR: Could not move the per-stream state file {0} of another run aside: stand-in: the rename is refused. Move it out of the inventory folder or remove it, then run again. Nothing was collected (exit 1).'
+        @($R.Text[$At..($R.Text.Count - 1)] | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) | Should -Be @(
+            $script:AsideLead
+            ('  {0} was moved aside to {1}, kept for inspection; no run reads it again.' -f $Eight, $Aside[0].Name)
+            ($Stop -f $Seven)
+            ($Stop -f $Nine)
+            ('The per-stream state files {0}, {1} were written by another run, so this run does not use them; they are left in place.' -f $Seven, $Nine)
+        )
+    }
+
+    It 'a file of another run that is gone when the run begins to collect is no file to move, and the run goes on: <Case>' -ForEach @(
+        @{ Case = 'one stream'; Streams = 1; Subs = @('A', 'B', 'C', 'D'); Collected = @('C', 'D') }
+        @{ Case = 'two streams'; Streams = 2; Subs = @('A', 'B', 'C', 'D', 'E'); Collected = @('C', 'D', 'E') }
+    ) {
+        script:Invoke-InterruptedRun -Streams 1
+        $Gone = script:New-OtherRunFile -Stream 7 -Failed 'A'
+        script:Set-Scenario -Subs $Subs
+        $Tool = script:New-ToolCopy -GoneBeforeMove '*-stream-7.json'
+        $R = script:Invoke-Wrapper -Arguments '-Resume' -Streams $Streams -Wrapper (Join-Path $Tool 'Run-AllSubscriptions.ps1')
+        $R.ExitCode | Should -Be 0
+        @(script:Get-Collected $R | Sort-Object) | Should -Be @(script:Get-Ids $Collected | Sort-Object)
+        script:Test-CleanLine $R | Should -BeTrue
+        Test-Path -LiteralPath $Gone | Should -BeFalse
+        @(script:Get-OtherRunAside) | Should -BeNullOrEmpty
+        @($R.Text | Where-Object { $_ -like 'ERROR: Could not move the per-stream state file*' -or $_ -like '* was moved aside to *' -or $_ -eq $script:AsideLead -or $_ -like '*written by another run*' }) | Should -BeNullOrEmpty -Because 'there was no file to move, so the run says nothing of one'
     }
 }

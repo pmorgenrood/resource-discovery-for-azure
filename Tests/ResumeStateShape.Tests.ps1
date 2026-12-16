@@ -1694,8 +1694,8 @@ Describe 'Wrapper end to end: a wrong-shaped state file another program holds op
 }
 
 # Every run without -Resume or -ResumeFailedOnly writes a run id into the
-# resume state file, and a run that ends clean removes the per-stream files of
-# other runs.
+# resume state file, and a run that ends clean moves the per-stream files of
+# other runs aside.
 Describe 'Wrapper end to end: per-stream state files and run ids' -Skip:$IsWindows {
     BeforeEach {
         script:New-Case
@@ -1736,7 +1736,7 @@ Describe 'Wrapper end to end: per-stream state files and run ids' -Skip:$IsWindo
             $R.ExitCode | Should -Be 0
             $R.Error | Should -BeNullOrEmpty
             @(script:Get-StopLines $R) + @(script:Get-ShapeWarnings $R) + @(script:Get-UnreadableWarning $R) | Should -BeNullOrEmpty
-            @($R.Text | Where-Object { $_ -like 'Removed the per-stream state files *' -or $_ -like '*were written by another run*' -or $_ -like 'WARNING: Could not remove the per-stream state file *' -or $_ -like 'Recovered per-stream state*' }) | Should -BeNullOrEmpty
+            @($R.Text | Where-Object { $_ -like '* was moved aside to *' -or $_ -like '*were written by another run*' -or $_ -like 'WARNING: Could not move the per-stream state file *' -or $_ -like 'Recovered per-stream state*' }) | Should -BeNullOrEmpty
             script:Get-Collected $R | Should -Be (script:Get-Ids 'A', 'B', 'C')
             script:Test-CleanLine $R | Should -BeTrue
             Test-Path -LiteralPath $StreamPath | Should -BeFalse

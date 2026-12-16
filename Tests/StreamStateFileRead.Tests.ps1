@@ -25,7 +25,7 @@ BeforeAll {
     $Fold = @($Top | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -eq '$Resume -or $ResumeFailedOnly' -and $_.Extent.Text -match 'Get-StreamResumeStateFiles' })
     if ($Fold.Count -ne 1) { throw "Expected one startup fold in the wrapper, found $($Fold.Count)." }
     $script:FoldBlock = [scriptblock]::Create(
-        "param(`$InventoryRoot, `$TenantID, `$ResumeStateFile, `$Resume, `$ResumeFailedOnly)`n`$ResumeScope = `$TenantID`n" +
+        "param(`$InventoryRoot, `$TenantID, `$ResumeStateFile, `$Resume, `$ResumeFailedOnly)`n`$ResumeScope = `$TenantID`n`$RunId = ''`n" +
         "`$CompletedIds = @(); `$FailedAttempts = @(); `$FoldedStreamFiles = @(); `$UnreadableStreamFiles = @(); `$CompletedReports = @()`n" +
         $Fold[0].Extent.Text + "`n" +
         "[pscustomobject]@{ CompletedIds = @(`$CompletedIds); FailedAttempts = @(`$FailedAttempts); Folded = @(`$FoldedStreamFiles); Unreadable = @(`$UnreadableStreamFiles) }")
@@ -37,7 +37,7 @@ BeforeAll {
     $From = [array]::IndexOf($Siblings, $Assign[0])
     $MergeText = (@($Siblings[$From..($Siblings.Count - 1)] | ForEach-Object { $_.Extent.Text }) -join "`n")
     $script:MergeBlock = [scriptblock]::Create(
-        "param(`$InventoryRoot, `$TenantID, `$ResumeStateFile, `$SeedCompleted = @(), `$Slices = @())`n`$ResumeScope = `$TenantID`n" +
+        "param(`$InventoryRoot, `$TenantID, `$ResumeStateFile, `$SeedCompleted = @(), `$Slices = @())`n`$ResumeScope = `$TenantID`n`$RunId = ''`n`$RunRecord = New-ResumeRunRecord -Start ([pscustomobject]@{ Mode = 'New'; Reason = 'none' }) -StoredRun ([pscustomobject]@{ Values = [ordered]@{} }) -StoredRunId '' -StartedAt ([datetime]::UtcNow) -Settings (Get-RunDataSettings) -Window (Get-ConsumptionWindow)`n" +
         "`$CompletedIds = @(`$SeedCompleted); `$FailedAttempts = @(); `$UnreadableStreamFiles = @(); `$StreamStateNotMoved = @(); `$LeftStreamFiles = @(); `$CompletedReports = @(); `$StreamFailedIds = @(); `$StreamNoReportIds = @(); `$StreamNotStarted = @(); `$StreamFailedEntries = @(); `$StreamUnfinished = @(); `$StreamIncompleteIds = @(); `$StreamSummaryCompletedIds = @(); `$StreamSummaryFailed = @(); `$StreamSummaries = @(); `$RunId = 'test-run'; `$Subscriptions = @()`n" +
         $MergeText + "`n" +
         "[pscustomobject]@{ CompletedIds = @(`$CompletedIds); FailedAttempts = @(`$FailedAttempts); Unreadable = @(`$UnreadableStreamFiles); NotMoved = @(`$StreamStateNotMoved); Left = @(`$LeftStreamFiles); RunEndUnreadable = `$RunEndUnreadable }")
@@ -70,8 +70,10 @@ BeforeAll {
 
     function script:New-StreamFile
     {
-        param([string]$Dir, [int]$N, [string]$Text)
+        # -RunId: a file a stream of the run with that id wrote carries it (Write-StreamState).
+        param([string]$Dir, [int]$N, [string]$Text, [string]$RunId)
         $Path = Join-Path $Dir ('.resume-state-e3b98a4da31a-stream-{0}.json' -f $N)
+        if ($RunId -and $Text.StartsWith('{')) { $Text = '{ "RunId": "' + $RunId + '", ' + $Text.Substring(1).TrimStart() }
         Set-Content -LiteralPath $Path -Value $Text -NoNewline
         return $Path
     }
@@ -130,8 +132,8 @@ Describe 'The end-of-run merge of the per-stream resume state files' {
         @{ Label = 'empty'; Text = '' }
         @{ Label = 'no Completed list'; Text = '{}' }
     ) {
-        $Good = script:New-StreamFile -Dir $script:Dir -N 0 -Text '{ "Completed": [ "sub-a" ], "FailedAttempts": [] }'
-        $Bad = script:New-StreamFile -Dir $script:Dir -N 1 -Text $Text
+        $Good = script:New-StreamFile -RunId 'test-run' -Dir $script:Dir -N 0 -Text '{ "Completed": [ "sub-a" ], "FailedAttempts": [] }'
+        $Bad = script:New-StreamFile -RunId 'test-run' -Dir $script:Dir -N 1 -Text $Text
         $R = & $script:MergeBlock $script:Dir 't' $script:State
         Test-Path -LiteralPath $Bad | Should -BeFalse
         @(Get-ChildItem -LiteralPath $script:Dir -Force -Filter '.resume-state-e3b98a4da31a-stream-1.json.unreadable-*').Count | Should -Be 1 -Because 'it is kept for inspection, not deleted'
@@ -143,14 +145,14 @@ Describe 'The end-of-run merge of the per-stream resume state files' {
     }
 
     It 'reads a file an older version wrote (no FailedAttempts list) under strict mode' {
-        $Good = script:New-StreamFile -Dir $script:Dir -N 0 -Text '{ "Completed": [ "sub-a" ] }'
+        $Good = script:New-StreamFile -RunId 'test-run' -Dir $script:Dir -N 0 -Text '{ "Completed": [ "sub-a" ] }'
         $R = & { Set-StrictMode -Version Latest; & $script:MergeBlock $script:Dir 't' $script:State }
         @($R.CompletedIds) | Should -Be @('sub-a')
         Test-Path -LiteralPath $Good | Should -BeFalse
     }
 
     It 'keeps a file it read when the resume state on disk does not hold its records, and names it as left' {
-        $Good = script:New-StreamFile -Dir $script:Dir -N 0 -Text '{ "Completed": [ "sub-a" ], "FailedAttempts": [] }'
+        $Good = script:New-StreamFile -RunId 'test-run' -Dir $script:Dir -N 0 -Text '{ "Completed": [ "sub-a" ], "FailedAttempts": [] }'
         Mock Set-Content -ParameterFilter { [string]$Path -like '*.tmp' -or [string]$LiteralPath -like '*.tmp' } -MockWith { throw 'stand-in: disk full' }
         $R = & $script:MergeBlock $script:Dir 't' $script:State
         Test-Path -LiteralPath $Good | Should -BeTrue -Because 'it holds the only copy of its records'
@@ -158,7 +160,7 @@ Describe 'The end-of-run merge of the per-stream resume state files' {
     }
 
     It 'keeps the resume state for a file it read but cannot remove' {
-        $Good = script:New-StreamFile -Dir $script:Dir -N 0 -Text '{ "Completed": [ "sub-a" ], "FailedAttempts": [] }'
+        $Good = script:New-StreamFile -RunId 'test-run' -Dir $script:Dir -N 0 -Text '{ "Completed": [ "sub-a" ], "FailedAttempts": [] }'
         Mock Remove-Item -ParameterFilter { [string]$LiteralPath -eq $Good -or [string]$Path -eq $Good } -MockWith { Write-Error 'stand-in: read-only' }
         $R = & $script:MergeBlock $script:Dir 't' $script:State
         @($R.Left) | Should -Be @($Good)
@@ -170,8 +172,8 @@ Describe 'The end-of-run merge of the per-stream resume state files' {
         @{ Label = 'a file an earlier run left lists it'; Stale = '{ "Completed": [ "sub-a" ], "FailedAttempts": [] }' }
     ) {
         # sub-a and sub-x were completed by an earlier run; this run's streams ran sub-a and sub-b.
-        $null = script:New-StreamFile -Dir $script:Dir -N 0 -Text '{ "Completed": ['
-        $null = script:New-StreamFile -Dir $script:Dir -N 1 -Text '{ "Completed": [ "sub-b" ], "FailedAttempts": [] }'
+        $null = script:New-StreamFile -RunId 'test-run' -Dir $script:Dir -N 0 -Text '{ "Completed": ['
+        $null = script:New-StreamFile -RunId 'test-run' -Dir $script:Dir -N 1 -Text '{ "Completed": [ "sub-b" ], "FailedAttempts": [] }'
         if ($Stale) { $null = script:New-StreamFile -Dir $script:Dir -N 5 -Text $Stale }
         $Slices = @(, @([pscustomobject]@{ Id = 'sub-a'; Name = 'A' })) + @(, @([pscustomobject]@{ Id = 'sub-b'; Name = 'B' }))
         $R = & $script:MergeBlock $script:Dir 't' $script:State @('sub-a', 'sub-x') $Slices
@@ -180,14 +182,14 @@ Describe 'The end-of-run merge of the per-stream resume state files' {
     }
 
     It 'keeps the earlier completions when every file was read' {
-        $null = script:New-StreamFile -Dir $script:Dir -N 1 -Text '{ "Completed": [ "sub-b" ], "FailedAttempts": [] }'
+        $null = script:New-StreamFile -RunId 'test-run' -Dir $script:Dir -N 1 -Text '{ "Completed": [ "sub-b" ], "FailedAttempts": [] }'
         $Slices = @(, @([pscustomobject]@{ Id = 'sub-a'; Name = 'A' })) + @(, @([pscustomobject]@{ Id = 'sub-b'; Name = 'B' }))
         $R = & $script:MergeBlock $script:Dir 't' $script:State @('sub-a', 'sub-x') $Slices
         @($R.CompletedIds | Sort-Object) | Should -Be @('sub-a', 'sub-b', 'sub-x')
     }
 
     It 'leaves alone a file it cannot read that cannot be moved aside, and names it for the end of the run' {
-        $Bad = script:New-StreamFile -Dir $script:Dir -N 2 -Text 'cut'
+        $Bad = script:New-StreamFile -RunId 'test-run' -Dir $script:Dir -N 2 -Text 'cut'
         Mock Rename-Item { throw 'denied' }
         $R = & $script:MergeBlock $script:Dir 't' $script:State
         Test-Path -LiteralPath $Bad | Should -BeTrue
@@ -206,7 +208,7 @@ Describe 'The end-of-run clean-up of the resume state after the merge' {
 
     It 'keeps the resume state the merge saved when it could not read a per-stream file' {
         # sub-x was completed by an earlier run; this run's sub-a and sub-b lost their completions.
-        $null = script:New-StreamFile -Dir $script:Dir -N 0 -Text '{ "Completed": ['
+        $null = script:New-StreamFile -RunId 'test-run' -Dir $script:Dir -N 0 -Text '{ "Completed": ['
         $Slices = @(, @([pscustomobject]@{ Id = 'sub-a'; Name = 'A' })) + @(, @([pscustomobject]@{ Id = 'sub-b'; Name = 'B' }))
         $R = & $script:MergeBlock $script:Dir 't' $script:State @('sub-a', 'sub-x') $Slices
         $R.RunEndUnreadable | Should -BeTrue -Because 'the merge sets the flag the clean-up reads'
@@ -317,12 +319,12 @@ Describe 'The shape of a per-stream file and the read-back of the end-of-run mer
         @{ Text = '{"Completed":[null]}' }
         @{ Text = '{"Completed":[""]}' }
     ) {
-        $File = script:New-StreamFile -Dir $script:Dir -N 0 -Text $Text
+        $File = script:New-StreamFile -RunId 'test-run' -Dir $script:Dir -N 0 -Text $Text
         Read-StreamResumeStateFile -Path $File | Should -BeNullOrEmpty
     }
 
     It 'reads a retry entry with no LastFailedAt as a file that cannot be read under strict mode too, so the merge never converts it' {
-        $File = script:New-StreamFile -Dir $script:Dir -N 0 -Text '{"Completed":["sub-a"],"FailedAttempts":[{"Id":"sub-b","Attempts":1}]}'
+        $File = script:New-StreamFile -RunId 'test-run' -Dir $script:Dir -N 0 -Text '{"Completed":["sub-a"],"FailedAttempts":[{"Id":"sub-b","Attempts":1}]}'
         $R = & { Set-StrictMode -Version Latest; Read-StreamResumeStateFile -Path $File }
         $R | Should -BeNullOrEmpty
     }
@@ -334,13 +336,13 @@ Describe 'The shape of a per-stream file and the read-back of the end-of-run mer
         @{ Text = '{"Completed":["sub-a","sub-c"]}' }
         @{ Text = '{"Completed":["sub-a"],"FailedAttempts":[null]}' }
     ) {
-        $File = script:New-StreamFile -Dir $script:Dir -N 0 -Text $Text
+        $File = script:New-StreamFile -RunId 'test-run' -Dir $script:Dir -N 0 -Text $Text
         Read-StreamResumeStateFile -Path $File | Should -Not -BeNullOrEmpty
     }
 
     It 'keeps a file whose newer retry entry did not reach the state, though the state already has that id' {
         Save-CompletedSubscriptionIds -Path $script:State -Tenant 't' -Ids @() -FailedAttempts @([pscustomobject]@{ Id = 'sub-x'; Name = 'Sub X'; LastFailedAt = '2026-11-01T00:00:00.0000000Z'; Reason = 'old'; Attempts = 1 })
-        $File = script:New-StreamFile -Dir $script:Dir -N 0 -Text '{ "Completed": [], "FailedAttempts": [ { "Id": "sub-x", "Name": "Sub X", "LastFailedAt": "2026-11-09T00:00:00.0000000Z", "Reason": "new", "Attempts": 2 } ] }'
+        $File = script:New-StreamFile -RunId 'test-run' -Dir $script:Dir -N 0 -Text '{ "Completed": [], "FailedAttempts": [ { "Id": "sub-x", "Name": "Sub X", "LastFailedAt": "2026-11-09T00:00:00.0000000Z", "Reason": "new", "Attempts": 2 } ] }'
         Mock Set-Content -ParameterFilter { [string]$Path -like '*.tmp' -or [string]$LiteralPath -like '*.tmp' } -MockWith { throw 'stand-in: disk full' }
         $R = & $script:MergeBlock $script:Dir 't' $script:State
         Test-Path -LiteralPath $File | Should -BeTrue -Because 'it holds the only copy of the newer entry'
@@ -349,7 +351,7 @@ Describe 'The shape of a per-stream file and the read-back of the end-of-run mer
 
     It 'removes a file whose records did reach the state' {
         Save-CompletedSubscriptionIds -Path $script:State -Tenant 't' -Ids @() -FailedAttempts @([pscustomobject]@{ Id = 'sub-x'; Name = 'Sub X'; LastFailedAt = '2026-11-01T00:00:00.0000000Z'; Reason = 'old'; Attempts = 1 })
-        $File = script:New-StreamFile -Dir $script:Dir -N 0 -Text '{ "Completed": [ "sub-a" ], "FailedAttempts": [ { "Id": "sub-x", "Name": "Sub X", "LastFailedAt": "2026-11-09T00:00:00.0000000Z", "Reason": "new", "Attempts": 2 } ] }'
+        $File = script:New-StreamFile -RunId 'test-run' -Dir $script:Dir -N 0 -Text '{ "Completed": [ "sub-a" ], "FailedAttempts": [ { "Id": "sub-x", "Name": "Sub X", "LastFailedAt": "2026-11-09T00:00:00.0000000Z", "Reason": "new", "Attempts": 2 } ] }'
         $R = & $script:MergeBlock $script:Dir 't' $script:State
         Test-Path -LiteralPath $File | Should -BeFalse
         @($R.Left) | Should -BeNullOrEmpty

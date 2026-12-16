@@ -1137,6 +1137,22 @@ Describe 'Run-AllSubscriptions.ps1 -PreflightOnly reads the state a run would re
         @(Get-ChildItem -LiteralPath $script:Root -Force -File -Filter ($Stream.Name + '.unreadable-*')).Count | Should -Be 1
     }
 
+    It '-Resume with a per-stream state file of another run: the preflight names the move a run would make and leaves the file in place' {
+        script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -Fail 'B' -Hang 'C', 'D'
+        $null = script:Invoke-Wrapper -Streams 2 -EndWhen { script:Test-Hanging 'C', 'D' }
+        $Stream = @(Get-ChildItem -LiteralPath $script:Root -Force -File -Filter ('.resume-state-{0}-stream-*.json' -f (script:Get-Key $script:Tenant)) | Sort-Object Name)[0]
+        $Obj = Get-Content -LiteralPath $Stream.FullName -Raw | ConvertFrom-Json
+        $Obj | Add-Member -NotePropertyName 'RunId' -NotePropertyValue 'run-of-another-start' -Force
+        $Obj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $Stream.FullName -Encoding utf8
+        $Before = script:Get-RootSnapshot
+        script:Set-Scenario -Subs 'A', 'B', 'C', 'D'
+        $R = script:Invoke-Wrapper -Arguments @('-PreflightOnly', '-Resume') -Streams 2
+        $R.ExitCode | Should -Be 0
+        $R.Text | Should -Contain ('  A run would move the per-stream state file {0} aside (another run wrote it) and use nothing of it.' -f $Stream.Name)
+        $R.Text | Should -Contain 'Every check passed.'
+        script:Get-RootSnapshot | Should -Be $Before
+    }
+
     It 'reads a resume state file that an earlier version named with the tenant id, as a run would after renaming it, and leaves it in place' {
         New-Item -ItemType Directory -Path $script:Root -Force | Out-Null
         $Legacy = Join-Path $script:Root ('.resume-state-{0}.json' -f $script:Tenant)

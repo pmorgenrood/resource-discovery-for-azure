@@ -344,9 +344,10 @@ function Import-AzContext
             if ($Kind -eq 'LockedStreamState')
             {
                 # Stream 7's resume state file, holding the failures named in
-                # Text, written now and made unreadable (mode 000).
+                # Text, written here with this run's id (the worker is given it,
+                # as a stream of the run writes it) and made unreadable (mode 000).
                 $Locked = Join-Path ([string]$Bound['InventoryRoot']) ('.resume-state-{0}-stream-7.json' -f [System.Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes(([string](Get-RdaStandInScenario).Tenant).Trim().ToLowerInvariant()))).Substring(0, 12).ToLowerInvariant())
-                [pscustomobject]@{ Tenant = (Get-RdaStandInScenario).Tenant; StreamId = '7'; Completed = @(); FailedAttempts = @(([string]$Plant.Text -split ',') | ForEach-Object { [pscustomobject]@{ Id = $_; Name = 'earlier'; LastFailedAt = '2026-01-01T00:00:00Z'; Reason = 'earlier failure'; Attempts = 1 } }) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Locked -Encoding utf8
+                [pscustomobject]@{ Tenant = (Get-RdaStandInScenario).Tenant; StreamId = '7'; RunId = [string]$Bound['RunId']; Completed = @(); FailedAttempts = @(([string]$Plant.Text -split ',') | ForEach-Object { [pscustomobject]@{ Id = $_; Name = 'earlier'; LastFailedAt = '2026-01-01T00:00:00Z'; Reason = 'earlier failure'; Attempts = 1 } }) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Locked -Encoding utf8
                 [System.IO.File]::SetUnixFileMode($Locked, [System.IO.UnixFileMode]::None)
             }
             if ($Kind -eq 'Text' -or $Kind -eq 'Keep') { [System.IO.File]::SetUnixFileMode($SummaryPath, [System.IO.UnixFileMode]'UserRead, GroupRead, OtherRead') }
@@ -2306,6 +2307,26 @@ function Get-UsageAggregates
         $Done.Console | Should -Not -Match 'Processing subscription|\[stream-\d+\] done' -Because $Done.Console
         $Done.ExitCode | Should -Be 0 -Because $Done.Console
         $Done.StateKept | Should -BeFalse -Because $Done.Console
+    }
+
+    It 'two streams: when the stream resume state file for a failure only a stream summary holds is the only per-stream file of the run that is left, the next -ResumeFailedOnly continues the run by the record that file carries and retries the failure' {
+        # As above: Sub B works in stream 0, stream 1 cannot start, and the
+        # resume state cannot be written at the end of the run.
+        $Run = Invoke-CarryOverRun -Subs @($script:SubB, $script:SubC) -Streams 2 -ImportFailStream '1' -UnifiedStateBlocked
+        $Run.StateKept | Should -BeFalse -Because 'the resume state could not be written'
+        $Own = @(Get-ChildItem -LiteralPath $Run.Root -Filter ('.resume-state-{0}-stream-summary-*.json' -f $script:TenantKey) -File -Force)
+        $Own.Count | Should -Be 1 -Because $Run.Console
+        # The streams' own files are lost; the file for Sub C's failure stays.
+        $Others = @(Get-ChildItem -LiteralPath $Run.Root -Filter ('.resume-state-{0}-stream-*.json' -f $script:TenantKey) -File -Force | Where-Object { $_.Name -notlike '*-stream-summary-*' })
+        $Others.Count | Should -BeGreaterThan 0 -Because 'stream 0 wrote its own file, which carries the record too'
+        $Others | Remove-Item -Force
+
+        # The record of the run is in that one file: the next run checks it,
+        # continues the run and retries Sub C.
+        $Retry = Invoke-CarryOverRun -Subs @($script:SubB, $script:SubC) -Streams 2 -ResumeFailedOnly -ReuseHome $Run.Home
+        $Retry.Console | Should -Match ([regex]::Escape(('so this run checks the start time, settings and cost window that the per-stream state files of the unfinished run record ({0})' -f $Own[0].Name))) -Because $Retry.Console
+        $Retry.Console | Should -Not -Match ([regex]::Escape('there is no unfinished run to retry')) -Because $Retry.Console
+        $Retry.Console | Should -Match '(Processing subscription|done): Sub C' -Because $Retry.Console
     }
 
     It 'two streams: at the end of the run, when neither the resume state nor the stream resume state file of its own can be written, the stream summaries are kept and the warning names the subscription they alone hold; a -Fresh run runs it, and the run after has nothing to retry' {

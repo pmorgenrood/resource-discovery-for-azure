@@ -251,6 +251,7 @@ Describe 'New-RdaSupportBundle.ps1' {
             $Readme | Should -Match 'PRIVATE'
             $Readme | Should -Match 'obfuscation dictionary'
             $Readme | Should -Match 'Consumption, Inventory and Metrics'
+            $Readme.Contains('  resume/        resume state, run lock and stream summary files, the per-stream state files a run moved aside too') | Should -BeTrue
         }
     }
 

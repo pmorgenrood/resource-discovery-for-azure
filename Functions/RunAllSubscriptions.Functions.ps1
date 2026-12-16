@@ -554,17 +554,19 @@ function Write-StreamSummaryUnsaved
 # summaries hold (Select-StreamSummaryOnlyRows: a stream that failed to
 # start, or whose state write failed) are in no file. They are written here
 # to a stream resume state file of their own, in the shape a stream writes
-# (Completed, FailedAttempts), named for this run:
+# (RunId, the run's record, Completed, FailedAttempts), named for this run:
 # .resume-state-<key>-stream-summary-<RunId>.json. No stream writes that
 # name (a stream's number is a whole number), and Get-StreamResumeStateFiles
-# finds it, so the start of every later run reads it and folds it in, and a
-# run that has read and settled it removes it, as any kept stream resume
-# state file (a clean run, or a parallel run whose resume state is written).
+# finds it, so the start of a later run that continues this run reads it and
+# folds it in, a run that continues another run moves it aside where it
+# begins to collect, and a new run's start takes its retry entries and removes it. A run that has read and
+# settled it removes it, as any kept stream resume state file (a clean run, or
+# a parallel run whose resume state is written).
 # The write goes through a temp file, as Save-CompletedSubscriptionIds does.
 # Returns the file's path when it was written, else $null with a warning.
 function Save-StreamSummaryOnlyState
 {
-    param([string]$InventoryRoot, [string]$Tenant, [string]$RunId, [string[]]$CompletedIds = @(), $FailedAttempts = @())
+    param([string]$InventoryRoot, [string]$Tenant, [string]$RunId, [string[]]$CompletedIds = @(), $FailedAttempts = @(), $RunRecord = $null)
 
     # Named with the key of the run's resume state files (-Tenant, from
     # Get-ResumeStateScope), as every per-stream file (Get-ResumeStatePath), so
@@ -573,12 +575,22 @@ function Save-StreamSummaryOnlyState
     $TmpPath = "$Path.tmp"
     try
     {
-        [ordered]@{
-            Tenant         = $Tenant
-            StreamId       = ('summary-{0}' -f $RunId)
-            Completed      = @($CompletedIds | Where-Object { $_ })
-            FailedAttempts = @($FailedAttempts | Where-Object { $_ })
-        } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $TmpPath -Encoding utf8 -ErrorAction Stop
+        $State = [ordered]@{
+            Tenant   = $Tenant
+            StreamId = ('summary-{0}' -f $RunId)
+            # The run this file belongs to (Test-StreamStateRunId), and its record
+            # as a stream's file holds it: the run's record passed through JSON, as
+            # a stream receives it, so both files give one text to Read-StreamRunInfo.
+            RunId    = $RunId
+        }
+        if ($null -ne $RunRecord -and $RunRecord.Info -is [System.Collections.IDictionary])
+        {
+            $Record = ConvertTo-Json -InputObject $RunRecord.Info -Depth 4 -Compress | ConvertFrom-Json
+            foreach ($Key in @(Get-ResumeRunInfoKeys)) { $P = $Record.PSObject.Properties[$Key]; if ($null -ne $P) { $State[$Key] = $P.Value } }
+        }
+        $State.Completed = @($CompletedIds | Where-Object { $_ })
+        $State.FailedAttempts = @($FailedAttempts | Where-Object { $_ })
+        $State | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $TmpPath -Encoding utf8 -ErrorAction Stop
         [System.IO.File]::Move($TmpPath, $Path, $true)
         return $Path
     }
@@ -2041,15 +2053,17 @@ function Add-ResumeRunRecordKeys
 # nothing is moved aside, written or removed. $View is Get-RunStartView's
 # answer. A new run starts with nothing completed and keeps the retry list.
 # Per-stream files are folded only for a run that continues (-Resume, or the
-# default continue) or -ResumeFailedOnly, and only those of the same run id;
-# one that cannot be read is left out, as the run moves it aside and leaves
+# default continue) or -ResumeFailedOnly, and only those of the same run id (the
+# readable files of another run are named in OtherRun, as a run moves them
+# aside); one that cannot be read is left out, as the run moves it aside and leaves
 # it out (named in Skipped); one that is not the right shape too (named in
 # WrongShape, which a -ResumeFailedOnly run stops on). A main file that is not
 # the right shape gives empty main lists, as the run moves it aside (named in
 # WrongShape). The caller passes a folder where the state files an earlier
 # version named with the tenant id already have their current names.
-# Returns { Completed (ids); Failed (retry-list entries); Skipped and
-# WrongShape (file names) }.
+# Returns { Completed (ids); Failed (retry-list entries); Skipped, WrongShape
+# and OtherRun (file names; OtherRun: the readable files of another run, which a
+# run that continues moves aside and takes nothing from) }.
 function Get-PreflightRunLists
 {
     param(
@@ -2066,6 +2080,7 @@ function Get-PreflightRunLists
     $Failed = @()
     $Skipped = @()
     $WrongShape = @()
+    $OtherRun = @()
     $MainUsable = $null -eq $Stored.PSObject.Properties['ShapeProblem'] -or $null -eq $Stored.ShapeProblem
     if ($Stored.PSObject.Properties['MainShapeProblem'] -and $Stored.MainShapeProblem) { $MainUsable = $false }
     if (-not $MainUsable -and (Test-Path -LiteralPath $ResumeStateFile -PathType Leaf)) { $WrongShape += (Split-Path -Path $ResumeStateFile -Leaf) }
@@ -2089,7 +2104,7 @@ function Get-PreflightRunLists
             $Obj = Read-StreamResumeStateFile -Path $File.FullName
             if ($null -eq $Obj) { $Skipped += $File.Name; continue }
             if ($null -ne (Get-ResumeStateShapeProblem -Record $Obj -Kind Stream)) { $WrongShape += $File.Name; continue }
-            if (-not (Test-StreamStateRunId -State $Obj -RunId $RunId)) { continue }
+            if (-not (Test-StreamStateRunId -State $Obj -RunId $RunId)) { $OtherRun += $File.Name; continue }
             if ($null -ne $Obj.PSObject.Properties['Completed']) { $StreamCompleted += @($Obj.Completed | Where-Object { $_ } | ForEach-Object { [string]$_ }) }
             if ($null -ne $Obj.PSObject.Properties['FailedAttempts']) { $StreamFailed += @($Obj.FailedAttempts | Where-Object { $_ }) }
         }
@@ -2097,7 +2112,7 @@ function Get-PreflightRunLists
         # Folded as the run's start-up fold does: the higher count wins.
         $Failed = @(Merge-RecoveredFailedAttempts -ExistingFailedAttempts $Failed -RecoveredFailedAttempts $StreamFailed -CompletedIds $Completed | Where-Object { $null -ne $_ })
     }
-    return [pscustomobject]@{ Completed = @($Completed); Failed = @($Failed); Skipped = @($Skipped); WrongShape = @($WrongShape) }
+    return [pscustomobject]@{ Completed = @($Completed); Failed = @($Failed); Skipped = @($Skipped); WrongShape = @($WrongShape); OtherRun = @($OtherRun) }
 }
 
 # How a run starts from the unfinished run (read only): the resume state file
@@ -2388,7 +2403,7 @@ function Resolve-RunStart
 # Records (a run without either switch) counts neither, so such a run starts a
 # new run and handles them as before. A file that carries a run id belongs to a
 # run whose resume state file is gone, so no run can continue it; the end of a
-# run names or removes it as another run's.
+# run names it or moves it aside as another run's.
 function Test-ResumableStreamStateFiles
 {
     param(
@@ -2455,8 +2470,13 @@ function Get-RunContinueLine
 
 # True when a per-stream state file ($State, as Read-StreamResumeStateFile
 # returns it) belongs to the run with id $RunId: its RunId is the same, or
-# neither has one (files written before run ids existed). A file of another
-# run is never folded in, merged or deleted by this run.
+# neither has one (files written before run ids existed), or it is the file
+# for rows only the stream summaries hold that an earlier version wrote for
+# this run (no RunId key; its StreamId names the run). A file of another
+# run is never folded in or merged by this run. A run that continues moves it
+# aside where it begins to collect; a new run's start takes its retry entries
+# and removes it. One that is written later is left out by the end-of-run merge,
+# and a clean end moves it aside.
 function Test-StreamStateRunId
 {
     param([object]$State, [string]$RunId)
@@ -2467,6 +2487,12 @@ function Test-StreamStateRunId
     if ($null -eq $Prop -or $null -eq $Prop.Value) { $FileRunId = '' }
     elseif ($Prop.Value -is [string]) { $FileRunId = $Prop.Value }
     else { return $false }
+    # An earlier version wrote the file for rows only the stream summaries hold
+    # (Save-StreamSummaryOnlyState) with no RunId key and named its run in the
+    # StreamId, 'summary-<run id>': that file is this run's own. Every other
+    # file with no run id beside a run that has one stays another run's.
+    $StreamProp = $State.PSObject.Properties['StreamId']
+    if ($null -eq $Prop -and -not [string]::IsNullOrEmpty($RunId) -and $null -ne $StreamProp -and $StreamProp.Value -is [string] -and $StreamProp.Value -ceq ('summary-' + $RunId)) { return $true }
     return ($FileRunId -eq [string]$RunId)
 }
 
@@ -2507,35 +2533,113 @@ function Write-OtherRunStreamStateLine
     }
 }
 
-# At the end of a run that ends clean: remove the per-stream state files of this
-# tenant that another run wrote (Get-OtherRunStreamStateFiles). No run can
-# resume them. Each removal stops on an error and is then checked; a file that
-# is still there is named in a warning. Files that cannot be read are left for
-# the -Resume that handles them. Returns { Removed; Left } (file names).
-function Remove-OtherRunStreamStateFiles
+# The per-stream state files of this tenant that a run with id $RunId works
+# with after its start: those that carry its id (Test-StreamStateRunId), and
+# those that cannot be read (no JSON object, or no Completed list): the
+# end-of-run merge moves such a file aside or stops on it, and the two places
+# that take completed records out (Clear-StreamStateCompletions) remove one
+# they can no longer read. A readable file of another run, or one whose RunId
+# is not text, is not on the list. $RunId is the id this run gave its streams,
+# as the run holds it.
+function Get-RunStreamStateFiles
 {
     param(
         [Parameter(Mandatory = $true)][string]$InventoryRoot,
         [Parameter(Mandatory = $true)][string]$Tenant,
         [string]$RunId
     )
-    $Removed = @()
-    $Left = @()
-    foreach ($File in @(Get-OtherRunStreamStateFiles -InventoryRoot $InventoryRoot -Tenant $Tenant -RunId $RunId))
+    return @(Get-StreamResumeStateFiles -InventoryRoot $InventoryRoot -Tenant $Tenant | Where-Object {
+            $Obj = Read-StreamResumeStateFile -Path $_.FullName
+            $null -eq $Obj -or -not $Obj.PSObject.Properties['Completed'] -or (Test-StreamStateRunId -State $Obj -RunId $RunId)
+        })
+}
+
+# Move per-stream state files that another run wrote aside (where a run that
+# continues begins to collect, and at a clean end for those that came while the
+# run went): each is renamed in place to <name>.other-run-<UTC time>,
+# with -2, -3 and so on added when that name is taken (up to 100 names are
+# tried), one after the other in the order of their names, character code by
+# character code, which needs no language data of the machine. The time is the
+# same on a machine set to any language. That name ends
+# neither in '.json' nor matches Get-StreamResumeStateFiles, so no run reads it
+# again, no stream writes over it and no zip step that picks '*.json' takes it.
+# Nothing in a file is read or changed. A file that cannot be renamed does not
+# end the move: the others are still moved. Any other error at a file is given
+# back the same way, as the reason that file was not moved. A file that is not
+# there (taken out since the list was made) is no file to move and gets no row;
+# one that cannot be looked at (no access to its folder) is not taken for gone
+# and is given back as not moved, with that reason.
+# Returns one { Name; MovedTo; Reason; NotMoved } for each file that is there,
+# in that order.
+function Move-OtherRunStreamStateFiles
+{
+    param([object]$Files, [datetime]$Now = [datetime]::UtcNow)
+    $Ordered = [System.Collections.Generic.List[object]]::new()
+    foreach ($File in @($Files | Where-Object { $null -ne $_ })) { $Ordered.Add($File) }
+    $Ordered.Sort([System.Comparison[object]] { param($A, $B) [string]::CompareOrdinal([string]$A.Name, [string]$B.Name) })
+    foreach ($File in $Ordered)
     {
-        $Reason = $null
-        try { Remove-Item -LiteralPath $File.FullName -Force -ErrorAction Stop }
-        catch { $Reason = $_.Exception.Message }
-        if (-not (Test-Path -LiteralPath $File.FullName)) { $Removed += $File.Name; continue }
-        if ([string]::IsNullOrEmpty($Reason)) { $Reason = 'it is still there after the removal' }
-        Write-Host ('WARNING: Could not remove the per-stream state file {0}, which another run wrote: {1}' -f $File.Name, $Reason) -ForegroundColor Yellow
-        $Left += $File.Name
+        try
+        {
+            $Base = '{0}.other-run-{1}' -f $File.Name, $Now.ToString('yyyyMMdd-HHmmss', [cultureinfo]::InvariantCulture)
+            $MovedTo = $Base
+            $N = 1
+            while ($null -ne $MovedTo -and (Test-Path -LiteralPath (Join-Path $File.DirectoryName $MovedTo)))
+            {
+                $N++
+                $MovedTo = if ($N -le 100) { '{0}-{1}' -f $Base, $N } else { $null }
+            }
+            if ($null -eq $MovedTo) { throw ('every name from {0} to {0}-100 is taken' -f $Base) }
+            Rename-Item -LiteralPath $File.FullName -NewName $MovedTo -ErrorAction Stop
+            [pscustomobject]@{ Name = $File.Name; MovedTo = $MovedTo; Reason = $null; NotMoved = $false }
+        }
+        catch
+        {
+            # Gone only when the file system answers "not found". With any
+            # other answer (no access to the folder) the file is not moved.
+            $Reason = $_.Exception.Message
+            $Gone = $false
+            try { $null = [System.IO.File]::GetAttributes([string]$File.FullName) }
+            catch
+            {
+                $Why = $_.Exception.GetBaseException()
+                $Gone = $Why -is [System.IO.FileNotFoundException] -or $Why -is [System.IO.DirectoryNotFoundException]
+            }
+            if ($Gone) { continue }
+            [pscustomobject]@{ Name = $File.Name; MovedTo = $null; Reason = $Reason; NotMoved = $true }
+        }
     }
-    if ($Removed.Count -gt 0)
+}
+
+# Where a run that continues begins to collect: the per-stream state files of
+# another run that its fold found ($Files) are moved aside
+# (Move-OtherRunStreamStateFiles) and the run says so. One that cannot be moved
+# stops the run here with exit 1, before its record is written, a subscription
+# is collected or a stream starts; the others are moved all the same.
+function Move-OtherRunStreamStateFilesOrStop
+{
+    param([object]$Files)
+    $Moves = @(Move-OtherRunStreamStateFiles -Files $Files)
+    Write-OtherRunStreamMoveLines -Moves $Moves
+    $Stuck = @($Moves | Where-Object { $_.NotMoved })
+    if ($Stuck.Count -eq 0) { return }
+    foreach ($One in $Stuck)
     {
-        Write-Host ('Removed the per-stream state files {0}, which another run wrote and no run can resume.' -f ($Removed -join ', ')) -ForegroundColor DarkGray
+        Write-Host ("ERROR: Could not move the per-stream state file {0} of another run aside: {1}. Move it out of the inventory folder or remove it, then run again. Nothing was collected (exit 1)." -f $One.Name, $One.Reason) -ForegroundColor Red
     }
-    return [pscustomobject]@{ Removed = $Removed; Left = $Left }
+    Exit-Wrapper -Code 1
+}
+
+# What a run prints about the per-stream state files of another run it moved
+# aside (Move-OtherRunStreamStateFiles): one line for all of them, then one for
+# each file that was moved.
+function Write-OtherRunStreamMoveLines
+{
+    param([object[]]$Moves)
+    $Done = @($Moves | Where-Object { $null -ne $_ -and -not $_.NotMoved })
+    if (@($Moves | Where-Object { $null -ne $_ }).Count -eq 0) { return }
+    Write-Host 'Per-stream state files of another run were in this folder. This run does not use them: not their completed subscriptions, not their reports and not their retry counts.' -ForegroundColor Cyan
+    foreach ($Move in $Done) { Write-Host ('  {0} was moved aside to {1}, kept for inspection; no run reads it again.' -f $Move.Name, $Move.MovedTo) -ForegroundColor Cyan }
 }
 
 # Discover every per-stream resume-state file on disk for a tenant, rather
@@ -3060,7 +3164,7 @@ function Invoke-FoldedStreamStateCleanup
         }
         else
         {
-            Write-Host ("WARNING: The resume state file {0} could not be written or read back with every record of the per-stream state files {1}, so they are kept: {2}. The resume state file does not hold this run's id, so a later run does not read them and may not see what this run completed or failed. Once the file can be written, start the next run with -Fresh." -f $StateName, $Source, $Names) -ForegroundColor Yellow
+            Write-Host ("WARNING: The resume state file {0} could not be written or read back with every record of the per-stream state files {1}, so they are kept: {2}. The resume state file does not hold this run's id. When an earlier run's resume state file is there, a later run that continues that run does not use them and moves them aside, so it may not see what this run completed or failed. Once the file can be written, start the next run with -Fresh." -f $StateName, $Source, $Names) -ForegroundColor Yellow
         }
         return @($Left | ForEach-Object { $_.FullName })
     }

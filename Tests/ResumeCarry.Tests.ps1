@@ -118,7 +118,7 @@ $Global:ResourceCount = 1
     $Fold = @($Top | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -eq '$Resume -or $ResumeFailedOnly' })
     if ($Fold.Count -ne 1) { throw "Expected one top-level 'if (`$Resume -or `$ResumeFailedOnly)' in the wrapper, found $($Fold.Count)." }
     $script:FoldBlock = [scriptblock]::Create(
-        "param(`$InventoryRoot, `$TenantID, `$ResumeStateFile, `$CompletedIds, `$FailedAttempts, `$CompletedReports)`n`$ResumeScope = `$TenantID`n`$Resume = `$true; `$ResumeFailedOnly = `$false`n" +
+        "param(`$InventoryRoot, `$TenantID, `$ResumeStateFile, `$CompletedIds, `$FailedAttempts, `$CompletedReports)`n`$ResumeScope = `$TenantID`n`$RunId = 'test-run'`n`$Resume = `$true; `$ResumeFailedOnly = `$false`n" +
         $Fold[0].Extent.Text + "`n[pscustomobject]@{ CompletedIds = @(`$CompletedIds); CompletedReports = @(`$CompletedReports) }")
 
     # The parallel parent's aggregation of stream summaries and per-stream state:
@@ -951,7 +951,7 @@ Describe 'A failed attempt, or a run that leaves no zip, clears the completed re
     It 'the end-of-run merge keeps the per-stream files when the resume state does not hold their records afterwards' {
         $S = script:Read-State -Path $script:State
         $File = Join-Path $script:Root '.resume-state-e3b98a4da31a-stream-0.json'
-        [pscustomobject]@{ Tenant = 't'; Completed = @('sub-b'); FailedAttempts = @(); Reports = @() } | ConvertTo-Json | Set-Content -LiteralPath $File -Encoding utf8
+        [pscustomobject]@{ Tenant = 't'; RunId = 'test-run'; Completed = @('sub-b'); FailedAttempts = @(); Reports = @() } | ConvertTo-Json | Set-Content -LiteralPath $File -Encoding utf8
         Mock Save-CompletedSubscriptionIds { }
         $Lines = @(& $script:AggregateBlock @() $script:Root 't' $script:State $S.Completed @() $S.Reports 6>&1 | ForEach-Object { [string]$_ })
         Test-Path -LiteralPath $File | Should -BeTrue
@@ -975,7 +975,7 @@ Describe 'A failed attempt, or a run that leaves no zip, clears the completed re
         # Slice [A, B]; B on the retry list at 2. The stream completed A, saved its
         # file (with B's entry as the parent gave it), then died during B.
         $Prior = @([pscustomobject]@{ Id = 'sub-b'; Name = 'Sub B'; LastFailedAt = '2026-01-01T00:00:00Z'; Reason = 'earlier'; Attempts = 2 })
-        [pscustomobject]@{ Tenant = 't'; Completed = @('sub-a'); FailedAttempts = $Prior; Reports = @() } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $script:Root '.resume-state-e3b98a4da31a-stream-0.json') -Encoding utf8
+        [pscustomobject]@{ Tenant = 't'; RunId = 'test-run'; Completed = @('sub-a'); FailedAttempts = $Prior; Reports = @() } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $script:Root '.resume-state-e3b98a4da31a-stream-0.json') -Encoding utf8
         $Streams = @([pscustomobject]@{ StreamId = 0; SummaryPath = (Join-Path $script:Root '.rda-stream-0-summary.json'); FailuresPath = (Join-Path $script:Root 'failures-stream-0.log'); SubCount = 2; Subs = @([pscustomobject]@{ Id = 'sub-a'; Name = 'Sub A' }, [pscustomobject]@{ Id = 'sub-b'; Name = 'Sub B' }) })
         $null = & $script:AggregateBlock $Streams $script:Root 't' $script:State $S.Completed $Prior $S.Reports 6>$null
         $After = @(Get-FailedAttempts -Path $script:State -Tenant 't' | Where-Object { $null -ne $_ })
@@ -989,7 +989,7 @@ Describe 'A failed attempt, or a run that leaves no zip, clears the completed re
         # file (with B's entry as the parent gave it); its save of B's failure did not
         # reach the disk, and its summary lists B as failed.
         $Prior = @([pscustomobject]@{ Id = 'sub-b'; Name = 'Sub B'; LastFailedAt = '2026-01-01T00:00:00Z'; Reason = 'earlier'; Attempts = 2 })
-        [pscustomobject]@{ Tenant = 't'; Completed = @('sub-a'); FailedAttempts = $Prior; Reports = @() } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $script:Root '.resume-state-e3b98a4da31a-stream-0.json') -Encoding utf8
+        [pscustomobject]@{ Tenant = 't'; RunId = 'test-run'; Completed = @('sub-a'); FailedAttempts = $Prior; Reports = @() } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $script:Root '.resume-state-e3b98a4da31a-stream-0.json') -Encoding utf8
         $Summary = Join-Path $script:Root '.rda-stream-0-summary.json'
         @{ RunId = 'test-run'; StreamId = '0'; Tenant = 't'; Status = 'partial-failure'; Completed = @('sub-a'); ResourceCounts = @(); Failed = @(@{ Id = 'sub-b'; Name = 'Sub B'; Reason = 'stand-in' }) } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $Summary -Encoding utf8
         $Streams = @([pscustomobject]@{ StreamId = 0; SummaryPath = $Summary; FailuresPath = (Join-Path $script:Root 'failures-stream-0.log'); SubCount = 2; Subs = @([pscustomobject]@{ Id = 'sub-a'; Name = 'Sub A' }, [pscustomobject]@{ Id = 'sub-b'; Name = 'Sub B' }) })
@@ -1468,5 +1468,21 @@ Describe 'The preflight view of the retry list after an interrupted parallel run
         # The start-up fold of the run itself.
         $Fold = @(Merge-RecoveredFailedAttempts -ExistingFailedAttempts @(Get-FailedAttempts -Path $Main -Tenant 't') -RecoveredFailedAttempts @((Get-Content -LiteralPath (Join-Path $Root '.resume-state-e3b98a4da31a-stream-0.json') -Raw | ConvertFrom-Json).FailedAttempts) -CompletedIds @())
         [int]$Lists.Failed[0].Attempts | Should -Be ([int]$Fold[0].Attempts)
+    }
+
+    It 'names the per-stream files of another run, which a run that continues moves aside, and takes none of their records' {
+        $Root = script:New-CaseRoot
+        $Main = Join-Path $Root '.resume-state-e3b98a4da31a.json'
+        Set-Content -LiteralPath $Main -Value '{"TenantID":"t","RunId":"run-x","CompletedSubscriptionIds":["sub-a"],"CompletedReports":[{"Id":"sub-a","Name":"Sub A","Zip":"a.zip","Obfuscated":false}],"FailedAttempts":[]}' -Encoding utf8
+        $Own = '.resume-state-e3b98a4da31a-stream-0.json'
+        $Other = '.resume-state-e3b98a4da31a-stream-1.json'
+        Set-Content -LiteralPath (Join-Path $Root $Own) -Value '{"Tenant":"t","StreamId":"0","RunId":"run-x","Completed":["sub-b"],"FailedAttempts":[],"Reports":[]}' -Encoding utf8
+        Set-Content -LiteralPath (Join-Path $Root $Other) -Value '{"Tenant":"t","StreamId":"1","RunId":"run-y","Completed":["sub-c"],"FailedAttempts":[{"Id":"sub-a","Name":"Sub A","LastFailedAt":"2026-01-05T00:00:00Z","Reason":"other","Attempts":2}],"Reports":[]}' -Encoding utf8
+        $View = [pscustomobject]@{ StoredRun = [pscustomobject]@{}; RunStart = [pscustomobject]@{ Mode = 'Continue' } }
+        $Lists = Get-PreflightRunLists -InventoryRoot $Root -ResumeStateFile $Main -Key 't' -View $View -Resume $true -ResumeFailedOnly $false
+        @($Lists.OtherRun) | Should -Be @($Other)
+        @($Lists.Completed | Sort-Object) | Should -Be @('sub-a', 'sub-b')
+        @($Lists.Failed).Count | Should -Be 0
+        Get-Content -LiteralPath (Join-Path $Root $Other) -Raw | Should -Match 'run-y' -Because 'the preflight changes no file'
     }
 }

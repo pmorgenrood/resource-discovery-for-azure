@@ -317,7 +317,7 @@ Describe 'The end-of-run merge of the per-stream resume state files' {
 
     It 'keeps the resume state for the per-stream files it keeps because the state does not hold their records' {
         $File = Join-Path $script:Root '.resume-state-e3b98a4da31a-stream-0.json'
-        [pscustomobject]@{ Tenant = 't'; Completed = @('sub-a'); FailedAttempts = @(); Reports = @() } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $File -Encoding utf8
+        [pscustomobject]@{ Tenant = 't'; RunId = 'test-run'; Completed = @('sub-a'); FailedAttempts = @(); Reports = @() } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $File -Encoding utf8
         Mock Test-ResumeStateSaved { $false }
         Set-Variable -Name UnreadableStreamFiles -Value @()
         Set-Variable -Name LeftStreamFiles -Value @()
@@ -328,7 +328,7 @@ Describe 'The end-of-run merge of the per-stream resume state files' {
 
     It 'records a merged file it cannot remove, so the run keeps the state and ends with exit 2' {
         $File = Join-Path $script:Root '.resume-state-e3b98a4da31a-stream-0.json'
-        [pscustomobject]@{ Tenant = 't'; Completed = @('sub-a'); FailedAttempts = @(); Reports = @() } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $File -Encoding utf8
+        [pscustomobject]@{ Tenant = 't'; RunId = 'test-run'; Completed = @('sub-a'); FailedAttempts = @(); Reports = @() } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $File -Encoding utf8
         Mock Remove-Item -ParameterFilter { $LiteralPath -like '*-stream-*.json' } -MockWith { throw 'stand-in: read-only' }
         Set-Variable -Name UnreadableStreamFiles -Value @()
         Set-Variable -Name LeftStreamFiles -Value @()

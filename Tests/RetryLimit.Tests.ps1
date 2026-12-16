@@ -138,7 +138,12 @@ Export-ModuleMember -Function Get-AzMetric
     # consumption check. Only their probes are stand-ins (see the prologue).
     $SeedAt = script:Find-TopIndex -What 'the startup read of the completed ids' -Match { param($s) $s.Extent.Text -match '^\$CompletedIds = (@\()?Get-CompletedSubscriptionIds ' }
     $RecordAt = script:Find-TopIndex -After $SeedAt -What 'the record of what the access check skipped' -Match { param($s) $s -is [System.Management.Automation.Language.IfStatementAst] -and $s.Clauses[0].Item1.Extent.Text -eq '$ScopeForProbe.Count -gt 0' -and $s.Extent.Text.Contains('-NotReadable $NotReadableIds') }
-    $StartText = script:Join-Top -From $SeedAt -To $RecordAt
+    # Ahead of it, the wrapper's own read of the run id the resume state holds: a
+    # run that continues keeps the id of the run it continues, so the per-stream
+    # files that run's streams wrote are its own (Test-StreamStateRunId).
+    $RunIdAt = script:Find-TopIndex -What 'the read of the run id the resume state holds' -Match { param($s) $s.Extent.Text -eq '$RunId = [string](Get-ResumeStateRunId -Path $ResumeStateFile -Tenant $ResumeScope)' }
+    if ($RunIdAt -ge $SeedAt) { throw 'Expected the read of the run id ahead of the startup read of the completed ids in Run-AllSubscriptions.ps1.' }
+    $StartText = $Top[$RunIdAt].Extent.Text + "`n" + (script:Join-Top -From $SeedAt -To $RecordAt)
 
     # The sequential loop: the body of `if ($ParallelStreams -le 1)`.
     $SeqIf = @($Ast.FindAll({ $args[0] -is [System.Management.Automation.Language.IfStatementAst] -and $args[0].Clauses[0].Item1.Extent.Text -eq '$ParallelStreams -le 1' -and $args[0].Parent -is [System.Management.Automation.Language.NamedBlockAst] }, $true))

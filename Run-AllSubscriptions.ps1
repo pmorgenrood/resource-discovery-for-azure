@@ -921,6 +921,7 @@ if ($PreflightOnly)
             $PfCompleted = @($PfLists.Completed)
             $PfFailed = @($PfLists.Failed)
             foreach ($PfName in @($PfLists.Skipped)) { Write-Host ('  A run would move the per-stream state file {0} aside (it cannot be read) and leave out what it lists.' -f $PfName) -ForegroundColor Yellow }
+            foreach ($PfName in @($PfLists.OtherRun)) { Write-Host ('  A run would move the per-stream state file {0} aside (another run wrote it) and use nothing of it.' -f $PfName) -ForegroundColor Yellow }
             foreach ($PfName in @($PfLists.WrongShape)) { Write-Host ('  A run would move the resume state file {0} aside (it is not the right shape) and leave out what it lists.' -f $PfName) -ForegroundColor Yellow }
             if ($ResumeFailedOnly -and @($PfLists.WrongShape).Count -gt 0)
             {
@@ -1406,9 +1407,9 @@ $IdsWithoutReports = if (Test-ResumeStateWithoutReports -Path $ResumeStateFile -
 # the file holds (none for a file written before run ids existed, whose
 # per-stream files carry none either). Every save of the resume state writes
 # $RunId (Save-CompletedSubscriptionIds) and each stream gets it. The startup
-# fold below reads every per-stream file of the run's key
-# (Get-StreamResumeStateFiles); the end-of-run merge uses only the per-stream
-# files that carry this run's id (Test-StreamStateRunId). A failed write does
+# fold and the end-of-run merge use only the per-stream files that carry this
+# run's id (Test-StreamStateRunId); a file of another run is moved aside where
+# the run begins to collect (Move-OtherRunStreamStateFilesOrStop). A failed write does
 # not stop the run; its warning says that a later run may not see this run's
 # results (it continues the earlier run's state), so the next run should start
 # with -Fresh.
@@ -1462,6 +1463,14 @@ $LeftStreamFiles = @()
 # Set when the end-of-run merge could not read a per-stream file: the state it
 # saved keeps none of this run's subscriptions as completed and must be kept.
 $RunEndUnreadable = $false
+# The readable per-stream files that another run wrote (Test-StreamStateRunId),
+# as the fold of a run that continues finds them: nothing of them is taken, and
+# they are moved aside where the run begins to collect
+# (Move-OtherRunStreamStateFilesOrStop). A start that stops before that leaves
+# them under their names. Its exit names them (Exit-Wrapper) once the run id
+# has been read ($OtherRunLineReady, set after the list of subscriptions); a
+# start that stops sooner names none.
+$OtherRunStreamFiles = @()
 if ($Resume -or $ResumeFailedOnly)
 {
     $StrandedStreamFiles = @(Get-StreamResumeStateFiles -InventoryRoot $InventoryRoot -Tenant $ResumeScope)
@@ -1492,6 +1501,7 @@ if ($Resume -or $ResumeFailedOnly)
                 else { $UnreadableStreamFiles = @(@($UnreadableStreamFiles | Where-Object { $null -ne $_ }) + $Unreadable) }
                 continue
             }
+            if (-not (Test-StreamStateRunId -State $Obj -RunId $RunId)) { $OtherRunStreamFiles += $StreamFile; continue }
             $FoldedStreamFiles = @(@($FoldedStreamFiles | Where-Object { $null -ne $_ }) + $StreamFile)
             if ($null -ne $Obj.Completed) { $StrandedCompleted += @($Obj.Completed) }
             # An older file has no FailedAttempts list (read under strict mode too).
@@ -2269,7 +2279,9 @@ if ($ParallelStreams -le 1)
 {
     # === SEQUENTIAL PATH (default) ============================================
     # Original behavior, unchanged. Selected when -ParallelStreams 1 or unset.
-    # The new run id, right before collecting (see the run id note above).
+    # Another run's per-stream files are moved aside first; then the new run
+    # id, right before collecting (see the run id note above).
+    Move-OtherRunStreamStateFilesOrStop -Files $OtherRunStreamFiles
     if ($RunRecordPending) { $RunRecordPending = $false; $RunId = [string]$RunRecord.RunId; Write-StartOfRunId -Path $ResumeStateFile -Tenant $ResumeScope -Record $RunRecord -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports }
     $SubTotal = @($Subscriptions).Count
     $SubIndex = 0
@@ -2649,7 +2661,9 @@ else
         # User asked for parallel but only one (or zero) sub is left to
         # process. Process it inline using the same per-sub logic the
         # sequential branch uses, instead of bailing and asking the user to
-        # re-run. The new run id first, as in the sequential path.
+        # re-run. The move of another run's files and the new run id first, as
+        # in the sequential path.
+        Move-OtherRunStreamStateFilesOrStop -Files $OtherRunStreamFiles
         if ($RunRecordPending) { $RunRecordPending = $false; $RunId = [string]$RunRecord.RunId; Write-StartOfRunId -Path $ResumeStateFile -Tenant $ResumeScope -Record $RunRecord -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports }
         if ($PendingSubscriptions.Count -eq 0)
         {
@@ -2901,8 +2915,10 @@ else
             }
             $StreamsStarted = $true
 
-            # The new run id, after the Az context snapshot and the worker
-            # check, right before the streams start (see the run id note above).
+            # The move of another run's files, then the new run id, after the
+            # Az context snapshot and the worker check, right before the streams
+            # start (see the run id note above).
+            Move-OtherRunStreamStateFilesOrStop -Files $OtherRunStreamFiles
             if ($RunRecordPending) { $RunRecordPending = $false; $RunId = [string]$RunRecord.RunId; Write-StartOfRunId -Path $ResumeStateFile -Tenant $ResumeScope -Record $RunRecord -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports }
 
             # Round-robin split: sub 0 -> stream 0, sub 1 -> stream 1, ..., sub N -> stream (N % StreamCount).
@@ -3304,7 +3320,7 @@ else
             # Discover every per-stream resume file on disk for this tenant. See
             # Get-StreamResumeStateFiles for why this is a full-disk scan rather
             # than an iteration over 0..($StreamCount-1).
-            $AllStreamFiles = @(Get-StreamResumeStateFiles -InventoryRoot $InventoryRoot -Tenant $ResumeScope)
+            $AllStreamFiles = @(Get-RunStreamStateFiles -InventoryRoot $InventoryRoot -Tenant $ResumeScope -RunId $RunId)
             $AllCompletedFromStreams = @()
             $AllFailedFromStreams = @()
             $ReadStreamFiles = @()
@@ -3361,7 +3377,7 @@ else
                     # The resume state could not be written: the rows go to a
                     # stream resume state file of their own, which every later
                     # run's start reads (see Save-StreamSummaryOnlyState).
-                    $SummaryStateFile = Save-StreamSummaryOnlyState -InventoryRoot $InventoryRoot -Tenant $ResumeScope -RunId $RunId -CompletedIds $SummaryOnly.CompletedIds -FailedAttempts $SummaryFailedAttempts
+                    $SummaryStateFile = Save-StreamSummaryOnlyState -InventoryRoot $InventoryRoot -Tenant $ResumeScope -RunId $RunId -RunRecord $RunRecord -CompletedIds $SummaryOnly.CompletedIds -FailedAttempts $SummaryFailedAttempts
                 }
                 if ($HasSummaryOnly -and -not $SummarySaved -and -not $SummaryStateFile)
                 {
@@ -3551,7 +3567,7 @@ else
             {
                 $SummaryOnlyFailedIds = @($SummaryOnly.Failed | ForEach-Object { [string]$_.Id })
                 $SummaryOnlyAttempts = @($FailedAttempts | Where-Object { $_ -and $SummaryOnlyFailedIds -contains [string]$_.Id })
-                $SummaryStateFile = Save-StreamSummaryOnlyState -InventoryRoot $InventoryRoot -Tenant $ResumeScope -RunId $RunId -CompletedIds $SummaryOnly.CompletedIds -FailedAttempts $SummaryOnlyAttempts
+                $SummaryStateFile = Save-StreamSummaryOnlyState -InventoryRoot $InventoryRoot -Tenant $ResumeScope -RunId $RunId -RunRecord $RunRecord -CompletedIds $SummaryOnly.CompletedIds -FailedAttempts $SummaryOnlyAttempts
                 if ($SummaryStateFile)
                 {
                     # Its own guard, as the warnings below: the console can be gone.
@@ -3768,7 +3784,7 @@ if (@($UncarriedSkipped).Count -gt 0)
     # these subscriptions as completed: the next -Resume folds that in again
     # and skips them. Its completed records are taken out (the file is removed
     # when it cannot be rewritten); one that stays is named below.
-    $StuckStreamFiles = @(Clear-StreamStateCompletions -Files @(Get-StreamResumeStateFiles -InventoryRoot $InventoryRoot -Tenant $ResumeScope) -Ids @($UncarriedSkipped | ForEach-Object { [string]$_.Id }))
+    $StuckStreamFiles = @(Clear-StreamStateCompletions -Files @(Get-RunStreamStateFiles -InventoryRoot $InventoryRoot -Tenant $ResumeScope -RunId $RunId) -Ids @($UncarriedSkipped | ForEach-Object { [string]$_.Id }))
     $ContinueUnsafe = & $ReadContinueUnsafe
     # Each command carries the run's settings.
     if ($UncarriedStateSaved -and $ContinueUnsafe)
@@ -3953,7 +3969,7 @@ if ($ExpectedZipCount -gt 0)
                 # its write fails, and a per-stream state file that still lists these
                 # subscriptions as completed is folded in again by the next -Resume.
                 $GapStateSaved = Test-ResumeStateSaved -Path $ResumeStateFile -Tenant $ResumeScope -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports
-                $GapStuckStreamFiles = @(Clear-StreamStateCompletions -Files @(Get-StreamResumeStateFiles -InventoryRoot $InventoryRoot -Tenant $ResumeScope) -Ids @($GoneCompleted | ForEach-Object { [string]$_.Id }))
+                $GapStuckStreamFiles = @(Clear-StreamStateCompletions -Files @(Get-RunStreamStateFiles -InventoryRoot $InventoryRoot -Tenant $ResumeScope -RunId $RunId) -Ids @($GoneCompleted | ForEach-Object { [string]$_.Id }))
                 $ContinueUnsafe = & $ReadContinueUnsafe
             }
         }
@@ -4969,14 +4985,20 @@ if (-not $ResumeStateClearTried)
 Write-UnreadableStreamStateSummary -Unreadable $UnreadableStreamFiles -StateKept (Test-Path -LiteralPath $ResumeStateFile -PathType Leaf)
 Write-WrongShapeStateSummary -Files $WrongShapeStateFiles -StateKept (Test-Path -LiteralPath $ResumeStateFile -PathType Leaf)
 
-# The per-stream state files of another run: never used by this run. A run that
-# ends clean removes them, since no run can resume them
-# (Remove-OtherRunStreamStateFiles); any other run leaves them and names the ones
-# on disk now (a parallel -Resume may have written its own over some of them),
-# as an early exit does (Exit-Wrapper).
+# The per-stream state files of another run that are on disk at this point came
+# while this run went: a run that continues moves the others aside where it
+# begins to collect. A run that ends clean moves these aside the same way
+# (Move-OtherRunStreamStateFiles), and one it cannot move gets a warning: the
+# run has ended, so its exit code stays. Any other run leaves them and names
+# them, as an early exit does (Exit-Wrapper).
 if ($CleanRun)
 {
-    $null = Remove-OtherRunStreamStateFiles -InventoryRoot $InventoryRoot -Tenant $ResumeScope -RunId $RunId
+    $EndMoves = @(Move-OtherRunStreamStateFiles -Files @(Get-OtherRunStreamStateFiles -InventoryRoot $InventoryRoot -Tenant $ResumeScope -RunId $RunId))
+    Write-OtherRunStreamMoveLines -Moves $EndMoves
+    foreach ($Stuck in @($EndMoves | Where-Object { $_.NotMoved }))
+    {
+        Write-Host ('WARNING: Could not move the per-stream state file {0} of another run aside: {1}. It stays in the inventory folder. A later run can take it for an unfinished run, and would then skip the subscriptions that file lists as finished and use that file''s cost dates: move it out of the inventory folder or remove it before the next run.' -f $Stuck.Name, $Stuck.Reason) -ForegroundColor Yellow
+    }
 }
 elseif ($OtherRunLineReady)
 {

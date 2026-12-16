@@ -14,7 +14,8 @@
       logs/<folder> Transcript_Log_*.txt, Diagnostics_*.log, DebugLog_*.log and ErrorLog_*.log
                     in each report folder one level down
       resume/       the resume state, run lock and stream summary files
-                    (.resume-state-*, .run-lock-*, .rda-stream-*-summary.json)
+                    (.resume-state-*, .run-lock-*, .rda-stream-*-summary.json),
+                    the per-stream state files a run moved aside too
       run-summary/  RunSummary.log, read from each AllSubscriptions_*.zip and from
                     each .rda-bundle-* folder a stopped run left behind. A run
                     stopped with Ctrl+C ends before it writes RunSummary.log, so
@@ -316,7 +317,7 @@ try
         'In this zip:'
         '  logs/          wrapper transcripts, failure and diagnostics logs, DebugLog and ErrorLog files,'
         '                 and each report folder''s Transcript_Log, Diagnostics, DebugLog and ErrorLog files'
-        '  resume/        resume state, run lock and stream summary files'
+        '  resume/        resume state, run lock and stream summary files, the per-stream state files a run moved aside too'
         '  run-summary/   RunSummary.log of each finished run (a run stopped with Ctrl+C writes none)'
         '  manifest.csv   every file in the inventory folder: size, last write time (UTC), SHA-256, what was done'
         ''

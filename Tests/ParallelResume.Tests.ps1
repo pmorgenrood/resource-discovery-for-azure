@@ -28,8 +28,8 @@
 #   - A run without -Resume starts a new run id, every save of the resume state
 #     keeps it, and the startup fold and the end-of-run merge use only the
 #     per-stream files that carry it: an earlier run's file is left by a run
-#     that does not end clean, which names the ones still on disk, and removed
-#     by one that does, and a later -Resume collects what the run without
+#     that does not end clean, which names the ones still on disk, and moved
+#     aside by one that does, and a later -Resume collects what the run without
 #     -Resume failed. When the resume state cannot be written from the start of
 #     such a run, its warnings say that a later -Resume may not see its results
 #     and that the next run should start without -Resume; a folder with content
@@ -139,7 +139,7 @@ if ($Scenario.CutStreamFile -and $Scenario.CutStreamFile.AfterId -eq $Subscripti
 if ($Scenario.OtherRunFileAfterId -and $Scenario.OtherRunFileAfterId -eq $SubscriptionID)
 {
     $Target = Join-Path $Root ('.resume-state-{0}-stream-5.json' -f ([System.Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes(([string]$TenantID).Trim().ToLowerInvariant()))).Substring(0, 12).ToLowerInvariant()))
-    Set-Content -LiteralPath $Target -Encoding utf8 -Value (@{ Tenant = $TenantID; StreamId = '5'; RunId = 'run-other'; Completed = @(); FailedAttempts = @() } | ConvertTo-Json -Depth 4)
+    Set-Content -LiteralPath $Target -Encoding utf8 -Value (@{ Tenant = $TenantID; StreamId = '5'; RunId = 'run-other'; Completed = @($Scenario.OtherRunFileCompletedId | Where-Object { $_ }); FailedAttempts = @() } | ConvertTo-Json -Depth 4)
 }
 '@
     Set-Content -LiteralPath (Join-Path $script:ToolRoot 'ResourceInventory.ps1') -Value $StandInInner -Encoding utf8
@@ -317,7 +317,7 @@ function global:Add-Type
     # The scenario: subscriptions by letter, and which of them fail, hang or are disabled.
     function script:Set-Scenario
     {
-        param([string[]]$Subs, [string[]]$Fail = @(), [string[]]$Hang = @(), [string[]]$Disabled = @(), [string[]]$NoZip = @(), [string[]]$ReadOnlyAfter = @(), [string]$FailReason, [switch]$BlockStateWrite, [string[]]$Denied = @(), [switch]$ConsumptionDenied, [switch]$LoseZipOnFold, [string]$CutAfter, [int]$CutStream = 1, [string]$CutKind = 'cut short', [string]$OtherRunFileAfter)
+        param([string[]]$Subs, [string[]]$Fail = @(), [string[]]$Hang = @(), [string[]]$Disabled = @(), [string[]]$NoZip = @(), [string[]]$ReadOnlyAfter = @(), [string]$FailReason, [switch]$BlockStateWrite, [string[]]$Denied = @(), [switch]$ConsumptionDenied, [switch]$LoseZipOnFold, [string]$CutAfter, [int]$CutStream = 1, [string]$CutKind = 'cut short', [string]$OtherRunFileAfter, [string]$OtherRunFileCompleted)
         $Id = { param($L) $script:Subs[$L].Id }
         [pscustomobject]@{
             Tenant        = $script:Tenant
@@ -333,6 +333,7 @@ function global:Add-Type
             LoseZipOnFold = [bool]$LoseZipOnFold
             CutStreamFile = $(if ($CutAfter) { [pscustomobject]@{ AfterId = (& $Id $CutAfter); Stream = $CutStream; Kind = $CutKind } } else { $null })
             OtherRunFileAfterId = $(if ($OtherRunFileAfter) { & $Id $OtherRunFileAfter } else { $null })
+            OtherRunFileCompletedId = $(if ($OtherRunFileCompleted) { $OtherRunFileCompleted } else { $null })
         } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $script:Scenario -Encoding utf8
     }
 
@@ -1622,7 +1623,7 @@ Describe 'The run id ties per-stream state files to the run that wrote them' -Sk
             script:Get-RecoveryLines $R3 | Should -BeNullOrEmpty
         }
         script:Test-CleanLine $R3 | Should -BeTrue
-        @($R3.Text | Where-Object { $_ -like 'The per-stream state files * were written by another run*' -or $_ -like 'Removed the per-stream state files*' }) | Should -BeNullOrEmpty
+        @($R3.Text | Where-Object { $_ -like 'The per-stream state files * were written by another run*' -or $_ -like '* was moved aside to *' }) | Should -BeNullOrEmpty
         script:Read-State | Should -BeNullOrEmpty
         @(script:Get-StreamLikeFiles) | Should -BeNullOrEmpty
 
@@ -1633,7 +1634,7 @@ Describe 'The run id ties per-stream state files to the run that wrote them' -Sk
             $R.Text | Should -Contain 'Resume mode: no previous state found; processing all subscriptions.'
             script:Get-RecoveryLines $R | Should -BeNullOrEmpty
             script:Test-CleanLine $R | Should -BeTrue
-            @($R.Text | Where-Object { $_ -like 'Removed the per-stream state files*' -or $_ -like 'The per-stream state files*' }) | Should -BeNullOrEmpty
+            @($R.Text | Where-Object { $_ -like '* was moved aside to *' -or $_ -like 'The per-stream state files*' }) | Should -BeNullOrEmpty
         }
     }
 
@@ -1727,7 +1728,7 @@ Describe 'The run id ties per-stream state files to the run that wrote them' -Sk
         script:Get-RecoveryLines $R2 | Should -Be @('Recovered per-stream state from an interrupted parallel run: 1 completed, 2 failed subscription record(s).')
         script:Get-Collected $R2 | Should -Be (script:Get-Ids 'B', 'C', 'D')
         script:Test-CleanLine $R2 | Should -BeTrue
-        @($R2.Text | Where-Object { $_ -like 'Removed the per-stream state files*' }) | Should -BeNullOrEmpty
+        @($R2.Text | Where-Object { $_ -like '* was moved aside to *' }) | Should -BeNullOrEmpty
         @(script:Get-StreamLikeFiles) | Should -BeNullOrEmpty
 
         $R3 = script:Invoke-Wrapper -Arguments '-Resume' -Streams 1
@@ -1735,10 +1736,12 @@ Describe 'The run id ties per-stream state files to the run that wrote them' -Sk
         script:Test-CleanLine $R3 | Should -BeTrue
     }
 
-    It 'a run that does not end clean names the per-stream file another run wrote while it ran, and a clean run removes such a file' {
-        # A run's start folds in or removes the per-stream files already on
-        # disk (#38). A file another run writes while this run is going is left:
-        # a run that does not end clean names it, a clean run removes it.
+    It 'a run that does not end clean names the per-stream file another run wrote while it ran, and a clean run moves such a file aside' {
+        # A new run's start removes the per-stream files already on disk (#38); a
+        # run that continues folds in its own and moves another run's aside where
+        # it begins to collect. A file another run writes while this run is going
+        # is left: a run that does not end clean names it, a clean run moves it
+        # aside.
         $Name = '.resume-state-{0}-stream-5.json' -f ([System.Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes(([string]$script:Tenant).Trim().ToLowerInvariant()))).Substring(0, 12).ToLowerInvariant())
         # Run 1: A completes, another run then writes its file, B fails.
         script:Set-Scenario -Subs 'A', 'B' -Fail 'B' -OtherRunFileAfter 'A'
@@ -1747,19 +1750,51 @@ Describe 'The run id ties per-stream state files to the run that wrote them' -Sk
         script:Test-CleanLine $R1 | Should -BeFalse
         @($R1.Text | Where-Object { $_ -like 'The per-stream state files * were written by another run*' }) | Should -Be @(('The per-stream state files {0} were written by another run, so this run does not use them; they are left in place.' -f $Name))
         Test-Path -LiteralPath (Join-Path $script:Root $Name) -PathType Leaf | Should -BeTrue
-        # Run 2, -Resume: its start takes the file in; B completes, another run
-        # writes its file again, and the run ends clean and removes it.
+        # Run 2, -Resume: it moves the file aside before it collects B; B completes,
+        # another run writes its file again, and the run ends clean and moves that
+        # one aside too.
+        $Hash = (Get-FileHash -LiteralPath (Join-Path $script:Root $Name) -Algorithm SHA256).Hash
         script:Set-Scenario -Subs 'A', 'B' -OtherRunFileAfter 'B'
         $R2 = script:Invoke-Wrapper -Arguments '-Resume' -Streams 1
         script:Get-Collected $R2 | Should -Be (script:Get-Ids 'B')
         script:Test-CleanLine $R2 | Should -BeTrue
-        @($R2.Text | Where-Object { $_ -like 'Removed the per-stream state files*' }) | Should -Be @(('Removed the per-stream state files {0}, which another run wrote and no run can resume.' -f $Name))
         @($R2.Text | Where-Object { $_ -like 'The per-stream state files * were written by another run*' }) | Should -BeNullOrEmpty
-        @(script:Get-StreamLikeFiles) | Should -BeNullOrEmpty
+        $MoveLines = @($R2.Text | Where-Object { $_ -match ('^  ' + [regex]::Escape($Name) + ' was moved aside to ' + [regex]::Escape($Name) + '\.other-run-\d{8}-\d{6}(-\d+)?, kept for inspection; no run reads it again\.$') })
+        $MoveLines.Count | Should -Be 2 -Because 'the file of run 1''s time is moved before B is collected, and the file that came while run 2 went is moved at its clean end'
+        $Collects = [array]::IndexOf($R2.Text, @($R2.Text | Where-Object { $_ -like 'Processing subscription: *' })[0])
+        [array]::IndexOf($R2.Text, $MoveLines[0]) | Should -BeLessThan $Collects
+        [array]::IndexOf($R2.Text, $MoveLines[1]) | Should -BeGreaterThan $Collects
+        $R2.ExitCode | Should -Be 0
+        @(script:Get-StreamLikeFiles | Where-Object { $_.Name -notlike '*.other-run-*' }) | Should -BeNullOrEmpty
+        $Aside = @(script:Get-StreamLikeFiles | Where-Object { $_.Name -like ($Name + '.other-run-*') })
+        $Aside.Count | Should -Be 2 -Because 'both files are kept under their new names, and nothing removes them'
+        @($Aside | Where-Object { (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash -eq $Hash }).Count | Should -Be 1 -Because 'the file of run 1''s time keeps its bytes'
         # Run 3 finds no state.
         $R3 = script:Invoke-Wrapper -Arguments '-Resume' -Streams 1
         $R3.Text | Should -Contain 'Resume mode: no previous state found; processing all subscriptions.'
         script:Test-CleanLine $R3 | Should -BeTrue
+    }
+
+    It 'the end-of-run merge of a parallel run leaves out a per-stream file that another run wrote while the run was going: its completed subscription does not reach the state, and the file stays' {
+        $Name = '.resume-state-{0}-stream-5.json' -f ([System.Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes(([string]$script:Tenant).Trim().ToLowerInvariant()))).Substring(0, 12).ToLowerInvariant())
+        # Two streams; the other run's file (stream 5, run id run-other) lists a subscription this tenant does not hold, and appears after A completes. D fails, so the state is kept.
+        script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -Fail 'D' -OtherRunFileAfter 'A' -OtherRunFileCompleted 'sub-other-run'
+        $R = script:Invoke-Wrapper -Streams 2
+        script:Test-CleanLine $R | Should -BeFalse
+        script:Get-Collected $R | Should -Be (script:Get-Ids 'A', 'B', 'C', 'D')
+        (script:Read-State).Completed | Should -Be (script:Get-Ids 'A', 'B', 'C') -Because 'the other run''s completed subscription is not this run''s'
+        Test-Path -LiteralPath (Join-Path $script:Root $Name) -PathType Leaf | Should -BeTrue -Because 'the merge neither reads nor removes it'
+        @($R.Text | Where-Object { $_ -like 'The per-stream state files * were written by another run*' }) | Should -Be @(('The per-stream state files {0} were written by another run, so this run does not use them; they are left in place.' -f $Name))
+    }
+
+    It 'a new parallel run whose resume state cannot be written merges its own streams'' files at its end: they are kept and named, as the run''s own' {
+        # No resume state file holds the run's id, so the files are told apart by the id the run gave its streams, held in memory.
+        script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -BlockStateWrite
+        $R = script:Invoke-Wrapper -Streams 2
+        $Names = @(script:Get-StreamFiles | ForEach-Object { $_.FullName } | Sort-Object)
+        $Names.Count | Should -Be 2
+        @($R.Text | Where-Object { $_ -like 'WARNING: The resume state file * does not hold every record of this run''s per-stream files, so they are kept for the next run: *' }).Count | Should -Be 1
+        @($R.Text | Where-Object { $_ -like 'The per-stream state files * were written by another run*' }) | Should -BeNullOrEmpty
     }
 
     It 'a folder with content at the resume state''s temporary path: the run warns with the command that removes it, stops before it collects (its count of failed runs cannot be saved first) and prints nothing on stderr' {
@@ -1850,7 +1885,7 @@ Describe 'The run id ties per-stream state files to the run that wrote them' -Sk
         $R3 = script:Invoke-Wrapper -Arguments '-Fresh' -Streams 1
         script:Get-Collected $R3 | Should -Be (script:Get-Ids 'A', 'B', 'C', 'D', 'E', 'F')
         script:Test-CleanLine $R3 | Should -BeTrue
-        @($R3.Text | Where-Object { $_ -like 'Removed the per-stream state files*' -or $_ -like 'The per-stream state files * were written by another run*' }) | Should -BeNullOrEmpty
+        @($R3.Text | Where-Object { $_ -like '* was moved aside to *' -or $_ -like 'The per-stream state files * were written by another run*' }) | Should -BeNullOrEmpty
         @(script:Get-StreamLikeFiles) | Should -BeNullOrEmpty
         $R4 = script:Invoke-Wrapper -Arguments '-Resume' -Streams 1
         $R4.Text | Should -Contain 'Resume mode: no previous state found; processing all subscriptions.'
@@ -2246,7 +2281,7 @@ Describe 'The per-stream and resume state helpers' {
         @((Read-StreamState -Path $Stream -RunId 'y').Completed) | Should -BeNullOrEmpty
     }
 
-    It 'Remove-OtherRunStreamStateFiles removes only other runs'' readable files, and names one it cannot remove' {
+    It 'the files a clean end moves aside are the readable files of another run only: not this run''s own, not one that cannot be read, not one that is not the right shape; one line names each, in the order of their names' {
         $Dir = Join-Path $script:UnitDir ('other-' + [guid]::NewGuid().ToString().Substring(0, 8))
         New-Item -ItemType Directory -Path $Dir -Force | Out-Null
         $Write = { param($N, $Body) Set-Content -LiteralPath (Join-Path $Dir ('.resume-state-e3b98a4da31a-stream-{0}.json' -f $N)) -Value $Body -Encoding utf8 }
@@ -2254,24 +2289,22 @@ Describe 'The per-stream and resume state helpers' {
         & $Write 1 '{"Tenant":"t","StreamId":"1","RunId":"run-two","Completed":["sub-b"],"FailedAttempts":[]}'
         & $Write 2 '{"Tenant":"t","StreamId":"2","Completed":["sub-c"],"FailedAttempts":[]}'
         & $Write 3 '{"Tenant":"t","Stre'
-        $Out = @(Remove-OtherRunStreamStateFiles -InventoryRoot $Dir -Tenant 't' -RunId 'run-two' 6>&1)
-        @($Out | Where-Object { $_ -is [System.Management.Automation.InformationRecord] } | ForEach-Object { [string]$_ }) | Should -Be @('Removed the per-stream state files .resume-state-e3b98a4da31a-stream-0.json, .resume-state-e3b98a4da31a-stream-2.json, which another run wrote and no run can resume.')
-        @(Get-ChildItem -LiteralPath $Dir -Force -File | ForEach-Object { $_.Name } | Sort-Object) | Should -Be @('.resume-state-e3b98a4da31a-stream-1.json', '.resume-state-e3b98a4da31a-stream-3.json')
-        if ($IsLinux -or $IsMacOS)
-        {
-            & $Write 4 '{"Tenant":"t","StreamId":"4","RunId":"run-one","Completed":[],"FailedAttempts":[]}'
-            & chmod 555 $Dir
-            try
-            {
-                $Out = @(Remove-OtherRunStreamStateFiles -InventoryRoot $Dir -Tenant 't' -RunId 'run-two' 6>&1)
-                if (Test-Path -LiteralPath (Join-Path $Dir '.resume-state-e3b98a4da31a-stream-4.json'))
-                {
-                    @($Out | Where-Object { $_ -is [System.Management.Automation.InformationRecord] } | ForEach-Object { [string]$_ }) | Should -Be @(('WARNING: Could not remove the per-stream state file .resume-state-e3b98a4da31a-stream-4.json, which another run wrote: Access to the path ''{0}'' is denied.' -f (Join-Path $Dir '.resume-state-e3b98a4da31a-stream-4.json')))
-                    @($Out | Where-Object { $_ -isnot [System.Management.Automation.InformationRecord] })[0].Left | Should -Be @('.resume-state-e3b98a4da31a-stream-4.json')
-                }
-            }
-            finally { & chmod 755 $Dir }
-        }
+        & $Write 4 '{"Tenant":"t","StreamId":"4","RunId":5,"Completed":["sub-d"],"FailedAttempts":[]}'
+        $Others = @(Get-OtherRunStreamStateFiles -InventoryRoot $Dir -Tenant 't' -RunId 'run-two')
+        @($Others | ForEach-Object { $_.Name }) | Should -Be @('.resume-state-e3b98a4da31a-stream-0.json', '.resume-state-e3b98a4da31a-stream-2.json')
+        $Moves = @(Move-OtherRunStreamStateFiles -Files $Others -Now ([datetime]::new(2026, 12, 17, 15, 4, 5, [System.DateTimeKind]::Utc)))
+        @(Write-OtherRunStreamMoveLines -Moves $Moves 6>&1 | ForEach-Object { [string]$_ }) | Should -Be @(
+            'Per-stream state files of another run were in this folder. This run does not use them: not their completed subscriptions, not their reports and not their retry counts.'
+            '  .resume-state-e3b98a4da31a-stream-0.json was moved aside to .resume-state-e3b98a4da31a-stream-0.json.other-run-20261217-150405, kept for inspection; no run reads it again.'
+            '  .resume-state-e3b98a4da31a-stream-2.json was moved aside to .resume-state-e3b98a4da31a-stream-2.json.other-run-20261217-150405, kept for inspection; no run reads it again.'
+        )
+        @(Get-ChildItem -LiteralPath $Dir -Force -File | ForEach-Object { $_.Name } | Sort-Object) | Should -Be @(
+            '.resume-state-e3b98a4da31a-stream-0.json.other-run-20261217-150405'
+            '.resume-state-e3b98a4da31a-stream-1.json'
+            '.resume-state-e3b98a4da31a-stream-2.json.other-run-20261217-150405'
+            '.resume-state-e3b98a4da31a-stream-3.json'
+            '.resume-state-e3b98a4da31a-stream-4.json'
+        )
     }
 
     It 'Move-UntrackedStreamStateFiles renames a file holding a list this version does not keep, and says so when it cannot' {
