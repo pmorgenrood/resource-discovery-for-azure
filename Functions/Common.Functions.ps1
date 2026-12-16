@@ -3223,7 +3223,10 @@ function Global:Invoke-RdaBoundedCommand
         if (-not $CallParameters.ContainsKey('WarningAction')) { $CallParameters['WarningAction'] = 'SilentlyContinue' }
         foreach ($Key in @('WarningVariable', 'ErrorVariable')) { $null = $CallParameters.Remove($Key) }
         $Qualified = if ($Command.ModuleName) { '{0}\{1}' -f $Command.ModuleName, $Command.Name } else { $Command.Name }
-        $null = $Shell.AddScript('param($RdaCommand, $RdaParameters) $RdaWarnings = $null; $RdaErrors = $null; $RdaOutput = & $RdaCommand @RdaParameters -WarningVariable RdaWarnings -ErrorVariable RdaErrors; [pscustomobject]@{ RdaBoundedOutput = @(@($RdaOutput) | Where-Object { $null -ne $_ }); RdaBoundedWarnings = @($RdaWarnings); RdaBoundedErrors = @($RdaErrors) }').AddArgument($Qualified).AddArgument($CallParameters)
+        # An error that ends the cmdlet's statement does not end this script, and this
+        # runspace keeps its variables for its next call: the error is caught and handed
+        # back with the result (to be thrown below), and $RdaFailure starts empty.
+        $null = $Shell.AddScript('param($RdaCommand, $RdaParameters) $RdaWarnings = $null; $RdaErrors = $null; $RdaFailure = $null; try { $RdaOutput = & $RdaCommand @RdaParameters -WarningVariable RdaWarnings -ErrorVariable RdaErrors } catch { $RdaFailure = $_ }; [pscustomobject]@{ RdaBoundedOutput = @(@($RdaOutput) | Where-Object { $null -ne $_ }); RdaBoundedWarnings = @($RdaWarnings); RdaBoundedErrors = @($RdaErrors); RdaBoundedFailure = $RdaFailure }').AddArgument($Qualified).AddArgument($CallParameters)
     }
     else
     {
@@ -3249,6 +3252,8 @@ function Global:Invoke-RdaBoundedCommand
         $Output = $Shell.EndInvoke($Handle)
         if (-not $Packed) { return $Output }
         $Result = @($Output)[0]
+        # A call that failed throws its error, as with no list, and adds nothing to the lists.
+        if ($null -ne $Result.RdaBoundedFailure) { throw $Result.RdaBoundedFailure }
         if ($null -ne $Warnings) { foreach ($W in @($Result.RdaBoundedWarnings)) { if ($null -ne $W) { $Warnings.Add($W) } } }
         if ($null -ne $Errors) { foreach ($E in @($Result.RdaBoundedErrors)) { if ($null -ne $E) { $Errors.Add($E) } } }
         return $Result.RdaBoundedOutput

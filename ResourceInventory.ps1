@@ -100,6 +100,18 @@ if (-not $DirectRunOwnsProcess) { $DirectRunOwnsProcess = (Get-RdaCommandLineKin
 if ($DebugMode) { $DebugPreference = 'Continue' }
 
 if ($DebugMode) { $ErrorActionPreference = "Continue" }Else { $ErrorActionPreference = "silentlycontinue" }
+# As Run-AllSubscriptions.ps1 does for itself: each line this script prints is
+# an information record, so a session whose $InformationPreference is 'Stop'
+# would end the script at its first printed line, and one whose preference is
+# 'Inquire' would ask before each line. Those two values become 'Continue'
+# here; any other value stays. A caller that runs this script with & keeps its
+# own preference.
+if ($InformationPreference -in 'Stop', 'Inquire') { $InformationPreference = 'Continue' }
+# And for the progress bars (Write-Progress): under 'Stop' the first one would
+# end the script with a raw error, and under 'Inquire' the session would ask.
+# Those two values become 'Continue' here too; any other value stays. A caller
+# that runs this script with & keeps its own preference.
+if ($ProgressPreference -in 'Stop', 'Inquire') { $ProgressPreference = 'Continue' }
 
 Write-Debug ('Debugging Mode: On. ErrorActionPreference was set to "Continue", every error will be presented.')
 
@@ -1694,7 +1706,8 @@ Function RunInventorySetup()
             # No subscription in scope: Resource Graph would return no rows and the run would
             # end with an empty report, so stop as for no readable subscription.
             Write-Host '  No subscription is visible to the signed-in identity. Stopping before any work. Sign in with an identity that has Reader on a subscription of this tenant, then re-run.' -ForegroundColor Red
-            exit 1
+            # Not a plain exit: a call given up earlier can keep this process open (see Exit-RdaProcess).
+            Exit-RdaProcess -Code 1 -OwnsProcess ([bool]$DirectRunOwnsProcess)
         }
 
         if (@($ConsumptionCheckScope).Count -gt 0 -and ([string]::IsNullOrEmpty($ResourceGroup) -or ![string]::IsNullOrEmpty($SubscriptionID)))
@@ -2333,7 +2346,8 @@ function ExecuteInventoryProcessing()
             {
                 $Problem = if (@($Modules).Count -eq 0) { '-Service matched no collectors' } else { '-Service names that are no collector: [{0}]' -f ($UnmatchedServices -join ', ') }
                 Write-Log -Message ("{0}. Requested: [{1}]. Available: [{2}]. The run stopped before any collector ran (exit 1)." -f $Problem, ($Service -join ', '), ($AvailableServices -join ', ')) -Severity 'Error'
-                exit 1
+                # Not a plain exit: a call given up earlier can keep this process open (see Exit-RdaProcess).
+                Exit-RdaProcess -Code 1 -OwnsProcess ([bool]$DirectRunOwnsProcess)
             }
 
             $MatchedNames = @($Modules | ForEach-Object { $_.BaseName } | Sort-Object)

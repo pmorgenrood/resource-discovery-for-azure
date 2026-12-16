@@ -319,12 +319,15 @@ function Invoke-RdaWrapperProcess
         # as a scheduler or pipeline often starts it.
         [ValidateSet('File', 'Command')][string]$Launch = 'File',
         # More wrapper arguments, after -TenantID and -ParallelStreams (with -Launch File only).
-        [string[]]$ExtraArguments = @()
+        [string[]]$ExtraArguments = @(),
+        # pwsh reads the profile of the case's home (<case home>/.config/powershell/profile.ps1), as a pwsh started without -NoProfile does.
+        [switch]$WithProfile
     )
     if ($Launch -eq 'Command' -and $ExtraArguments.Count -gt 0) { throw '-ExtraArguments is for -Launch File only.' }
     $Info = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh'))
     $Start = if ($Launch -eq 'Command') { @('-Command', ("& '{0}' -TenantID '{1}' -ParallelStreams {2}" -f [string]($Tool.Wrapper), [string]($Tenant), [string]($Streams))) } else { @(@('-File', $Tool.Wrapper, '-TenantID', $Tenant, '-ParallelStreams', [string]$Streams) + $ExtraArguments) }
-    foreach ($Arg in @(@('-NoLogo', '-NoProfile', '-NonInteractive') + $Start)) { $Info.ArgumentList.Add($Arg) }
+    $First = if ($WithProfile) { @('-NoLogo', '-NonInteractive') } else { @('-NoLogo', '-NoProfile', '-NonInteractive') }
+    foreach ($Arg in @($First + $Start)) { $Info.ArgumentList.Add($Arg) }
     $Info.UseShellExecute = $false
     $Info.RedirectStandardInput = $true
     $Info.RedirectStandardOutput = $true
@@ -336,6 +339,8 @@ function Invoke-RdaWrapperProcess
     $Info.Environment['RDA_STANDIN_AZURE'] = $Scenario
     $Info.Environment['RDA_STANDIN_HOME'] = $CaseHome
     $Info.Environment['NO_COLOR'] = '1'
+    # The profile folder is the case home's own, whatever the host sets.
+    if ($WithProfile) { $null = $Info.Environment.Remove('XDG_CONFIG_HOME') }
     $Proc = [System.Diagnostics.Process]::Start($Info)
     $Proc.StandardInput.Close()
     $Out = $Proc.StandardOutput.ReadToEndAsync()

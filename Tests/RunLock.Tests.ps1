@@ -307,9 +307,18 @@ $Runspace.Open()
 $LockPath = Join-Path $CaseHome ('InventoryReports/.run-lock-{0}.json' -f ([System.Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes(([string]$Tenant).Trim().ToLowerInvariant()))).Substring(0, 12).ToLowerInvariant()))
 $PowerShell = [powershell]::Create()
 $PowerShell.Runspace = $Runspace
-$null = $PowerShell.AddScript(("& '{0}' -TenantID {1} -ParallelStreams 1" -f $Wrapper, $Tenant))
-$Ended = try { $null = $PowerShell.Invoke(); 'no error' } catch { if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message } }
+$null = $PowerShell.AddScript(("`$global:LASTEXITCODE = 0; & '{0}' -TenantID {1} -ParallelStreams 1 *>&1 | ForEach-Object {{ [string]`$_ }}; 'EXIT ' + `$global:LASTEXITCODE" -f $Wrapper, $Tenant))
+$Lines1 = @()
+$Ended = try { $Lines1 = @($PowerShell.Invoke() | ForEach-Object { [string]$_ }); 'no error' } catch { if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message } }
 $PowerShell.Dispose()
+# What the calling session saw: the lines and the exit code, and whether a transcript is still running in it after the run.
+$Lines1 | Set-Content -LiteralPath (Join-Path $CaseHome 'session-1-lines') -Encoding utf8
+$PowerShell = [powershell]::Create()
+$PowerShell.Runspace = $Runspace
+$null = $PowerShell.AddScript("try { `$null = Stop-Transcript; 'a transcript was running' } catch { 'no transcript is running' }")
+$TranscriptState = @($PowerShell.Invoke() | ForEach-Object { [string]$_ })[0]
+$PowerShell.Dispose()
+Set-Content -LiteralPath (Join-Path $CaseHome 'session-1-transcript') -Value $TranscriptState
 Set-Content -LiteralPath (Join-Path $CaseHome 'session-1-ended') -Value $Ended
 $Deadline = (Get-Date).AddSeconds(180)
 while (-not (Test-Path -LiteralPath (Join-Path $CaseHome 'session-go')) -and (Get-Date) -lt $Deadline) { Start-Sleep -Milliseconds 100 }
@@ -446,6 +455,29 @@ $Runs = @(foreach ($Number in 2, 3)
     {
         param([string[]]$Arguments = @(), [int]$Streams = 1, [string]$Run = 'run', [string]$Wrapper = $script:Wrapper, [string]$Tenant = $script:Tenant)
         script:Wait-Wrapper -Started (script:Start-Wrapper -Arguments $Arguments -Streams $Streams -Run $Run -Wrapper $Wrapper -Tenant $Tenant)
+    }
+
+    # One run of the wrapper started by a calling script (pwsh -File) whose $ErrorActionPreference is Stop. The wrapper runs with its own preference,
+    # so an error it only shows does not end it. After the run the calling script prints its own preference, and it ends with the run's exit code.
+    # Returns what Invoke-Wrapper returns.
+    function script:Invoke-StopCaller
+    {
+        param([string]$Run = 'run', [string]$Wrapper = $script:Wrapper, [string]$Tenant = $script:Tenant)
+        $Path = Join-Path $script:CaseHome ('stop-caller-{0}.ps1' -f $Run)
+        Set-Content -LiteralPath $Path -Encoding utf8 -Value @'
+param([string]$Wrapper, [string]$Tenant)
+$ErrorActionPreference = 'Stop'
+& $Wrapper -TenantID $Tenant -ParallelStreams 1
+'CALLER PREFERENCE ' + $ErrorActionPreference
+exit $LASTEXITCODE
+'@
+        $Info = script:New-CaseProcessInfo -Arguments @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $Path, '-Wrapper', $Wrapper, '-Tenant', $Tenant)
+        $Info.Environment['RDA_STANDIN_RUN'] = $Run
+        $Info.Environment['RDA_STANDIN_HOLD'] = ''
+        $Proc = [System.Diagnostics.Process]::Start($Info)
+        $Proc.StandardInput.Close()
+        $script:Started.Add($Proc)
+        script:Wait-Wrapper -Started ([pscustomobject]@{ Process = $Proc; Out = $Proc.StandardOutput.ReadToEndAsync(); Err = $Proc.StandardError.ReadToEndAsync(); Run = $Run })
     }
 
     # Waits until the run has reached every listed held subscription.
@@ -2028,14 +2060,44 @@ Describe 'The lock is released on every way out' -Skip:$IsWindows {
         }
     }
 
-    It 'an error that ends the script (pwsh -File): the lock is released, and the next two runs find no lock' {
+    # A list call that throws stops the run with one ERROR line and exit code 1 through Exit-Wrapper, which removes the run's lock: the lock is held
+    # at the list call and gone after the stop, and the next two runs take it and end with exit 0.
+    It 'a run stopped by an error of the subscription list call, with exit code 1 and the cause (pwsh -File): the lock is released, and the next two runs find no lock' {
         script:Set-Scenario -Subs 'A' -ThrowAtList
         $Run = script:Invoke-Wrapper -Run 'r1'
-        $Run.ExitCode | Should -Not -Be 0
+        $Run.ExitCode | Should -Be 1
         script:Get-LockAtList -Run 'r1' | Should -Be 'True'
         ($Run.Error + ($Run.Text -join "`n")) | Should -BeLike '*stand-in: the subscription list failed*'
+        $Run.Text | Should -Contain ('ERROR: Get-AzSubscription failed for tenant {0}: stand-in: the subscription list failed' -f $script:Tenant)
         Test-Path -LiteralPath $script:LockPath | Should -BeFalse
         script:Set-Scenario -Subs 'A'
+        foreach ($Next in 'r2', 'r3')
+        {
+            $After = script:Invoke-Wrapper -Run $Next
+            $After.ExitCode | Should -Be 0
+            script:Get-LockLines -Text $After.Text | Should -BeNullOrEmpty
+            Test-Path -LiteralPath $script:LockPath | Should -BeFalse
+        }
+    }
+
+    # The wrapper runs with its own error preference, so in a calling script whose preference is Stop the error the list call went on past, which the
+    # wrapper shows at script level, does not end the script: the run ends with the exit code of the control run from a default session and collects
+    # its subscription, the caller prints its own preference Stop after the run, the lock is released, and the next two runs find no lock.
+    It 'a calling script whose preference is Stop, and an error the list call went on past: the run goes on and ends as from a default session, the calling script keeps its preference, the lock is released, and the next two runs find no lock' {
+        script:Set-Scenario -Subs 'A'
+        Set-Content -LiteralPath (Join-Path $script:CaseHome 'error-at-list') -Value 'yes'
+        $Control = script:Invoke-Wrapper -Run 'r0'
+        $Control.ExitCode | Should -Be 0
+        $Control.Text | Should -Contain 'All subscriptions processed!'
+        $Run = script:Invoke-StopCaller -Run 'r1'
+        $Run.ExitCode | Should -Be $Control.ExitCode
+        script:Get-LockAtList -Run 'r1' | Should -Be 'True'
+        ($Run.Error + ($Run.Text -join "`n")) | Should -BeLike '*stand-in: a page of the subscription list could not be read*'
+        $Run.Text | Should -Contain 'All subscriptions processed!'
+        script:Get-Collected -Run 'r1' | Should -Be @('A')
+        $Run.Text | Should -Contain 'CALLER PREFERENCE Stop' -Because 'the wrapper''s own preference stays in the wrapper'
+        Test-Path -LiteralPath $script:LockPath | Should -BeFalse
+        Remove-Item -LiteralPath (Join-Path $script:CaseHome 'error-at-list')
         foreach ($Next in 'r2', 'r3')
         {
             $After = script:Invoke-Wrapper -Run $Next
@@ -2069,13 +2131,18 @@ Describe 'The lock is released on every way out' -Skip:$IsWindows {
         Test-Path -LiteralPath $script:LockPath | Should -BeFalse
     }
 
-    It 'in one pwsh process that goes on, as at a prompt: run 1 ends with an error, its lock is gone and the file is not written again; run 2 and run 3 in the same process take the lock and end with exit 0' {
+    # The session that runs the wrapper gets exit code 1 and the ERROR line, and no error to catch; no transcript is left running in it.
+    It 'in one pwsh process that goes on, as at a prompt: run 1 stops with exit code 1 and the cause, the session stays and no transcript is left running, its lock is gone and the file is not written again; run 2 and run 3 in the same process take the lock and end with exit 0' {
         script:Set-Scenario -Subs 'A' -ThrowAtList
         $Out = Join-Path $script:CaseHome 'session.json'
         $Session = script:Start-CaseScript -Name 'session.ps1' -Source $script:SessionHostSource -Arguments @('-Wrapper', $script:Wrapper, '-Tenant', $script:Tenant, '-Out', $Out, '-CaseHome', $script:CaseHome)
         $Deadline = (Get-Date).AddSeconds(120)
         while (-not (Test-Path -LiteralPath (Join-Path $script:CaseHome 'session-1-ended')) -and (Get-Date) -lt $Deadline) { Start-Sleep -Milliseconds 50 }
-        (Get-Content -LiteralPath (Join-Path $script:CaseHome 'session-1-ended') -Raw).Trim() | Should -Be 'stand-in: the subscription list failed'
+        (Get-Content -LiteralPath (Join-Path $script:CaseHome 'session-1-ended') -Raw).Trim() | Should -Be 'no error' -Because 'the calling script has no error to catch'
+        $Seen = @(Get-Content -LiteralPath (Join-Path $script:CaseHome 'session-1-lines'))
+        $Seen | Should -Contain 'EXIT 1'
+        $Seen | Should -Contain ('ERROR: Get-AzSubscription failed for tenant {0}: stand-in: the subscription list failed' -f $script:Tenant)
+        (Get-Content -LiteralPath (Join-Path $script:CaseHome 'session-1-transcript') -Raw).Trim() | Should -Be 'no transcript is running'
         script:Get-LockAtList -Run 'run' | Should -Be 'True'
         # Watch the folder for 3 seconds after the command ended: the lock goes
         # within the heartbeat's next look (a quarter second) and no lock file
@@ -2145,7 +2212,8 @@ Describe 'Runs of the wrapper in one process' -Skip:$IsWindows {
     BeforeEach { script:New-Case }
     AfterEach { script:Stop-Started }
 
-    It 'a pwsh -File script that runs the wrapper for one tenant, catches its error, then runs it for another tenant: each run removes its own lock, so none is left once the process has ended; the next two runs for the first tenant proceed' {
+    # The calling script gets exit code 1 and the ERROR line from the first tenant's run, and no error to catch.
+    It 'a pwsh -File script that runs the wrapper for one tenant, reads its exit code 1 and the cause (no error to catch), then runs it for another tenant: each run removes its own lock, so none is left once the process has ended; the next two runs for the first tenant proceed' {
         script:Set-Scenario -Subs 'A' -Path (Join-Path $script:CaseHome 'scenario-a-throw.json') -ThrowAtList
         script:Set-Scenario -Subs 'X' -Tenant $script:TenantB -Path $script:ScenarioB
         $Out = Join-Path $script:CaseHome 'tenants.json'
@@ -2156,8 +2224,12 @@ $LockB = Join-Path $HOME ('InventoryReports/.run-lock-{0}.json' -f ([System.Conv
 $Result = [ordered]@{}
 $global:RdaStandInScenario = $ScenarioA
 $global:RdaStandInRun = 'ta'
-try { $null = & $Wrapper -TenantID $TenantA -ParallelStreams 1 *>&1; $Result.AError = 'none' }
+$global:LASTEXITCODE = 0
+$ALines = @()
+try { $ALines = @(& $Wrapper -TenantID $TenantA -ParallelStreams 1 *>&1 | ForEach-Object { [string]$_ }); $Result.AError = 'none' }
 catch { $Result.AError = $_.Exception.Message }
+$Result.AExit = $global:LASTEXITCODE
+$Result.ALines = @($ALines)
 $Result.ALockAfterError = [System.IO.File]::Exists($LockA)
 $global:RdaStandInScenario = $ScenarioB
 $global:RdaStandInRun = 'tb'
@@ -2173,9 +2245,11 @@ $Result | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Out -Encoding utf8
 '@ -Arguments @('-Wrapper', $script:Wrapper, '-TenantA', $script:Tenant, '-ScenarioA', (Join-Path $script:CaseHome 'scenario-a-throw.json'), '-TenantB', $script:TenantB, '-ScenarioB', $script:ScenarioB, '-Out', $Out)
         $null = script:Wait-Wrapper -Started $Loop -TimeoutSeconds 300
         $Result = Get-Content -LiteralPath $Out -Raw | ConvertFrom-Json
-        $Result.AError | Should -Be 'stand-in: the subscription list failed'
+        $Result.AError | Should -Be 'none' -Because 'the calling script has no error to catch'
+        $Result.AExit | Should -Be 1
+        @($Result.ALines) | Should -Contain ('ERROR: Get-AzSubscription failed for tenant {0}: stand-in: the subscription list failed' -f $script:Tenant)
         script:Get-LockAtList -Run 'ta' | Should -Be 'True'
-        $Result.ALockAfterError | Should -BeTrue -Because 'the command that started that run is still going'
+        $Result.ALockAfterError | Should -BeFalse -Because 'the run ended through Exit-Wrapper, which removes its own lock before the calling script goes on'
         $Result.BExit | Should -Be 0
         $Result.BProcessed | Should -BeTrue
         @($Result.BLockLines) | Should -BeNullOrEmpty
@@ -2294,14 +2368,16 @@ Describe 'A lock this run cannot keep safely' -Skip:$IsWindows {
         }
     }
 
-    It 'the release at process exit cannot be compiled: one warning and the run goes on; an error that ends it then leaves its lock, the next run stops with the remove command, and after it the next two runs proceed' {
-        # Without the release at process exit, the heartbeat is what removes the
-        # lock once the command that started the run has ended; it checks every
-        # 250 ms. A 'pwsh -File' run that ends with an error leaves its lock when
-        # its process exits before that check, which is the case this test is
-        # about. On a slow host the process can outlive the check, so the
-        # stand-in keeps the heartbeat from seeing the end, as when the process
-        # exits at once.
+    It 'the release at process exit cannot be compiled: one warning, and the run goes on and removes its lock at its end; a run of that tool killed while it holds the lock leaves it, as any killed run does, the next run stops with the remove command, and after it the next two runs proceed' {
+        # Only the first part needs the missing release: the warning, and that
+        # the run goes on and removes its lock at its end. The second part does
+        # not: a killed process leaves its lock with or without the release, so
+        # it holds no more than that such a run, killed while a subscription is
+        # held, is followed by the stop with the remove command. No test here
+        # holds a run that an error left to end the script ends with its lock
+        # in place: the wrapper's ends that the tests can reach go through
+        # Exit-Wrapper, which removes the lock. The variant also keeps the
+        # heartbeat from seeing the end of a command.
         $Variant = script:New-ToolVariant -Name 'no-compiler' -Append @'
 function Add-Type
 {
@@ -2318,8 +2394,12 @@ function Get-RunLockInvocationState { param([Parameter(Mandatory = $true)]$State
         $Run.Text | Should -Contain ('WARNING: Could not set up the release of the run lock {0} at process exit: stand-in: no compiler. The run goes on. If it is interrupted or ends with an error, the lock is removed when its command ends; when its process exits before that (pwsh -File, a closed session), the lock stays and the next run stops with the command to remove it.' -f $script:LockPath)
         script:Get-Collected -Run 'r1' | Should -Be @('A')
         Test-Path -LiteralPath $script:LockPath | Should -BeFalse
-        script:Set-Scenario -Subs 'A' -ThrowAtList
-        $Failed = script:Invoke-Wrapper -Run 'r2' -Wrapper $Variant
+        script:Set-Scenario -Subs 'A'
+        $Killed = script:Start-Wrapper -Run 'r2' -Hold @('A') -Wrapper $Variant
+        script:Wait-Held -Run 'r2' -Letters @('A')
+        $Killed.Process.Kill($true)
+        $Killed.Process.WaitForExit()
+        $Failed = [pscustomobject]@{ ExitCode = $Killed.Process.ExitCode; ProcessId = $Killed.Process.Id }
         $Failed.ExitCode | Should -Not -Be 0
         Test-Path -LiteralPath $script:LockPath | Should -BeTrue
         script:Set-Scenario -Subs 'A'
