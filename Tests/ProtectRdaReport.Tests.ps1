@@ -496,6 +496,14 @@ Describe 'Names and types are kept as a run writes them' {
         $Rec['MetricError'] = $false
         $Rec['ID'] = $Id
         Test-RdaMetricRecordShape -Record $Rec -Shape $script:Shape | Should -BeTrue
+        # A number written as text is not a number, and a null is not one, in each of the four number fields.
+        foreach ($K in 'MetricCount', 'MetricValue', 'MetricPercentile', 'MetricTotalCount')
+        {
+            $Copy = $Rec.Clone(); $Copy[$K] = '12'
+            Test-RdaMetricRecordShape -Record $Copy -Shape $script:Shape | Should -BeFalse -Because "$K is the text 12"
+            $Copy = $Rec.Clone(); $Copy[$K] = $null
+            Test-RdaMetricRecordShape -Record $Copy -Shape $script:Shape | Should -BeFalse -Because "$K is null"
+        }
         # A metric id that is not a pulled resource's ARM id (empty, a name, a short path) is not a run's.
         foreach ($BadId in $null, '', 'vm-a', '/subscriptions/12345678-1234-1234-1234-123456789012/vm-a', ($Id + '/contoso-secret-01'), $Id.Replace('microsoft.compute', 'contoso-secret-01'))
         {
@@ -506,6 +514,31 @@ Describe 'Names and types are kept as a run writes them' {
         Test-RdaMetricRecordShape -Record $Copy -Shape $script:Shape | Should -BeTrue -Because 'the pull may keep Azure''s case'
         $Bad = @{}; foreach ($K in $Rec.Keys) { $Bad[$(if ($K -eq 'MetricCount') { 'metriccount' } else { $K })] = $Rec[$K] }
         Test-RdaMetricRecordShape -Record $Bad -Shape $script:Shape | Should -BeFalse
+    }
+
+    It 'takes a null series only on a record whose MetricError is true, as a run writes a call that failed' {
+        $Rec = @{}; foreach ($K in $script:Shape.MetricFields) { $Rec[$K] = $null }
+        foreach ($K in 'MetricCount', 'MetricValue', 'MetricPercentile', 'MetricTotalCount') { $Rec[$K] = [long]0 }
+        $Rec['ID'] = '/subscriptions/12345678-1234-1234-1234-123456789012/resourcegroups/rg-demo/providers/microsoft.compute/virtualmachines/vm-a'
+        $Rec['MetricSeries'] = $null
+        $Rec['MetricError'] = $true
+        Test-RdaMetricRecordShape -Record $Rec -Shape $script:Shape | Should -BeTrue -Because 'a failed call writes a null series'
+        # On that record a null is taken in the series only: in each of the four number fields it is refused.
+        foreach ($K in 'MetricCount', 'MetricValue', 'MetricPercentile', 'MetricTotalCount')
+        {
+            $Copy = $Rec.Clone(); $Copy[$K] = $null
+            Test-RdaMetricRecordShape -Record $Copy -Shape $script:Shape | Should -BeFalse -Because "$K is null on a record of a failed call"
+        }
+        $Rec['MetricError'] = $false
+        Test-RdaMetricRecordShape -Record $Rec -Shape $script:Shape | Should -BeFalse -Because 'a null series with no error is not a record a run writes'
+        $Rec['MetricError'] = $true
+        foreach ($Series in '1,2', '12', '-1', '1.5', @('1,2'), @([long]1, $null), @([long]1, 'x'), $true)
+        {
+            $Rec['MetricSeries'] = $Series
+            Test-RdaMetricRecordShape -Record $Rec -Shape $script:Shape | Should -BeFalse -Because "series $($Series -join ',') is not a number or a list of numbers"
+        }
+        $Rec['MetricSeries'] = @([long]1, 2.5)
+        Test-RdaMetricRecordShape -Record $Rec -Shape $script:Shape | Should -BeTrue
     }
 }
 
@@ -1593,6 +1626,11 @@ Describe 'Protect-RdaReport.ps1 refuses what it cannot mask fully' {
         @{ Case = 'an empty section no collector writes'; Kind = 'null-section'; Says = 'a section no collector writes' }
         @{ Case = 'a metric record without one of its fields'; Kind = 'metric-key'; Says = 'is not the shape a run writes' }
         @{ Case = 'a metric record with MetricError as text'; Kind = 'metric-type'; Says = 'is not the shape a run writes' }
+        @{ Case = 'a metric record with MetricSeries as text'; Kind = 'metric-series-text'; Says = 'is not the shape a run writes' }
+        @{ Case = 'a metric record of a failed call with MetricSeries as text'; Kind = 'metric-series-text-failed'; Says = 'is not the shape a run writes' }
+        @{ Case = 'a metric record of a failed call whose MetricSeries list holds a null'; Kind = 'metric-series-null-in-list'; Says = 'is not the shape a run writes' }
+        @{ Case = 'a metric record with a null MetricSeries and MetricError false'; Kind = 'metric-series-null-no-error'; Says = 'is not the shape a run writes' }
+        @{ Case = 'a metric record with a null MetricSeries and MetricError false that is the last of its file'; Kind = 'metric-last'; Says = 'is not the shape a run writes' }
         @{ Case = 'an InstanceData value without one of main''s 18 fields'; Kind = 'info-key'; Says = 'not the shape a run writes' }
         @{ Case = 'usage of a subscription the report does not name'; Kind = 'other-sub'; Says = 'subscription the report does not name' }
     ) {
@@ -1638,6 +1676,13 @@ Describe 'Protect-RdaReport.ps1 refuses what it cannot mask fully' {
             'null-section' { & $script:Planted 'Inventory_*.json' { param($T) $T -replace '^\{', '{"Notes":null,' } }
             'metric-key' { & $script:Planted 'Metrics_*.json' { param($T) $Mx = ConvertFrom-RdaJsonText -Text $T; $Mx['Metrics'][0].Remove('MetricTotalCount'); ConvertTo-Json -InputObject ([pscustomobject]@{ Metrics = @($Mx['Metrics']) }) -Depth 10 -Compress } }
             'metric-type' { & $script:Planted 'Metrics_*.json' { param($T) $Mx = ConvertFrom-RdaJsonText -Text $T; $Mx['Metrics'][0]['MetricError'] = 'false'; ConvertTo-Json -InputObject ([pscustomobject]@{ Metrics = @($Mx['Metrics']) }) -Depth 10 -Compress } }
+            # A series that is text, a list that holds a null, or a null with MetricError false is refused.
+            { $_ -like 'metric-series-*' }
+            {
+                $script:SeriesSet = @{ 'metric-series-text' = @($false, '1,2'); 'metric-series-text-failed' = @($true, '1,2'); 'metric-series-null-in-list' = @($true, @(1, $null)); 'metric-series-null-no-error' = @($false, $null) }[$Kind]
+                & $script:Planted 'Metrics_*.json' { param($T) $Mx = ConvertFrom-RdaJsonText -Text $T; $Mx['Metrics'][0]['MetricError'] = $script:SeriesSet[0]; $Mx['Metrics'][0]['MetricSeries'] = $script:SeriesSet[1]; ConvertTo-Json -InputObject ([pscustomobject]@{ Metrics = @($Mx['Metrics']) }) -Depth 10 -Compress }
+            }
+            'metric-last' { & $script:Planted 'Metrics_*.json' { param($T) $Mx = ConvertFrom-RdaJsonText -Text $T; if (@($Mx['Metrics']).Count -lt 2) { throw 'the plain metrics file has fewer than two records' }; $Mx['Metrics'][-1]['MetricError'] = $false; $Mx['Metrics'][-1]['MetricSeries'] = $null; ConvertTo-Json -InputObject ([pscustomobject]@{ Metrics = @($Mx['Metrics']) }) -Depth 10 -Compress } }
             'info-key' { & $script:Planted 'Consumption_*.csv' { param($T) $T -replace '""AHB"":""[^"]*"",', '' } }
             'cut-row' { & $script:Planted 'Consumption_*.csv' { param($T) $L = @($T.TrimEnd() -split "`r?`n"); $L[-1] = $L[-1] -replace '(,[^,]*){3}$', ''; ($L -join "`n") + "`n" } }
             'other-sub' { & $script:Planted 'Consumption_*.csv' { param($T) $L = @($T.TrimEnd() -split "`r?`n"); $L[-1] = $L[-1] -replace '12345678-1234-1234-1234-123456789012', '99999999-9999-9999-9999-999999999999'; ($L -join "`n") + "`n" } }
@@ -2127,6 +2172,37 @@ Describe 'Protect-RdaReport.ps1 masks what a plain report holds only in part as 
                 Dict    = Read-RdaJsonFile -Path @(Get-ChildItem -LiteralPath $Folder -Filter 'ObfuscationDictionary_*.json')[0].FullName
             }
         }
+        # The text of a report's metrics member. The report of these tests holds one.
+        $script:MetricsText = {
+            param($Members)
+            $Key = @($Members.Keys | Where-Object { $_ -like 'Metrics_*' })
+            $Key.Count | Should -Be 1 -Because 'the report holds one metrics member'
+            $Members[$Key[0]]
+        }
+        # Each masked metric record against the plain one, in order: the id maps back with
+        # the dictionary, the name, group and subscription are the masked id's own segments,
+        # and every other field is the plain one, value for value (JSON text with sorted keys).
+        $script:AssertMaskedMetric = {
+            param([string]$PlainZip, $M)
+            $PlainMembers = script:Read-Zip $PlainZip
+            $In = @((ConvertFrom-RdaJsonText -Text (& $script:MetricsText $PlainMembers))['Metrics'])
+            $Out = @((ConvertFrom-RdaJsonText -Text (& $script:MetricsText $M.Members))['Metrics'])
+            $In.Count | Should -BeGreaterThan 0 -Because 'the plain report holds metric records to compare'
+            $Out.Count | Should -Be $In.Count
+            for ($i = 0; $i -lt $In.Count; $i++)
+            {
+                $P = $In[$i]; $O = $Out[$i]
+                $M.Dict.ResourceIdMap[$O['ID']] | Should -BeExactly $P['ID'] -Because "record $i's masked id maps back to its plain id"
+                $Parts = $O['ID'].Split('/')
+                $O['Name'] | Should -BeExactly $Parts[-1]
+                $O['ResourceGroup'] | Should -BeExactly $Parts[4]
+                $O['Subscription'] | Should -BeExactly $Parts[2]
+                $Keep = $P.Clone(); $Back = $O.Clone()
+                foreach ($K in 'ID', 'Name', 'ResourceGroup', 'Subscription') { $Keep.Remove($K); $Back.Remove($K) }
+                (script:ConvertTo-SortedJson $Back) | Should -BeExactly (script:ConvertTo-SortedJson $Keep) -Because "record $i keeps every other field as written"
+            }
+            return , $Out
+        }
     }
     AfterAll {
         Remove-RdaTestReportZip $script:PlainRun
@@ -2140,6 +2216,181 @@ Describe 'Protect-RdaReport.ps1 masks what a plain report holds only in part as 
         @(Get-RdaPagePartialCollector -Html $Page) | Should -Be @('AVDUsers')
         @(Get-RdaPageFailedCollector -Html $Page).Count | Should -Be 0
         $Page | Should -Not -MatchExactly 'MISSING'
+    }
+
+    # A run writes a null MetricSeries on a call that failed (Extension/Metrics.ps1,
+    # MetricError true). The offline mask passes it through as written, null kept.
+    It 'passes a metric record of a failed call (MetricError true, MetricSeries null) through as a run writes it, with only its id and names masked' {
+        $Zip = & $script:Change @{ 'Metrics_*.json' = {
+                param($T)
+                $Mx = ConvertFrom-RdaJsonText -Text $T
+                if (@($Mx['Metrics']).Count -lt 2) { throw 'the plain metrics file has fewer than two records' }
+                # As Add-MetricRecord's catch writes a failed call.
+                $R = $Mx['Metrics'][0]
+                $R['MetricError'] = $true; $R['MetricSeries'] = $null
+                foreach ($K in 'MetricPercentile', 'MetricValue', 'MetricCount', 'MetricTotalCount') { $R[$K] = 0 }
+                ConvertTo-Json -InputObject ([pscustomobject]@{ Metrics = @($Mx['Metrics']) }) -Depth 10 -Compress
+            }
+        }
+        $M = & $script:Masked $Zip
+        (& $script:MetricsText $M.Members) | Should -Match '"MetricSeries":null' -Because 'the null is kept as written'
+        $Out = & $script:AssertMaskedMetric $Zip $M
+        $Out[0].ContainsKey('MetricSeries') | Should -BeTrue
+        $null -eq $Out[0]['MetricSeries'] | Should -BeTrue
+        $Out[0]['MetricError'] | Should -BeTrue
+    }
+
+    # The record of a call that failed, made by the run's own writer: Add-MetricRecord, read from the text a run
+    # defines it with (the one string of Extension/Metrics.ps1 that holds the function), is given a request that
+    # did not succeed.
+    It 'masks the record the run''s own writer makes for a call that failed: MetricError true, the four numbers 0, the series null' {
+        $MetricsAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:RepoRoot 'Extension/Metrics.ps1'), [ref]$null, [ref]$null)
+        $Source = @($MetricsAst.FindAll({ param($Node) $Node -is [System.Management.Automation.Language.StringConstantExpressionAst] -and [regex]::IsMatch($Node.Value, '^\s*function\s+(?:\w+:)?Add-MetricRecord(?![\w.-])', 'IgnoreCase, Multiline, CultureInvariant') }, $true))
+        $Source.Count | Should -Be 1 -Because 'Extension/Metrics.ps1 holds the text of the record writer once'
+        . ([scriptblock]::Create($Source[0].Value))
+        $Plain = script:Read-Zip $script:PlainRun.ZipPath
+        $First = @((ConvertFrom-RdaJsonText -Text (& $script:MetricsText $Plain))['Metrics'])[0]
+        $Def = [pscustomobject]@{ Id = $First['ID']; SubName = $First['Subscription']; ResourceGroup = $First['ResourceGroup']; Name = $First['Name']; Location = $First['Location']; Service = $First['Service']; MetricName = $First['Metric']; Aggregation = $First['MetricAggregate']; Interval = $First['MetricTimeGrain']; Measure = $First['MetricMeasure']; Series = 'true'; MetricIndex = 0 }
+        # The writer adds its record to $MetricBag and its diagnostics line to $DiagBag.
+        $DiagBag = [System.Collections.Generic.List[object]]@()
+        $null = $DiagBag
+        $MetricBag = [System.Collections.Generic.List[object]]@()
+        Add-MetricRecord -Def $Def -Request ([pscustomobject]@{ Succeeded = $false; Outcome = 'Error'; ErrorMessage = 'the metric call failed'; Attempts = 1; NotFound = $false; Query = $null }) -MetricQuery $null
+        $MetricBag.Count | Should -Be 1
+        $script:WriterRecord = $MetricBag[0]
+        $script:WriterRecord['MetricError'] | Should -BeTrue
+        $script:WriterRecord.ContainsKey('MetricSeries') | Should -BeTrue
+        $null -eq $script:WriterRecord['MetricSeries'] | Should -BeTrue -Because 'the writer gives a call that failed a null series'
+        foreach ($K in 'MetricPercentile', 'MetricValue', 'MetricCount', 'MetricTotalCount') { $script:WriterRecord[$K] | Should -Be 0 -Because $K }
+        # The writer's record takes the place of the first record of the plain metrics file.
+        $Zip = & $script:Change @{ 'Metrics_*.json' = {
+                param($T)
+                $Mx = ConvertFrom-RdaJsonText -Text $T
+                $Mx['Metrics'][0] = $script:WriterRecord
+                ConvertTo-Json -InputObject ([pscustomobject]@{ Metrics = @($Mx['Metrics']) }) -Depth 10 -Compress
+            }
+        }
+        $M = & $script:Masked $Zip
+        $Out = & $script:AssertMaskedMetric $Zip $M
+        $Out[0].ContainsKey('MetricSeries') | Should -BeTrue
+        $null -eq $Out[0]['MetricSeries'] | Should -BeTrue
+        $Out[0]['MetricError'] | Should -BeTrue
+    }
+
+    # Mask then reveal a report that holds a failed record. Reveal gives that record back as the plain zip holds it.
+    # Every other record and file equals the same report with no failed record, masked and revealed the same way.
+    It 'reveals a masked failed metric record as the plain zip holds it, and changes no other record or file' {
+        $Zip = & $script:Change @{ 'Metrics_*.json' = {
+                param($T)
+                $Mx = ConvertFrom-RdaJsonText -Text $T
+                if (@($Mx['Metrics']).Count -lt 2) { throw 'the plain metrics file has fewer than two records' }
+                $R = $Mx['Metrics'][0]
+                $R['MetricError'] = $true; $R['MetricSeries'] = $null
+                foreach ($K in 'MetricPercentile', 'MetricValue', 'MetricCount', 'MetricTotalCount') { $R[$K] = 0 }
+                ConvertTo-Json -InputObject ([pscustomobject]@{ Metrics = @($Mx['Metrics']) }) -Depth 10 -Compress
+            }
+        }
+        $Reveal = {
+            param([string]$Path)
+            $MaskedOut = Join-Path $script:Work ([guid]::NewGuid().ToString('N'))
+            $R = script:Invoke-Protect -Path $Path -Out $MaskedOut
+            $R.ExitCode | Should -Be 0 -Because ($R.Text -join ' | ')
+            $Folder = @(Get-ChildItem -LiteralPath $MaskedOut -Directory)[0].FullName
+            $MZip = @(Get-ChildItem -LiteralPath $Folder -Filter 'ResourcesReport_*.zip')[0].FullName
+            $DZip = @(Get-ChildItem -LiteralPath $Folder -Filter 'ObfuscationDictionary_*.json')[0].FullName
+            $Out = Join-Path $MaskedOut 'revealed.zip'
+            & $script:Pwsh -NoProfile -NonInteractive -File (Join-Path $script:RepoRoot 'Reveal.ps1') -InputZip $MZip -DictionaryPath $DZip -All -OutputZip $Out *> $null
+            $LASTEXITCODE | Should -Be 0 -Because 'Reveal ends with exit code 0'
+            Test-Path -LiteralPath $Out | Should -BeTrue -Because 'Reveal wrote its zip'
+            $Out
+        }
+        # Both masking runs lie between these two instants. The first is cut to its second, as a clock line is.
+        $Start = [datetimeoffset]::UtcNow
+        $Start = $Start.AddTicks(0 - ($Start.Ticks % [timespan]::TicksPerSecond))
+        $WithFailed = & $Reveal $Zip
+        $NoFailed = & $Reveal $script:PlainRun.ZipPath
+        $End = [datetimeoffset]::UtcNow
+        $A = script:Read-Zip $WithFailed
+        $B = script:Read-Zip $NoFailed
+        $P = script:Read-Zip $Zip
+        $Names = @($P.Keys | Sort-Object)
+        @($A.Keys | Sort-Object) | Should -BeExactly $Names -Because 'the zip revealed from the report with the failed record holds the members of the plain zip'
+        @($B.Keys | Sort-Object) | Should -BeExactly $Names -Because 'the zip revealed from the report with no failed record holds the members of the plain zip'
+        $RevM = @((ConvertFrom-RdaJsonText -Text (& $script:MetricsText $A))['Metrics'])
+        $RevB = @((ConvertFrom-RdaJsonText -Text (& $script:MetricsText $B))['Metrics'])
+        $PlainM = @((ConvertFrom-RdaJsonText -Text (& $script:MetricsText $P))['Metrics'])
+        $PlainM.Count | Should -BeGreaterOrEqual 2
+        $RevM.Count | Should -Be $PlainM.Count
+        for ($i = 0; $i -lt $PlainM.Count; $i++)
+        {
+            (script:ConvertTo-SortedJson $RevM[$i]) | Should -BeExactly (script:ConvertTo-SortedJson $PlainM[$i]) -Because "record $i comes back as the plain zip holds it"
+        }
+        $null -eq $RevM[0]['MetricSeries'] | Should -BeTrue
+        $RevM[0]['MetricError'] | Should -BeTrue
+        for ($i = 1; $i -lt $PlainM.Count; $i++)
+        {
+            (script:ConvertTo-SortedJson $RevM[$i]) | Should -BeExactly (script:ConvertTo-SortedJson $RevB[$i]) -Because "record $i is not changed by a failed record"
+        }
+        # Two maskings of one report may differ in these places, each written by the masking run itself:
+        #  - the text of the page's clock line, <div><b>Generated:</b> date time offset</div> (Extension/Summary.ps1,
+        #    $Generated), and of the diagnostics log's clock line, Generated (UTC) : date and time;
+        #  - the text of the page's own render-time line, a stopwatch of the masking run (Extension/Summary.ps1,
+        #    $RenderBlock);
+        #  - the page's cell that holds one tag alone: the page prints one object as @{Name=...; Value=...}
+        #    (Extension/Summary.ps1, a cell value that is not a list), its two fields in the order of the masking
+        #    process's hash table;
+        #  - the order of the keys in a JSON member (the inventory and the metrics).
+        # Each side holds exactly one line of each of three forms, matched whole and case for case: the page its clock
+        # line and its render-time line, the log its clock line. The text of such a line is not compared.
+        # Its place is: it stands at the same line number on both sides, the line after it is the line after it in the
+        # plain zip, and as many lines follow it as in the plain zip. The date and time of a clock line lie between
+        # this test's start and its end, to the second.
+        # On the page a cell written @{Value=...; Name=...} is read as @{Name=...; Value=...}. A JSON member is
+        # compared parsed, its keys in name order. Every other line of the page and the log, and every line of the
+        # consumption file, is compared as written, but for its line end: a member is split into lines at CRLF or LF.
+        $PageClock = '^<div><b>Generated:</b> (\d{4}-\d{2}-\d{2} \d{2}\D\d{2}\D\d{2} [+-]\d{2}\D\d{2})</div>\z'
+        $PageRender = '^<div><b>Report generation \(HTML\):</b> (?:\d+ Seconds|\d+(?:\D\d{1,2})? Minutes)</div>\z'
+        $LogClock = '^Generated \(UTC\) : (\d{4}-\d{2}-\d{2}T\d{2}\D\d{2}\D\d{2}Z)\z'
+        # The format each clock line is written with (Extension/Summary.ps1, $Generated; the log's writer).
+        $ClockFormat = @{ $PageClock = 'yyyy-MM-dd HH:mm:ss zzz'; $LogClock = 'yyyy-MM-ddTHH:mm:ssZ' }
+        $LineOf = { param([string[]]$In, [string]$Form) for ($LineNo = 0; $LineNo -lt $In.Count; $LineNo++) { if ($In[$LineNo] -cmatch $Form) { $LineNo } } }
+        $Norm = {
+            param([string]$Name, [string]$Text)
+            $Lines = @($Text -split "`r?`n")
+            $Plain = @($P[$Name] -split "`r?`n")
+            $Forms = @(if ($Name -like '*.html') { $PageClock; $PageRender } elseif ($Name -like '*.log') { $LogClock })
+            foreach ($Form in $Forms)
+            {
+                $At = @(& $LineOf $Lines $Form)
+                $At.Count | Should -Be 1 -Because "$Name holds one line of the form $Form"
+                $PlainAt = @(& $LineOf $Plain $Form)
+                $PlainAt.Count | Should -Be 1 -Because "$Name of the plain zip holds one line of the form $Form"
+                $Lines[$At[0] + 1] | Should -BeExactly $Plain[$PlainAt[0] + 1] -Because "in $Name the line after the line of the form $Form is the line after it in the plain zip"
+                ($Lines.Count - $At[0]) | Should -Be ($Plain.Count - $PlainAt[0]) -Because "in $Name as many lines follow the line of the form $Form as in the plain zip"
+                if ($ClockFormat.ContainsKey($Form))
+                {
+                    $null = $Lines[$At[0]] -cmatch $Form
+                    $When = [datetimeoffset]::ParseExact($Matches[1], $ClockFormat[$Form], $null, [System.Globalization.DateTimeStyles]::AssumeUniversal)
+                    ($When -ge $Start -and $When -le $End) | Should -BeTrue -Because "the clock line of $Name, $($Matches[1]), lies between the start and the end of the test"
+                }
+                # The line's text is not compared; its line number is.
+                $Lines[$At[0]] = $Form
+            }
+            $Kept = $Lines -join "`n"
+            if ($Name -like '*.html') { $Kept = [regex]::Replace($Kept, '@\{Value=([^{}]*); Name=([^;{}]*)\}', '@{Name=$2; Value=$1}') }
+            $Kept
+        }
+        foreach ($N in @($Names | Where-Object { $_ -notlike 'Metrics_*' }))
+        {
+            if ($N -like '*.json') { (script:ConvertTo-SortedJson (ConvertFrom-RdaJsonText -Text $A[$N])) | Should -BeExactly (script:ConvertTo-SortedJson (ConvertFrom-RdaJsonText -Text $B[$N])) -Because "$N is not changed by a failed metric record" }
+            else { (& $Norm $N $A[$N]) | Should -BeExactly (& $Norm $N $B[$N]) -Because "$N is not changed by a failed metric record" }
+        }
+    }
+
+    It 'masks the metric records of a report whose records are all good: only ids and names change' {
+        $M = & $script:Masked $script:PlainRun.ZipPath
+        $Out = & $script:AssertMaskedMetric $script:PlainRun.ZipPath $M
+        @($Out | Where-Object { $null -eq $_['MetricSeries'] }).Count | Should -Be 0 -Because 'no good record has a null series'
     }
 
     It 'gives a metric record of a resource no inventory row holds the group token of its own id' {
