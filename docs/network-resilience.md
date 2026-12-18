@@ -75,8 +75,8 @@ out of time is given up and the run goes on.
 | AVD user count calls (diagnostic settings, workspaces, Logs query) | 120 s | up to 5 for the subscription's AVD user count step |
 | VM size list for one region | 300 s | 1 |
 | Azure Monitor metric request, per resource (one attempt) | 120 s | up to 3 for the requests of one batch of resources |
-| Azure Monitor batch metric request (`-UseMetricsBatch`, one attempt) | 120 s | 1 |
-| Azure Monitor data plane token (`-UseMetricsBatch`) | 120 s | none |
+| Azure Monitor batch metric request (`-UseBatchMetrics`, one attempt) | 120 s | 1 |
+| Azure Monitor data plane token (`-UseBatchMetrics`) | 120 s | none |
 
 A metric request that runs out of its time limit is retried with its own
 retries; it does not start the network wait. A metric request that fails because

@@ -64,8 +64,52 @@ Describe 'The command that collects one subscription again with a direct run' {
         Get-DirectRunRetryCommand -TenantID $script:Tenant -SubscriptionID 'sub-a' -Settings (script:New-Settings -On $Name) | Should -Be ('./ResourceInventory.ps1 -TenantID {0} -SubscriptionID sub-a -{1}' -f $script:Tenant, $Name)
     }
 
-    It 'carries -UseMetricsBatch, so a retry collects metrics the same way' {
-        Get-DirectRunRetryCommand -TenantID $script:Tenant -SubscriptionID 'sub-a' -Settings ([ordered]@{ UseMetricsBatch = $true }) | Should -Be ('./ResourceInventory.ps1 -TenantID {0} -SubscriptionID sub-a -UseMetricsBatch' -f $script:Tenant)
+    It 'carries -UseBatchMetrics, so a retry collects metrics the same way' {
+        # The lines ResourceInventory.ps1 prints under FAILED (consumption) and FAILED (metrics): its own statements, from
+        # the retry tenant to the metrics banner call, run with this one switch given; each banner is a stand-in that
+        # keeps the advice it is given.
+        $Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:RepoRoot 'ResourceInventory.ps1'), [ref]$null, [ref]$null)
+        $Found = @($Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.AssignmentStatementAst] -and $N.Left.Extent.Text -ceq '$RetryTenant' }, $true))
+        $Found.Count | Should -Be 1
+        $Statements = @($Found[0].Parent.Statements)
+        $From = [array]::IndexOf($Statements, $Found[0])
+        $To = @(0..($Statements.Count - 1) | Where-Object { $Statements[$_].Extent.Text -like 'Write-MetricsIncompleteBanner *' })[0]
+        $To | Should -BeGreaterThan $From
+        $Chain = @($Statements[$From..$To])
+        @($Chain | Where-Object { $_.Extent.Text -like 'Write-ConsumptionFailedBanner *' }).Count | Should -Be 1
+        $Assigned = @($Chain | ForEach-Object { $_.Left.VariablePath.UserPath } | Where-Object { $_ })
+        $Reads = @($Chain | ForEach-Object { $_.FindAll({ param($N) $N -is [System.Management.Automation.Language.VariableExpressionAst] }, $true) } | ForEach-Object { $_.VariablePath.UserPath } | Sort-Object -Unique | Where-Object { $_ -notin $Assigned -and $_ -notin 'null', 'true', 'false', '_', 'PSItem', 'Global' -and $_ -notmatch ':' })
+        $Reads | Should -Contain 'UseBatchMetrics'
+        # One script block: the names the statements read are its parameters, each banner is a stand-in that gives back
+        # its name and the advice it is given, and the statements follow as they stand.
+        $StandIns = 'function Write-ConsumptionFailedBanner {{ param($Entries, $Advice) [pscustomobject]@{{ Banner = ''consumption''; Advice = @($Advice) }} }}; function Write-MetricsIncompleteBanner {{ param($Entries, $Advice) [pscustomobject]@{{ Banner = ''metrics''; Advice = @($Advice) }} }}'
+        $Run = [scriptblock]::Create((('param({0}) ' + $StandIns + '; {1}') -f (($Reads | ForEach-Object { '${0}' -f $_ }) -join ', '), (($Chain | ForEach-Object { $_.Extent.Text }) -join "`n")))
+        $Given = @{}
+        foreach ($Name in $Reads) { $Given[$Name] = $(if ($Name -in 'ObfuscationDictionary', 'ResourceGroup', 'Appid', 'Service', 'OutputDirectory') { '' } else { [switch]$false }) }
+        $Given['TenantID'] = $script:Tenant
+        $Given['ConsumptionIncomplete'] = @([pscustomobject]@{ Id = 'sub-a' })
+        # The metrics banner's statements read the run's list of subscriptions whose metrics are incomplete. After the
+        # two runs the list is as it was: put back when it was there, removed when it was not.
+        $ListVariable = Get-Variable -Name 'MetricsFailedSubs' -Scope Global -ErrorAction SilentlyContinue
+        $ListWasSet = $null -ne $ListVariable
+        $ListBefore = $null
+        if ($ListWasSet) { $ListBefore = $ListVariable.Value }
+        try
+        {
+            $Global:MetricsFailedSubs = @([pscustomobject]@{ Name = 'Sub A'; Id = 'sub-a'; Complete = $false })
+            $Given['UseBatchMetrics'] = [switch]$true
+            $With = @(& $Run @Given)
+            $Given['UseBatchMetrics'] = [switch]$false
+            $Without = @(& $Run @Given)
+        }
+        finally { if ($ListWasSet) { $Global:MetricsFailedSubs = $ListBefore } else { Remove-Variable -Name 'MetricsFailedSubs' -Scope Global -ErrorAction SilentlyContinue } }
+        $ListAfter = Get-Variable -Name 'MetricsFailedSubs' -Scope Global -ErrorAction SilentlyContinue
+        ($null -ne $ListAfter) | Should -Be $ListWasSet
+        if ($ListWasSet) { [object]::ReferenceEquals($ListAfter.Value, $ListBefore) | Should -BeTrue }
+        @($With | ForEach-Object { $_.Banner }) | Should -BeExactly @('consumption', 'metrics')
+        @($Without | ForEach-Object { $_.Banner }) | Should -BeExactly @('consumption', 'metrics')
+        foreach ($Banner in $With) { $Banner.Advice[-1] | Should -BeExactly ('  ./ResourceInventory.ps1 -TenantID {0} -SubscriptionID sub-a -UseBatchMetrics' -f $script:Tenant) -Because $Banner.Banner }
+        foreach ($Banner in $Without) { $Banner.Advice[-1] | Should -BeExactly ('  ./ResourceInventory.ps1 -TenantID {0} -SubscriptionID sub-a' -f $script:Tenant) -Because $Banner.Banner }
     }
 
     It 'leaves out -IncludeDisabled, which ResourceInventory.ps1 does not take' {
@@ -82,7 +126,7 @@ Describe 'The command that collects one subscription again with a direct run' {
         $Inner = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'ResourceInventory.ps1') -Raw
         $Calls = [regex]::Matches($Inner, [regex]::Escape("'  ' + (Get-DirectRunRetryCommand -TenantID `$RetryTenant -SubscriptionID `$_.Id @RetryArgs)"))
         $Calls.Count | Should -Be 2
-        $Inner | Should -Match ([regex]::Escape('$RetrySettings = [ordered]@{ Obfuscate = $Obfuscate.IsPresent; SkipMetrics = $SkipMetrics.IsPresent; SkipConsumption = $SkipConsumption.IsPresent; IncludeNetworkResources = $IncludeNetworkResources.IsPresent; UseMetricsBatch = $UseMetricsBatch.IsPresent; DeviceLogin = $DeviceLogin.IsPresent; UseManagedIdentity = $UseManagedIdentity.IsPresent }'))
+        $Inner | Should -Match ([regex]::Escape('$RetrySettings = [ordered]@{ Obfuscate = $Obfuscate.IsPresent; SkipMetrics = $SkipMetrics.IsPresent; SkipConsumption = $SkipConsumption.IsPresent; IncludeNetworkResources = $IncludeNetworkResources.IsPresent; UseBatchMetrics = $UseBatchMetrics.IsPresent; DeviceLogin = $DeviceLogin.IsPresent; UseManagedIdentity = $UseManagedIdentity.IsPresent }'))
         $Inner | Should -Match ([regex]::Escape('$RetryArgs = @{ ResourceGroup = $ResourceGroup; Settings = $RetrySettings; Appid = [string]$Appid; Service = $Service; OutputDirectory = [string]$OutputDirectory; ObfuscationDictionary = $ObfuscationDictionary }'))
     }
 }

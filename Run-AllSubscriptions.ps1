@@ -13,7 +13,8 @@ param (
     # for up to 50 resources of one subscription, region and type) instead of
     # one request per resource. Off by default. Asks before registering the
     # Microsoft.Insights resource provider where it is missing (see README).
-    [switch]$UseMetricsBatch,
+    [Alias('UseMetricsBatch')]
+    [switch]$UseBatchMetrics,
     [switch]$Resume,
     # Retry only the subscriptions that failed on a previous run: the script
     # processes exactly the failures recorded in the resume-state file and
@@ -1172,7 +1173,7 @@ $RunDataSettings = Get-RunDataSettings -Obfuscate ([bool]$Obfuscate) -SkipMetric
 $RetryCommandSettings = Get-RetryCommandSettings -Settings $RunDataSettings -DeviceLogin ([bool]$DeviceLogin) -SubscriptionID $(if ($OneSubscription) { $SubscriptionID } else { '' }) -Service $Service -ObfuscationDictionary $ObfuscationDictionary
 # Printed commands keep the metrics method; it is not a run-data setting (the
 # records are the same either way), so a resumed run may change it.
-if ($UseMetricsBatch) { $RetryCommandSettings['UseMetricsBatch'] = $true }
+if ($UseBatchMetrics) { $RetryCommandSettings['UseBatchMetrics'] = $true }
 # What the resume state and the per-stream state files say about the
 # unfinished run, and how this run starts from it (Get-RunStartView, read
 # only; -PreflightOnly reads it the same way).
@@ -2020,7 +2021,7 @@ $RetryNotInRunIds = @($FailedAttempts | Where-Object { $null -ne $_ -and $RunSub
 # with exit 2 (Retry Limit Reached).
 $RetryLimitedNotInRunIds = @(Get-RetryLimitedAttempts -FailedAttempts $FailedAttempts | Where-Object { $RunSubscriptionIds -notcontains [string]$_.Id } | ForEach-Object { [string]$_.Id })
 
-# -UseMetricsBatch only: the metrics batch API needs the Microsoft.Insights
+# -UseBatchMetrics only: the metrics batch API needs the Microsoft.Insights
 # resource provider registered on each subscription. Read its state on every
 # subscription this run collects, and offer once to register it where it is
 # missing (Invoke-RdaInsightsProviderPreflight). Nothing is registered without
@@ -2031,7 +2032,7 @@ $RetryLimitedNotInRunIds = @(Get-RetryLimitedAttempts -FailedAttempts $FailedAtt
 # registered meanwhile; the next run reads the state again.
 $MetricsBatchPerCallIds = @()
 $InsightsScope = @($RunSubscriptionIds | Where-Object { -not ($Resume -and $CompletedIds -contains $_) })
-if ($UseMetricsBatch -and -not $SkipMetrics -and $InsightsScope.Count -gt 0)
+if ($UseBatchMetrics -and -not $SkipMetrics -and $InsightsScope.Count -gt 0)
 {
     $MetricsBatchPerCallIds = @((Invoke-RdaInsightsProviderPreflight -SubscriptionIds $InsightsScope).NotRegistered)
 }
@@ -2185,8 +2186,8 @@ if ($Obfuscate) { $InventoryPassthrough['Obfuscate'] = $true }
 if ($SkipMetrics) { $InventoryPassthrough['SkipMetrics'] = $true }
 if ($SkipConsumption) { $InventoryPassthrough['SkipConsumption'] = $true }
 if ($IncludeNetworkResources) { $InventoryPassthrough['IncludeNetworkResources'] = $true }
-if ($UseMetricsBatch) { $InventoryPassthrough['UseMetricsBatch'] = $true }
-if ($UseMetricsBatch -and $MetricsBatchPerCallIds.Count -gt 0) { $InventoryPassthrough['MetricsBatchPerCallSubscriptionIds'] = [string[]]$MetricsBatchPerCallIds }
+if ($UseBatchMetrics) { $InventoryPassthrough['UseBatchMetrics'] = $true }
+if ($UseBatchMetrics -and $MetricsBatchPerCallIds.Count -gt 0) { $InventoryPassthrough['MetricsBatchPerCallSubscriptionIds'] = [string[]]$MetricsBatchPerCallIds }
 if ($Service.Count -gt 0) { $InventoryPassthrough['Service'] = [string[]]$Service }
 if (-not [string]::IsNullOrEmpty($ObfuscationDictionary)) { $InventoryPassthrough['ObfuscationDictionary'] = $ObfuscationDictionary }
 # Always forward ConcurrencyLimit so the operator can tune metrics-phase
@@ -3006,8 +3007,8 @@ else
                 if ($SkipMetrics) { $WorkerArgs.SkipMetrics = $true }
                 if ($SkipConsumption) { $WorkerArgs.SkipConsumption = $true }
                 if ($IncludeNetworkResources) { $WorkerArgs.IncludeNetworkResources = $true }
-                if ($UseMetricsBatch) { $WorkerArgs.UseMetricsBatch = $true }
-                if ($UseMetricsBatch -and $MetricsBatchPerCallIds.Count -gt 0) { $WorkerArgs.MetricsBatchPerCallSubscriptionIds = [string[]]$MetricsBatchPerCallIds }
+                if ($UseBatchMetrics) { $WorkerArgs.UseBatchMetrics = $true }
+                if ($UseBatchMetrics -and $MetricsBatchPerCallIds.Count -gt 0) { $WorkerArgs.MetricsBatchPerCallSubscriptionIds = [string[]]$MetricsBatchPerCallIds }
                 # A -Service run: its collectors, and the key of its own resume
                 # state, which names the stream's state file.
                 if ($Service.Count -gt 0) { $WorkerArgs.Service = [string[]]$Service; $WorkerArgs.ResumeScope = $ResumeScope }

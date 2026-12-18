@@ -1557,6 +1557,8 @@ function ConvertFrom-RdaRunSummaryText
                 # name must be one of the wrapper's parameters (PowerShell's common ones too,
                 # such as -Debug, which $PSBoundParameters holds), those two values whole numbers.
                 $PName = $Matches[1]; $PValue = $Matches[2]
+                # A log that names the switch -UseMetricsBatch, its alias, is read as -UseBatchMetrics: it is the same switch.
+                if ($PName -ceq 'UseMetricsBatch') { $PName = 'UseBatchMetrics' }
                 if ($WrapperParams -cnotcontains $PName) { throw 'the run summary names a parameter the wrapper does not have' }
                 # A switch is written bare, any other parameter with its value.
                 if (($WrapperSwitches -ccontains $PName) -ne ($null -eq $PValue)) { throw 'a parameter line of the run summary is not as the run writes it' }
@@ -1682,11 +1684,11 @@ function ConvertFrom-RdaRunSummaryText
         $GuideCommand = '\./Run-AllSubscriptions\.ps1 -TenantID <tenant id>( -SubscriptionID <subscription id>)?(?: -Service ''([A-Za-z0-9]+(?:'',''[A-Za-z0-9]+)*)'')?'
         if ($GuideFirst -cmatch ('^  Start over: {0} -Fresh((?: -[A-Za-z]+)*) \(collects everything this run covers again: ' -f $GuideCommand)) { $A.FreshOnly = [switch]::Present }
         elseif (-not ($GuideFirst -cmatch ('^  Run stopped part way, or not everything done: {0} -Resume((?: -[A-Za-z]+)*) \(it continues' -f $GuideCommand))) { throw 'the guide of the run summary is not as the run writes it' }
-        $GuideSub = $Matches[1]; $GuideService = [string[]]@(if ($Matches[2]) { $Matches[2] -split ''',''' }); $GuideOn = @([regex]::Matches($Matches[3], '-([A-Za-z]+)') | ForEach-Object { $_.Groups[1].Value })
+        $GuideSub = $Matches[1]; $GuideService = [string[]]@(if ($Matches[2]) { $Matches[2] -split ''',''' }); $GuideOn = @([regex]::Matches($Matches[3], '-([A-Za-z]+)') | ForEach-Object { if ($_.Groups[1].Value -ceq 'UseMetricsBatch') { 'UseBatchMetrics' } else { $_.Groups[1].Value } })
         # The guide carries -Service exactly when the run was given it (the Parameters: section).
         if (($GuideService.Count -gt 0) -ne $Params.Contains('Service')) { throw 'the guide of the run summary does not carry the switches the run was given' }
-        # The run's own switches, in the order the wrapper builds them ($RetryCommandSettings): the run settings, -DeviceLogin, then -UseMetricsBatch.
-        $GuideNames = @(Get-RunDataSettingNames) + 'DeviceLogin', 'UseMetricsBatch'
+        # The run's own switches, in the order the wrapper builds them ($RetryCommandSettings): the run settings, -DeviceLogin, then -UseBatchMetrics.
+        $GuideNames = @(Get-RunDataSettingNames) + 'DeviceLogin', 'UseBatchMetrics'
         $Last = -1
         foreach ($On in $GuideOn) { $At = [array]::IndexOf($GuideNames, $On); if ($At -le $Last) { throw 'the guide of the run summary is not as the run writes it' }; $Last = $At }
         # The wrapper builds the guide's switches from the run's own switches, so each is on in the guide
@@ -1697,7 +1699,7 @@ function ConvertFrom-RdaRunSummaryText
         $RunSet = Get-RunDataSettings -Obfuscate ($GuideOn -contains 'Obfuscate') -SkipMetrics ($GuideOn -contains 'SkipMetrics') -SkipConsumption ($GuideOn -contains 'SkipConsumption') -IncludeDisabled ($GuideOn -contains 'IncludeDisabled') -IncludeNetworkResources ($GuideOn -contains 'IncludeNetworkResources')
         $A.WorkLeft = [switch]::Present
         $PlainCommandSettings = Get-RetryCommandSettings -Settings $RunSet -DeviceLogin ($GuideOn -contains 'DeviceLogin') -SubscriptionID $(if ($GuideSub) { '<subscription id>' } else { '' }) -Service $GuideService
-        if ($GuideOn -contains 'UseMetricsBatch') { $PlainCommandSettings['UseMetricsBatch'] = $true }
+        if ($GuideOn -contains 'UseBatchMetrics') { $PlainCommandSettings['UseBatchMetrics'] = $true }
         # The masked guide keeps this plain run's own commands, which continue it, with or without -Service: a
         # run that continues the unfinished run must use its settings (Resolve-RunStart stops one whose
         # -Obfuscate differs from the resume state's), and Run-AllSubscriptions.ps1 takes -Obfuscate with
@@ -1767,14 +1769,14 @@ function ConvertFrom-RdaRunSummaryText
     $Again = @(Get-RunSummaryLogContent @PlainArgs)
     # The Host RAM figure's decimal mark is the writer's culture: read as one mark on both sides.
     $Section = { param($All, $Name) $From = [array]::IndexOf([string[]]$All, $Name); if ($From -lt 0) { return , @() }; $To = $From + 1; while ($To -lt $All.Count -and $All[$To] -ne '') { $To++ }; , @(@($All[($From + 1)..($To - 1)]) | ForEach-Object { $_ -creplace '^(  Host RAM \(GB\)     : \d+)[.,/\u066B](\d+)\z', '$1.$2' }) }
-    $AsNow = @(@($Lines) | ForEach-Object { $Line = [string]$_; if ($Line -cmatch $EarlierTally) { $Matches[1] + $TallyNow } else { $Line } })
+    $AsNow = @(@($Lines) | ForEach-Object { $Line = [string]$_; if ($Line -cmatch $EarlierTally) { $Matches[1] + $TallyNow } elseif ($Line -ceq '  -UseMetricsBatch') { '  -UseBatchMetrics' } else { $Line } })
     foreach ($Name in 'Parameters:', 'Host / parallelism:', 'Subscriptions:', 'Health:')
     {
         if (((& $Section $AsNow $Name) -join "`n") -cne ((& $Section $Again $Name) -join "`n")) { throw 'a section of the run summary is not as the run writes it' }
     }
     # The guide: the lines at its place in the log, against the lines the writer gives for these settings.
     $GuideLines = @()
-    if ($GuideAt -ge 0) { $GuideEnd = $GuideAt + 1; while ($GuideEnd -lt @($Lines).Count -and $Lines[$GuideEnd] -ne '') { $GuideEnd++ }; $GuideLines = @($Lines[($GuideAt + 1)..($GuideEnd - 1)]) }
+    if ($GuideAt -ge 0) { $GuideEnd = $GuideAt + 1; while ($GuideEnd -lt @($Lines).Count -and $Lines[$GuideEnd] -ne '') { $GuideEnd++ }; $GuideLines = @($Lines[($GuideAt + 1)..($GuideEnd - 1)] | ForEach-Object { ([string]$_) -creplace ' -UseMetricsBatch(?=[ )]|$)', ' -UseBatchMetrics' }) }
     if (($GuideLines -join "`n") -cne ((& $Section $Again $GuideHead) -join "`n")) { throw 'a section of the run summary is not as the run writes it' }
     if (($ExitLines -join "`n") -cne ((& $Section $Again $ExitHead) -join "`n" -replace '(?m)^  ', '')) { throw 'a section of the run summary is not as the run writes it' }
     return [pscustomobject]@{ Arguments = $A; Failed = [int]$Counts['Failed']; CoverageLines = $A.CoverageLines }

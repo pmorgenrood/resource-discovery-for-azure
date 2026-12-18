@@ -14,8 +14,9 @@ param(
     # Opt-in: ask the Azure Monitor batch API (metrics:getBatch) for up to 50
     # resources of one subscription, region and type in one request. Anything it
     # cannot answer goes through the per-resource Get-AzMetric path below.
-    [switch]$UseMetricsBatch,
-    # Subscriptions the -UseMetricsBatch preflight left without Microsoft.Insights
+    [Alias('UseMetricsBatch')]
+    [switch]$UseBatchMetrics,
+    # Subscriptions the -UseBatchMetrics preflight left without Microsoft.Insights
     # (the person said no, nobody could answer, the register failed or did not
     # finish in time): their metrics stay on the per-resource path this run.
     [string[]]$MetricsBatchPerCallSubscriptionIds = @(),
@@ -327,7 +328,7 @@ function ConvertTo-MetricBatchInterval
 #     and aggregation, so one getBatch request answers all of them;
 #   - a plain group (the group's own array), for a group the batch call cannot
 #     express, or of a subscription not in $AllowedSubscriptionIds; it goes
-#     through the per-resource path exactly as without -UseMetricsBatch.
+#     through the per-resource path exactly as without -UseBatchMetrics.
 # Resource ids are compared without case. A resource listed twice joins the
 # same unit and each of its groups gets the same answer.
 function New-MetricBatchPlan
@@ -839,7 +840,7 @@ if ($Task -eq 'Processing')
         $MetricGroups = [System.Collections.Generic.List[object]]::new()
     }
 
-    # -UseMetricsBatch: which subscriptions may use the batch API, and a token
+    # -UseBatchMetrics: which subscriptions may use the batch API, and a token
     # for the metrics data plane per tenant. A subscription left out keeps the
     # per-resource path, with one line in the debug log saying why.
     $UseBatchApi = $false
@@ -858,7 +859,7 @@ if ($Task -eq 'Processing')
     $MetricBatchTokenRenewed = @{}
     $MetricBatchTokens = @{}
     $MetricBatchTenantOfSub = @{}
-    if ($UseMetricsBatch -and $MetricGroups.Count -gt 0)
+    if ($UseBatchMetrics -and $MetricGroups.Count -gt 0)
     {
         $BatchEnvironment = if ($null -ne $MetricAzContext -and $null -ne $MetricAzContext.Environment) { [string]$MetricAzContext.Environment.Name } else { '' }
         # The token is sent to this host, so only the Azure Monitor endpoint (or a
@@ -866,11 +867,11 @@ if ($Task -eq 'Processing')
         $EndpointOk = $MetricsBatchEndpointFormat -ceq 'https://{0}.metrics.monitor.azure.com' -or $MetricsBatchEndpointFormat -match '^http://(127\.0\.0\.1|localhost)(:\d+)?/'
         if (-not $EndpointOk)
         {
-            Write-MetricsDiag "[batch] -UseMetricsBatch: the batch endpoint is not the Azure Monitor one; every metric uses the per-resource path."
+            Write-MetricsDiag "[batch] -UseBatchMetrics: the batch endpoint is not the Azure Monitor one; every metric uses the per-resource path."
         }
         elseif ($BatchEnvironment -ne 'AzureCloud')
         {
-            Write-MetricsDiag ("[batch] -UseMetricsBatch: the Azure environment is '{0}', not AzureCloud; the batch endpoint is only known for AzureCloud, so every metric uses the per-resource path." -f $BatchEnvironment)
+            Write-MetricsDiag ("[batch] -UseBatchMetrics: the Azure environment is '{0}', not AzureCloud; the batch endpoint is only known for AzureCloud, so every metric uses the per-resource path." -f $BatchEnvironment)
         }
         else
         {
@@ -943,7 +944,7 @@ if ($Task -eq 'Processing')
                 catch
                 {
                     # For example Constrained Language Mode, where Add-Type is not allowed.
-                    Write-MetricsDiag ("[batch] -UseMetricsBatch: could not load the batch point type ({0}); every metric uses the per-resource path." -f $_.Exception.Message)
+                    Write-MetricsDiag ("[batch] -UseBatchMetrics: could not load the batch point type ({0}); every metric uses the per-resource path." -f $_.Exception.Message)
                     $AllowedBatchSubs.Clear()
                 }
             }
@@ -952,13 +953,13 @@ if ($Task -eq 'Processing')
                 $UseBatchApi = $true
                 $MetricGroups = New-MetricBatchPlan -MetricGroups $MetricGroups -AllowedSubscriptionIds $AllowedBatchSubs
                 $BatchUnitCount = @($MetricGroups | Where-Object { $_ -isnot [System.Array] }).Count
-                Write-MetricsDiag ("[batch] -UseMetricsBatch: {0} batch request(s) planned for {1} subscription(s); {2} group(s) keep the per-resource path." -f $BatchUnitCount, $AllowedBatchSubs.Count, ($MetricGroups.Count - $BatchUnitCount))
+                Write-MetricsDiag ("[batch] -UseBatchMetrics: {0} batch request(s) planned for {1} subscription(s); {2} group(s) keep the per-resource path." -f $BatchUnitCount, $AllowedBatchSubs.Count, ($MetricGroups.Count - $BatchUnitCount))
             }
         }
     }
 
     # The one copy of Add-MetricRecord, defined in each parallel runspace that builds
-    # records (the per-resource requests and, with -UseMetricsBatch, the batch
+    # records (the per-resource requests and, with -UseBatchMetrics, the batch
     # requests), so both write exactly the same records. It reads $DiagBag and
     # $MetricBag from the runspace that defines it.
     $AddMetricRecordSource = @'
@@ -1225,7 +1226,7 @@ function Add-MetricRecord
                             try { $Counts[$Index] += $By } finally { [System.Threading.Monitor]::Exit($Counts) }
                         }
 
-                        # Every group of the unit to the per-resource path, as without -UseMetricsBatch.
+                        # Every group of the unit to the per-resource path, as without -UseBatchMetrics.
                         function Send-AllGroupsOn
                         {
                             foreach ($Group in $Unit.Groups)
@@ -1592,7 +1593,7 @@ function Add-MetricRecord
                             }
                             if ($GroupAnswers.Count -eq 0)
                             {
-                                # Nothing usable for this resource: its group as without -UseMetricsBatch.
+                                # Nothing usable for this resource: its group as without -UseBatchMetrics.
                                 $Outcomes.Add([pscustomobject]@{ Kind = 'Fallback'; Group = $Group })
                                 Add-BatchCount 5 @($Group).Count
                                 continue
@@ -1674,7 +1675,7 @@ function Add-MetricRecord
                 $BatchUnits = $null
             }
 
-            # Each parallel item is one group of definitions (with -UseMetricsBatch: one the
+            # Each parallel item is one group of definitions (with -UseBatchMetrics: one the
             # batch requests did not answer, or could not express). A pass sends them all;
             # the groups the network did not carry are sent again in the next pass once
             # Wait-RdaNetworkRecovery finds Azure. After $MetricNetworkMaxWaits waits, or
@@ -2213,10 +2214,10 @@ function Add-MetricRecord
     # so the request count is reported on the next line.
     Write-MetricsDiag ("Metric definitions: {0} | Success: {1} | Timeout: {2} | Throttled: {3} | Error: {4} | Elapsed: {5}s" -f $DiagTotal, $OkCount, $TimeoutCount, $ThrottledCount, $ErrorCount, [math]::Round($PhaseStopwatch.Elapsed.TotalSeconds, 1))
     Write-MetricsDiag ("Azure Monitor requests: {0} for {1} metric definition(s), of which {2} single-metric fallback request(s); retries not counted" -f $MetricRequestCounts[0], $MetricCount, $MetricRequestCounts[1])
-    if ($UseMetricsBatch)
+    if ($UseBatchMetrics)
     {
         # The per-resource requests above include those made for what the batch could not answer.
-        Write-MetricsDiag ("Metrics batch (-UseMetricsBatch): {0} getBatch request(s) ({1} attempt(s)) for {2} resource(s); {3} resource(s) answered, {4} metric definition(s) answered, {5} sent on to the per-resource path." -f $MetricBatchCounts[0], $MetricBatchCounts[1], $MetricBatchCounts[2], $MetricBatchCounts[3], $MetricBatchCounts[4], $MetricBatchCounts[5])
+        Write-MetricsDiag ("Metrics batch (-UseBatchMetrics): {0} getBatch request(s) ({1} attempt(s)) for {2} resource(s); {3} resource(s) answered, {4} metric definition(s) answered, {5} sent on to the per-resource path." -f $MetricBatchCounts[0], $MetricBatchCounts[1], $MetricBatchCounts[2], $MetricBatchCounts[3], $MetricBatchCounts[4], $MetricBatchCounts[5])
         foreach ($Note in @($MetricBatchNotes | Sort-Object))
         {
             Write-MetricsDiag ('[batch] ' + $Note)

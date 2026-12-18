@@ -44,6 +44,10 @@
 # holds it. So no call is lost when two streams record at the same moment: on
 # Windows; on Linux and macOS when .NET's file locking is on (the default) and
 # the file system has locks (see the comment at the record).
+# Every call also writes what it was given of -UseBatchMetrics, '<id> True' or
+# '<id> False', to a file of its own: <home>/given-<a new guid>.txt.
+# Cloud (a name) is the Azure environment the stand-in context names; without
+# it the context names AzureCloud.
 # On Windows the wrapper writes to C:\InventoryReports, whatever the home. A test
 # that runs there uses the helpers at the end of this file: it runs only with
 # RDA_TEST_WINDOWS_WRAPPER=1 and no C:\InventoryReports yet, makes that folder,
@@ -66,7 +70,7 @@ function New-RdaWrapperProcessTool
         Copy-Item -LiteralPath (Join-Path $RepoRoot $Item) -Destination $ToolRoot -Recurse -Force
     }
     @'
-param([string]$TenantID, [string]$SubscriptionID, [switch]$RunAllSubs, [switch]$Obfuscate, [switch]$SkipMetrics, [switch]$SkipConsumption, [switch]$DeviceLogin, [int]$ConcurrencyLimit)
+param([string]$TenantID, [string]$SubscriptionID, [switch]$RunAllSubs, [switch]$Obfuscate, [switch]$SkipMetrics, [switch]$SkipConsumption, [switch]$DeviceLogin, [switch]$UseBatchMetrics, [int]$ConcurrencyLimit)
 $Scenario = Get-Content -LiteralPath $env:RDA_STANDIN_AZURE -Raw | ConvertFrom-Json
 # The case's own folder (on Windows $HOME is the user's profile, not the HOME the
 # harness sets), and the wrapper's inventory root, by the wrapper's own rule.
@@ -99,6 +103,8 @@ for ($CalledTry = 1; ; $CalledTry++)
         Start-Sleep -Milliseconds 5
     }
 }
+# What this call was given of -UseBatchMetrics, in a file of its own, so two streams never write one file.
+Set-Content -LiteralPath (Join-Path $CaseHome ('given-{0}.txt' -f [guid]::NewGuid().ToString('N'))) -Value ('{0} {1}' -f $SubscriptionID, [bool]$UseBatchMetrics) -Encoding utf8
 # One bounded call that never answers is given up and left behind in this process,
 # and the subscription is then collected as usual.
 if (@($Scenario.StuckIds) -contains $SubscriptionID)
@@ -189,7 +195,7 @@ function Get-RdaStandInContext
         Account      = [pscustomobject]@{ Id = 'operator@example.com'; Type = 'User' }
         Tenant       = [pscustomobject]@{ Id = (Get-RdaStandInScenario).Tenant }
         Subscription = $null
-        Environment  = [pscustomobject]@{ Name = 'AzureCloud'; ResourceManagerUrl = 'https://management.azure.com/' }
+        Environment  = [pscustomobject]@{ Name = $(if ((Get-RdaStandInScenario).Cloud) { [string](Get-RdaStandInScenario).Cloud } else { 'AzureCloud' }); ResourceManagerUrl = 'https://management.azure.com/' }
     }
 }
 function Get-AzContext { [CmdletBinding()] param() Get-RdaStandInContext }

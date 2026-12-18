@@ -2630,11 +2630,11 @@ function Get-RdaResourceCountMessage
 }
 
 # ---------------------------------------------------------------------------
-# Microsoft.Insights provider check for -UseMetricsBatch.
+# Microsoft.Insights provider check for -UseBatchMetrics.
 #
 # The Azure Monitor batch API (metrics:getBatch) answers 403 on a subscription
 # where the Microsoft.Insights resource provider is not registered. Only with
-# -UseMetricsBatch, the preflight reads the provider's state on every
+# -UseBatchMetrics, the preflight reads the provider's state on every
 # subscription in scope (a read, which Reader allows). When some are not
 # registered it lists them and asks once whether to register them. Only a "y"
 # registers; registering needs the /register/action permission, which the
@@ -2727,7 +2727,7 @@ function Invoke-RdaInsightsProviderPreflight
     if ($Ids.Count -eq 0) { return $Result }
     if ($null -eq $Interactive) { $Interactive = Test-RdaInteractiveSession }
 
-    Write-Host ('-UseMetricsBatch: checking the Microsoft.Insights resource provider on {0} subscription(s)...' -f $Ids.Count) -ForegroundColor Cyan
+    Write-Host ('-UseBatchMetrics: checking the Microsoft.Insights resource provider on {0} subscription(s)...' -f $Ids.Count) -ForegroundColor Cyan
     $Missing = [System.Collections.Generic.List[object]]::new()
     # Already being registered (by someone else, or an earlier run): nothing to
     # ask; it joins the shared wait below.

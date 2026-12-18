@@ -61,7 +61,8 @@ param (
     [switch] $SkipMetrics,
     [switch] $SkipConsumption,
     [switch] $IncludeNetworkResources,
-    [switch] $UseMetricsBatch,
+    [Alias('UseMetricsBatch')]
+    [switch] $UseBatchMetrics,
     [int]    $ConcurrencyLimit = 6,
     # The parent's consumption window ('yyyy-MM-dd'), forwarded to every
     # ResourceInventory.ps1 so each collects the window the parent checked.
@@ -70,7 +71,7 @@ param (
     # The parent run's record (start time, settings, cost window) as JSON:
     # written into this stream's state file with its lists (Write-StreamState).
     [string] $RunRecordJson = '',
-    # The parent's -UseMetricsBatch preflight: subscriptions whose metrics stay
+    # The parent's -UseBatchMetrics preflight: subscriptions whose metrics stay
     # on the per-resource path this run (Microsoft.Insights not registered).
     # After the parameters above, so the position of every earlier one stays.
     [string[]] $MetricsBatchPerCallSubscriptionIds = @(),
@@ -341,8 +342,8 @@ if ($Obfuscate) { $InventoryPassthrough['Obfuscate'] = $true }
 if ($SkipMetrics) { $InventoryPassthrough['SkipMetrics'] = $true }
 if ($SkipConsumption) { $InventoryPassthrough['SkipConsumption'] = $true }
 if ($IncludeNetworkResources) { $InventoryPassthrough['IncludeNetworkResources'] = $true }
-if ($UseMetricsBatch) { $InventoryPassthrough['UseMetricsBatch'] = $true }
-if ($UseMetricsBatch -and @($MetricsBatchPerCallSubscriptionIds).Count -gt 0) { $InventoryPassthrough['MetricsBatchPerCallSubscriptionIds'] = [string[]]$MetricsBatchPerCallSubscriptionIds }
+if ($UseBatchMetrics) { $InventoryPassthrough['UseBatchMetrics'] = $true }
+if ($UseBatchMetrics -and @($MetricsBatchPerCallSubscriptionIds).Count -gt 0) { $InventoryPassthrough['MetricsBatchPerCallSubscriptionIds'] = [string[]]$MetricsBatchPerCallSubscriptionIds }
 $InventoryPassthrough['ConcurrencyLimit'] = $ConcurrencyLimit
 if (-not [string]::IsNullOrEmpty($ConsumptionWindowStart)) { $InventoryPassthrough['ConsumptionWindowStart'] = $ConsumptionWindowStart }
 if (-not [string]::IsNullOrEmpty($ConsumptionWindowEnd)) { $InventoryPassthrough['ConsumptionWindowEnd'] = $ConsumptionWindowEnd }
