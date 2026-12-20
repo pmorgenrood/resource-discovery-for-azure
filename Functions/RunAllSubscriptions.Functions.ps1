@@ -3158,7 +3158,12 @@ function Update-ResumeStateRetryList
         # wrapper reads this at the end of the run, and only a later save of the whole state that reaches the
         # disk clears it (this function writes the lists and the run's record, not the whole state).
         $script:ResumeStateSaveFailed = $true
-        Remove-Item -LiteralPath "$Path.tmp" -Force -ErrorAction SilentlyContinue
+        # Only a temp file or an empty folder is removed, as in
+        # Save-CompletedSubscriptionIds: a folder with content is named with
+        # the command that removes it (Remove-ResumeStateTempPath).
+        # Remove-Item on it would ask to confirm, which ends a run with no
+        # console.
+        try { Remove-ResumeStateTempPath -Path "$Path.tmp" } catch { $null = $_ }
     }
 }
 

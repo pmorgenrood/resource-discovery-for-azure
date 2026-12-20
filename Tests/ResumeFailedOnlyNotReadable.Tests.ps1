@@ -21,6 +21,11 @@
 # warning. A listing that warns and leaves out a subscription the resume state
 # knows is not a case of this file, and no test here holds what such a run ends with.
 #
+# A folder with content where the save of the resume state puts its temporary
+# file makes every save fail. The last cases hold what a run does then, with
+# one stream and with two: it stops or goes on to its end, never with exit code
+# 0, and the command its warning prints removes the folder.
+#
 # The seam: Run-AllSubscriptions.ps1 as its own pwsh process against stand-in
 # Azure and a stand-in ResourceInventory.ps1 (Tests/Helpers/WrapperProcessHarness.ps1).
 # This file adds three keys to the stand-in of its own tool copy: NoRoleIds
@@ -41,7 +46,7 @@ BeforeAll {
     # Made-up subscription ids in the form Azure gives them, by letter.
     $script:IdOf = @{}
     $script:LetterOf = @{}
-    foreach ($Letter in 'A', 'B', 'C', 'D')
+    foreach ($Letter in 'A', 'B', 'C', 'D', 'E')
     {
         $L = $Letter.ToLowerInvariant()
         $script:IdOf[$Letter] = ('{0}{0}{0}{0}{0}{0}{0}{0}-0000-4000-8000-00000000000{0}' -f $L)
@@ -56,6 +61,7 @@ BeforeAll {
 
     $script:NotCollectedLine = 'Exit code 2: 1 subscription(s) are not collected yet (see Not Collected above); this mode retries only the retry list.'
     $script:CleanLine = 'Exit code 0: clean run, no failures of any kind.'
+    $script:SaveCarriedLine = 'Exit code 2: a save of the resume state failed in this run and no later save worked (see the WARNING above); this run collected no subscription, and the consolidated zip holds only reports carried from an earlier run.'
     $script:SkipEnd = '  To include them, fix the access as the start of the run says, then run the same command without -Fresh or -ResumeFailedOnly, with -Resume.'
     $script:SkipEndRerun = '  To include them, fix the access as the start of the run says, then re-run.'
     $script:StartRerun = '  Skipping them and continuing with the {0} readable subscription(s). To include them: Grant the identity Reader on these subscriptions, then re-run.'
@@ -109,7 +115,7 @@ function Invoke-AzRestMethod
     # and the resume state file after the run.
     function script:Invoke-Step
     {
-        param([string]$CaseHome, [string[]]$Names = @('A', 'B'), [hashtable]$Scenario = @{}, [string[]]$ExtraArguments = @())
+        param([string]$CaseHome, [string[]]$Names = @('A', 'B'), [hashtable]$Scenario = @{}, [string[]]$ExtraArguments = @(), [int]$Streams = 1)
         $Root = Join-Path $CaseHome 'InventoryReports'
         $File = Join-Path $CaseHome ('scenario-{0}.json' -f [guid]::NewGuid().ToString('N').Substring(0, 6))
         $Body = @{ Tenant = $script:Tenant; Subscriptions = @($Names | ForEach-Object { [pscustomobject]@{ Id = $script:IdOf[$_]; Name = ('Sub ' + $_) } }) }
@@ -118,7 +124,7 @@ function Invoke-AzRestMethod
         $OuterBefore = @(Get-ChildItem -LiteralPath $Root -File -Filter 'AllSubscriptions_ResourcesReport_*.zip' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
         $Called = Join-Path $CaseHome 'called.txt'
         $CalledBefore = @(if (Test-Path -LiteralPath $Called) { Get-Content -LiteralPath $Called | Where-Object { $_ } }).Count
-        $Run = Invoke-RdaWrapperProcess -Tool $script:Tool -CaseHome $CaseHome -Scenario $File -Tenant $script:Tenant -Streams 1 -TimeoutSeconds 240 -ExtraArguments $ExtraArguments
+        $Run = Invoke-RdaWrapperProcess -Tool $script:Tool -CaseHome $CaseHome -Scenario $File -Tenant $script:Tenant -Streams $Streams -TimeoutSeconds 240 -ExtraArguments $ExtraArguments
         if (-not $Run.Ended) { throw 'The wrapper run did not end within 240 seconds.' }
         $Text = @($Run.Text | ForEach-Object { [string]$_ })
         $Reports = @()
@@ -148,6 +154,7 @@ function Invoke-AzRestMethod
         [pscustomobject]@{
             ExitCode    = $Run.ExitCode
             Text        = $Text
+            ErrorText   = ([string]$Run.Error).Trim()
             Why         = ($Text -join "`n") + "`n" + [string]$Run.Error
             ExitLines   = @($Text | Where-Object { $_ -cmatch '^Exit code' })
             Collected   = @($CalledNow | Select-Object -Skip $CalledBefore | ForEach-Object { $script:LetterOf[[string]$_] } | Sort-Object)
@@ -174,6 +181,27 @@ function Invoke-AzRestMethod
     {
         if ($Line -cmatch 'the same command without (-[A-Za-z]+)\.$') { $Out = $Matches[1]; return , [string[]]@($Arguments | Where-Object { $_ -ne $Out }) }
         return , [string[]]@(Get-RdaTypedAdviceArguments -Line $Line -Arguments $Arguments)
+    }
+
+    # A folder with content where every save of the resume state puts its temporary file: no save can work.
+    function script:New-SaveBlock([string]$CaseHome)
+    {
+        $Folder = (Get-ResumeStatePath -InventoryRoot (Join-Path $CaseHome 'InventoryReports') -Tenant $script:Tenant) + '.tmp'
+        New-Item -ItemType Directory -Path $Folder -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $Folder 'keep.txt') -Value 'x' -Encoding utf8
+        return $Folder
+    }
+
+    # Takes the command a run printed in its warning about that folder, to the letter, and runs it.
+    function script:Remove-ByPrintedCommand($Run, [string]$Folder)
+    {
+        $Lead = ('WARNING: {0} is a folder with content, so no write of the resume state can succeed while it is there. Check what it holds, then remove it: ' -f $Folder)
+        $Said = @($Run.Text | Where-Object { $_.StartsWith($Lead, [System.StringComparison]::Ordinal) } | Select-Object -Unique)
+        $Said.Count | Should -Be 1 -Because $Run.Why
+        $Command = $Said[0].Substring($Lead.Length)
+        $Command | Should -Be ("Remove-Item -LiteralPath '{0}' -Recurse -Force" -f $Folder)
+        & ([scriptblock]::Create($Command))
+        Test-Path -LiteralPath $Folder | Should -BeFalse -Because 'the printed command removes the folder'
     }
 }
 
@@ -482,8 +510,7 @@ Describe 'A -ResumeFailedOnly run after a run that skipped a subscription with n
         $R1 = script:Invoke-Step -CaseHome $CaseHome -Scenario @{ FailIds = @('A') }
         $R1.RetryList | Should -Be @('A') -Because $R1.Why
         # An empty folder where the write puts its temporary file: the next save fails, and its clean-up takes the
-        # folder away, so the save after it works. (A folder with content makes that clean-up prompt, which ends a
-        # non-interactive run before the stop's own lines.)
+        # folder away, so the save after it works.
         $StatePath = Get-ResumeStatePath -InventoryRoot (Join-Path $CaseHome 'InventoryReports') -Tenant $script:Tenant
         New-Item -ItemType Directory -Path ($StatePath + '.tmp') -Force | Out-Null
         # Run 2: Sub A has no read role now, so the run stops; its one save, which takes Sub A off the list, fails.
@@ -603,6 +630,151 @@ Describe 'A -ResumeFailedOnly run after a run that skipped a subscription with n
         $Said = @(& $SayTakenOff 6>&1) + @(& $SayTakenOff 6>&1)
         $Said.Count | Should -Be $Lines
         if ($Lines -gt 0) { [string]$Said[0] | Should -Be 'Taken off the retry list: Sub X (sub-x): the signed-in identity has no read role on it, so no run can retry it. It is listed with the subscriptions skipped as not readable; once the role is granted, the next run collects it.' }
+    }
+
+    It 'goes on to the lines of its stop when a folder with content stands where the save of the retry list puts its temporary file: it names the folder with the command that removes it, and writes nothing to the error stream' {
+        $CaseHome = script:New-CaseHome
+        $null = script:Invoke-FirstRun $CaseHome
+        $StatePath = Get-ResumeStatePath -InventoryRoot (Join-Path $CaseHome 'InventoryReports') -Tenant $script:Tenant
+        $Folder = $StatePath + '.tmp'
+        New-Item -ItemType Directory -Path $Folder -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $Folder 'keep.txt') -Value 'x' -Encoding utf8
+        # Run 2: Sub A has no read role now, so the run stops; Sub B is readable now. No save of the state can work.
+        $R2 = script:Invoke-Step -CaseHome $CaseHome -Scenario @{ NoRoleIds = @('A') } -ExtraArguments '-ResumeFailedOnly'
+        $R2.ExitCode | Should -Be 1 -Because $R2.Why
+        $R2.ErrorText | Should -BeNullOrEmpty -Because $R2.Why
+        $Leaf = Split-Path -Path $Folder -Leaf
+        @($R2.Text | Where-Object { $_ -like ("WARNING: *{0} is a folder with content, so no write of the resume state can succeed while it is there. Check what it holds, then remove it: Remove-Item -LiteralPath '*{0}' -Recurse -Force" -f $Leaf) }).Count | Should -BeGreaterOrEqual 1 -Because $R2.Why
+        $R2.Text | Should -Contain $script:StopLine -Because $R2.Why
+        $R2.Text | Should -Contain 'Not Collected:           1 (Sub B) - no run has completed these and -ResumeFailedOnly retries only the retry list' -Because 'the lines of the stop follow the save that failed'
+        @($R2.Text | Where-Object { $_ -like 'Taken off the retry list:*' }) | Should -BeNullOrEmpty -Because 'the file still lists it'
+        $R2.RetryList | Should -Be @('A') -Because $R2.Why
+        Test-Path -LiteralPath (Join-Path $Folder 'keep.txt') -PathType Leaf | Should -BeTrue -Because 'nothing in the folder is touched'
+        # The folder removed, as the line says: the same command takes Sub A off the list and says so.
+        Remove-Item -LiteralPath $Folder -Recurse -Force
+        $R3 = script:Invoke-Step -CaseHome $CaseHome -Scenario @{ NoRoleIds = @('A') } -ExtraArguments '-ResumeFailedOnly'
+        $R3.ExitCode | Should -Be 1 -Because $R3.Why
+        @($R3.Text | Where-Object { $_ -like 'Taken off the retry list: Sub A *' }).Count | Should -Be 1 -Because $R3.Why
+        $R3.RetryList | Should -BeNullOrEmpty -Because $R3.Why
+    }
+
+    It 'stops before the first collection with exit code 2, on every run with one stream, while such a folder stands there and a subscription is left to collect, and collects it once the printed command has removed the folder' {
+        $CaseHome = script:New-CaseHome
+        # Run 1: Sub A and Sub C fail, Sub B is collected.
+        $R1 = script:Invoke-Step -CaseHome $CaseHome -Names 'A', 'B', 'C' -Scenario @{ FailIds = @('A', 'C') }
+        $R1.RetryList | Should -Be @('A', 'C') -Because $R1.Why
+        $Folder = script:New-SaveBlock $CaseHome
+        # Runs 2 and 3: Sub A has no read role now, and Sub C is left to collect. The save of the role check
+        # fails, the run goes on, and the save before the collection of Sub C fails: the run stops there.
+        $Last = $null
+        foreach ($Round in 2, 3)
+        {
+            $Last = script:Invoke-Step -CaseHome $CaseHome -Names 'A', 'B', 'C' -Scenario @{ NoRoleIds = @('A') }
+            $Last.ExitCode | Should -Be 2 -Because ('run {0}: {1}' -f $Round, $Last.Why)
+            $Last.ErrorText | Should -BeNullOrEmpty -Because $Last.Why
+            $Last.Collected | Should -BeNullOrEmpty -Because $Last.Why
+            @($Last.Text | Where-Object { $_ -like 'ERROR: The resume state file * could not be saved with one more failed run of Sub C before collecting it, so it is not collected and the run stops here (exit 2). Free disk space or fix the folder, then run again.' }).Count | Should -Be 1 -Because $Last.Why
+            @($Last.Text | Where-Object { $_ -like 'Taken off the retry list:*' }) | Should -BeNullOrEmpty -Because 'the file still lists it'
+            @($Last.Text | Where-Object { $_ -match 'clean run' }) | Should -BeNullOrEmpty -Because $Last.Why
+            $Last.RetryList | Should -Be @('A', 'C') -Because 'no save of the run reached the file'
+        }
+        # The folder removed by the command the last run printed: the same command takes Sub A off the list,
+        # collects Sub C and ends clean.
+        script:Remove-ByPrintedCommand $Last $Folder
+        $R4 = script:Invoke-Step -CaseHome $CaseHome -Names 'A', 'B', 'C' -Scenario @{ NoRoleIds = @('A') }
+        $R4.ExitCode | Should -Be 0 -Because $R4.Why
+        $R4.Collected | Should -Be @('C') -Because $R4.Why
+        @($R4.Text | Where-Object { $_ -like 'Taken off the retry list: Sub A *' }).Count | Should -Be 1 -Because $R4.Why
+        $R4.Reports | Should -Be @('B', 'C') -Because $R4.Why
+        $R4.ExitLines | Should -Be @($script:CleanLine) -Because $R4.Why
+        $R4.StateKept | Should -BeFalse -Because $R4.Why
+    }
+
+    It 'goes on to its end with exit code 2 when such a folder stands there and nothing is left to collect: it builds its zip, clears the state it could not save and does not call itself clean, and the run after it stops with exit code 2 until the folder is removed' {
+        $CaseHome = script:New-CaseHome
+        # Run 1: Sub A fails, Sub B is collected.
+        $R1 = script:Invoke-Step -CaseHome $CaseHome -Scenario @{ FailIds = @('A') }
+        $R1.RetryList | Should -Be @('A') -Because $R1.Why
+        $Folder = script:New-SaveBlock $CaseHome
+        # Run 2: Sub A has no read role now, so nothing is left to collect. No save of the run works.
+        $R2 = script:Invoke-Step -CaseHome $CaseHome -Scenario @{ NoRoleIds = @('A') }
+        $R2.ExitCode | Should -Be 2 -Because $R2.Why
+        $R2.ErrorText | Should -BeNullOrEmpty -Because $R2.Why
+        $R2.Collected | Should -BeNullOrEmpty -Because $R2.Why
+        $R2.Reports | Should -Be @('B') -Because $R2.Why
+        $R2.ExitLines | Should -Be @($script:SaveCarriedLine) -Because $R2.Why
+        @($R2.Log | Where-Object { $_.Trim() -eq $script:SaveCarriedLine }).Count | Should -Be 1 -Because ($R2.Log -join "`n")
+        $R2.Text | Should -Contain 'Resume state cleared, but not a clean run: a save of the resume state failed in this run (see the WARNING above).' -Because $R2.Why
+        @($R2.Text | Where-Object { $_ -match 'clean run' -and $_ -notlike 'Resume state cleared, but not a clean run:*' }) | Should -BeNullOrEmpty -Because $R2.Why
+        @($R2.Text | Where-Object { $_ -like '*FAILED (resume state not saved)*' -or $_ -like '*see the FAILED banner above*' }) | Should -BeNullOrEmpty -Because 'the state file is gone, so no banner prints and no line names one'
+        $R2.StateKept | Should -BeFalse -Because $R2.Why
+        # Run 3, with the folder still there, is a new run: it cannot save before it collects Sub B and stops.
+        $R3 = script:Invoke-Step -CaseHome $CaseHome -Scenario @{ NoRoleIds = @('A') }
+        $R3.ExitCode | Should -Be 2 -Because $R3.Why
+        $R3.Collected | Should -BeNullOrEmpty -Because $R3.Why
+        @($R3.Text | Where-Object { $_ -like 'ERROR: The resume state file * could not be saved with one more failed run of Sub B before collecting it, so it is not collected and the run stops here (exit 2). Free disk space or fix the folder, then run again.' }).Count | Should -Be 1 -Because $R3.Why
+        # The folder removed by the printed command: the next run collects Sub B and ends clean.
+        script:Remove-ByPrintedCommand $R3 $Folder
+        $R4 = script:Invoke-Step -CaseHome $CaseHome -Scenario @{ NoRoleIds = @('A') }
+        $R4.ExitCode | Should -Be 0 -Because $R4.Why
+        $R4.Collected | Should -Be @('B') -Because $R4.Why
+        $R4.ExitLines | Should -Be @($script:CleanLine) -Because $R4.Why
+    }
+
+    It 'ends with exit code 2 on every run with two streams while such a folder stands there, whether the run collects or has nothing left to collect, and with exit code 0 once the printed command has removed the folder' {
+        $CaseHome = script:New-CaseHome
+        $Five = @('A', 'B', 'C', 'D', 'E')
+        $Kept = 'Exit code 2: a per-stream resume state file is kept (named above).'
+        # Run 1: Sub A, Sub C and Sub D fail; Sub B and Sub E are collected.
+        $R1 = script:Invoke-Step -CaseHome $CaseHome -Names $Five -Streams 2 -Scenario @{ FailIds = @('A', 'C', 'D') }
+        $R1.RetryList | Should -Be @('A', 'C', 'D') -Because $R1.Why
+        $Folder = script:New-SaveBlock $CaseHome
+        # Run 2: Sub A has no read role now. The streams collect Sub C and Sub D, the save at the end fails, and
+        # the resume state file of run 1 is still there and kept: the banner prints.
+        $R2 = script:Invoke-Step -CaseHome $CaseHome -Names $Five -Streams 2 -Scenario @{ NoRoleIds = @('A') }
+        $R2.ExitCode | Should -Be 2 -Because $R2.Why
+        $R2.ErrorText | Should -BeNullOrEmpty -Because $R2.Why
+        $R2.Collected | Should -Be @('C', 'D') -Because $R2.Why
+        $R2.ExitLines | Should -Be @('Exit code 2: the resume state could not be saved (see the FAILED banner above).', $Kept) -Because $R2.Why
+        $R2.Text | Should -Contain '============== FAILED (resume state not saved) ==============' -Because $R2.Why
+        # Run 3 has nothing left to collect: it carries the four reports and clears the state it could not save.
+        $R3 = script:Invoke-Step -CaseHome $CaseHome -Names $Five -Streams 2 -Scenario @{ NoRoleIds = @('A') }
+        $R3.ExitCode | Should -Be 2 -Because $R3.Why
+        $R3.Collected | Should -BeNullOrEmpty -Because $R3.Why
+        $R3.Reports | Should -Be @('B', 'C', 'D', 'E') -Because $R3.Why
+        $R3.ExitLines | Should -Be @($script:SaveCarriedLine) -Because $R3.Why
+        $R3.StateKept | Should -BeFalse -Because $R3.Why
+        # Run 4 is a new run: its streams collect the four readable subscriptions, and it cannot save.
+        $R4 = script:Invoke-Step -CaseHome $CaseHome -Names $Five -Streams 2 -Scenario @{ NoRoleIds = @('A') }
+        $R4.ExitCode | Should -Be 2 -Because $R4.Why
+        $R4.Collected | Should -Be @('B', 'C', 'D', 'E') -Because $R4.Why
+        $R4.ExitLines | Should -Be @('Exit code 2: a save of the resume state failed in this run and no later save worked (see the WARNING above); the consolidated zip holds the reports this run collected.', $Kept) -Because $R4.Why
+        $R4.StateKept | Should -BeFalse -Because $R4.Why
+        # Runs 5 and 6 continue it from its per-stream state files, collect nothing and carry the four reports:
+        # no resume state file is there, and each of them ends with exit code 2.
+        $Last = $null
+        foreach ($Round in 5, 6)
+        {
+            $Last = script:Invoke-Step -CaseHome $CaseHome -Names $Five -Streams 2 -Scenario @{ NoRoleIds = @('A') }
+            $Last.ExitCode | Should -Be 2 -Because ('run {0}: {1}' -f $Round, $Last.Why)
+            $Last.ErrorText | Should -BeNullOrEmpty -Because $Last.Why
+            $Last.Collected | Should -BeNullOrEmpty -Because $Last.Why
+            $Last.Reports | Should -Be @('B', 'C', 'D', 'E') -Because $Last.Why
+            $Last.ExitLines | Should -Be @($script:SaveCarriedLine) -Because $Last.Why
+            @($Last.Log | Where-Object { $_.Trim() -eq $script:SaveCarriedLine }).Count | Should -Be 1 -Because ($Last.Log -join "`n")
+            @($Last.Text | Where-Object { $_ -match 'clean run' }) | Should -BeNullOrEmpty -Because $Last.Why
+            $Last.StateKept | Should -BeFalse -Because $Last.Why
+        }
+        # The folder removed by the command the last run printed: the next run saves the state, carries the
+        # reports, clears the state and ends clean.
+        script:Remove-ByPrintedCommand $Last $Folder
+        $R7 = script:Invoke-Step -CaseHome $CaseHome -Names $Five -Streams 2 -Scenario @{ NoRoleIds = @('A') }
+        $R7.ExitCode | Should -Be 0 -Because $R7.Why
+        $R7.Collected | Should -BeNullOrEmpty -Because $R7.Why
+        $R7.Reports | Should -Be @('B', 'C', 'D', 'E') -Because $R7.Why
+        $R7.Text | Should -Contain 'Resume state cleared (clean run).' -Because $R7.Why
+        $R7.ExitLines | Should -Be @($script:CleanLine) -Because $R7.Why
+        $R7.StateKept | Should -BeFalse -Because $R7.Why
     }
 
     It 'says in a -ResumeFailedOnly preview that the run also checks the subscriptions an earlier run skipped as not readable, and not in the preview of another run' {
