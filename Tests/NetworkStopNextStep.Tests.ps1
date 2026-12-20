@@ -193,7 +193,7 @@ BeforeAll {
         # run's lines use for it: the same command again, re-run (to retry, with -Resume, with -ResumeFailedOnly),
         # run again once a cause is fixed, continue the run, or a printed command with -Resume. A line that says how to
         # start over ("delete the resume state files ...: the next run collects every subscription") is not one.
-        $GoesOn = @($End | Where-Object { $_ -cnotmatch '^(Subscriptions Failed|Not Collected|Stopped By Network|Retry Limit Reached|Pending Retries|Not In This Run):' -and $_ -match '(?i)(run the same command again|next run of the same command|re-?run(ning)? with -Resume(FailedOnly)?\b|then run again(?! with -Fresh)|and run again(?! with -Fresh)|then re-run\b|re-run to retry|re-run for these|run the same command with -Resume\b|run the same command without -ResumeFailedOnly(?!, with -Fresh)|continue the run|continue this run with|^\s*\./Run-AllSubscriptions\.ps1 \S.*\s-Resume\b)' })
+        $GoesOn = @($End | Where-Object { $_ -cnotmatch '^(Subscriptions Failed|Not Collected|Stopped By Network|Retry Limit Reached|Pending Retries|Not In This Run):' -and $_ -match '(?i)(run the same command again|next run of the same command|re-?run(ning)? with -Resume(FailedOnly)?\b|then run again(?! with -Fresh)|and run again(?! with -Fresh)|then re-run\b|re-run to retry|re-run for these|run the same command with -Resume\b|run the same command without (?:-Fresh or )?-ResumeFailedOnly(?!, with -Fresh)|continue the run|continue this run with|^\s*\./Run-AllSubscriptions\.ps1 \S.*\s-Resume\b)' })
         if ($Clause.Fresh -and $FreshOnly -and $GoesOn.Count -eq 0)
         {
             $Line = $Commands[0]

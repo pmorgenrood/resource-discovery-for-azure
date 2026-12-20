@@ -1691,10 +1691,11 @@ Describe 'Write-PendingRetrySkippedSummary (skipped subscriptions on the retry l
 
     It 'is called in the wrapper between the Pending Retries line and its advice' {
         $Wrapper = Get-Content -Path (Join-Path $script:RepoRoot 'Run-AllSubscriptions.ps1') -Raw
-        # The advice is the -ResumeFailedOnly line, or the -Fresh command when a
+        # The advice is the -ResumeFailedOnly line, the -Resume line while a
+        # subscription is on no retry list, or the -Fresh command when a
         # run that continues this one is not safe. Both calls are matched whole, so
         # each is given whether a run that continues this one is safe.
-        $Wrapper | Should -Match ('"Pending Retries: [^\r\n]*\r?\n(\s*#[^\n]*\n)*\s*' + [regex]::Escape("Write-PendingRetrySkippedSummary -FailedAttempts `$FailedAttempts -Decision `$AccessDecision -ReRun `$(if (`$ContinueUnsafe) { 'start a new run with -Fresh (below)' } else { 'run -ResumeFailedOnly' })") + '\r?\n\s*' + [regex]::Escape('Write-NotCountedRetrySummary -FailedAttempts $FailedAttempts -FreshOnly:$ContinueUnsafe') + '\r?\n\s*' + [regex]::Escape('if ($ContinueUnsafe) { Write-Host ("Start a new run to retry them: ') + '[^\r\n]*\r?\n\s*' + [regex]::Escape('else { Write-Host "Re-run with -ResumeFailedOnly to retry them."'))
+        $Wrapper | Should -Match ('"Pending Retries: [^\r\n]*\r?\n(\s*#[^\n]*\n)*\s*' + [regex]::Escape("Write-PendingRetrySkippedSummary -FailedAttempts `$FailedAttempts -Decision `$AccessDecision -ReRun `$(if (`$ContinueUnsafe) { 'start a new run with -Fresh (below)' } elseif (`$OnNoRetryList) { 'run the same command without -Fresh or -ResumeFailedOnly, with -Resume (below)' } else { 'run -ResumeFailedOnly' })") + '\r?\n\s*' + [regex]::Escape('Write-NotCountedRetrySummary -FailedAttempts $FailedAttempts -FreshOnly:$ContinueUnsafe') + '\r?\n\s*' + [regex]::Escape('if ($ContinueUnsafe) { Write-Host ("Start a new run to retry them: ') + '[^\r\n]*\r?\n(\s*#[^\n]*\n)*\s*' + [regex]::Escape('elseif ($OnNoRetryList) { Write-Host "Run the same command without -Fresh or -ResumeFailedOnly, with -Resume, to retry them and to collect the subscriptions under Not Collected below that are on no retry list; one that is still without a read role is named and not collected."') + '[^\r\n]*\r?\n\s*' + [regex]::Escape('else { Write-Host "Re-run with -ResumeFailedOnly to retry them."'))
     }
 }
 

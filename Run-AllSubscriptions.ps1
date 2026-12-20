@@ -2527,7 +2527,7 @@ if ($ParallelStreams -le 1)
                 # earlier run's completion of it ends here, so both -Resume and
                 # -ResumeFailedOnly collect it again. It is not a failed subscription.
                 # The write-ahead step counted this run; only the reason is set.
-                Write-Host ("{0} It stays in the retry list, so -Resume or -ResumeFailedOnly collects '{1}' again (after 3 failed runs in a row, only with -RetryLimitReached)." -f $IncompleteReason, $Sub.Name) -ForegroundColor Yellow
+                Write-Host ("{0} It stays in the retry list, so the command this run names at its end collects '{1}' again (after 3 failed runs in a row, only with -RetryLimitReached)." -f $IncompleteReason, $Sub.Name) -ForegroundColor Yellow
                 $CompletedIds = @($CompletedIds | Where-Object { $_ -ne $Sub.Id })
                 $CompletedReports = @($CompletedReports | Where-Object { $null -ne $_ -and [string]$_.Id -ne $Sub.Id })
                 $FailedAttempts = Set-FailedAttemptReason -Existing $FailedAttempts -Id $Sub.Id -Name $Sub.Name -Reason $IncompleteReason
@@ -2833,7 +2833,7 @@ else
                     # Same as the sequential branch: metrics or consumption left
                     # incomplete puts the sub in the retry list, not the completed
                     # list (the write-ahead step counted this run; only the reason is set).
-                    Write-Host ("{0} It stays in the retry list, so -Resume or -ResumeFailedOnly collects '{1}' again (after 3 failed runs in a row, only with -RetryLimitReached)." -f $IncompleteReason, $Sub.Name) -ForegroundColor Yellow
+                    Write-Host ("{0} It stays in the retry list, so the command this run names at its end collects '{1}' again (after 3 failed runs in a row, only with -RetryLimitReached)." -f $IncompleteReason, $Sub.Name) -ForegroundColor Yellow
                     $CompletedReports = @($CompletedReports | Where-Object { $null -ne $_ -and [string]$_.Id -ne $Sub.Id })
                     $FailedAttempts = Set-FailedAttemptReason -Existing $FailedAttempts -Id $Sub.Id -Name $Sub.Name -Reason $IncompleteReason
                     Save-CompletedSubscriptionIds -Path $ResumeStateFile -Tenant $ResumeScope -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports
@@ -4382,6 +4382,18 @@ if ($ResumeFailedOnly)
     $MissingRunIds = @(@($MissingReports) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.Id })
     $ZipOwedIds = @(Get-ZipOwedSubscriptionIds -CompletedIds $CompletedIds -InZipIds @(@($SubResourceCounts) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.Id } | Where-Object { $MissingRunIds -notcontains $_ }))
 }
+# Whether a subscription is left that is on no retry list, so that only a run
+# that continues this one collects it: one this -ResumeFailedOnly run left out
+# ($NotCollected), one the network stop left uncollected that has no entry in
+# the retry list (the one being collected when the wait gave up keeps its
+# entry, and in a -ResumeFailedOnly run each of them is an entry), or one that
+# failed in a stream that could not save it, so it stands under Subscriptions
+# Failed but is not on the list. While it holds, the summary below does not
+# name -ResumeFailedOnly as a way on.
+$OnRetryListIds = @($FailedAttempts | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.Id })
+$FailedOffRetryList = @($FailedSubscriptionDetail | Where-Object { $null -ne $_ -and $OnRetryListIds -notcontains [string]$_.Id })
+$NotReachedOffRetryList = @($NotAttemptedSubscriptions | Where-Object { $null -ne $_ -and $OnRetryListIds -notcontains [string]$_.Id })
+$OnNoRetryList = $NotCollected.Count -gt 0 -or $NotReachedOffRetryList.Count -gt 0 -or $FailedOffRetryList.Count -gt 0
 # Every entry keeps the state, those past the limit included: clearing the
 # state would forget their count, so the next -Resume would collect them again
 # from the first attempt and the limit would never end the cycle. They leave
@@ -4685,8 +4697,13 @@ if ($FailedSubscriptions.Count -gt 0)
     {
         # Not 'with -Resume' alone: after a -Fresh run, the same command plus -Resume
         # stops with exit 1 (the two switches are refused together).
-        Write-Host "Run the same command again (without -Fresh), or with -Resume, to retry failed and any unprocessed subscriptions (without -Resume only before -ResumeMaxAgeDays; those past the retry limit only with -RetryLimitReached)." -ForegroundColor Yellow
-        Write-Host "Or re-run with -ResumeFailedOnly to retry ONLY the subscriptions on the retry list (failed or incomplete; those past the retry limit only with -RetryLimitReached)." -ForegroundColor Yellow
+        # While a subscription is on no retry list ($OnNoRetryList), only the run
+        # that continues this one collects it: -ResumeFailedOnly is not named as
+        # a way on, and the same command of a -ResumeFailedOnly run is not either.
+        if ($ResumeFailedOnly -and $OnNoRetryList) { Write-Host "Run the same command without -ResumeFailedOnly, with -Resume, to retry failed and any unprocessed subscriptions (those past the retry limit only with -RetryLimitReached)." -ForegroundColor Yellow }
+        else { Write-Host "Run the same command again (without -Fresh), or with -Resume, to retry failed and any unprocessed subscriptions (without -Resume only before -ResumeMaxAgeDays; those past the retry limit only with -RetryLimitReached)." -ForegroundColor Yellow }
+        if ($OnNoRetryList) { Write-Host "Not -ResumeFailedOnly: it would leave out a subscription that is on no retry list (named under Subscriptions Failed above, or under Not Collected below)." -ForegroundColor Yellow }
+        else { Write-Host "Or re-run with -ResumeFailedOnly to retry ONLY the subscriptions on the retry list (failed or incomplete; those past the retry limit only with -RetryLimitReached)." -ForegroundColor Yellow }
     }
     if ($DiagFile -and (Test-Path -LiteralPath $DiagFile))
     {
@@ -4710,9 +4727,15 @@ elseif ($PendingRetryCount -gt 0)
     # -RetryLimitReached.
     Write-Host ("Pending Retries:         {0} subscription(s) on the retry list (FailedAttempts)" -f $PendingRetryCount) -ForegroundColor Yellow
     # Any of them the role check skipped as not readable, with the fix.
-    Write-PendingRetrySkippedSummary -FailedAttempts $FailedAttempts -Decision $AccessDecision -ReRun $(if ($ContinueUnsafe) { 'start a new run with -Fresh (below)' } else { 'run -ResumeFailedOnly' })
+    Write-PendingRetrySkippedSummary -FailedAttempts $FailedAttempts -Decision $AccessDecision -ReRun $(if ($ContinueUnsafe) { 'start a new run with -Fresh (below)' } elseif ($OnNoRetryList) { 'run the same command without -Fresh or -ResumeFailedOnly, with -Resume (below)' } else { 'run -ResumeFailedOnly' })
     Write-NotCountedRetrySummary -FailedAttempts $FailedAttempts -FreshOnly:$ContinueUnsafe
     if ($ContinueUnsafe) { Write-Host ("Start a new run to retry them: {0}. It collects every subscription: {1}." -f $FreshCommand, (Get-FreshOnlyReason)) -ForegroundColor Yellow }
+    # A subscription on no retry list ($OnNoRetryList) would be left out by
+    # -ResumeFailedOnly: the way on is the run that continues this one. It is
+    # named as the same command without the two switches that do not continue a
+    # run, with -Resume, here and in the fix lines above: the same command plus
+    # -Resume is still a -ResumeFailedOnly run, and after -Fresh it stops with exit 1.
+    elseif ($OnNoRetryList) { Write-Host "Run the same command without -Fresh or -ResumeFailedOnly, with -Resume, to retry them and to collect the subscriptions under Not Collected below that are on no retry list; one that is still without a read role is named and not collected." -ForegroundColor Yellow }
     else { Write-Host "Re-run with -ResumeFailedOnly to retry them." -ForegroundColor Yellow }
     # A subscription whose role check could not finish, or whose two answers
     # disagree, keeps the state, so every later run continues this one. The way

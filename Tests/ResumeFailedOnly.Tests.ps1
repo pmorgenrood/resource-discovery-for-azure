@@ -222,6 +222,17 @@ Describe '-ResumeFailedOnly after an interrupted run' {
         @($R.Text | Where-Object { $_ -like 'Re-run with -Resume to retry failed*' }).Count | Should -Be 0
     }
 
+    It 'a failed subscription that is on the retry list, with none left out, still names -ResumeFailedOnly as a way on' {
+        $Global:RdaRfoFailIds = @('sub-b')
+        $R = script:Invoke-Run -Subs @($script:A, $script:B)
+        $S = script:Read-State -Path $script:State
+
+        @($S.Failed | ForEach-Object Id) | Should -Be @('sub-b')
+        @($R.Text | Where-Object { $_ -like 'Subscriptions Failed:*Sub B*' }).Count | Should -Be 1
+        @($R.Text | Where-Object { $_ -like 'Or re-run with -ResumeFailedOnly to retry ONLY the subscriptions on the retry list*' }).Count | Should -Be 1
+        @($R.Text | Where-Object { $_ -like 'Not -ResumeFailedOnly: *' }).Count | Should -Be 0
+    }
+
     It 'a subscription still on the retry list is reported as failed, not as not collected' {
         $Global:RdaRfoFailIds = @('sub-b')
         $null = script:Invoke-Run -Subs @($script:A, $script:B) -Interrupted

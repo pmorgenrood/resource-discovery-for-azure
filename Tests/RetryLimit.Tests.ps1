@@ -1579,7 +1579,7 @@ Describe 'A subscription whose grouped metric requests still fail after their re
         [int](script:Get-Entry -Id 'sub-x').Attempts | Should -Be 4
         $Stay = @(script:Get-Lines -Run $Run4 -Like '*It stays in the retry list*')
         $Stay | Should -Not -BeNullOrEmpty
-        $Stay | ForEach-Object { $_ | Should -BeLike "*It stays in the retry list, so -Resume or -ResumeFailedOnly collects 'Sub X' again (after 3 failed runs in a row, only with -RetryLimitReached)." }
+        $Stay | ForEach-Object { $_ | Should -BeLike "*It stays in the retry list, so the command this run names at its end collects 'Sub X' again (after 3 failed runs in a row, only with -RetryLimitReached)." }
         $Run5 = script:Invoke-Run -Subs $Subs -Streams $Streams -Resume
         @($Run5.Calls) | Should -Not -Contain 'sub-x' -Because 'without the switch it is left out again'
     }
