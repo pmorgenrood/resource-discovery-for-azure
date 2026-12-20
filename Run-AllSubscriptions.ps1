@@ -1741,23 +1741,24 @@ $DroppedGoneEntries = $false
 $KeptNotListedIds = @()
 # The ids dropped here, kept out of the per-stream records merged later too.
 $GoneIds = @()
+# The warnings and errors of the listing, each once; none when it came back clean.
+$ListingProblems = @(@($SubWarnings) + @($SubErrors) | Where-Object { $_ } | ForEach-Object {
+        $Text = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } elseif ($_ -is [System.Management.Automation.WarningRecord]) { $_.Message } else { [string]$_ }
+        # An Az notice of a coming breaking change says nothing about the
+        # list, so it does not hold back a drop.
+        if ($_ -isnot [System.Management.Automation.ErrorRecord] -and [string]$Text -match '(?i)breaking change') { return }
+        # The first line, at most 300 characters: what to fix, not the whole record.
+        $Line = @(([string]$Text) -split "`r?`n" | Where-Object { $_.Trim() })[0]
+        if ($null -eq $Line) { $Line = '' }
+        if ($Line.Length -gt 300) { $Line = $Line.Substring(0, 300) + '...' }
+        $Line.Trim()
+    } | Where-Object { $_ } | Select-Object -Unique)
 if (@($FailedAttempts | Where-Object { $null -ne $_ }).Count -gt 0)
 {
     $VisibleIds = @($AllSubscriptions | ForEach-Object { [string]$_.Id })
     $InScopeIds = @($Subscriptions | ForEach-Object { [string]$_.Id })
     $GoneAttempts = @($FailedAttempts | Where-Object { $null -ne $_ -and $VisibleIds -notcontains [string]$_.Id })
     $OutOfScopeAttempts = @($FailedAttempts | Where-Object { $null -ne $_ -and $VisibleIds -contains [string]$_.Id -and $InScopeIds -notcontains [string]$_.Id })
-    $ListingProblems = @(@($SubWarnings) + @($SubErrors) | Where-Object { $_ } | ForEach-Object {
-            $Text = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } elseif ($_ -is [System.Management.Automation.WarningRecord]) { $_.Message } else { [string]$_ }
-            # An Az notice of a coming breaking change says nothing about the
-            # list, so it does not hold back a drop.
-            if ($_ -isnot [System.Management.Automation.ErrorRecord] -and [string]$Text -match '(?i)breaking change') { return }
-            # The first line, at most 300 characters: what to fix, not the whole record.
-            $Line = @(([string]$Text) -split "`r?`n" | Where-Object { $_.Trim() })[0]
-            if ($null -eq $Line) { $Line = '' }
-            if ($Line.Length -gt 300) { $Line = $Line.Substring(0, 300) + '...' }
-            $Line.Trim()
-        } | Where-Object { $_ } | Select-Object -Unique)
     if ($GoneAttempts.Count -gt 0 -and $ListingProblems.Count -gt 0)
     {
         Write-Host ("Kept on the retry list: {0} subscription(s) not in the subscription list ({1}), because Get-AzSubscription returned warnings or errors, so the list may be incomplete:" -f $GoneAttempts.Count, (@($GoneAttempts | ForEach-Object { '{0} ({1})' -f $_.Name, $_.Id }) -join ', ')) -ForegroundColor Yellow
@@ -1783,6 +1784,37 @@ if (@($FailedAttempts | Where-Object { $null -ne $_ }).Count -gt 0)
         Save-CompletedSubscriptionIds -Path $ResumeStateFile -Tenant $ResumeScope -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports
         $DroppedGoneEntries = $true
     }
+}
+
+# A subscription the resume state records only as skipped by the access check
+# as not readable ($NotReadableIds, on no retry list) that the listing does not
+# show is taken off that record with a line, also when the listing came back
+# with warnings or errors (the line says so): the record only says that an
+# earlier run skipped it, so a later run that lists it treats it as any
+# subscription no run has collected. One still on the retry list stays on
+# the record as long as its entry is kept.
+$ListedIds = @($AllSubscriptions | ForEach-Object { [string]$_.Id })
+$OnRetryIds = @($FailedAttempts | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.Id })
+$GoneNotReadable = @($NotReadableIds | Where-Object { $_ -and $ListedIds -notcontains [string]$_ -and $OnRetryIds -notcontains [string]$_ } | ForEach-Object { [string]$_ })
+if ($GoneNotReadable.Count -gt 0)
+{
+    foreach ($Gone in $GoneNotReadable)
+    {
+        if ($ListingProblems.Count -gt 0) { Write-Host ("Dropped from the list of subscriptions skipped as not readable: {0} is not in this run's subscription listing, and Get-AzSubscription returned warnings or errors, so the listing may be incomplete. A later run that lists it treats it as any subscription no run has collected." -f $Gone) -ForegroundColor Yellow }
+        else { Write-Host ("Dropped from the list of subscriptions skipped as not readable: {0} is no longer visible to the signed-in identity, so no run can check it again." -f $Gone) -ForegroundColor Yellow }
+    }
+    # The warnings and errors of the listing, as under the line of the entries kept on the retry list (which
+    # printed them already when it printed).
+    if ($ListingProblems.Count -gt 0 -and $KeptNotListedIds.Count -eq 0)
+    {
+        foreach ($Problem in @($ListingProblems | Select-Object -First 5)) { Write-Host ("  - {0}" -f $Problem) -ForegroundColor Yellow }
+        if ($ListingProblems.Count -gt 5) { Write-Host ("  - ... and {0} more" -f ($ListingProblems.Count - 5)) -ForegroundColor Yellow }
+    }
+    $NotReadableIds = @($NotReadableIds | Where-Object { $_ -and $GoneNotReadable -notcontains [string]$_ })
+    # The write carries this run's record ($RunRecord), a new run's included. A write that fails is named by
+    # the early end of a -ResumeFailedOnly run, as for a retry entry dropped above ($DroppedGoneEntries).
+    Save-CompletedSubscriptionIds -Path $ResumeStateFile -Tenant $ResumeScope -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports -NotReadable $NotReadableIds
+    $DroppedGoneEntries = $true
 }
 
 if ($ResumeFailedOnly)
@@ -1849,14 +1881,14 @@ if ($ResumeFailedOnly)
                 }
             }
         }
-        # A drop above that did not reach a save leaves the dropped entries in
+        # A drop above (of either list) that did not reach a save leaves the dropped entries in
         # the file, and every later -ResumeFailedOnly run would drop them again:
         # say so, with the way out. The state is kept either way (exit 2 above).
         $DropNotSaved = $DroppedGoneEntries -and $ResumeStateSaveFailed -and (Test-Path -LiteralPath $ResumeStateFile -PathType Leaf)
         if ($DropNotSaved)
         {
             $StateLeaf = Split-Path -Path $ResumeStateFile -Leaf
-            Write-Host ("ERROR: The resume state file {0} could not be written, so it still lists the retry entries dropped above, and every -ResumeFailedOnly run would drop them again. Fix the cause (for example, free up disk space), then run again, or delete the resume state files {1} and {2} in the inventory folder to start over." -f $ResumeStateFile, $StateLeaf, ($StateLeaf -replace '\.json$', '-stream-*.json')) -ForegroundColor Red
+            Write-Host ("ERROR: The resume state file {0} could not be written, so it still lists the entries dropped above, and every -ResumeFailedOnly run would drop them again. Fix the cause (for example, free up disk space), then run again, or delete the resume state files {1} and {2} in the inventory folder to start over." -f $ResumeStateFile, $StateLeaf, ($StateLeaf -replace '\.json$', '-stream-*.json')) -ForegroundColor Red
         }
         # The line a run that retried its list ends with while it names one under Not Collected.
         if ($NotReachedIds.Count -gt 0) { Write-Host ('Exit code 2: {0} subscription(s) are not collected yet (see Not Collected above); this mode retries only the retry list.' -f $NotReachedIds.Count) -ForegroundColor Yellow }
@@ -1888,7 +1920,7 @@ if ($ResumeFailedOnly)
         # success: exit 2. Name the way on, as the not-listed advice of the
         # retry-limit summary does, instead of silently processing nothing.
         $NextRun = if (@(Get-RetryLimitedAttempts -FailedAttempts $FailedAttempts).Count -gt 0) { Get-RetryLimitReachedCommand -TenantID $TenantID -Settings $RetryCommandSettings } else { Get-WrapperRunCommand -TenantID $TenantID -Mode '-Resume' -Settings $RetryCommandSettings }
-        Write-Host ("WARNING: FailedAttempts list contained IDs but none are visible in the current subscription set, so nothing is retried. When the subscription list came back with warnings or errors (printed above), fix those until 'Get-AzSubscription -TenantId {0}' lists the tenant without them, then run: {1}" -f $TenantID, $NextRun) -ForegroundColor Yellow
+        Write-Host ("WARNING: FailedAttempts list contained IDs but none are visible in the current subscription set, so nothing is retried. When the subscription list came back with warnings or errors (printed above), fix those until 'Get-AzSubscription -TenantId {0}' lists the tenant without them, then run: {1}. If they are gone for good, delete the resume state files {2} in the inventory folder to drop them; that also forgets every completion and other retry entry; then run the same command without -ResumeFailedOnly: it starts a new run that collects every subscription." -f $TenantID, $NextRun, (Get-ResumeStateFileNames -Scope $ResumeScope)) -ForegroundColor Yellow
         Write-Host ('Exit code 2: none of the {0} subscription(s) on the retry list is in the current subscription set (see the WARNING above), so nothing was retried and the resume state is kept.' -f $FailedAttempts.Count) -ForegroundColor Yellow
         Exit-Wrapper -Code 2
     }
@@ -4426,9 +4458,10 @@ if ($Resume)
 Write-Host ("Subscriptions Processed: {0}" -f ($EligibleCount - $SkippedCount)) -ForegroundColor Green
 # Subscriptions the up-front role check skipped (not readable), listed again
 # so a report without them is not taken for a complete one.
-# In a -ResumeFailedOnly run the way on it names is the run that continues this one with -Resume: this mode
-# leaves them out.
-Write-SkippedSubscriptionSummary -Decision $AccessDecision -FreshCommand $(if ($ContinueUnsafe) { $FreshCommand } else { '' }) -Reason $(if ($ContinueUnsafe) { Get-FreshOnlyReason } else { '' }) -ReRun $(if ($ResumeFailedOnly) { 'run the same command without -Fresh or -ResumeFailedOnly, with -Resume' } else { 're-run' })
+# The way on it names is the one the lines below name for the same subscription, so the end of the run names one
+# command for each: with -RetryLimitReached for one past the retry limit (Retry Limit Reached), with -Resume for one
+# on the retry list (Pending Retries) and in a -ResumeFailedOnly run, which leaves them out.
+Write-SkippedSubscriptionSummary -Decision $AccessDecision -FreshCommand $(if ($ContinueUnsafe) { $FreshCommand } else { '' }) -Reason $(if ($ContinueUnsafe) { Get-FreshOnlyReason } else { '' }) -ReRun $(if (@(@(if ($null -ne $AccessDecision) { $AccessDecision.InaccessibleIds }) | Where-Object { $RetryLimitedIds -contains [string]$_ }).Count -gt 0) { 'run the same command without -Fresh or -ResumeFailedOnly, with -Resume and -RetryLimitReached' } elseif ($ResumeFailedOnly -or @(@(if ($null -ne $AccessDecision) { $AccessDecision.InaccessibleIds }) | Where-Object { @($FailedAttempts | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.Id }) -contains [string]$_ }).Count -gt 0) { 'run the same command without -Fresh or -ResumeFailedOnly, with -Resume' } else { 're-run' })
 
 # Surface the per-subscription resource-count result so the user does not have
 # to scan individual transcripts to find subs that came back empty.
@@ -4671,13 +4704,22 @@ if ($CollectorFailuresList.Count -gt 0)
 
 if ($RetryNotListed.Count -gt 0)
 {
-    Write-Host ("Not Listed:              {0} ({1}) - on the retry list, but not in this run's subscription listing, so this run could not collect them. If they are gone for good, delete the resume state files {2} in the inventory folder to drop them; that also forgets every completion and other retry entry, so the next run collects every subscription." -f $RetryNotListed.Count, (@($RetryNotListed | ForEach-Object { '{0} ({1})' -f $_.Name, $_.Id }) -join ', '), (Get-ResumeStateFileNames -Scope $ResumeScope)) -ForegroundColor Yellow
+    # After the delete the next run is a new run. The same -ResumeFailedOnly command would stop then (there is
+    # no unfinished run to retry), so a -ResumeFailedOnly run names the command without the switch, as that
+    # stop does.
+    $AfterDelete = if ($ResumeFailedOnly) { '; then run the same command without -ResumeFailedOnly: it starts a new run that collects every subscription' } else { ', so the next run collects every subscription' }
+    Write-Host ("Not Listed:              {0} ({1}) - on the retry list, but not in this run's subscription listing, so this run could not collect them. If they are gone for good, delete the resume state files {2} in the inventory folder to drop them; that also forgets every completion and other retry entry{3}." -f $RetryNotListed.Count, (@($RetryNotListed | ForEach-Object { '{0} ({1})' -f $_.Name, $_.Id }) -join ', '), (Get-ResumeStateFileNames -Scope $ResumeScope), $AfterDelete) -ForegroundColor Yellow
 }
 # The retry-list entries that -ResumeFailedOnly would still retry: none past
 # the retry limit, none outside this run's set, none the listing did not show.
 $OwedNotInRunIds = @($RetryOwedNotInRun | ForEach-Object { [string]$_.Id })
 $NotListedIdsForPending = @($RetryNotListed | ForEach-Object { [string]$_.Id })
 $PendingRetryCount = @($FailedAttempts | Where-Object { $null -ne $_ -and $RetryLimitedIds -notcontains [string]$_.Id -and $OwedNotInRunIds -notcontains [string]$_.Id -and $NotListedIdsForPending -notcontains [string]$_.Id }).Count
+# The retry-list entries this run's role check skipped because it could not finish, or because its two answers
+# disagree: the up-front check puts them on the retry list, and the end of the run names them under Pending Retries.
+# Only the entries Pending Retries counts, so its lines for them print only when one of them was skipped so.
+$PendingIds = @($FailedAttempts | Where-Object { $null -ne $_ -and $RetryLimitedIds -notcontains [string]$_.Id -and $OwedNotInRunIds -notcontains [string]$_.Id -and $NotListedIdsForPending -notcontains [string]$_.Id } | ForEach-Object { [string]$_.Id })
+$RoleCheckPending = @(if ($null -ne $AccessDecision) { @($AccessDecision.Inaccessible) | Where-Object { $null -ne $_ -and @('Unknown', 'Disagree') -contains [string]$_.State -and $PendingIds -contains [string]$_.Id } })
 if ($RetryOwedNotInRun.Count -gt 0)
 {
     Write-Host ("Not In This Run:         {0} ({1}) - on the retry list, but not in this run's subscription set (disabled without -IncludeDisabled, or not readable)" -f $RetryOwedNotInRun.Count, (@($RetryOwedNotInRun | ForEach-Object { '{0} ({1})' -f $_.Name, $_.Id }) -join ', ')) -ForegroundColor Yellow
@@ -4726,8 +4768,11 @@ elseif ($PendingRetryCount -gt 0)
     # ($PendingRetryCount); -ResumeFailedOnly does not retry those without
     # -RetryLimitReached.
     Write-Host ("Pending Retries:         {0} subscription(s) on the retry list (FailedAttempts)" -f $PendingRetryCount) -ForegroundColor Yellow
+    # A subscription whose role check could not finish, or whose two answers disagree, keeps the state, so every
+    # later run continues this one. The run that collects it is the one that continues this one and is not
+    # -ResumeFailedOnly, which stops with exit 1 while none of the subscriptions on its list is readable.
     # Any of them the role check skipped as not readable, with the fix.
-    Write-PendingRetrySkippedSummary -FailedAttempts $FailedAttempts -Decision $AccessDecision -ReRun $(if ($ContinueUnsafe) { 'start a new run with -Fresh (below)' } elseif ($OnNoRetryList) { 'run the same command without -Fresh or -ResumeFailedOnly, with -Resume (below)' } else { 'run -ResumeFailedOnly' })
+    Write-PendingRetrySkippedSummary -FailedAttempts @($FailedAttempts | Where-Object { $null -ne $_ -and $RetryLimitedIds -notcontains [string]$_.Id }) -Decision $AccessDecision -ReRun $(if ($ContinueUnsafe) { 'start a new run with -Fresh (below)' } else { 'run the same command without -Fresh or -ResumeFailedOnly, with -Resume (below)' })
     Write-NotCountedRetrySummary -FailedAttempts $FailedAttempts -FreshOnly:$ContinueUnsafe
     if ($ContinueUnsafe) { Write-Host ("Start a new run to retry them: {0}. It collects every subscription: {1}." -f $FreshCommand, (Get-FreshOnlyReason)) -ForegroundColor Yellow }
     # A subscription on no retry list ($OnNoRetryList) would be left out by
@@ -4736,15 +4781,15 @@ elseif ($PendingRetryCount -gt 0)
     # run, with -Resume, here and in the fix lines above: the same command plus
     # -Resume is still a -ResumeFailedOnly run, and after -Fresh it stops with exit 1.
     elseif ($OnNoRetryList) { Write-Host "Run the same command without -Fresh or -ResumeFailedOnly, with -Resume, to retry them and to collect the subscriptions under Not Collected below that are on no retry list; one that is still without a read role is named and not collected." -ForegroundColor Yellow }
+    elseif ($RoleCheckPending.Count -gt 0) { Write-Host "Run the same command without -Fresh or -ResumeFailedOnly, with -Resume, to retry them." -ForegroundColor Yellow }
     else { Write-Host "Re-run with -ResumeFailedOnly to retry them." -ForegroundColor Yellow }
     # A subscription whose role check could not finish, or whose two answers
-    # disagree, keeps the state, so every later run continues this one. The way
-    # out when the cause does not go away: a new run.
-    $PendingIds = @($FailedAttempts | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.Id })
-    $RoleCheckPending = @(if ($null -ne $AccessDecision) { @($AccessDecision.Inaccessible) | Where-Object { $null -ne $_ -and @('Unknown', 'Disagree') -contains [string]$_.State -and $PendingIds -contains [string]$_.Id } })
+    # disagree, keeps the state, so every later run continues this one, and a new
+    # run keeps them on the retry list too: only the check passing, or deleting
+    # the resume state files (named under Retry Limit Reached), ends it.
     if ($RoleCheckPending.Count -gt 0 -and -not $ContinueUnsafe)
     {
-        Write-Host ("Until their role check passes, every later run that continues this run checks them again. A run without -Resume continues it until it started more than {0} days ago (-ResumeMaxAgeDays), then starts a new run, which keeps them on the retry list; once one has failed 3 runs in a row it is no longer retried without -RetryLimitReached. To start over instead, {1}." -f $ResumeMaxAgeDays, (Get-RunGoOnCommand -StateKept $true -ResumeFailedOnly ([bool]$ResumeFailedOnly))) -ForegroundColor Yellow
+        Write-Host ("Until their role check passes, every later run that continues this run checks them again. A run without -Resume continues it until it started more than {0} days ago (-ResumeMaxAgeDays), then starts a new run, which keeps them on the retry list; once one has failed 3 runs in a row it is no longer retried without -RetryLimitReached." -f $ResumeMaxAgeDays) -ForegroundColor Yellow
     }
 }
 if ($NotAttemptedSubscriptions.Count -gt 0)
@@ -4854,7 +4899,7 @@ elseif ($ResumeStateSaveFailed)
 }
 if (@($LeftStreamFiles).Count -gt 0) { $ExitTwoReasons += 'a per-stream resume state file is kept (named above)' }
 if (@($RetryOwedNotInRun).Count -gt 0) { $ExitTwoReasons += 'a subscription on the retry list is not in this run (see Not In This Run)' }
-if (@($RetryLimitedOwed).Count -gt 0) { $ExitTwoReasons += 'a subscription past the retry limit was not collected (see Retry Limit Reached)' }
+if (@($RetryLimitedOwed | Where-Object { $NotListedIdsForPending -notcontains [string]$_.Id }).Count -gt 0) { $ExitTwoReasons += 'a subscription past the retry limit was not collected (see Retry Limit Reached)' }
 if ($null -ne $BundleBuildError -or $InventoryFolderGone) { $ExitTwoReasons += 'no consolidated zip was made (see the FAILED banner above)' }
 # A report of this run missing from the consolidated zip, and the reports a
 # -ResumeFailedOnly run left out of it, give 2 too; a failed billing download
@@ -4867,6 +4912,15 @@ if ($ZipOwedIds.Count -gt 0) { $ExitTwoReasons += 'the reports of subscriptions 
 # a success while that work remains, and its consolidated zip does not hold
 # that subscription: 2, as the same run gives with an empty retry list.
 if ($NotCollected.Count -gt 0) { $ExitTwoReasons += ('{0} subscription(s) are not collected yet (see Not Collected above); this mode retries only the retry list' -f $NotCollected.Count) }
+# A subscription on the retry list that this run's role check skipped because it could not finish, or because
+# its two answers disagree, is not collected: it is named under Pending Retries and the state is kept for it. One
+# past the retry limit is counted under Retry Limit Reached, and a run with a failed subscription ends 2 already.
+# A subscription with no read role is not on the retry list; skipping it does not change the exit code.
+$RoleCheckNotCollected = @(if ($FailedSubscriptions.Count -eq 0) { @($RoleCheckPending | Where-Object { $RetryLimitedIds -notcontains [string]$_.Id }) })
+if ($RoleCheckNotCollected.Count -gt 0) { $ExitTwoReasons += ('{0} subscription(s) were not collected because their role check gave no clear answer (see Pending Retries above)' -f $RoleCheckNotCollected.Count) }
+# A retry-list entry the subscription listing does not show (the listing came back with warnings or errors)
+# is named under Not Listed, and no run can collect it while the listing leaves it out.
+if (@($RetryNotListed).Count -gt 0) { $ExitTwoReasons += ('{0} subscription(s) on the retry list are not in this run''s subscription listing (see Not Listed above)' -f @($RetryNotListed).Count) }
 $ConsumptionIncomplete = @(Get-ConsumptionIncompleteEntries -Entries $Global:ConsumptionFailedSubs).Count -gt 0
 $MetricsIncompleteRun = @(Get-MetricsIncompleteEntries -Entries $Global:MetricsFailedSubs).Count -gt 0
 $WrapperExitCode = Get-WrapperExitCode -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -SubscriptionsFailed ($SubscriptionsFailed -or $UnreadableStreamSummaries.Count -gt 0) -ReportsMissing ($ExitTwoReasons.Count -gt 0) -ConsumptionFailed $ConsumptionIncomplete -MetricsIncomplete $MetricsIncompleteRun -NetworkStopped ($NetworkStopKept.Count -gt 0)
@@ -4916,6 +4970,7 @@ if ($null -ne $OuterZipFile -and (Test-Path -LiteralPath $OuterZipFile))
             -MetricsFailedSubs $Global:MetricsFailedSubs `
             -ConsumptionFailedSubs $Global:ConsumptionFailedSubs `
             -RetryLimited $RetryLimited `
+            -RetryNotListed $RetryNotListed `
             -MissingReportCount $MissingReportCount -MissingReports $MissingReports `
             -CoverageLines $CoverageLines `
             -ConsumptionRecordCount $ConsumptionRecordTotal `
@@ -4924,6 +4979,7 @@ if ($null -ne $OuterZipFile -and (Test-Path -LiteralPath $OuterZipFile))
             -Concurrency $ConcurrencyLimit -ConcurrencySource $ConcurrencySrc `
             -CommandSettings $RetryCommandSettings `
             -WorkLeft:(($FailedSubscriptions.Count -gt 0) -or ($NotAttemptedSubscriptions.Count -gt 0) -or ($RetryOwedCount -gt 0) -or ($NotCollected.Count -gt 0) -or ($ZipOwedIds.Count -gt 0) -or ($MissingReportCount -gt 0)) `
+            -NotListedOnly:((@($RetryNotListed).Count -gt 0) -and (@($RetryNotListed).Count -eq $RetryOwedCount) -and ($FailedSubscriptions.Count -eq 0) -and ($NotAttemptedSubscriptions.Count -eq 0) -and ($NotCollected.Count -eq 0) -and ($ZipOwedIds.Count -eq 0) -and ($MissingReportCount -eq 0)) `
             -ExitCodeLines $ExitCodeLines `
             -FreshOnly:$ContinueUnsafe `
             -Obfuscated:$Obfuscate

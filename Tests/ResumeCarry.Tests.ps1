@@ -1020,6 +1020,8 @@ Describe 'A failed attempt, or a run that leaves no zip, clears the completed re
         Set-Variable -Name FailedAttempts -Value @([pscustomobject]@{ Id = 'sub-gone'; Name = 'Gone' })
         Set-Variable -Name Subscriptions -Value @([pscustomobject]@{ Id = 'sub-a'; Name = 'Sub A' })
         Set-Variable -Name UnreadableStreamFiles -Value @()
+        # The key of the run's resume state files: the warning names them.
+        Set-Variable -Name ResumeScope -Value 't'
         { . ([scriptblock]::Create($Block[0].Extent.Text)) 6>$null } | Should -Throw 'Exit-Wrapper 2'
     }
 

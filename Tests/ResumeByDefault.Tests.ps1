@@ -1526,14 +1526,22 @@ Describe 'The next runs after more cases, with the exit of every run' -Skip:$IsW
     BeforeEach { script:New-Case }
     AfterEach { script:Write-FailedCaseRuns }
 
-    It 'a role check that could not finish: runs 1 to 3 keep the state, runs 1 and 2 end with exit 0 and run 3, which reaches the retry limit, with exit 2, then each continued run skips it with exit 2 and names -Fresh' {
+    It 'a role check that could not finish: runs 1 to 3 keep the state, runs 1 and 2 end with exit 2 and the role check reason and run 3, which reaches the retry limit, with exit 2, then each continued run skips it with exit 2 and names -Fresh' {
         script:Set-Scenario -Subs 'A', 'B' -RoleUnknown 'B'
         $Started = $null
         foreach ($N in 1, 2, 3)
         {
             $R = script:Invoke-Wrapper -Streams 1
-            if ($N -lt 3) { $R.ExitCode | Should -Be 0 -Because 'skipping a subscription the role check could not finish does not change the exit code' }
-            else { $R.ExitCode | Should -Be 2 -Because 'the run in which its role check fails a third time reaches the retry limit' }
+            if ($N -lt 3)
+            {
+                $R.ExitCode | Should -Be 2 -Because 'the subscription the role check could not finish is on the retry list and not collected'
+                @($R.Text | Where-Object { $_ -cmatch '^Exit code' }) | Should -Be @('Exit code 2: 1 subscription(s) were not collected because their role check gave no clear answer (see Pending Retries above).')
+            }
+            else
+            {
+                $R.ExitCode | Should -Be 2 -Because 'the run in which its role check fails a third time reaches the retry limit'
+                @($R.Text | Where-Object { $_ -cmatch '^Exit code' }) | Should -Be @('Exit code 2: a subscription past the retry limit was not collected (see Retry Limit Reached).')
+            }
             if ($N -eq 1) { script:Get-Collected $R | Should -Be (script:Get-Ids 'A'); $Started = script:Get-StateStartText }
             else
             {
@@ -1541,13 +1549,14 @@ Describe 'The next runs after more cases, with the exit of every run' -Skip:$IsW
                 script:Get-Collected $R | Should -BeNullOrEmpty
             }
             @($R.Text | Where-Object { $_ -like 'Pending Retries:*' -or $_ -like 'Retry Limit Reached:*' }).Count | Should -BeGreaterThan 0
-            if ($N -lt 3) { $R.Text | Should -Contain 'Until their role check passes, every later run that continues this run checks them again. A run without -Resume continues it until it started more than 7 days ago (-ResumeMaxAgeDays), then starts a new run, which keeps them on the retry list; once one has failed 3 runs in a row it is no longer retried without -RetryLimitReached. To start over instead, start a new run with -Fresh.' }
+            if ($N -lt 3) { $R.Text | Should -Contain 'Until their role check passes, every later run that continues this run checks them again. A run without -Resume continues it until it started more than 7 days ago (-ResumeMaxAgeDays), then starts a new run, which keeps them on the retry list; once one has failed 3 runs in a row it is no longer retried without -RetryLimitReached.' }
             @((script:Read-StateFile).FailedAttempts | Where-Object { $_.Id -eq 'sub-b' } | ForEach-Object { [int]$_.Attempts }) | Should -Be @($N)
         }
         foreach ($N in 4, 5)
         {
             $R = script:Invoke-Wrapper -Streams 1
             $R.ExitCode | Should -Be 2
+            @($R.Text | Where-Object { $_ -cmatch '^Exit code' }) | Should -Be @('Exit code 2: a subscription past the retry limit was not collected (see Retry Limit Reached).')
             script:Get-StartLines $R | Should -Be @(('Continuing the run started {0} (1 of 2 subscriptions done, 1 past the retry limit). Settings: {1}. Pass -Fresh to start over.' -f $Started, $script:DefaultSettingsText))
             @($R.Text | Where-Object { $_ -like 'Not retried: Sub B (sub-b) failed 3 runs in a row;*run the same command without -Fresh or -ResumeFailedOnly, with -Resume and -RetryLimitReached*or start a new run with -Fresh*' }).Count | Should -Be 1
             $R.Text | Should -Contain ('    ./Run-AllSubscriptions.ps1 -TenantID {0} -Resume -RetryLimitReached' -f $script:Tenant)
@@ -1966,7 +1975,7 @@ Describe 'One run record in every write, and advice that runs as stated' -Skip:$
         foreach ($N in 1, 2)
         {
             $R = script:Invoke-Wrapper -Streams 1
-            $R.ExitCode | Should -Be 0
+            $R.ExitCode | Should -Be 2 -Because 'the subscription its role check could not finish is on the retry list and not collected'
             @($R.Text | Where-Object { $_ -like 'Until their role check passes, every later run that continues this run checks them again. A run without -Resume continues it until it started more than 7 days ago*' }).Count | Should -Be 1
         }
         $OldId = [string](script:Read-StateFile).RunId

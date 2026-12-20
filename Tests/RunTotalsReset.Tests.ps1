@@ -159,6 +159,8 @@ Describe 'Run-AllSubscriptions.ps1 starts each run with zero run-wide totals' {
             Set-Variable -Name InventoryFolderGone -Value $false
             Set-Variable -Name MissingReportCount -Value 0
             Set-Variable -Name ZipOwedIds -Value @()
+            Set-Variable -Name RoleCheckPending -Value @()
+            Set-Variable -Name RetryNotListed -Value @()
         }
 
         It 'sequential run: reports only its own consumption records and exits 0' {

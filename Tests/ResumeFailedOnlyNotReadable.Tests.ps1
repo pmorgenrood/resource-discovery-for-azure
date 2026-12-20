@@ -623,4 +623,24 @@ Describe 'A -ResumeFailedOnly run after a run that skipped a subscription with n
         @((Get-RunReportCoverage @Given -ResumeFailedOnly -FreshOnly).WithoutReport)[0].Reason | Should -Be 'not collected by this run (for example an interrupted run; a new run with -Fresh collects it)'
         @((Get-RunReportCoverage @Given).WithoutReport)[0].Reason | Should -Be 'not collected by this run (for example an interrupted run; the next run collects it)'
     }
+
+    It 'names one command for a subscription at the end of the run: <Mode>' -ForEach @(
+        @{ Mode = 'a -ResumeFailedOnly run, one of whose retry entries gave no clear answer'; Given = @('-ResumeFailedOnly'); Scenario = @{ RoleCheckErrorIds = @('A') }; First = $true }
+        @{ Mode = 'a run with a subscription whose role check gave no clear answer'; Given = @(); Scenario = @{ RoleCheckErrorIds = @('B') }; First = $false }
+    ) {
+        $CaseHome = script:New-CaseHome
+        # Run 1 of the first mode: Sub A and Sub C fail, Sub B has no read role. Its run 2 collects Sub C, skips
+        # Sub A (on the retry list) and names Sub B (readable now) as not collected.
+        if ($First) { $null = script:Invoke-Step -CaseHome $CaseHome -Names 'A', 'B', 'C' -Scenario @{ FailIds = @('A', 'C'); NoRoleIds = @('B') } }
+        $R = script:Invoke-Step -CaseHome $CaseHome -Names 'A', 'B', 'C' -Scenario $Scenario -ExtraArguments $Given
+        $At = [array]::IndexOf([string[]]$R.Text, '================ Summary ================')
+        $At | Should -BeGreaterOrEqual 0 -Because $R.Why
+        $End = @($R.Text | Select-Object -Skip $At)
+        $End | Should -Contain $script:SkipEnd -Because $R.Why
+        # Each line of the end that names a command, typed to the letter, gives the same command.
+        $Ways = @($End | Where-Object { $_ -match 'the same command without' })
+        $Ways.Count | Should -BeGreaterOrEqual 2 -Because $R.Why
+        @($Ways | ForEach-Object { (Get-RdaTypedAdviceArguments -Line $_ -Arguments $Given) -join ' ' } | Sort-Object -Unique) | Should -Be @('-Resume') -Because ($Ways -join "`n")
+        @($End | Where-Object { $_ -match 're-run' }) | Should -BeNullOrEmpty -Because $R.Why
+    }
 }

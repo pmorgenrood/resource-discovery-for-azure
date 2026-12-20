@@ -1077,10 +1077,10 @@ function Save-CompletedSubscriptionIds
     # One report record per completed id (the last one given wins), none for an
     # id that is not completed. See New-CompletedReportRecord for the shape.
     $LatestReports = Get-LatestCompletedReports -Reports $Reports
-    # Only the access check passes -NotReadable; every other save keeps the list
-    # this run gave for the same file (so a later save puts it right when the
-    # access check's own save did not reach the disk), else the list the file
-    # already holds.
+    # The access check, and the drop of an entry the listing does not show, pass
+    # -NotReadable; every other save keeps the list this run gave for the same
+    # file (so a later save puts it right when such a save did not reach the
+    # disk), else the list the file already holds.
     $Given = Get-Variable -Name RdaNotReadableForState -Scope Script -ValueOnly -ErrorAction SilentlyContinue
     if ($PSBoundParameters.ContainsKey('NotReadable')) { $script:RdaNotReadableForState = @{ Path = $Path; Ids = @($NotReadable) } }
     elseif ($null -ne $Given -and $Given.Path -eq $Path) { $NotReadable = @($Given.Ids) }
@@ -6517,6 +6517,9 @@ function Get-RunSummaryLogContent
         # Retry-list entries past the retry limit ({ Name; Id; Attempts; Reason }),
         # from Get-RetryLimitedAttempts.
         $RetryLimited = @(),
+        # Retry-list entries this run's subscription listing did not show ({ Name; Id }):
+        # no run can collect them while the listing leaves them out.
+        $RetryNotListed = @(),
         # Subscriptions completed this run whose report zip is missing, so the
         # consolidated zip does not hold them: the count (some may not be
         # nameable) and the ones named ({ Name; Id }).
@@ -6546,6 +6549,10 @@ function Get-RunSummaryLogContent
         # state file that cannot be removed or read) leave no work to continue. The guide
         # shows whenever it is set or a count below says the run is not complete.
         [switch]$WorkLeft,
+        # The only work left is retry-list entries the listing does not show (the
+        # wrapper's Not Listed): every command of the guide ends with exit code 2
+        # again while the listing leaves them out, so the guide names none.
+        [switch]$NotListedOnly,
         # Get-WrapperExitCodeSummary's lines (fixed text, no identifiers), so
         # emitted in both modes. None given: the section is omitted.
         [string[]]$ExitCodeLines = @(),
@@ -6582,6 +6589,7 @@ function Get-RunSummaryLogContent
     $ConsumptionView = Get-ConsumptionFailureView -ConsumptionFailedSubs $ConsumptionFailedSubs
     $Consumption = @($ConsumptionView.Subscriptions)
     $Limited = @(@($RetryLimited) | Where-Object { $null -ne $_ })
+    $NotListed = @(@($RetryNotListed) | Where-Object { $null -ne $_ })
     $Missing = @(@($MissingReports) | Where-Object { $null -ne $_ })
     $MissingTotal = [math]::Max($MissingReportCount, $Missing.Count)
     # A report missing on the run that takes it to the retry limit is not
@@ -6705,6 +6713,14 @@ function Get-RunSummaryLogContent
     {
         $Lines.Add(('  Report missing, retry limit reached : {0} (not in this zip; a run that continues this one does not collect these without -RetryLimitReached; to try them again, see Which flag to use below)' -f $MissingAtLimit.Count))
     }
+    # In the words of the console's Not Listed line, which the exit line points to. The resume state files are
+    # named by their pattern, as the README names them: this log never records the target. As on the console,
+    # the log of a -ResumeFailedOnly run names the command without that switch for the run after the delete.
+    if ($NotListed.Count -gt 0)
+    {
+        $AfterDelete = if ($null -ne $InvocationParameters -and @($InvocationParameters.Keys) -contains 'ResumeFailedOnly' -and ([string]$InvocationParameters['ResumeFailedOnly']) -eq 'True') { '; then run the same command without -ResumeFailedOnly: it starts a new run that collects every subscription' } else { ', so the next run collects every subscription' }
+        $Lines.Add(('  Not Listed : {0} (on the retry list, but not in this run''s subscription listing, so this run could not collect them. If they are gone for good, delete the resume state files .resume-state-<key>.json and .resume-state-<key>-stream-*.json in the inventory folder to drop them; that also forgets every completion and other retry entry{1})' -f $NotListed.Count, $AfterDelete))
+    }
     $Lines.Add(('  0 resources - no access   : {0}' -f $NoAccess.Count))
     $Lines.Add(('  0 resources - empty       : {0}' -f $Empty.Count))
     $Lines.Add(('  0 resources - undetermined: {0}' -f $Undetermined.Count))
@@ -6759,6 +6775,10 @@ function Get-RunSummaryLogContent
         if ($FreshOnly)
         {
             $Guide = @(('  Start over: {0} (collects everything this run covers again: {1})' -f (& $Command '-Fresh'), (Get-FreshOnlyReason)))
+        }
+        elseif ($NotListedOnly -and $NotListed.Count -gt 0)
+        {
+            $Guide = @('  Not Listed only: while the subscription listing leaves them out, every run ends with exit code 2 again, so no command is named here; see Not Listed above.')
         }
         else
         {
@@ -6864,6 +6884,12 @@ function Get-RunSummaryLogContent
             $Lines.Add('')
             $Lines.Add('Consumption failed subscriptions (detail):')
             foreach ($ConsumpSub in $Consumption) { $Lines.Add(('  - {0} ({1}): {2}' -f [string]$ConsumpSub.Name, [string]$ConsumpSub.Id, [string]$ConsumpSub.Message)) }
+        }
+        if ($NotListed.Count -gt 0)
+        {
+            $Lines.Add('')
+            $Lines.Add('Not Listed (detail):')
+            foreach ($NotListedSub in $NotListed) { $Lines.Add(('  - {0} ({1})' -f [string]$NotListedSub.Name, [string]$NotListedSub.Id)) }
         }
     }
 

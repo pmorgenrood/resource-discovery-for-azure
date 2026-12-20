@@ -223,8 +223,8 @@ AfterAll {
 }
 
 Describe 'The lines of the scripts that tell a run to go on with -Resume' {
-    It 'are the sixteen the scripts hold (a line added or taken away is added or taken away here)' -ForEach @(@{ Found = $script:LineCount }) {
-        $Found | Should -Be 16
+    It 'are the eighteen the scripts hold (a line added or taken away is added or taken away here)' -ForEach @(@{ Found = $script:LineCount }) {
+        $Found | Should -Be 18
     }
 
     It 'types to a command with -Resume once, in a run started with <Mode>: <Where>' -ForEach $script:Cases {

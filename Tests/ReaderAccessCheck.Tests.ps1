@@ -1695,7 +1695,7 @@ Describe 'Write-PendingRetrySkippedSummary (skipped subscriptions on the retry l
         # subscription is on no retry list, or the -Fresh command when a
         # run that continues this one is not safe. Both calls are matched whole, so
         # each is given whether a run that continues this one is safe.
-        $Wrapper | Should -Match ('"Pending Retries: [^\r\n]*\r?\n(\s*#[^\n]*\n)*\s*' + [regex]::Escape("Write-PendingRetrySkippedSummary -FailedAttempts `$FailedAttempts -Decision `$AccessDecision -ReRun `$(if (`$ContinueUnsafe) { 'start a new run with -Fresh (below)' } elseif (`$OnNoRetryList) { 'run the same command without -Fresh or -ResumeFailedOnly, with -Resume (below)' } else { 'run -ResumeFailedOnly' })") + '\r?\n\s*' + [regex]::Escape('Write-NotCountedRetrySummary -FailedAttempts $FailedAttempts -FreshOnly:$ContinueUnsafe') + '\r?\n\s*' + [regex]::Escape('if ($ContinueUnsafe) { Write-Host ("Start a new run to retry them: ') + '[^\r\n]*\r?\n(\s*#[^\n]*\n)*\s*' + [regex]::Escape('elseif ($OnNoRetryList) { Write-Host "Run the same command without -Fresh or -ResumeFailedOnly, with -Resume, to retry them and to collect the subscriptions under Not Collected below that are on no retry list; one that is still without a read role is named and not collected."') + '[^\r\n]*\r?\n\s*' + [regex]::Escape('else { Write-Host "Re-run with -ResumeFailedOnly to retry them."'))
+        $Wrapper | Should -Match ('"Pending Retries: [^\r\n]*\r?\n(\s*#[^\n]*\n)*\s*' + [regex]::Escape("Write-PendingRetrySkippedSummary -FailedAttempts @(`$FailedAttempts | Where-Object { `$null -ne `$_ -and `$RetryLimitedIds -notcontains [string]`$_.Id }) -Decision `$AccessDecision -ReRun `$(if (`$ContinueUnsafe) { 'start a new run with -Fresh (below)' } else { 'run the same command without -Fresh or -ResumeFailedOnly, with -Resume (below)' })") + '\r?\n\s*' + [regex]::Escape('Write-NotCountedRetrySummary -FailedAttempts $FailedAttempts -FreshOnly:$ContinueUnsafe') + '\r?\n\s*' + [regex]::Escape('if ($ContinueUnsafe) { Write-Host ("Start a new run to retry them: ') + '[^\r\n]*\r?\n(\s*#[^\n]*\n)*\s*' + [regex]::Escape('elseif ($OnNoRetryList) { Write-Host "Run the same command without -Fresh or -ResumeFailedOnly, with -Resume, to retry them and to collect the subscriptions under Not Collected below that are on no retry list; one that is still without a read role is named and not collected."') + '[^\r\n]*\r?\n\s*' + [regex]::Escape('elseif ($RoleCheckPending.Count -gt 0) { Write-Host "Run the same command without -Fresh or -ResumeFailedOnly, with -Resume, to retry them."') + '[^\r\n]*\r?\n\s*' + [regex]::Escape('else { Write-Host "Re-run with -ResumeFailedOnly to retry them."'))
     }
 }
 
@@ -2621,10 +2621,10 @@ exit 1
     }
 
     It 'keeps a subscription whose check cannot finish, or whose two answers disagree, on the retry list until it is collected (<Cause>, <Route>)' -TestCases @(
-        @{ Cause = 'Unknown'; Route = '-Resume'; Fix = 'The role check could not finish (the reason above says why); run -ResumeFailedOnly.' }
-        @{ Cause = 'Unknown'; Route = '-ResumeFailedOnly'; Fix = 'The role check could not finish (the reason above says why); run -ResumeFailedOnly.' }
-        @{ Cause = 'Disagree'; Route = '-Resume'; Fix = 'The role assignments and Azure disagree, which usually means roles changed in the last few minutes; wait 5 minutes, then run -ResumeFailedOnly.' }
-        @{ Cause = 'Disagree'; Route = '-ResumeFailedOnly'; Fix = 'The role assignments and Azure disagree, which usually means roles changed in the last few minutes; wait 5 minutes, then run -ResumeFailedOnly.' }
+        @{ Cause = 'Unknown'; Route = '-Resume'; Fix = 'The role check could not finish (the reason above says why); run the same command without -Fresh or -ResumeFailedOnly, with -Resume (below).' }
+        @{ Cause = 'Unknown'; Route = '-ResumeFailedOnly'; Fix = 'The role check could not finish (the reason above says why); run the same command without -Fresh or -ResumeFailedOnly, with -Resume (below).' }
+        @{ Cause = 'Disagree'; Route = '-Resume'; Fix = 'The role assignments and Azure disagree, which usually means roles changed in the last few minutes; wait 5 minutes, then run the same command without -Fresh or -ResumeFailedOnly, with -Resume (below).' }
+        @{ Cause = 'Disagree'; Route = '-ResumeFailedOnly'; Fix = 'The role assignments and Azure disagree, which usually means roles changed in the last few minutes; wait 5 minutes, then run the same command without -Fresh or -ResumeFailedOnly, with -Resume (below).' }
     ) {
         param($Cause, $Route, $Fix)
         $Subs = @($script:SubA, $script:SubX)
@@ -2634,7 +2634,9 @@ exit 1
         # Run 0, no -Resume: Sub A is collected, Sub X skipped and put on the retry list.
         script:Set-WrapperScenario -Subs $Subs @Temporary
         $R0 = script:Invoke-WrapperRun -Arguments '-Obfuscate'
-        $R0.ExitCode | Should -Be 0
+        # The subscription is on the retry list and not collected: exit 2 and one reason line.
+        $R0.ExitCode | Should -Be 2
+        @($R0.Text | Where-Object { $_ -cmatch '^Exit code' }) | Should -Be @('Exit code 2: 1 subscription(s) were not collected because their role check gave no clear answer (see Pending Retries above).')
         $R0.Text | Should -Not -Contain 'Resume state cleared (clean run).'
         & $AttemptsOf | Should -Be @(1)
         @((script:Read-WrapperState).Attempts)[0].Reason | Should -BeLike 'skipped by the up-front role check: *'
@@ -2647,7 +2649,8 @@ exit 1
         {
             # -Resume: nothing else left to collect; Sub X is skipped again and counted.
             $R1 = script:Invoke-WrapperRun -Arguments '-Resume', '-Obfuscate'
-            $R1.ExitCode | Should -Be 0
+            $R1.ExitCode | Should -Be 2
+            @($R1.Text | Where-Object { $_ -cmatch '^Exit code' }) | Should -Be @('Exit code 2: 1 subscription(s) were not collected because their role check gave no clear answer (see Pending Retries above).')
             $R1.Text | Should -Contain 'Skipping (already completed): Sub A (sub-a)'
         }
         else
