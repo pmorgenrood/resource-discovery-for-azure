@@ -2,7 +2,7 @@
 #
 # A line of a run tells its reader how to change the command the run was started with. Two forms are read:
 #
-#   "the same command without -A or -B, with -C and -D"
+#   "the same command without -A or -B, with -C and -D" (or "with -C -D")
 #       names the command that results: -A and -B are not in it, and -C and -D are. A switch after "with" that
 #       the command holds already is in it once.
 #   "the same command with -C -D in place of -A or -B"
@@ -19,12 +19,12 @@ function Get-RdaTypedAdviceArguments
 {
     param([Parameter(Mandatory = $true)][string]$Line, [string[]]$Arguments = @())
     $Given = @($Arguments | Where-Object { $_ })
-    $Result = [regex]::Match($Line, 'the same command without (?<Out>-[A-Za-z]+(?: or -[A-Za-z]+)*), with (?<In>-[A-Za-z]+(?: and -[A-Za-z]+)*)')
+    $Result = [regex]::Match($Line, 'the same command without (?<Out>-[A-Za-z]+(?: or -[A-Za-z]+)*), with (?<In>-[A-Za-z]+(?:(?: and | )-[A-Za-z]+)*)')
     if ($Result.Success)
     {
         $Out = @($Result.Groups['Out'].Value -split ' or ')
         $Kept = @($Given | Where-Object { $Out -notcontains $_ })
-        return [string[]]@($Kept + @($Result.Groups['In'].Value -split ' and ' | Where-Object { $Kept -notcontains $_ }))
+        return [string[]]@($Kept + @($Result.Groups['In'].Value -split ' and | ' | Where-Object { $Kept -notcontains $_ }))
     }
     $Change = [regex]::Match($Line, 'the same command with (?<In>-[A-Za-z]+(?: -[A-Za-z]+)*) in place of (?<Out>-[A-Za-z]+(?: or -[A-Za-z]+)*)')
     if ($Change.Success)

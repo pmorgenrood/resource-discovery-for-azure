@@ -552,7 +552,7 @@ Describe 'The ways on at the end of a run when a run that continues it is not sa
         ($Fresh | Where-Object Id -EQ $Id['c']).Reason | Should -BeExactly 'completed earlier in the run; -ResumeFailedOnly does not carry its report, and a run that continues this one is not safe, so a new run with -Fresh collects it again'
         ($Fresh | Where-Object Id -EQ $Id['d']).Reason | Should -BeExactly 'not collected by this run (for example an interrupted run; a new run with -Fresh collects it)'
         foreach ($F in $Fresh) { $F.Reason | Should -Not -Match '-Resume\b|run the same command|puts it into a new consolidated zip|the next run' -Because $F.Reason }
-        ($Safe | Where-Object Id -EQ $Id['a']).Reason | Should -BeLike '*run the same command with -Resume -RetryLimitReached*'
+        ($Safe | Where-Object Id -EQ $Id['a']).Reason | Should -BeLike '*run the same command without -Fresh or -ResumeFailedOnly, with -Resume and -RetryLimitReached*'
         # The offline mask reads each kind back by its first words.
         . (Join-Path $script:RepoRoot 'Functions/OfflineObfuscation.Functions.ps1')
         $Lines = @(Get-RunSummaryLogContent -InvocationParameters ([ordered]@{ Fresh = [switch]::Present; SkipMetrics = [switch]::Present }) -Version '1.2.3' -Visible 4 -Eligible 4 -Processed 4 -CoverageLines @(Get-RunReportCoverageLines -Coverage (Get-RunReportCoverage @Args1 -FreshOnly)) -RetryLimited $Limited -MissingReports $Args1.MissingReports -MissingReportCount 1 -CommandSettings $script:FreshSettings -WorkLeft -FreshOnly)

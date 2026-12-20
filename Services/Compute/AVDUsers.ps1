@@ -581,8 +581,8 @@ union PoolRows, HostRows
                 # state. So every such run gets the same advice, one that holds whatever comes after: go on with the
                 # run as its end says. Where the end names a run that continues this one, it names it as a re-run of
                 # the same command (with -Resume, or with no switch), and at some ends with -ResumeFailedOnly beside
-                # it; the line gives the re-run with -Resume (in place of -Fresh or
-                # -ResumeFailedOnly). The line does not give -ResumeFailedOnly: that run retries only the retry list,
+                # it; the line gives the re-run without -Fresh or
+                # -ResumeFailedOnly, with -Resume. The line does not give -ResumeFailedOnly: that run retries only the retry list,
                 # so it leaves out a subscription that is on no retry list. Where a run that continues this
                 # one is not safe, the end names only a new run (-Fresh), and that is the way on. Only a
                 # subscription past the retry limit needs the command printed under Retry Limit Reached.
@@ -590,7 +590,7 @@ union PoolRows, HostRows
                 # up, the line says so, as a fact of this moment.
                 $Stopped = if ((Get-Command -Name 'Test-RdaNetworkDown' -ErrorAction SilentlyContinue) -and (Test-RdaNetworkDown)) { ' The network wait gave up, so no further call was sent.' } else { '' }
                 $Advice = if ([bool](Get-Variable -Name 'RdaDirectRun' -Scope Global -ValueOnly -ErrorAction SilentlyContinue)) { 'run the same ResourceInventory.ps1 command again later' }
-                else { 'run what the end of this run names for going on with it: the command printed under Retry Limit Reached when the end lists this subscription there; otherwise the same command with -Resume in place of -Fresh or -ResumeFailedOnly, or a new run with -Fresh where the end names only that (a run that stops before its end prints no command, and its next start says what to do)' }
+                else { 'run what the end of this run names for going on with it: the command printed under Retry Limit Reached when the end lists this subscription there; otherwise the same command without -Fresh or -ResumeFailedOnly, with -Resume, or a new run with -Fresh where the end names only that (a run that stops before its end prints no command, and its next start says what to do)' }
                 Write-Log -Message ($IncompleteText + $Stopped + ' Those pools have no AVDUsers row; to read them, ' + $Advice + '.') -Severity 'Warning'
             }
         }

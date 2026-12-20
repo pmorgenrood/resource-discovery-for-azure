@@ -2225,9 +2225,9 @@ function Resolve-RunStart
         if ($OneSubscription) { $Text = $Text.Replace('every subscription', 'the subscription').Replace('processing all subscriptions', 'processing the subscription').Replace('resume state file for this tenant', 'resume state file for this subscription') }
         $Lines.Add([pscustomobject]@{ Text = $Text; Colour = $Colour })
     }
-    # How to start over: -Fresh, which -ResumeFailedOnly does not take.
-    $FreshHow = if ($ResumeFailedOnly) { 'run the same command without -ResumeFailedOnly, with -Fresh,' } else { 'pass -Fresh' }
-    $FreshAgain = if ($ResumeFailedOnly) { 'end this run and run the same command without -ResumeFailedOnly, with -Fresh' } else { 'end this run and start again with -Fresh' }
+    # How to start over: -Fresh, which -ResumeFailedOnly and -Resume do not take.
+    $FreshHow = if ($ResumeFailedOnly) { 'run the same command without -ResumeFailedOnly or -Resume, with -Fresh,' } else { 'pass -Fresh' }
+    $FreshAgain = if ($ResumeFailedOnly) { 'end this run and run the same command without -ResumeFailedOnly or -Resume, with -Fresh' } else { 'end this run and start again with -Fresh' }
     # Every setting a continuing run must keep (Get-RunDataSettingNames), for the
     # warnings of a run whose settings cannot be checked: '-A, -B or -C'.
     $SettingSwitches = @(Get-RunDataSettingNames | ForEach-Object { '-' + $_ })
@@ -2451,7 +2451,7 @@ function Get-RunContinueLine
     $Lead = if ($null -ne $Info.StartedAt) { 'Continuing the run started {0} ({1})' -f (Format-RunStartTime -Time $Info.StartedAt), $Counts }
     elseif ($Info.Legacy) { 'Continuing the unfinished run (its start time is not recorded; {0})' -f $Counts }
     else { 'Continuing the unfinished run (its start time cannot be read; {0})' -f $Counts }
-    $Over = if ($ResumeFailedOnly) { 'To start over, run the same command without -ResumeFailedOnly, with -Fresh.' } else { 'Pass -Fresh to start over.' }
+    $Over = if ($ResumeFailedOnly) { 'To start over, run the same command without -ResumeFailedOnly or -Resume, with -Fresh.' } else { 'Pass -Fresh to start over.' }
     return ('{0}. Settings: {1}. {2}' -f $Lead, (Format-RunDataSettings -Settings $Settings), $Over)
 }
 
@@ -3401,7 +3401,7 @@ function Write-RetryLimitSummary
     $NotReadable = @($List | Where-Object { @($NotReadableIds) -contains [string]$_.Id })
     if ($NotReadable.Count -gt 0)
     {
-        Write-Host ("  {0} skipped by the access check at the start of this run (the reason and the fix are printed there). Once the check passes for {1}, run the same command with -Resume -RetryLimitReached in place of -Fresh or -ResumeFailedOnly (it keeps what the unfinished run completed; or start a new run with -Fresh), for example:" -f ((@($NotReadable | ForEach-Object { $_.Name }) -join ', ') + $(if ($NotReadable.Count -eq 1) { ' was' } else { ' were' })), $(if ($NotReadable.Count -eq 1) { 'it' } else { 'them' })) -ForegroundColor Yellow
+        Write-Host ("  {0} skipped by the access check at the start of this run (the reason and the fix are printed there). Once the check passes for {1}, run the same command without -Fresh or -ResumeFailedOnly, with -Resume and -RetryLimitReached (it keeps what the unfinished run completed; or start a new run with -Fresh), for example:" -f ((@($NotReadable | ForEach-Object { $_.Name }) -join ', ') + $(if ($NotReadable.Count -eq 1) { ' was' } else { ' were' })), $(if ($NotReadable.Count -eq 1) { 'it' } else { 'them' })) -ForegroundColor Yellow
         Write-Host ('    ' + (Get-RetryLimitReachedCommand -TenantID $TenantID -Settings $Settings)) -ForegroundColor Yellow
     }
     $List = @($List | Where-Object { @($NotReadableIds) -notcontains [string]$_.Id })
@@ -6409,7 +6409,7 @@ function Get-RunReportCoverage
         param($Id)
         $Entry = @($Limited | Where-Object { [string]$_.Id -eq $Id })[0]
         if ($FreshOnly) { 'retry limit reached (failed {0} runs in a row; to try it again, start a new run with -Fresh)' -f (Get-FailedAttemptCount -Entry $Entry) }
-        else { 'retry limit reached (failed {0} runs in a row; to try it again, run the same command with -Resume -RetryLimitReached in place of -Fresh or -ResumeFailedOnly (it keeps what the unfinished run completed), or start a new run with -Fresh)' -f (Get-FailedAttemptCount -Entry $Entry) }
+        else { 'retry limit reached (failed {0} runs in a row; to try it again, run the same command without -Fresh or -ResumeFailedOnly, with -Resume and -RetryLimitReached (it keeps what the unfinished run completed), or start a new run with -Fresh)' -f (Get-FailedAttemptCount -Entry $Entry) }
     }
     $Next = if ($FreshOnly) { 'a new run with -Fresh collects it' } else { 'the next run collects it' }
     $Without = @(foreach ($Sub in $VisibleSubs)

@@ -2069,13 +2069,14 @@ function Invoke-ConsumptionDataCheck
 # that has written its state, a run whose end is not known yet, or an early
 # stop with a state file on disk), the next run would continue that run and stop
 # on the changed setting, so it is a new run with -Fresh, which
-# -ResumeFailedOnly does not take. With no state file left, the setting alone.
+# -ResumeFailedOnly and -Resume do not take. With no state file left, the setting alone.
 # Every 'how to go on' line about a setting uses this, so each command it names
 # runs as stated.
 function Get-RunGoOnCommand
 {
     param([string]$Switches = '', [bool]$StateKept = $true, [bool]$ResumeFailedOnly)
     $With = if ($StateKept) { ('-Fresh ' + $Switches).Trim() } else { $Switches.Trim() }
+    if ($ResumeFailedOnly -and $StateKept) { return ('run the same command without -ResumeFailedOnly or -Resume, with {0}' -f $With) }
     if ($ResumeFailedOnly) { return ('run the same command without -ResumeFailedOnly, with {0}' -f $With) }
     if ($StateKept) { return ('start a new run with {0}' -f $With) }
     return ('re-run with {0}' -f $With)

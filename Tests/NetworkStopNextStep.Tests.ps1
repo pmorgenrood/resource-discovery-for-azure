@@ -44,6 +44,7 @@ BeforeAll {
     $script:TestBase = Join-Path $TmpBase ('NetworkStopNextStep_' + [guid]::NewGuid().ToString().Substring(0, 8))
     New-Item -ItemType Directory -Path $script:TestBase -Force | Out-Null
     $script:Tenant = '12345678-1234-1234-1234-123456789012'
+    . (Join-Path $PSScriptRoot 'Helpers/TypedAdviceLine.ps1')
     . (Join-Path $PSScriptRoot 'Helpers/WrapperProcessHarness.ps1')
     $script:Tool = New-RdaWrapperProcessTool -TestBase $script:TestBase
     . (Join-Path (Split-Path $PSScriptRoot -Parent) 'Functions/Common.Functions.ps1')
@@ -136,7 +137,7 @@ BeforeAll {
         $Advice = @($Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $N.Value.StartsWith('run what the end of this run names for going on with it', [System.StringComparison]::Ordinal) }, $true) | ForEach-Object { $_.Value })
         $Advice.Count | Should -Be 1 -Because 'the collector holds one advice for a run of Run-AllSubscriptions.ps1'
         $Limit = 'the command printed under Retry Limit Reached when the end lists this subscription there'
-        $Resume = 'the same command with -Resume in place of -Fresh or -ResumeFailedOnly'
+        $Resume = 'the same command without -Fresh or -ResumeFailedOnly, with -Resume'
         $Fresh = 'a new run with -Fresh where the end names only that'
         $Stopped = 'a run that stops before its end prints no command, and its next start says what to do'
         $Parts = [regex]::Match($Advice[0], '^run what the end of this run names for going on with it: (?<Ways>[^()]*?)(?: \((?<Aside>[^()]*)\))?$')
@@ -201,9 +202,9 @@ BeforeAll {
         }
         if ($Clause.Resume -and $GoesOn.Count -gt 0)
         {
-            # The same command: what the run was given, with -Resume in place of -Fresh or -ResumeFailedOnly.
-            $Kept = @($LastArguments | Where-Object { $_ -notin '-Fresh', '-ResumeFailedOnly', '-Resume' })
-            return [pscustomobject]@{ Under = 'the way on the end names'; Line = [string]$GoesOn[0]; Arguments = [string[]]@($Kept + '-Resume') }
+            # The same command, changed as the advice says, to the letter (Tests/Helpers/TypedAdviceLine.ps1).
+            $Typed = @(Get-RdaTypedAdviceArguments -Line $Clause.Text -Arguments $LastArguments)
+            return [pscustomobject]@{ Under = 'the way on the end names'; Line = [string]$GoesOn[0]; Arguments = [string[]]$Typed }
         }
         return $null
     }
@@ -376,6 +377,8 @@ Describe 'The way on the log line of the AVD user counts sends its reader to, ru
         @{ Name = 'a stop in another stream'; Streams = 2; ReadsFor = 'Sub B'; Steps = @(@{ Scenario = @{ CollectorIncompleteIds = @('sub-b'); NetDownAfterZipIds = @('sub-a'); NoGapIds = @('sub-a') } }); Next = @('-Resume'); Collects = @('sub-a', 'sub-b', 'sub-c') }
         @{ Name = 'a stream that ends without its summary'; Streams = 2; ReadsFor = 'Sub B'; Steps = @(@{ Scenario = @{ CollectorIncompleteIds = @('sub-b'); DieIds = @('sub-a') } }); Next = @('-Resume'); Collects = @('sub-a', 'sub-b', 'sub-c') }
         @{ Name = 'a -ResumeFailedOnly run in which the collector is incomplete again'; Streams = 1; Steps = @(@{ Scenario = @{ CollectorIncompleteIds = @('sub-a') } }, @{ Scenario = @{ CollectorIncompleteIds = @('sub-a') }; Arguments = @('-ResumeFailedOnly') }); Next = @('-Resume'); Collects = @('sub-a') }
+        @{ Name = 'a run started with -ResumeFailedOnly and -Resume in which the collector is incomplete again'; Streams = 1; Steps = @(@{ Scenario = @{ CollectorIncompleteIds = @('sub-a') } }, @{ Scenario = @{ CollectorIncompleteIds = @('sub-a') }; Arguments = @('-ResumeFailedOnly', '-Resume') }); Next = @('-Resume'); Collects = @('sub-a') }
+        @{ Name = 'a -Fresh run in which the collector is incomplete'; Streams = 1; Steps = @(@{ Scenario = @{ CollectorIncompleteIds = @('sub-a') }; Arguments = @('-Fresh') }); Next = @('-Resume'); Collects = @('sub-a') }
         @{ Name = 'a -ResumeFailedOnly run after a stop'; Streams = 1; Steps = @(@{ Scenario = @{ CollectorIncompleteIds = @('sub-a'); NetDownNoZipIds = @('sub-b') } }, @{ Scenario = @{ CollectorIncompleteIds = @('sub-a') }; Arguments = @('-ResumeFailedOnly') }); Next = @('-Resume'); Collects = @('sub-a', 'sub-c') }
         @{ Name = 'past the retry limit, the run not stopped'; Streams = 1; Steps = @(@{ Scenario = @{ CollectorIncompleteIds = @('sub-a') } }, @{ Scenario = @{ CollectorIncompleteIds = @('sub-a') }; Arguments = @('-Resume') }, @{ Scenario = @{ CollectorIncompleteIds = @('sub-a') }; Arguments = @('-Resume') }); Next = @('-Resume -RetryLimitReached'); Collects = @('sub-a') }
         @{ Name = 'past the retry limit, a later subscription stopped'; Streams = 1; Steps = @(@{ Scenario = @{ CollectorIncompleteIds = @('sub-a'); NetDownNoZipIds = @('sub-b') } }, @{ Scenario = @{ CollectorIncompleteIds = @('sub-a'); NetDownNoZipIds = @('sub-b') }; Arguments = @('-Resume') }, @{ Scenario = @{ CollectorIncompleteIds = @('sub-a'); NetDownNoZipIds = @('sub-b') }; Arguments = @('-Resume') }); Next = @('-Resume -RetryLimitReached'); Collects = @('sub-a', 'sub-b', 'sub-c') }

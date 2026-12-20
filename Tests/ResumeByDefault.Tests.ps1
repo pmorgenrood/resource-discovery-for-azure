@@ -940,7 +940,7 @@ Describe '-ResumeFailedOnly with no unfinished run, and -Fresh with -Resume' -Sk
         $Started = script:Get-StateStartText
         script:Set-Scenario -Subs 'A', 'B', 'C'
         $R = script:Invoke-Wrapper -Arguments '-ResumeFailedOnly' -Streams 1
-        script:Get-StartLines $R | Should -Be @(('Continuing the run started {0} (1 of 3 subscriptions done). Settings: {1}. To start over, run the same command without -ResumeFailedOnly, with -Fresh.' -f $Started, $script:DefaultSettingsText))
+        script:Get-StartLines $R | Should -Be @(('Continuing the run started {0} (1 of 3 subscriptions done). Settings: {1}. To start over, run the same command without -ResumeFailedOnly or -Resume, with -Fresh.' -f $Started, $script:DefaultSettingsText))
         # Sub C is on the retry list too: its failed-run count was written before
         # its collection, and the run ended in it (#68).
         script:Get-Collected $R | Should -Be (script:Get-Ids 'B', 'C')
@@ -1257,14 +1257,15 @@ Describe 'What the README and the run say to do when a run without -Resume conti
         $script:AdviceSection | Should -Not -Match 'start a run without `-Resume` or `-ResumeFailedOnly`'
         $script:AdviceSection | Should -Not -Match 'until a run without either collects it'
         $script:AdviceSection | Should -Not -Match 'is not retried by `-Resume` or `-ResumeFailedOnly`\.'
-        $script:AdviceSection.Contains('To try it again, run the same command with `-Resume -RetryLimitReached` in place of `-Fresh` or `-ResumeFailedOnly`, which keeps what the unfinished run completed, or start a new run with `-Fresh`') | Should -BeTrue
+        $script:AdviceSection.Contains('To try it again, run the same command without `-Fresh` or `-ResumeFailedOnly`, with `-Resume` and `-RetryLimitReached`, which keeps what the unfinished run completed, or start a new run with `-Fresh`') | Should -BeTrue
         $script:AdviceSection.Contains('is not retried by a run that continues the unfinished run (with or without `-Resume`) or by `-ResumeFailedOnly`, unless the run has `-RetryLimitReached`') | Should -BeTrue
         $script:AdviceSection.Contains('until a run with `-Resume -RetryLimitReached`, or a new run (`-Fresh`') | Should -BeTrue
-        $script:AdviceSection.Contains('then says to run the same command with `-Resume -RetryLimitReached` (or to start a new run with `-Fresh`) once the check can read it') | Should -BeTrue
+        $script:AdviceSection.Contains('then says, once the check passes for it, to run the same command without `-Fresh` or `-ResumeFailedOnly`, with `-Resume` and `-RetryLimitReached` (or to start a new run with `-Fresh`).') | Should -BeTrue
+        $script:AdviceSection | Should -Not -Match 'skips as not readable \(under `-AllowPartialAccess`\)'
         # The run's own words for it.
         $NotRetried = @($script:AdviceWrapperText -split "`n" | Where-Object { $_.Contains('Write-Host ("Not retried: {0} ({1}) failed {2} runs in a row') })
         $NotRetried.Count | Should -Be 1
-        $NotRetried[0] | Should -Match ([regex]::Escape('run the same command with -Resume -RetryLimitReached in place of -Fresh or -ResumeFailedOnly'))
+        $NotRetried[0] | Should -Match ([regex]::Escape('run the same command without -Fresh or -ResumeFailedOnly, with -Resume and -RetryLimitReached'))
         $NotRetried[0] | Should -Match ([regex]::Escape('or start a new run with -Fresh'))
     }
 
@@ -1444,7 +1445,7 @@ Describe 'The next runs after each case, with the exit of every run' -Skip:$IsWi
             $R.ExitCode | Should -Be 2
             script:Get-StartLines $R | Should -Be @(('Continuing the run started {0} (1 of 2 subscriptions done, 1 past the retry limit). Settings: {1}. Pass -Fresh to start over.' -f $Started, $script:DefaultSettingsText))
             script:Get-Collected $R | Should -BeNullOrEmpty
-            $R.Text | Should -Contain 'Not retried: Sub B (sub-b) failed 3 runs in a row; last reason: stand-in failure for this subscription. A run that continues this one, with or without -Resume, does not collect it without -RetryLimitReached; to try it again, run the same command with -Resume -RetryLimitReached in place of -Fresh or -ResumeFailedOnly (it keeps what the unfinished run completed), or start a new run with -Fresh (it collects everything this run covers again).'
+            $R.Text | Should -Contain 'Not retried: Sub B (sub-b) failed 3 runs in a row; last reason: stand-in failure for this subscription. A run that continues this one, with or without -Resume, does not collect it without -RetryLimitReached; to try it again, run the same command without -Fresh or -ResumeFailedOnly, with -Resume and -RetryLimitReached (it keeps what the unfinished run completed), or start a new run with -Fresh (it collects everything this run covers again).'
             $R.Text | Should -Contain '  To try them again, keeping what the unfinished run completed and its reports (anything not done yet is collected too), continue this run with -Resume -RetryLimitReached (or start a new run with -Fresh, which collects everything this run covers again), for example:'
             $R.Text | Should -Contain ('    ./Run-AllSubscriptions.ps1 -TenantID {0} -Resume -RetryLimitReached' -f $script:Tenant)
             Test-Path -LiteralPath $script:State | Should -BeTrue
@@ -1548,7 +1549,7 @@ Describe 'The next runs after more cases, with the exit of every run' -Skip:$IsW
             $R = script:Invoke-Wrapper -Streams 1
             $R.ExitCode | Should -Be 2
             script:Get-StartLines $R | Should -Be @(('Continuing the run started {0} (1 of 2 subscriptions done, 1 past the retry limit). Settings: {1}. Pass -Fresh to start over.' -f $Started, $script:DefaultSettingsText))
-            @($R.Text | Where-Object { $_ -like 'Not retried: Sub B (sub-b) failed 3 runs in a row;*run the same command with -Resume -RetryLimitReached*or start a new run with -Fresh*' }).Count | Should -Be 1
+            @($R.Text | Where-Object { $_ -like 'Not retried: Sub B (sub-b) failed 3 runs in a row;*run the same command without -Fresh or -ResumeFailedOnly, with -Resume and -RetryLimitReached*or start a new run with -Fresh*' }).Count | Should -Be 1
             $R.Text | Should -Contain ('    ./Run-AllSubscriptions.ps1 -TenantID {0} -Resume -RetryLimitReached' -f $script:Tenant)
         }
         # The role check can finish again: -Fresh collects both and ends clean; the next run is a new run.
@@ -1991,7 +1992,7 @@ Describe 'One run record in every write, and advice that runs as stated' -Skip:$
         script:Set-Scenario -Subs 'A', 'B'
         $R1 = script:Invoke-Wrapper -Arguments '-ResumeFailedOnly' -Streams 1
         $R1.ExitCode | Should -Be 2
-        $R1.Text | Should -Contain '  Next: run the same command without -ResumeFailedOnly, with -Fresh. The resume state records no report for 2 completed subscription(s), so a run that continues this one stops with exit 2 before the consolidated zip and puts them back on the retry list, and the run after it collects only them; a new run collects every subscription again.'
+        $R1.Text | Should -Contain '  Next: run the same command without -ResumeFailedOnly or -Resume, with -Fresh. The resume state records no report for 2 completed subscription(s), so a run that continues this one stops with exit 2 before the consolidated zip and puts them back on the retry list, and the run after it collects only them; a new run collects every subscription again.'
         $R2 = script:Invoke-Wrapper -Arguments '-Fresh' -Streams 1
         $R2.ExitCode | Should -Be 0
         script:Get-Collected $R2 | Should -Be (script:Get-Ids 'A', 'B')
@@ -2123,7 +2124,7 @@ Describe 'Resume by default: the state each run records, and the advice it print
         {
             $R = script:Invoke-Wrapper -Arguments '-ResumeFailedOnly' -Streams 1
             $R.ExitCode | Should -Be 1
-            $R.Text | Should -Contain '  Next: run the same command with the unfinished run''s settings (-Obfuscate) to continue it, or run the same command without -ResumeFailedOnly, with -Fresh, to start a new run that collects every subscription again.'
+            $R.Text | Should -Contain '  Next: run the same command with the unfinished run''s settings (-Obfuscate) to continue it, or run the same command without -ResumeFailedOnly or -Resume, with -Fresh, to start a new run that collects every subscription again.'
         }
         $R3 = script:Invoke-Wrapper -Arguments '-Fresh' -Streams 1
         $R3.ExitCode | Should -Be 0
@@ -2140,7 +2141,7 @@ Describe 'Resume by default: the state each run records, and the advice it print
         {
             $R = script:Invoke-Wrapper -Arguments '-ResumeFailedOnly' -Streams 1
             $R.ExitCode | Should -Be 2
-            $R.Text | Should -Contain '  Next: run the same command with -Resume in place of -ResumeFailedOnly (the unfinished run is past -ResumeMaxAgeDays, or its start time cannot be read or is more than a day ahead, so a run without either switch would start a new run). It collects no completed subscription again, puts their reports into a new consolidated zip and clears the state once it ends clean.'
+            $R.Text | Should -Contain '  Next: run the same command without -ResumeFailedOnly, with -Resume (the unfinished run is past -ResumeMaxAgeDays, or its start time cannot be read or is more than a day ahead, so a run without either switch would start a new run). It collects no completed subscription again, puts their reports into a new consolidated zip and clears the state once it ends clean.'
         }
         $R4 = script:Invoke-Wrapper -Arguments '-Resume' -Streams 1
         $R4.ExitCode | Should -Be 0
@@ -2248,7 +2249,7 @@ Describe 'Collecting the subscriptions past the retry limit with -RetryLimitReac
         $R4 = script:Invoke-Wrapper -Arguments $Settings -Streams $Streams
         $R4.ExitCode | Should -Be 2
         script:Get-Collected $R4 | Should -BeNullOrEmpty
-        @($R4.Text | Where-Object { $_ -like 'Not retried: Sub B (sub-b) failed 3 runs in a row;*run the same command with -Resume -RetryLimitReached in place of -Fresh or -ResumeFailedOnly (it keeps what the unfinished run completed)*' }).Count | Should -Be 1
+        @($R4.Text | Where-Object { $_ -like 'Not retried: Sub B (sub-b) failed 3 runs in a row;*run the same command without -Fresh or -ResumeFailedOnly, with -Resume and -RetryLimitReached (it keeps what the unfinished run completed)*' }).Count | Should -Be 1
         $R4.Text | Should -Contain '  To try them again, keeping what the unfinished run completed and its reports (anything not done yet is collected too), continue this run with -Resume -RetryLimitReached (or start a new run with -Fresh, which collects everything this run covers again), for example:'
         $Printed = './Run-AllSubscriptions.ps1 -TenantID {0} -Resume -RetryLimitReached{1}' -f $script:Tenant, $Extra
         $R4.Text | Should -Contain ('    ' + $Printed)

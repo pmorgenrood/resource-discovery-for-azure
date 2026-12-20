@@ -1212,7 +1212,7 @@ Describe 'Get-RunSummaryLogContent run-level shareable log' {
         $C = Get-RunReportCoverage -Visible $Visible -RunIds @('sub-a', 'sub-b') -MissingReports $Missing -MissingReportCount 2 -RetryLimited $Limited -FailedAttempts $Limited
         @($C.WithoutReport | ForEach-Object { '{0}: {1}' -f $_.Id, $_.Reason }) | Should -Be @(
             'sub-a: report missing (collected, but its report zip was not written or is gone; the next run collects it)'
-            'sub-b: retry limit reached (failed 3 runs in a row; to try it again, run the same command with -Resume -RetryLimitReached in place of -Fresh or -ResumeFailedOnly (it keeps what the unfinished run completed), or start a new run with -Fresh)'
+            'sub-b: retry limit reached (failed 3 runs in a row; to try it again, run the same command without -Fresh or -ResumeFailedOnly, with -Resume and -RetryLimitReached (it keeps what the unfinished run completed), or start a new run with -Fresh)'
         )
         $C.UnnamedMissing | Should -Be 0
     }
