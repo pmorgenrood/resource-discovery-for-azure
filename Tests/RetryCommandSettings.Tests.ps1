@@ -561,7 +561,7 @@ Describe 'The ways on at the end of a run when a run that continues it is not sa
     It 'the role-check skip summary names the -Fresh command when given one, and re-run otherwise' {
         $Decision = [pscustomobject]@{ Inaccessible = @([pscustomobject]@{ Id = 'sub-a'; Name = 'Sub A'; State = 'NoAccess'; Reason = 'no read role' }) }
         $Lines = @(script:Get-HostLines { Write-SkippedSubscriptionSummary -Decision $Decision -FreshCommand $script:FreshCmd -Reason (Get-FreshOnlyReason) })
-        $Lines[-1] | Should -Be ('  To include them, fix the access as the start of the run says, then start a new run: {0}. It collects every subscription: {1}.' -f $script:FreshCmd, (Get-FreshOnlyReason))
+        $Lines[-1] | Should -Be ('  To include them, fix the access as the start of the run says, then start a new run (not the run the start names): {0}. It collects every subscription: {1}.' -f $script:FreshCmd, (Get-FreshOnlyReason))
         @(script:Get-HostLines { Write-SkippedSubscriptionSummary -Decision $Decision })[-1] | Should -Be '  To include them, fix the access as the start of the run says, then re-run.'
     }
 

@@ -1351,8 +1351,9 @@ function ConvertFrom-RdaDiagnosticsText
     return $Out
 }
 
-# Every line Get-WrapperExitCodeSummary writes, but a stream's (which holds numbers; the
-# reader matches it by its form): each cause on or off, with no other reason and with
+# Every line Get-WrapperExitCodeSummary writes, but the two that hold a number (a stream's,
+# and the count of subscriptions a -ResumeFailedOnly run did not collect; the reader
+# matches those by their form): each cause on or off, with no other reason and with
 # every reason the wrapper gives ($ExitTwoReasons in Run-AllSubscriptions.ps1, read from
 # its code). A reason's line does not depend on the others, so this is every line.
 function Get-RdaExitCodeLineSet
@@ -1722,7 +1723,9 @@ function ConvertFrom-RdaRunSummaryText
             while ($At -lt @($Lines).Count -and $Lines[$At] -ne '')
             {
                 $Text = [string]$Lines[$At]
-                if (-not $Text.StartsWith('  ') -or -not ($Known.Contains($Text.Substring(2)) -or $Text.Substring(2) -cmatch '^Exit code 2: the summary of stream \d+ (?:is missing|could not be read); its \d+ subscription\(s\) are not confirmed; (?:check the consolidated zip for their reports|no consolidated zip was made)\.\z'))
+                # Two lines hold a number and are matched by their form: a stream's, and the count of
+                # subscriptions a -ResumeFailedOnly run did not collect.
+                if (-not $Text.StartsWith('  ') -or -not ($Known.Contains($Text.Substring(2)) -or $Text.Substring(2) -cmatch '^Exit code 2: the summary of stream \d+ (?:is missing|could not be read); its \d+ subscription\(s\) are not confirmed; (?:check the consolidated zip for their reports|no consolidated zip was made)\.\z' -or $Text.Substring(2) -cmatch '^Exit code 2: [1-9]\d* subscription\(s\) are not collected yet \(see Not Collected above\); this mode retries only the retry list\.\z'))
                 {
                     throw 'the exit code section of the run summary is not as the run writes it'
                 }

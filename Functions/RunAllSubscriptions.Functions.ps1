@@ -3251,7 +3251,9 @@ function Write-NotCollectedSummary
     if ($StateNotSaved) { Write-Host 'Resume State:            not saved (see the WARNING above); fix its cause, then:' -ForegroundColor Yellow }
     else { Write-Host ("Resume State:            {0} (kept)" -f $ResumeStateFile) -ForegroundColor Yellow }
     if ($FreshCommand) { Write-Host ("Start a new run to collect them: {0}. It collects every subscription: {1}." -f $FreshCommand, (Get-FreshOnlyReason)) -ForegroundColor Yellow }
-    else { Write-Host "Re-run with -Resume to collect them; it skips the subscriptions already completed." -ForegroundColor Yellow }
+    # Not 'with -Resume' alone: the same command plus -Resume is still a
+    # -ResumeFailedOnly run, which leaves them out again.
+    else { Write-Host "Run the same command without -ResumeFailedOnly, with -Resume, to collect them; it skips the subscriptions already completed, and one that is still without a read role is named and not collected." -ForegroundColor Yellow }
 }
 
 # The number of failed runs a retry-list entry records (its Attempts): one more
@@ -6387,7 +6389,10 @@ function Get-RunReportCoverage
         # A run that continues this one is not safe (Get-ContinueUnsafe): a
         # reason that names a way on names only a new run with -Fresh. Each
         # reason keeps its first words (the offline mask reads the kind by them).
-        [switch]$FreshOnly
+        [switch]$FreshOnly,
+        # A -ResumeFailedOnly run: the run that collects a subscription it did
+        # not reach is the same command without that switch, with -Resume.
+        [switch]$ResumeFailedOnly
     )
     $Ids = { param($Items) @(@($Items) | Where-Object { $null -ne $_ } | ForEach-Object { if ($_ -is [string]) { $_ } else { [string]$_.Id } } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) }
     $VisibleSubs = @(@($Visible) | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.Id) })
@@ -6424,7 +6429,7 @@ function Get-RunReportCoverage
                 $Entry = @($Retry | Where-Object { [string]$_.Id -eq $Id })[0]
                 'collection failed', ('collection failed: {0}' -f [string]$Entry.Reason)
             }
-            else { 'not collected', ('not collected by this run (for example an interrupted run; {0})' -f $Next) }
+            else { 'not collected', ('not collected by this run (for example an interrupted run; {0})' -f $(if ($ResumeFailedOnly -and -not $FreshOnly) { 'the same command without -ResumeFailedOnly, with -Resume, collects it; while it still has no read role it is named and not collected' } else { $Next })) }
             [pscustomobject]@{ Name = [string]$Sub.Name; Id = $Id; Kind = $Kind; Reason = $Reason }
         })
     # A subscription completed this run whose report is missing but which could

@@ -2013,7 +2013,7 @@ function Get-UsageAggregates
         $Retry.Console | Should -Match '(Processing subscription|done): Sub A' -Because $Retry.Console
         $Retry.Console | Should -Not -Match '(Processing subscription|done): Sub B' -Because $Retry.Console
         $Retry.Console | Should -Not -Match '(Processing subscription|done): Sub C' -Because $Retry.Console
-        $Retry.ExitCode | Should -Be 0 -Because $Retry.Console
+        $Retry.ExitCode | Should -Be 2 -Because ('Sub B and Sub C are not collected yet: ' + $Retry.Console)
         # Sub B and Sub C were never collected, so -ResumeFailedOnly keeps the
         # state for a later -Resume to collect them, and the stream state file
         # it folded in stays with it (#38). The run after this one folds that
@@ -2504,7 +2504,7 @@ function Get-UsageAggregates
             'Role'
             {
                 $Run.Console | Should -Match ([regex]::Escape('Subscriptions skipped (not readable by the signed-in identity): 1 - they are not in this report:'))
-                $Run.Console | Should -Match ([regex]::Escape(('To include them, fix the access as the start of the run says, then start a new run: {0}. It collects every subscription: {1}.' -f $Fresh, $Why)))
+                $Run.Console | Should -Match ([regex]::Escape(('To include them, fix the access as the start of the run says, then start a new run (not the run the start names): {0}. It collects every subscription: {1}.' -f $Fresh, $Why)))
             }
         }
 
@@ -2623,7 +2623,7 @@ function Get-UsageAggregates
         $Retry.Console | Should -Not -Match '(Processing subscription|done): Sub B' -Because $Retry.Console
         $Retry.Console | Should -Not -Match '(Processing subscription|done): Sub C' -Because $Retry.Console
         $Retry.Console | Should -Match '(Processing subscription|done): Sub A' -Because $Retry.Console
-        $Retry.ExitCode | Should -Be 0 -Because $Retry.Console
+        $Retry.ExitCode | Should -Be 2 -Because ('Sub B and Sub C are not collected yet: ' + $Retry.Console)
         # Sub B and Sub C were never collected, so -ResumeFailedOnly keeps the
         # state for a later -Resume to collect them (#38's rule).
         $Retry.StateKept | Should -BeTrue -Because $Retry.Console

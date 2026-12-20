@@ -383,7 +383,45 @@ Describe 'Retry limit on the sequential path' {
         @(script:Get-Lines -Run $Run4 -Like 'Not retried:*') | Should -Be @($script:NotRetriedX)
         @(script:Get-Lines -Run $Run4 -Like 'ResumeFailedOnly: nothing left to retry*').Count | Should -Be 1
         @(script:Get-Lines -Run $Run4 -Like 'Not Collected:*').Count | Should -Be 0 -Because 'a subscription past the limit is not one no run reached'
+        @(script:Get-Lines -Run $Run4 -Like 'Exit code*') | Should -Be @('Exit code 2: 1 subscription(s) on the retry list are past the retry limit and were not retried (see Not retried above).')
+        $Run4.Text[-1] | Should -Be 'Exit code 2: 1 subscription(s) on the retry list are past the retry limit and were not retried (see Not retried above).'
         [int](script:Get-Entry -Id 'sub-x').Attempts | Should -Be 3 -Because 'this exit leaves the state file as it was'
+    }
+
+    It '-ResumeFailedOnly with only skipped subscriptions left and one no run completed names both causes of exit 2, one line each' {
+        $Global:RdaRlFailIds = @('sub-x')
+        $Subs = @($script:A, $script:B, $script:X)
+        $null = script:Invoke-Run -Subs $Subs
+        $null = script:Invoke-Run -Subs $Subs -ResumeFailedOnly
+        $null = script:Invoke-Run -Subs $Subs -ResumeFailedOnly
+        # The state as a run leaves it that never reached Sub B: no completion and no report record of it.
+        $Saved = Get-Content -LiteralPath $script:State -Raw | ConvertFrom-Json
+        $Saved.CompletedSubscriptionIds = @($Saved.CompletedSubscriptionIds | Where-Object { $_ -ne 'sub-b' })
+        $Saved.CompletedReports = @($Saved.CompletedReports | Where-Object { $null -ne $_ -and [string]$_.Id -ne 'sub-b' })
+        $Saved | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $script:State -Encoding utf8
+        $Run4 = script:Invoke-Run -Subs $Subs -ResumeFailedOnly
+        @($Run4.Calls) | Should -BeNullOrEmpty
+        $Run4.ExitCode | Should -Be 2
+        @(script:Get-Lines -Run $Run4 -Like 'Not Collected:*').Count | Should -Be 1
+        @(script:Get-Lines -Run $Run4 -Like 'Exit code*') | Should -Be @('Exit code 2: 1 subscription(s) on the retry list are past the retry limit and were not retried (see Not retried above).', 'Exit code 2: 1 subscription(s) are not collected yet (see Not Collected above); this mode retries only the retry list.')
+    }
+
+    It '-ResumeFailedOnly with two skipped subscriptions left and two no run completed counts each kind in its own line of exit 2' {
+        $Global:RdaRlFailIds = @('sub-x', 'sub-y')
+        $Subs = @($script:A, $script:B, $script:X, $script:Y)
+        $null = script:Invoke-Run -Subs $Subs
+        $null = script:Invoke-Run -Subs $Subs -ResumeFailedOnly
+        $null = script:Invoke-Run -Subs $Subs -ResumeFailedOnly
+        # The state as a run leaves it that reached neither Sub A nor Sub B: no completion and no report record.
+        $Saved = Get-Content -LiteralPath $script:State -Raw | ConvertFrom-Json
+        $Saved.CompletedSubscriptionIds = @()
+        $Saved.CompletedReports = @()
+        $Saved | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $script:State -Encoding utf8
+        $Run4 = script:Invoke-Run -Subs $Subs -ResumeFailedOnly
+        @($Run4.Calls) | Should -BeNullOrEmpty
+        $Run4.ExitCode | Should -Be 2
+        @(script:Get-Lines -Run $Run4 -Like 'Not Collected:*') | Should -Be @('Not Collected:           2 (Sub A, Sub B) - no run has completed these and -ResumeFailedOnly retries only the retry list')
+        @(script:Get-Lines -Run $Run4 -Like 'Exit code*') | Should -Be @('Exit code 2: 2 subscription(s) on the retry list are past the retry limit and were not retried (see Not retried above).', 'Exit code 2: 2 subscription(s) are not collected yet (see Not Collected above); this mode retries only the retry list.')
     }
 
     It 'names only the never-reached subscription under Not Collected, not the one past the limit' {
@@ -1007,11 +1045,15 @@ Describe '-ResumeFailedOnly that drops the last retry-list entry' {
         @(script:Get-Lines -Run $R1 -Like 'Resume state cleared*') | Should -BeNullOrEmpty
         @(script:Get-Lines -Run $R1 -Like 'Not finished:*').Count | Should -Be 1
         $R1.ExitCode | Should -Be 2
+        # The last line says why the code is 2.
+        @(script:Get-Lines -Run $R1 -Like 'Exit code*') | Should -Be @('Exit code 2: the run has not ended clean, so its consolidated zip is owed (see Not finished above); this mode does not build one.')
+        $R1.Text[-1] | Should -Be 'Exit code 2: the run has not ended clean, so its consolidated zip is owed (see Not finished above); this mode does not build one.'
         Test-Path -LiteralPath $script:State | Should -BeTrue
         $R2 = script:Invoke-Run -Subs @($script:A) -ResumeFailedOnly
         @(script:Get-Lines -Run $R2 -Like 'ResumeFailedOnly: no failed subscriptions in resume state. Nothing to retry.').Count | Should -Be 1
         @(script:Get-Lines -Run $R2 -Like 'Dropped from the retry list:*') | Should -BeNullOrEmpty
         $R2.ExitCode | Should -Be 2
+        @(script:Get-Lines -Run $R2 -Like 'Exit code*') | Should -Be @('Exit code 2: the run has not ended clean, so its consolidated zip is owed (see Not finished above); this mode does not build one.')
         Test-Path -LiteralPath $script:State | Should -BeTrue
         # The way out the line names: the same run without -ResumeFailedOnly.
         $R3 = script:Invoke-Run -Subs @($script:A) -Resume
@@ -1130,6 +1172,7 @@ Describe 'A subscription past the retry limit that is no longer listed' {
         $R1.ExitCode | Should -Be 2
         # The state is kept after the drop (exit 2 while it is), so the error names only the failed write.
         @(script:Get-Lines -Run $R1 -Like 'ERROR: The resume state file * could not be written, so it still lists the retry entries dropped above*').Count | Should -Be 1
+        @(script:Get-Lines -Run $R1 -Like 'Exit code*') | Should -Be @('Exit code 2: the run has not ended clean, so its consolidated zip is owed (see Not finished above); this mode does not build one.', 'Exit code 2: the resume state file could not be written, so it still lists the entries dropped above (see the ERROR above).')
         @((script:Get-Entry -Id 'sub-x')) | Should -Not -BeNullOrEmpty -Because 'the drop did not reach the disk'
         $R2 = script:Invoke-Run -Subs @($script:A, $script:B) -ResumeFailedOnly
         $R2.ExitCode | Should -Be 2 -Because 'the cause is not fixed yet'
@@ -1225,12 +1268,26 @@ Describe 'A subscription past the retry limit that is no longer listed' {
         $R = script:Invoke-Run -Subs @($script:A, $script:B) -ResumeFailedOnly
         $R.ExitCode | Should -Be 2
         @($R.Calls) | Should -BeNullOrEmpty
+        @(script:Get-Lines -Run $R -Like 'Exit code*') | Should -Be @('Exit code 2: none of the 1 subscription(s) on the retry list is in the current subscription set (see the WARNING above), so nothing was retried and the resume state is kept.')
+        $R.Text[-1] | Should -Be 'Exit code 2: none of the 1 subscription(s) on the retry list is in the current subscription set (see the WARNING above), so nothing was retried and the resume state is kept.'
         @(script:Get-Lines -Run $R -Like 'WARNING: FailedAttempts list contained IDs but none are visible*') | Should -Be @("WARNING: FailedAttempts list contained IDs but none are visible in the current subscription set, so nothing is retried. When the subscription list came back with warnings or errors (printed above), fix those until 'Get-AzSubscription -TenantId t' lists the tenant without them, then run: ./Run-AllSubscriptions.ps1 -TenantID t -Resume -RetryLimitReached")
         # The listing is fixed; the named run collects it.
         Set-Variable -Name RdaRlListWarnings -Scope Global -Value @()
         $R2 = script:Invoke-Run -Subs $Subs -Resume -RetryLimitReached
         @($R2.Calls) | Should -Be @('sub-x')
         $R2.Result.WrapperExitCode | Should -Be 0
+    }
+
+    It '-ResumeFailedOnly while the listing warns and leaves out both retry entries counts both in its exit line' {
+        Set-Variable -Name RdaRlFailIds -Scope Global -Value @('sub-x', 'sub-y')
+        $null = script:Invoke-Run -Subs @($script:A, $script:X, $script:Y)
+        Set-Variable -Name RdaRlFailIds -Scope Global -Value @()
+        Set-Variable -Name RdaRlListWarnings -Scope Global -Value @('stand-in: unable to acquire a token for part of the tenant')
+        $R = script:Invoke-Run -Subs @($script:A) -ResumeFailedOnly
+        Set-Variable -Name RdaRlListWarnings -Scope Global -Value @()
+        $R.ExitCode | Should -Be 2
+        @($R.Calls) | Should -BeNullOrEmpty
+        @(script:Get-Lines -Run $R -Like 'Exit code*') | Should -Be @('Exit code 2: none of the 2 subscription(s) on the retry list is in the current subscription set (see the WARNING above), so nothing was retried and the resume state is kept.')
     }
 }
 

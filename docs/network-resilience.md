@@ -348,7 +348,9 @@ collects the whole scope again, since a direct run keeps no resume state:
 Do not use these after a network stop:
 
 - `-ResumeFailedOnly`: it retries only the retry list, so the `Not Collected`
-  subscriptions the run never reached are left out.
+  subscriptions the run never reached are left out. Such a run names them
+  under `Not Collected` again, keeps the resume state and ends with exit code
+  `2`; the same command without `-ResumeFailedOnly`, with `-Resume`, then collects them, and names and does not collect one that still has no read role.
 - `-Fresh`: it starts a new run and collects every subscription again, the
   completed ones included. The one exception: the run printed the `-Fresh`
   command itself, because a run that continues it is not safe, or because a

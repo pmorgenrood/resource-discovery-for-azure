@@ -963,7 +963,10 @@ Describe 'Run-AllSubscriptions.ps1 up-front role check' {
         }
         if ($Index -lt 0) { throw 'The role check was not found in Run-AllSubscriptions.ps1.' }
         $script:GateIndex = $Index
-        $script:GateBlock = [scriptblock]::Create(($script:Top[$Index].Extent.Text + "`n" + $script:Top[$Index + 1].Extent.Text))
+        $End = $Index + 1
+        while ($End -lt $script:Top.Count -and -not ($script:Top[$End] -is [System.Management.Automation.Language.IfStatementAst] -and $script:Top[$End].Clauses[0].Item1.Extent.Text -eq '$ScopeForProbe.Count -gt 0' -and $script:Top[$End].Extent.Text.Contains('Resolve-AccessPreflight'))) { $End++ }
+        if ($End -ge $script:Top.Count) { throw 'The if-block of the role check was not found in Run-AllSubscriptions.ps1.' }
+        $script:GateBlock = [scriptblock]::Create((@($script:Top[$Index..$End] | ForEach-Object { $_.Extent.Text }) -join "`n"))
         # The check keeps some skipped subscriptions on the retry list in the
         # resume state (Add-RoleCheckRetryAttempts, Update-ResumeStateRetryList).
         . (Join-Path $script:RepoRoot 'Functions/RunAllSubscriptions.Functions.ps1')
@@ -995,6 +998,10 @@ Describe 'Run-AllSubscriptions.ps1 up-front role check' {
         $script:AllowPartialAccess = $false
         $script:SkipConsumption = $true
         $script:FailedAttempts = @()
+        $script:ResumeFailedOnly = $false
+        $script:EligibleBeforeRetryFilter = @()
+        $script:NotReadableIds = @()
+        $script:FailedIds = @()
         $script:TenantID = 'tenant-test'
         $script:ResumeStateFile = Join-Path $TestDrive ('state-{0}.json' -f [guid]::NewGuid().ToString('N').Substring(0, 8))
     }
@@ -1163,6 +1170,42 @@ Describe 'Run-AllSubscriptions.ps1 up-front role check' {
         { . $script:GateBlock } | Should -Throw 'EXIT 1'
         $script:Lines | Should -Contain '    Bravo: Grant the identity Reader on these subscriptions, then run -Resume again.'
         $script:Lines[-1] | Should -Be '  A run without -Resume checks the same subscriptions.' -Because 'Charlie''s check could not finish, so a later run can pass'
+    }
+
+    It 'on -ResumeFailedOnly checks the subscription an earlier run recorded as not readable that is neither completed nor on the retry list, counts only the retry entry in the lines of the check, and names the other one in a block of its own' {
+        # The retry list holds Alpha; Bravo and Charlie are on the record of the role check, Charlie completed.
+        $script:ResumeFailedOnly = $true
+        $script:EligibleBeforeRetryFilter = @($script:Subscriptions)
+        $script:Subscriptions = @([pscustomobject]@{ Id = 'sub-a'; Name = 'Alpha' })
+        $script:CompletedIds = @('sub-c')
+        $script:NotReadableIds = @('sub-b', 'sub-c')
+        $script:FailedIds = @('sub-a')
+        . $script:GateBlock
+        Should -Invoke Exit-Wrapper -Times 0 -Exactly
+        @($script:Calls | Where-Object { $_ -like 'roles *' }) | Should -Be @('roles sub-a', 'roles sub-b') -Because 'Charlie is completed, so it is not checked'
+        $script:Lines[0] | Should -Be 'Verifying subscription access up front for 1 subscription(s)...' -Because 'Bravo is checked, but this run does not collect it'
+        $script:Lines | Should -Contain '  Access verified: all 1 in-scope subscription(s) are readable.' -Because ($script:Lines -join "`n")
+        @($script:Lines | Where-Object { $_ -cmatch 'NOT readable' }) | Should -BeNullOrEmpty -Because 'that line counts only the subscriptions this run collects'
+        $script:Lines | Should -Contain '  Skipped by an earlier run and still not readable by the signed-in identity, or its role check gave no clear answer (this run does not collect them): 1' -Because ($script:Lines -join "`n")
+        $script:Lines | Should -Contain '    - Bravo (sub-b) - no role grants read access (roles visible: Reader at a resource group)' -Because ($script:Lines -join "`n")
+        $script:Lines | Should -Contain '  To include them: Grant the identity Reader on these subscriptions, then run the same command without -Fresh or -ResumeFailedOnly, with -Resume.' -Because ($script:Lines -join "`n")
+        $AccessDecision.ReadableCount | Should -Be 1
+        @($AccessDecision.InaccessibleIds) | Should -Be @('sub-b') -Because 'it is skipped and listed at the end of the run'
+    }
+
+    It 'without -ResumeFailedOnly counts every skipped subscription on the "NOT readable" line and prints no block of other subscriptions: <Mode>' -ForEach @(
+        @{ Mode = 'no switch'; WithResume = $false }
+        @{ Mode = '-Resume'; WithResume = $true }
+    ) {
+        # Bravo is on the record of the role check; this run collects it, so it is one of its own.
+        $script:Resume = $WithResume
+        $script:NotReadableIds = @('sub-b')
+        $script:Subscriptions = @([pscustomobject]@{ Id = 'sub-a'; Name = 'Alpha' }, [pscustomobject]@{ Id = 'sub-b'; Name = 'Bravo' })
+        . $script:GateBlock
+        $script:Lines[0] | Should -Be 'Verifying subscription access up front for 2 subscription(s)...'
+        $script:Lines | Should -Contain '  1 subscription(s) are NOT readable by the signed-in identity:' -Because ($script:Lines -join "`n")
+        $script:Lines | Should -Contain '  Skipping them and continuing with the 1 readable subscription(s). To include them: Grant the identity Reader on these subscriptions, then re-run.' -Because ($script:Lines -join "`n")
+        @($script:Lines | Where-Object { $_ -like '  Skipped by an earlier run*' }) | Should -BeNullOrEmpty -Because ($script:Lines -join "`n")
     }
 }
 
@@ -2303,8 +2346,8 @@ exit 1
         $R.ExitCode | Should -Be 1
         $R.Text | Should -Contain '  No subscription is readable. Stopping before any work. Grant the identity Reader on these subscriptions, then run -Resume again.'
         $R.Text | Should -Contain '  A run without -Resume checks the same subscriptions, so it stops here too.'
-        # Sub B has no read role now, so it is taken off the retry list.
-        $R.Text | Should -Contain 'Taken off the retry list: Sub B (sub-b): the signed-in identity has no read role on it, so no run can retry it. It is listed with the subscriptions skipped as not readable; once the role is granted, the next run collects it.'
+        # Sub B has no read role now, so it is taken off the retry list. The run stops, so the line names no list.
+        $R.Text | Should -Contain 'Taken off the retry list: Sub B (sub-b): the signed-in identity has no read role on it, so no run can retry it. Once the role is granted, the next run collects it.'
         @((script:Read-WrapperState).Failed) | Should -BeNullOrEmpty
 
         # A new run (-Fresh) checks the same subscriptions and stops the same way.
