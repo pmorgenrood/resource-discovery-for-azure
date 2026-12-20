@@ -596,7 +596,8 @@ Describe 'The run''s exit code and stream summaries around a resume state that w
     }
 
     It 'ends with exit 2 while a resume state that could not be saved is still on disk' {
-        $script:Src | Should -Match ([regex]::Escape('if ((Test-Path -LiteralPath $ResumeStateFile -PathType Leaf) -and $ResumeStateSaveFailed) { $ExitTwoReasons += '))
+        $script:Src | Should -Match ([regex]::Escape('if ((Test-Path -LiteralPath $ResumeStateFile -PathType Leaf) -and $ResumeStateSaveFailed -and -not (& $ClearStateDue)) { $ExitTwoReasons += '))
+        $script:Src | Should -Match ([regex]::Escape('elseif ($ResumeStateSaveFailed)'))
         $script:Src | Should -Match ([regex]::Escape('if (& $ClearStateDue)'))
         $script:Src | Should -Match ([regex]::Escape('-ReportsMissing ($ExitTwoReasons.Count -gt 0)'))
     }

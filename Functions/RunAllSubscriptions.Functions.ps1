@@ -1608,6 +1608,9 @@ function Write-StartOfRunId
     catch
     {
         Remove-ResumeStateTempPath -Path "$Path.tmp"
+        # As after a failed Save-CompletedSubscriptionIds: the wrapper reads this at the end of the run, and a
+        # later save of the whole state that reaches the disk clears it.
+        $script:ResumeStateSaveFailed = $true
     }
     $Back = Read-ResumeRunInfo -Path $Path -Tenant $Tenant
     $IdOk = [string]::IsNullOrEmpty([string]$Record.RunId) -or (Get-ResumeStateRunId -Path $Path -Tenant $Tenant) -eq [string]$Record.RunId
@@ -3027,9 +3030,11 @@ function Clear-StreamStateCompletions
 # instead (Move-UntrackedStreamStateFiles); -Moved, when given, collects those.
 # Otherwise keep them all, with a warning naming them, so a later -Resume folds
 # them in again and nothing is lost. That holds while the resume state file
-# holds this run's id ($RunId, the script's when not given); when it does not
-# (its write failed from the start of the run), a later -Resume does not read
-# these files, and the warning says so. Used for the files a run folded in at
+# holds this run's id ($RunId, the script's when not given), and while no
+# resume state file is there (the next run then starts from these files); when
+# a file is there that does not hold that id (its write failed from the start
+# of the run), a later -Resume does not read these files, and the warning says
+# so. Used for the files a run folded in at
 # startup when it keeps the resume state or ends early, and for the files of a
 # parallel run's streams at its end-of-run merge ($Source says which, for the
 # warning). Returns the paths left on disk.
@@ -3054,7 +3059,7 @@ function Invoke-FoldedStreamStateCleanup
     {
         $StateName = Split-Path -Path $ResumeStateFile -Leaf
         $Names = @($Left | ForEach-Object { $_.Name }) -join ', '
-        if ([string](Get-ResumeStateRunId -Path $ResumeStateFile -Tenant $Tenant) -eq [string]$RunId)
+        if (-not (Test-Path -LiteralPath $ResumeStateFile -PathType Leaf) -or [string](Get-ResumeStateRunId -Path $ResumeStateFile -Tenant $Tenant) -eq [string]$RunId)
         {
             Write-Host ("WARNING: The resume state file {0} could not be written or read back with every record of the per-stream state files {1}, so they are kept and a later -Resume reads them again: {2}" -f $StateName, $Source, $Names) -ForegroundColor Yellow
         }
@@ -3149,6 +3154,10 @@ function Update-ResumeStateRetryList
     catch
     {
         Write-Host ("WARNING: Failed to persist resume state to {0}: $_" -f $Path) -ForegroundColor Yellow
+        # As after a failed Save-CompletedSubscriptionIds: the file on disk is older than this run's lists, the
+        # wrapper reads this at the end of the run, and only a later save of the whole state that reaches the
+        # disk clears it (this function writes the lists and the run's record, not the whole state).
+        $script:ResumeStateSaveFailed = $true
         Remove-Item -LiteralPath "$Path.tmp" -Force -ErrorAction SilentlyContinue
     }
 }
@@ -3230,14 +3239,17 @@ function Get-NotCollectedSubscriptions
 # Name the subscriptions Get-NotCollectedSubscriptions returned on a
 # -ResumeFailedOnly run, which keeps the resume state for them. Prints nothing
 # for an empty list. -FreshCommand: a run that continues this one is not safe
-# (Get-ContinueUnsafe), so the way named is that new run.
+# (Get-ContinueUnsafe), so the way named is that new run. -StateNotSaved: a
+# save of the resume state failed in this run and no state file is there, so
+# the second line says that in place of naming a kept file.
 function Write-NotCollectedSummary
 {
-    param([object]$NotCollected, [string]$ResumeStateFile, [string]$FreshCommand = '')
+    param([object]$NotCollected, [string]$ResumeStateFile, [string]$FreshCommand = '', [switch]$StateNotSaved)
     $List = @(@($NotCollected) | Where-Object { $null -ne $_ })
     if ($List.Count -eq 0) { return }
     Write-Host ("Not Collected:           {0} ({1}) - no run has completed these and -ResumeFailedOnly retries only the retry list" -f $List.Count, (@($List | ForEach-Object { $_.Name }) -join ', ')) -ForegroundColor Yellow
-    Write-Host ("Resume State:            {0} (kept)" -f $ResumeStateFile) -ForegroundColor Yellow
+    if ($StateNotSaved) { Write-Host 'Resume State:            not saved (see the WARNING above); fix its cause, then:' -ForegroundColor Yellow }
+    else { Write-Host ("Resume State:            {0} (kept)" -f $ResumeStateFile) -ForegroundColor Yellow }
     if ($FreshCommand) { Write-Host ("Start a new run to collect them: {0}. It collects every subscription: {1}." -f $FreshCommand, (Get-FreshOnlyReason)) -ForegroundColor Yellow }
     else { Write-Host "Re-run with -Resume to collect them; it skips the subscriptions already completed." -ForegroundColor Yellow }
 }

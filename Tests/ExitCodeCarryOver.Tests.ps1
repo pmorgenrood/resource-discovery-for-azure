@@ -2555,26 +2555,31 @@ function Get-UsageAggregates
         # the last lines of the console and the exit code say the same.
         $Run = Invoke-CarryOverRun -Subs @($script:SubA, $script:SubB, $script:SubC) -FinalSaveFailSub $script:SubC.Id
         $Run.ExitCode | Should -Be 2 -Because $Run.Console
-        $Run.Console | Should -Match ([regex]::Escape('Resume state cleared (clean run).')) -Because $Run.Console
-        # The state file is gone, so the banner, which names that file, is not printed.
+        $Run.Console | Should -Match ([regex]::Escape('Resume state cleared, but not a clean run: a save of the resume state failed in this run (see the WARNING above).')) -Because $Run.Console
+        $Run.Console | Should -Not -Match ([regex]::Escape('(clean run)')) -Because $Run.Console
+        # The state file is gone, so the banner, which names that file, is not printed, and the exit line does
+        # not name it: it names the warning of the failed save and says what the zip holds.
         $Run.Console | Should -Not -Match ([regex]::Escape('FAILED (resume state not saved)')) -Because $Run.Console
-        $Run.Console | Should -Match ([regex]::Escape('Exit code 2: the resume state could not be saved (see the FAILED banner above).')) -Because $Run.Console
+        $Run.Console | Should -Not -Match ([regex]::Escape('see the FAILED banner above')) -Because $Run.Console
+        $Run.Console | Should -Match ([regex]::Escape('Exit code 2: a save of the resume state failed in this run and no later save worked (see the WARNING above); the consolidated zip holds the reports this run collected.')) -Because $Run.Console
         $Run.Console | Should -Not -Match ([regex]::Escape('Exit code 0')) -Because $Run.Console
-        $Run.RunSummary | Should -Match ([regex]::Escape('Exit code 2: the resume state could not be saved (see the FAILED banner above).')) -Because $Run.RunSummary
+        $Run.RunSummary | Should -Match ([regex]::Escape('Exit code 2: a save of the resume state failed in this run and no later save worked (see the WARNING above); the consolidated zip holds the reports this run collected.')) -Because $Run.RunSummary
         $Run.RunSummary | Should -Not -Match ([regex]::Escape('Exit code 0')) -Because $Run.RunSummary
         $Run.StateKept | Should -BeFalse
         @($Run.InnerZips).Count | Should -Be 3
     }
 
-    It 'sequential: a run that fails only its last save of the resume state, and cannot remove the state file, ends 2 and prints the FAILED banner that the exit code names' {
+    It 'sequential: a run that fails only its last save of the resume state, and cannot remove the state file, ends 2, prints the FAILED banner, and names the failed save in its exit line' {
         # The same run, with a state file that cannot be removed (a locked file).
         $Run = Invoke-CarryOverRun -Subs @($script:SubA, $script:SubB, $script:SubC) -FinalSaveFailSub $script:SubC.Id -ResumeRemoveSoftFail
         $Run.ExitCode | Should -Be 2 -Because $Run.Console
         $Run.Console | Should -Not -Match ([regex]::Escape('Resume state cleared (clean run).')) -Because $Run.Console
+        $Run.Console | Should -Not -Match ([regex]::Escape('Resume state cleared')) -Because $Run.Console
         $Run.Console | Should -Match ([regex]::Escape('============== FAILED (resume state not saved) ==============')) -Because $Run.Console
-        $Run.Console | Should -Match ([regex]::Escape('the resume state could not be saved (see the FAILED banner above)')) -Because $Run.Console
+        # The exit line was made before the clear was tried, when no banner was due: it names the warning.
+        $Run.Console | Should -Match ([regex]::Escape('Exit code 2: a save of the resume state failed in this run and no later save worked (see the WARNING above); the consolidated zip holds the reports this run collected.')) -Because $Run.Console
         # The log in the zip was written before the clear was tried: it names the failed save too.
-        $Run.RunSummary | Should -Match ([regex]::Escape('Exit code 2: the resume state could not be saved (see the FAILED banner above).')) -Because $Run.RunSummary
+        $Run.RunSummary | Should -Match ([regex]::Escape('Exit code 2: a save of the resume state failed in this run and no later save worked (see the WARNING above); the consolidated zip holds the reports this run collected.')) -Because $Run.RunSummary
         $Run.RunSummary | Should -Not -Match ([regex]::Escape('Exit code 0')) -Because $Run.RunSummary
     }
 

@@ -409,7 +409,8 @@ $RunStartTime = Get-Date
 # reads and accepts only its own stream summaries.
 $RunId = [guid]::NewGuid().ToString()
 $FailedSubscriptions = @()
-# Set by Save-CompletedSubscriptionIds when a save of the resume state fails.
+# Set when a write of the resume state file fails (Save-CompletedSubscriptionIds, Update-ResumeStateRetryList,
+# Write-StartOfRunId), and cleared by a save of the whole state that reaches the disk.
 $ResumeStateSaveFailed = $false
 # Set when a parallel run could write the records only its stream summaries
 # hold neither to the resume state nor to a stream resume state file of their
@@ -1671,7 +1672,9 @@ if ($Resume)
 }
 elseif ($ResumeFailedOnly)
 {
-    if ($CompletedIds.Count -gt 0)
+    # Only while the file is there: a run that read the per-stream state files of an unfinished run and could
+    # not write the resume state file holds completed subscriptions too.
+    if ($CompletedIds.Count -gt 0 -and (Test-Path -LiteralPath $ResumeStateFile -PathType Leaf))
     {
         Write-Host ("Note: resume state file exists at {0} ({1} previously completed). Pass -Resume to skip them." -f $ResumeStateFile, $CompletedIds.Count) -ForegroundColor Yellow
     }
@@ -1786,7 +1789,7 @@ if ($ResumeFailedOnly)
     if ($FailedAttempts.Count -eq 0)
     {
         Write-Host "ResumeFailedOnly: no failed subscriptions in resume state. Nothing to retry." -ForegroundColor Green
-        Write-Host ("If you expected failures here, verify {0} has a non-empty FailedAttempts array." -f $ResumeStateFile) -ForegroundColor DarkGray
+        if (Test-Path -LiteralPath $ResumeStateFile -PathType Leaf) { Write-Host ("If you expected failures here, verify {0} has a non-empty FailedAttempts array." -f $ResumeStateFile) -ForegroundColor DarkGray }
         # After an interrupted run the state still lists what completed, so name
         # the subscriptions it never reached. Without a state file (a clean run
         # deleted it) there is nothing to name.
@@ -1796,15 +1799,22 @@ if ($ResumeFailedOnly)
         # with every subscription completed, that run has not ended clean: its
         # consolidated zip is owed (it was lost, never built, or the run was
         # ended before it), and this mode does not build one. Exit 2 then too;
-        # exit 0 only when there is no state file left, so nothing is owed.
+        # exit 0 only when there is no state file left and no save of the state
+        # failed, so nothing is owed.
+        # A save of the resume state that failed in this run, with no later save
+        # that worked and no state file there ($StateNotSaved): the run read the
+        # per-stream state files of an unfinished run and could not write the
+        # resume state file, so the state it holds is in no such file. It names
+        # the subscriptions no run has reached as well, and ends with exit 2.
         $NotReachedIds = @()
         $StateKept = Test-Path -LiteralPath $ResumeStateFile -PathType Leaf
-        if ($StateKept)
+        $StateNotSaved = $ResumeStateSaveFailed -and -not $StateKept
+        if ($StateKept -or $StateNotSaved)
         {
             $NotReached = @(Get-NotCollectedSubscriptions -Eligible $Subscriptions -CompletedIds $CompletedIds -NotReadableIds $NotReadableIds)
             $NotReachedIds = @($NotReached | Where-Object { $null -ne $_ })
-            Write-NotCollectedSummary -NotCollected $NotReached -ResumeStateFile $ResumeStateFile
-            if ($NotReachedIds.Count -eq 0)
+            Write-NotCollectedSummary -NotCollected $NotReached -ResumeStateFile $ResumeStateFile -StateNotSaved:$StateNotSaved
+            if ($NotReachedIds.Count -eq 0 -and $StateKept)
             {
                 Write-Host ("Not finished: the run has not ended clean (the resume state file {0} is kept), so its consolidated zip is owed. This mode retries only the retry list and does not build one." -f $ResumeStateFile) -ForegroundColor Yellow
                 # Which run comes next: one without either switch starts a new run
@@ -1847,9 +1857,12 @@ if ($ResumeFailedOnly)
             $StateLeaf = Split-Path -Path $ResumeStateFile -Leaf
             Write-Host ("ERROR: The resume state file {0} could not be written, so it still lists the retry entries dropped above, and every -ResumeFailedOnly run would drop them again. Fix the cause (for example, free up disk space), then run again, or delete the resume state files {1} and {2} in the inventory folder to start over." -f $ResumeStateFile, $StateLeaf, ($StateLeaf -replace '\.json$', '-stream-*.json')) -ForegroundColor Red
         }
+        # A save of the resume state that failed, with no later save that worked and no state file there.
+        if ($StateNotSaved) { Write-Host 'Exit code 2: a save of the resume state failed in this run and no later save worked (see the WARNING above); this mode builds no consolidated zip.' -ForegroundColor Yellow }
         # A per-stream state file that could not be read may hold failures
-        # (named above): the run is not clean while it is there.
-        Exit-Wrapper -Code $(if ($StateKept -or $UnreadableStreamFiles.Count -gt 0 -or $DropNotSaved) { 2 } else { 0 })
+        # (named above): the run is not clean while it is there. Nor is a run
+        # whose last save of the resume state failed.
+        Exit-Wrapper -Code $(if ($StateKept -or $UnreadableStreamFiles.Count -gt 0 -or $DropNotSaved -or $ResumeStateSaveFailed) { 2 } else { 0 })
     }
     $FailedIds = @($FailedAttempts | ForEach-Object { $_.Id })
     $BeforeCount = $Subscriptions.Count
@@ -4718,9 +4731,25 @@ $SubscriptionsFailed = @($FailedSubscriptions | Where-Object { $null -ne $_ }).C
 $ExitTwoReasons = @()
 # Whether this run clears the resume state when it ends (the test of the clear below).
 $ClearStateDue = { $FailedSubscriptions.Count -eq 0 -and $RetryOwedCount -eq 0 -and $NotCollected.Count -eq 0 -and $ZipOwedIds.Count -eq 0 -and $null -eq $BundleBuildError -and -not ($MissingReportCount -gt 0) -and $UnreadableStreamSummaries.Count -eq 0 -and $LeftStreamFiles.Count -eq 0 -and -not $RunEndUnreadable -and $NotAttemptedSubscriptions.Count -eq 0 -and (Test-Path -LiteralPath $ResumeStateFile -PathType Leaf) }
-# Read here, before RunSummary.log goes into the zip: a state file that is there with its last save failed
-# gives 2, also when the run clears it below, so the log in the zip, the last lines and the exit code agree.
-if ((Test-Path -LiteralPath $ResumeStateFile -PathType Leaf) -and $ResumeStateSaveFailed) { $ExitTwoReasons += 'the resume state could not be saved (see the FAILED banner above)' }
+# Read here, before RunSummary.log goes into the zip: a save of the resume state that failed in this run, with no
+# later save that worked, gives 2, with or without a state file, so the log in the zip, the last lines and the
+# exit code agree. While the file is there and the run keeps it, the FAILED banner below says what to do. No
+# banner prints when the run clears the file below, or when no file is there (the run read the per-stream state
+# files of an unfinished run and could not write it): the line then names the WARNING of the failed save, which
+# gives its cause, and says what the consolidated zip holds: the reports this run collected, reports it carried
+# from an earlier run, or both. The fold below can still lose the zip: the line is then worked out again after
+# it, for the last lines. Each reason is fixed text, one statement a case: the offline mask reads them from
+# this code (Get-RdaExitCodeLineSet).
+if ((Test-Path -LiteralPath $ResumeStateFile -PathType Leaf) -and $ResumeStateSaveFailed -and -not (& $ClearStateDue)) { $ExitTwoReasons += 'the resume state could not be saved (see the FAILED banner above)' }
+elseif ($ResumeStateSaveFailed)
+{
+    $SaveFailedOwn = @($SubResourceCounts | Where-Object { $null -ne $_ }).Count -gt 0
+    $SaveFailedCarried = @($CarriedReports).Count -gt 0
+    if ($null -eq $OuterZipFile -or -not (Test-Path -LiteralPath $OuterZipFile)) { $ExitTwoReasons += 'a save of the resume state failed in this run and no later save worked (see the WARNING above)' }
+    elseif ($SaveFailedOwn -and $SaveFailedCarried) { $ExitTwoReasons += 'a save of the resume state failed in this run and no later save worked (see the WARNING above); the consolidated zip holds the reports this run collected and reports carried from an earlier run' }
+    elseif ($SaveFailedCarried) { $ExitTwoReasons += 'a save of the resume state failed in this run and no later save worked (see the WARNING above); this run collected no subscription, and the consolidated zip holds only reports carried from an earlier run' }
+    else { $ExitTwoReasons += 'a save of the resume state failed in this run and no later save worked (see the WARNING above); the consolidated zip holds the reports this run collected' }
+}
 if (@($LeftStreamFiles).Count -gt 0) { $ExitTwoReasons += 'a per-stream resume state file is kept (named above)' }
 if (@($RetryOwedNotInRun).Count -gt 0) { $ExitTwoReasons += 'a subscription on the retry list is not in this run (see Not In This Run)' }
 if (@($RetryLimitedOwed).Count -gt 0) { $ExitTwoReasons += 'a subscription past the retry limit was not collected (see Retry Limit Reached)' }
@@ -4899,6 +4928,16 @@ if ($null -ne $OuterZipFile)
         Write-Host ("Reporting Data File: {0}" -f $OuterZipFile) -ForegroundColor Green
         Write-Host ("Consolidated Report:     {0}" -f $OuterZipFile) -ForegroundColor Green
     }
+    # The exit lines above were worked out for RunSummary.log in this zip. A zip the check found lost, or kept
+    # under its private name, is not the run's, and the run keeps its state (see the clear below): the line of
+    # a failed save said what the zip holds, so for the last lines it names the FAILED banner while the state
+    # file is there, and with no file there it names no zip. It is the first reason of the list (see above).
+    if ($null -ne $BundleBuildError -and $ResumeStateSaveFailed)
+    {
+        $SaveLine = 'Exit code 2: {0}.' -f $ExitTwoReasons[0]
+        $ExitTwoReasons[0] = if (Test-Path -LiteralPath $ResumeStateFile -PathType Leaf) { 'the resume state could not be saved (see the FAILED banner above)' } else { $ExitTwoReasons[0] -replace '; .*\z' }
+        $ExitCodeLines = @($ExitCodeLines | ForEach-Object { if ($_ -ceq $SaveLine) { 'Exit code 2: {0}.' -f $ExitTwoReasons[0] } else { $_ } })
+    }
 }
 
 # The resume state is decided here, after the last check of the consolidated
@@ -4942,9 +4981,17 @@ if (& $ClearStateDue)
         {
             $StateFilesLeft = @(Remove-ResumeStateFiles -StreamFiles $StreamFilesToRemove -StateFile $ResumeStateFile)
         }
-        if ($StateFilesLeft.Count -eq 0 -and @($UnreadableStreamFiles | Where-Object { $null -ne $_ }).Count -eq 0 -and $UnusedListStreamFiles.Count -eq 0 -and $WrongShapeStateFiles.Count -eq 0 -and $StreamStateNotMoved.Count -eq 0)
+        if ($StateFilesLeft.Count -eq 0 -and @($UnreadableStreamFiles | Where-Object { $null -ne $_ }).Count -eq 0 -and $UnusedListStreamFiles.Count -eq 0 -and $WrongShapeStateFiles.Count -eq 0 -and $StreamStateNotMoved.Count -eq 0 -and -not $ResumeStateSaveFailed)
         {
             Write-Host "Resume state cleared (clean run)." -ForegroundColor Green
+            $CleanRun = $true
+        }
+        # A run in which a save of the resume state failed and no later save worked ends with exit 2 (see the
+        # exit code above), so it does not call itself clean. Every other test of the line above holds, and
+        # the files of the state are handled as at a clean end.
+        elseif ($ResumeStateSaveFailed -and $StateFilesLeft.Count -eq 0 -and @($UnreadableStreamFiles | Where-Object { $null -ne $_ }).Count -eq 0 -and $UnusedListStreamFiles.Count -eq 0 -and $WrongShapeStateFiles.Count -eq 0 -and $StreamStateNotMoved.Count -eq 0)
+        {
+            Write-Host 'Resume state cleared, but not a clean run: a save of the resume state failed in this run (see the WARNING above).' -ForegroundColor Yellow
             $CleanRun = $true
         }
     }
@@ -5137,7 +5184,8 @@ if ($StreamStateNotMoved.Count -gt 0)
 
 # The last lines: what the exit code means, and for 2 whether a consolidated
 # zip was made and which 3-5 condition it hides (worked out above the bundle
-# fold, the same lines as in RunSummary.log).
+# fold, the same lines as in RunSummary.log; when the fold lost the zip, the
+# line of a failed save of the resume state is worked out again after it).
 Write-Host ""
 foreach ($ExitLine in $ExitCodeLines)
 {
