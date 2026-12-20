@@ -135,7 +135,10 @@ param (
     # unless -IncludeDisabled), that no other run holds the tenant's run lock
     # and that the run could start from its resume state, and that the
     # signed-in identity can read them (with usage access unless
-    # -SkipConsumption). Exits 0 after 'Every check passed', or 1 naming the
+    # -SkipConsumption), and prints the Metrics: line
+    # (when the count can be made), about how many Azure Monitor requests the
+    # run would send (no line with -SkipMetrics), before 'Every check passed'.
+    # Exits 0 after 'Every check passed', or 1 naming the
     # check that failed (a setup check, PowerShell 7 to the Az.Accounts load,
     # stops with its own message, as in a run). It writes no report, zip,
     # transcript, resume state or run lock, and creates nothing in the
@@ -980,7 +983,14 @@ if ($PreflightOnly)
             & $PreflightFailed 'read access'
         }
         Write-AccessPreflightReport -Decision $PfDecision -ScopeCount $PfScope.Count
+        # The run's line on its Azure Monitor requests, for the subscriptions it would collect.
+        if (-not $SkipMetrics)
+        {
+            Write-RdaMetricsEstimate -SubscriptionIds @($PfScope | ForEach-Object { [string]$_.Id }) -MetricsScript (Join-Path $PSScriptRoot 'Extension/Metrics.ps1') -UseBatchMetrics ([bool]$UseBatchMetrics) -CheckOnly $true
+        }
         Write-Host 'Every check passed.' -ForegroundColor Green
+        # After an Azure call that was given up the exit ends the process directly, and the finally below does not run.
+        if ($null -ne $PfCopy -and (Test-Path -LiteralPath $PfCopy)) { Remove-Item -LiteralPath $PfCopy -Recurse -Force -ErrorAction SilentlyContinue }
         & $PfDone 0
     }
     finally
@@ -2177,6 +2187,16 @@ elseif ($SnapshotNotLoaded.Count -gt 0 -and $ParallelStreams -gt 1)
 else
 {
     Write-Host ("Parallelism: -ParallelStreams {0} ({1}), -ConcurrencyLimit {2} ({3}). Pass either flag to override." -f $ParallelStreams, $StreamsSrc, $ConcurrencyLimit, $ConcurrencySrc) -ForegroundColor DarkGray
+}
+
+# About how many Azure Monitor requests the metrics step will send for the
+# subscriptions this run collects (those the Microsoft.Insights preflight above
+# reads), and for a big estate a suggestion of -UseBatchMetrics. One line; it
+# changes nothing, asks nothing and registers nothing, and a count that cannot
+# be made only leaves the line out (Write-RdaMetricsEstimate).
+if (-not $SkipMetrics)
+{
+    Write-RdaMetricsEstimate -SubscriptionIds $InsightsScope -MetricsScript (Join-Path $PSScriptRoot 'Extension/Metrics.ps1') -UseBatchMetrics ([bool]$UseBatchMetrics) -PerCallSubscriptionIds $MetricsBatchPerCallIds
 }
 
 # Build passthrough hashtable for optional switches

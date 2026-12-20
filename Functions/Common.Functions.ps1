@@ -2857,6 +2857,270 @@ function Invoke-RdaInsightsProviderPreflight
 }
 
 # =============================================================================
+# The metrics request estimate: one line before a run collects.
+#
+# Run-AllSubscriptions.ps1 prints, beside its Parallelism line, about how many
+# Azure Monitor requests the metrics step will send for the subscriptions the
+# run collects, and for a big estate suggests -UseBatchMetrics. It only tells:
+# it never turns the switch on, asks nothing of the person, registers nothing
+# and changes nothing the run collects. A count that cannot be made leaves the
+# line out and says why with one Write-Verbose line, which holds no text of
+# Azure's (Get-RdaMetricsEstimateCause); the run goes on as without it.
+#
+# The numbers come from the metrics step itself: one Resource Graph query for
+# each 1,000 subscriptions counts the resources of the metric types by the
+# fields the type lists of Extension/Metrics.ps1 read; each count becomes one
+# stand-in resource, and Metrics.ps1 -Task Estimate runs its own lists,
+# grouping and batch plan on them. "About": what a run sends also depends on
+# what the count cannot know (resources made or removed meanwhile, requests
+# sent again one metric at a time); a batch request that Azure refuses, or
+# that still fails after its retries, is sent again one resource at a time (a
+# refused token is renewed and tried once first); and a function app on a Flex
+# Consumption plan is counted as any other function app (one request either
+# way; a batch of its own with -UseBatchMetrics).
+# =============================================================================
+
+# The largest subscription's request count above which the line suggests
+# -UseBatchMetrics. A first value: no run has yet shown where the per-resource
+# path starts to be slow.
+function Get-RdaMetricsSuggestThreshold
+{
+    return 1000
+}
+
+# The resource types the metrics step builds definitions for: the type lists of
+# Extension/Metrics.ps1 (Tests/MetricsRequestEstimate.Tests.ps1 holds the two
+# together). The estimate's query counts only these.
+function Get-RdaMetricsResourceTypes
+{
+    return @(
+        'microsoft.compute/virtualmachines', 'microsoft.compute/disks', 'microsoft.sql/servers/databases', 'microsoft.web/sites',
+        'microsoft.dbformariadb/servers', 'microsoft.dbforpostgresql/servers', 'microsoft.dbformysql/servers', 'microsoft.dbformysql/flexibleservers',
+        'microsoft.dbforpostgresql/flexibleservers', 'microsoft.compute/virtualmachinescalesets', 'microsoft.documentdb/databaseaccounts', 'microsoft.containerregistry/registries'
+    )
+}
+
+# The estimate's Resource Graph query: one row per subscription, whose Rows are
+# 'count|region|type|owner|master|kind' for each group of like resources. The
+# query decides nothing: it counts by the fields the type lists read (a disk's
+# owner, a database named master, the kind of a database or a web app), and
+# Metrics.ps1 decides what each gets. One row per subscription, because Resource
+# Graph returns only the first page of a summarize (1000 rows).
+function Get-RdaMetricsEstimateQuery
+{
+    $Types = (@(Get-RdaMetricsResourceTypes) | ForEach-Object { "'{0}'" -f $_ }) -join ','
+    return ('resources | where type in~ ({0})' -f $Types) +
+    " | extend k = iff(type in~ ('microsoft.sql/servers/databases','microsoft.web/sites'), tolower(tostring(kind)), '')" +
+    " | extend o = iff(type =~ 'microsoft.compute/disks' and isnotempty(managedBy), '1', '0')" +
+    " | extend m = iff(type =~ 'microsoft.sql/servers/databases' and name =~ 'master', '1', '0')" +
+    ' | summarize c = count() by subscriptionId, location, type, k, o, m' +
+    " | summarize Rows = make_list(strcat(tostring(c), '|', location, '|', type, '|', o, '|', m, '|', k)) by subscriptionId"
+}
+
+# The stand-in resources for the rows of the estimate's query ($Data: objects
+# with subscriptionId and Rows): one per entry, with the fields the type lists
+# of Extension/Metrics.ps1 read and the entry's count as EstimateWeight. Throws
+# when a row is not as the query writes it.
+function ConvertTo-RdaMetricsEstimateResource
+{
+    param([object[]]$Data)
+    $StandIns = [System.Collections.Generic.List[object]]::new()
+    foreach ($Row in @($Data))
+    {
+        if ($null -eq $Row) { continue }
+        $SubId = if ($null -ne $Row.PSObject.Properties['subscriptionId']) { [string]$Row.subscriptionId } else { '' }
+        if ([string]::IsNullOrEmpty($SubId) -or $null -eq $Row.PSObject.Properties['Rows']) { throw [System.IO.InvalidDataException]::new('the answer of Resource Graph is not as the query asks for it') }
+        foreach ($Entry in @($Row.Rows))
+        {
+            $Parts = @(([string]$Entry) -split '\|', 6)
+            if ($Parts.Count -ne 6 -or $Parts[0] -notmatch '^[1-9]\d{0,17}$' -or $Parts[2] -notmatch '^[^/|]+(/[^/|]+)+$') { throw [System.IO.InvalidDataException]::new('the answer of Resource Graph is not as the query asks for it') }
+            $Name = if ($Parts[4] -eq '1') { 'master' } else { 'estimate{0}' -f $StandIns.Count }
+            # An ARM id of the type: the provider, then each type part with a name.
+            $TypeParts = @($Parts[2] -split '/')
+            $Id = '/subscriptions/{0}/resourcegroups/estimate/providers/{1}' -f $SubId, $TypeParts[0]
+            for ($At = 1; $At -lt $TypeParts.Count; $At++) { $Id += '/{0}/{1}' -f $TypeParts[$At], $(if ($At -eq $TypeParts.Count - 1) { 'estimate{0}' -f $StandIns.Count } else { 'estimate' }) }
+            $StandIns.Add([pscustomobject]@{
+                    id             = $Id
+                    name           = $Name
+                    type           = $Parts[2]
+                    kind           = $Parts[5]
+                    location       = $Parts[1]
+                    resourceGroup  = 'estimate'
+                    subscriptionId = $SubId
+                    managedBy      = $(if ($Parts[3] -eq '1') { 'estimate' } else { '' })
+                    sku            = $null
+                    properties     = [pscustomobject]@{ serverFarmId = $null }
+                    EstimateWeight = [long]$Parts[0]
+                })
+        }
+    }
+    Write-Output -NoEnumerate -InputObject $StandIns
+}
+
+# Why the request count could not be read, for the Write-Verbose line, from
+# closed parts only: the error's .NET type name and, each only when the error
+# has it, its HTTP status as a number (from Data, or the error's own property), the code of Azure's error answer (kept
+# only when the whole code is a letter and then letters and digits) and an
+# Entra code (AADSTS and digits) found in its message. Nothing else of the
+# error is used: its message, target and details can hold ids and names, and
+# no pattern finds every name. One line always: no part can hold a line break.
+function Get-RdaMetricsEstimateCause
+{
+    param([Parameter(Mandatory = $true)][System.Exception]$Exception)
+    $Parts = [System.Collections.Generic.List[string]]::new()
+    $Parts.Add(($Exception.GetType().Name -replace '[^A-Za-z0-9_]', ''))
+    $Status = try { [int]$Exception.Data['RdaStatusCode'] } catch { 0 }
+    if ($Status -eq 0) { $Status = try { [int]$Exception.StatusCode } catch { 0 } }
+    if ($Status -ge 100 -and $Status -le 599) { $Parts.Add('HTTP {0}' -f $Status) }
+    $Code = try { [string]$Exception.Data['RdaErrorCode'] } catch { '' }
+    if ($Code -cmatch '\A[A-Za-z][A-Za-z0-9]{2,63}\z') { $Parts.Add($Code) }
+    if ([string]$Exception.Message -cmatch 'AADSTS[0-9]{4,7}') { $Parts.Add($Matches[0]) }
+    return 'its request count could not be read ({0})' -f ($Parts -join ', ')
+}
+
+# The request counts of the metrics step for $SubscriptionIds, before a run
+# collects them: { Subscriptions; Skipped }. Subscriptions holds one object per
+# subscription that has requests (SubscriptionId, Requests, BatchRequests; see
+# Extension/Metrics.ps1 -Task Estimate). Skipped is $null, or why there is no
+# count, in this file's own words: Resource Graph lists nothing the metrics
+# step asks about, or the count could not be read (Resource Graph could not be
+# asked, refused, ran out of its time limit in Invoke-RdaBoundedCommand, or
+# answered something else; Get-RdaMetricsEstimateCause). The query is sent once
+# per 1000 subscriptions, as the resource count query above, and never again:
+# nothing here throws.
+function Get-RdaMetricsRequestEstimate
+{
+    param(
+        [string[]]$SubscriptionIds,
+        [Parameter(Mandatory = $true)][string]$MetricsScript,
+        [int]$BatchSize = 1000
+    )
+    $Result = [pscustomobject]@{ Subscriptions = @(); Skipped = $null }
+    try
+    {
+        $Ids = @($SubscriptionIds | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+        if ($Ids.Count -eq 0) { $Result.Skipped = 'no subscription to count'; return $Result }
+        $Query = Get-RdaMetricsEstimateQuery
+        $Data = [System.Collections.Generic.List[object]]::new()
+        for ($Offset = 0; $Offset -lt $Ids.Count; $Offset += $BatchSize)
+        {
+            $Batch = @($Ids[$Offset..([math]::Min($Offset + $BatchSize, $Ids.Count) - 1)])
+            $Payload = @{
+                subscriptions = $Batch
+                query         = $Query
+                options       = @{ resultFormat = 'objectArray'; '$top' = 1000 }
+            } | ConvertTo-Json -Depth 4 -Compress
+            $Response = Invoke-RdaBoundedCommand -CommandName 'Invoke-AzRestMethod' -Parameters @{ Method = 'POST'; Path = '/providers/Microsoft.ResourceGraph/resources?api-version=2021-03-01'; Payload = $Payload } -TimeoutSeconds (Get-RdaCallTimeoutSeconds -Kind Graph)
+            $Status = [int]$Response.StatusCode
+            if ($Status -lt 200 -or $Status -ge 300)
+            {
+                # The status and the code of Azure's error answer go with the error; its message does not.
+                $Refused = [System.Net.Http.HttpRequestException]::new('Resource Graph refused the query')
+                $Refused.Data['RdaStatusCode'] = $Status
+                $Refused.Data['RdaErrorCode'] = try { [string]($Response.Content | ConvertFrom-Json).error.code } catch { '' }
+                throw $Refused
+            }
+            $Answer = $Response.Content | ConvertFrom-Json
+            if ($null -eq $Answer -or $null -eq $Answer.PSObject.Properties['data']) { throw [System.IO.InvalidDataException]::new('the answer of Resource Graph is not as the query asks for it') }
+            # A cut answer would count too little.
+            if ($null -ne $Answer.PSObject.Properties['resultTruncated'] -and [string]$Answer.resultTruncated -eq 'true') { throw [System.IO.InvalidDataException]::new('Resource Graph cut its answer short') }
+            foreach ($Row in @($Answer.data)) { if ($null -ne $Row) { $Data.Add($Row) } }
+        }
+        $StandIns = ConvertTo-RdaMetricsEstimateResource -Data $Data.ToArray()
+        if ($StandIns.Count -eq 0) { $Result.Skipped = 'Resource Graph lists no resource of the metric types'; return $Result }
+        # The type lists read each resource's subscription from -Subscriptions.
+        $SubscriptionRows = @($Ids | ForEach-Object { [pscustomobject]@{ id = $_; Name = ''; tenantId = '' } })
+        $Counted = @(& $MetricsScript -Task 'Estimate' -Subscriptions $SubscriptionRows -Resources $StandIns.ToArray() | Where-Object { $null -ne $_ -and $null -ne $_.PSObject.Properties['Requests'] -and [long]$_.Requests -gt 0 })
+        if ($Counted.Count -eq 0) { $Result.Skipped = 'Resource Graph lists no resource the metrics step asks Azure Monitor about'; return $Result }
+        $Result.Subscriptions = $Counted
+    }
+    catch
+    {
+        $Result.Subscriptions = @()
+        $Result.Skipped = Get-RdaMetricsEstimateCause -Exception $_.Exception
+    }
+    return $Result
+}
+
+# The estimate line, or $null when no subscription has requests. $Subscriptions
+# are the objects of Get-RdaMetricsRequestEstimate. Numbers only: no
+# subscription id and no name. Without the switch the line counts the
+# per-resource path and, when the largest subscription is over the threshold
+# (Get-RdaMetricsSuggestThreshold), the cloud is AzureCloud (the only one the
+# batch endpoint is known for) and the batch path sends fewer, it names the
+# switch with the batch path's count. With the switch it counts what the run
+# will send: the batch path's requests, or the per-resource path's for a
+# subscription that cannot batch (another cloud, or left without
+# Microsoft.Insights by the preflight: $PerCallSubscriptionIds). A check-only run
+# (-PreflightOnly) runs no provider check, so with the switch its line says that
+# its number holds if every subscription can send batch requests. Numbers are
+# written the same under every culture (1,234).
+function Get-RdaMetricsEstimateLine
+{
+    param(
+        [object[]]$Subscriptions,
+        [bool]$UseBatchMetrics,
+        [string]$Cloud,
+        [string[]]$PerCallSubscriptionIds = @(),
+        [int]$SubscriptionCount = 0,
+        [bool]$CheckOnly = $false
+    )
+    $Rows = @(@($Subscriptions) | Where-Object { $null -ne $_ -and [long]$_.Requests -gt 0 })
+    if ($Rows.Count -eq 0) { return $null }
+    $CanBatch = $Cloud -eq 'AzureCloud'
+    $PerCall = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($PerCallId in @($PerCallSubscriptionIds)) { if (-not [string]::IsNullOrEmpty([string]$PerCallId)) { [void]$PerCall.Add([string]$PerCallId) } }
+    $Counts = @(foreach ($Row in $Rows) { if ($UseBatchMetrics -and $CanBatch -and -not $PerCall.Contains([string]$Row.SubscriptionId)) { [long]$Row.BatchRequests } else { [long]$Row.Requests } })
+    $Total = [long]0
+    $Largest = [long]0
+    foreach ($Count in $Counts) { $Total += $Count; if ($Count -gt $Largest) { $Largest = $Count } }
+    $Number = { param([long]$Value) $Value.ToString('N0', [cultureinfo]::InvariantCulture) }
+    $Of = if ($SubscriptionCount -gt $Rows.Count) { '{0} of {1} subscriptions' -f (& $Number $Rows.Count), (& $Number $SubscriptionCount) } else { '{0} subscription{1}' -f (& $Number $Rows.Count), $(if ($Rows.Count -eq 1) { '' } else { 's' }) }
+    $Line = 'Metrics: about {0} Azure Monitor request{1} in {2} (largest: {3}).' -f (& $Number $Total), $(if ($Total -eq 1) { '' } else { 's' }), $Of, (& $Number $Largest)
+    if (-not $UseBatchMetrics -and $CanBatch -and $Largest -gt (Get-RdaMetricsSuggestThreshold))
+    {
+        $Batch = [long]0
+        foreach ($Row in $Rows) { $Batch += [long]$Row.BatchRequests }
+        if ($Batch -lt $Total) { $Line += ' Add -UseBatchMetrics to send about {0}.' -f (& $Number $Batch) }
+    }
+    if ($UseBatchMetrics -and $CanBatch -and $CheckOnly) { $Line += ' This holds if every subscription can send batch requests.' }
+    return $Line
+}
+
+# Prints the estimate line for the subscriptions a run collects, or says with
+# Write-Verbose why there is none. It changes nothing and never throws: the
+# run, its exit code and its files are the same with and without it.
+function Write-RdaMetricsEstimate
+{
+    param(
+        [string[]]$SubscriptionIds,
+        [Parameter(Mandatory = $true)][string]$MetricsScript,
+        [bool]$UseBatchMetrics,
+        [string[]]$PerCallSubscriptionIds = @(),
+        [bool]$CheckOnly = $false
+    )
+    try
+    {
+        $Ids = @($SubscriptionIds | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+        if ($Ids.Count -eq 0) { return }
+        $Estimate = Get-RdaMetricsRequestEstimate -SubscriptionIds $Ids -MetricsScript $MetricsScript
+        if ($null -ne $Estimate.Skipped)
+        {
+            Write-Verbose ('The "Metrics:" line is left out for the {0} subscription(s) of this run: {1}.' -f $Ids.Count, $Estimate.Skipped)
+            return
+        }
+        $Cloud = ''
+        try { $Cloud = [string](Get-AzContext).Environment.Name } catch { $Cloud = '' }
+        $Line = Get-RdaMetricsEstimateLine -Subscriptions $Estimate.Subscriptions -UseBatchMetrics $UseBatchMetrics -Cloud $Cloud -PerCallSubscriptionIds $PerCallSubscriptionIds -SubscriptionCount $Ids.Count -CheckOnly $CheckOnly
+        if ($null -ne $Line) { Write-Host $Line -ForegroundColor DarkGray }
+    }
+    catch
+    {
+        Write-Verbose ('The "Metrics:" line is left out for the {0} subscription(s) of this run: {1}.' -f @($SubscriptionIds).Count, (Get-RdaMetricsEstimateCause -Exception $_.Exception))
+    }
+}
+
+# =============================================================================
 # Network resilience: time limits, network-failure detection and one wait for
 # Azure to come back.
 #

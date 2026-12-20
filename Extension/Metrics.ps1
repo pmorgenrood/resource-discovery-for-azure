@@ -408,7 +408,9 @@ function Get-MetricWorkItemDefCount
     return @($Item).Count
 }
 
-if ($Task -eq 'Processing')
+# -Task 'Estimate' builds the same definitions, from the same lists, and returns
+# their request counts (below) before anything is asked of Azure.
+if ($Task -eq 'Processing' -or $Task -eq 'Estimate')
 {
     function Write-MetricsDiag([string]$Line)
     {
@@ -730,6 +732,67 @@ if ($Task -eq 'Processing')
 
 
     $MetricCount = $MetricDefs.Count
+
+    # -Task 'Estimate' (Get-RdaMetricsRequestEstimate, before a run collects): how many
+    # Azure Monitor requests the resources above ask for, counted with this file's own
+    # lists, Group-MetricDefinition and New-MetricBatchPlan. Nothing is asked of Azure.
+    # A resource can carry a whole number in EstimateWeight: it then stands for that
+    # many resources of its subscription, region, type and kind, which all get the same
+    # definitions. One object per subscription that has definitions:
+    #   Requests       one per group, as the per-resource path sends them;
+    #   BatchRequests  as -UseBatchMetrics plans them: a batch unit holds up to the plan's
+    #                  own MaxResources resources, and a group the batch cannot express
+    #                  stays one request per resource.
+    if ($Task -eq 'Estimate')
+    {
+        $EstimateOf = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $EstimateSubIds = [System.Collections.Generic.List[string]]::new()
+        foreach ($Resource in $Resources)
+        {
+            if ($null -eq $Resource -or [string]::IsNullOrEmpty([string]$Resource.Id)) { continue }
+            $Weight = if ($null -ne $Resource.PSObject.Properties['EstimateWeight']) { [long]$Resource.EstimateWeight } else { 1 }
+            $EstimateOf[([string]$Resource.Id).TrimEnd('/')] = [pscustomobject]@{ SubscriptionId = [string]$Resource.subscriptionId; Weight = $Weight }
+            if (-not [string]::IsNullOrEmpty([string]$Resource.subscriptionId)) { $EstimateSubIds.Add([string]$Resource.subscriptionId) }
+        }
+        $EstimateGroups = if ($MetricCount -gt 0) { Group-MetricDefinition -MetricDefs $MetricDefs } else { [System.Collections.Generic.List[object]]::new() }
+        $EstimatePlan = New-MetricBatchPlan -MetricGroups $EstimateGroups -AllowedSubscriptionIds $EstimateSubIds
+        # The plan's own batch size: the default of its -MaxResources.
+        $EstimateBatchSize = [int](@((Get-Command -Name 'New-MetricBatchPlan').ScriptBlock.Ast.Body.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'MaxResources' })[0].DefaultValue.Value)
+        $EstimateBySub = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $EstimateRow = {
+            param([string]$SubId)
+            if (-not $EstimateBySub.ContainsKey($SubId)) { $EstimateBySub[$SubId] = [pscustomobject]@{ SubscriptionId = $SubId; Requests = [long]0; BatchRequests = [long]0 } }
+            $EstimateBySub[$SubId]
+        }
+        foreach ($Group in $EstimateGroups)
+        {
+            $Entry = $EstimateOf[([string]$Group[0].Id).TrimEnd('/')]
+            $Row = & $EstimateRow $Entry.SubscriptionId
+            $Row.Requests += $Entry.Weight
+        }
+        # Units that share a key are one run of batches: their resources are counted together.
+        $EstimateUnits = [ordered]@{}
+        foreach ($Item in $EstimatePlan)
+        {
+            if ($Item -is [System.Array])
+            {
+                $Entry = $EstimateOf[([string]$Item[0].Id).TrimEnd('/')]
+                $Row = & $EstimateRow $Entry.SubscriptionId
+                $Row.BatchRequests += $Entry.Weight
+                continue
+            }
+            $UnitKey = '{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}' -f $Item.SubscriptionId, $Item.Region, $Item.Namespace, ((@($Item.MetricNames) | ForEach-Object { $_.ToLowerInvariant() } | Sort-Object) -join ','), $Item.Aggregation, $Item.Interval, $Item.StartTime, $Item.EndTime
+            if (-not $EstimateUnits.Contains($UnitKey)) { $EstimateUnits[$UnitKey] = [pscustomobject]@{ SubscriptionId = [string]$EstimateOf[[string]$Item.ResourceIds[0]].SubscriptionId; Resources = [long]0 } }
+            foreach ($UnitResourceId in $Item.ResourceIds) { $EstimateUnits[$UnitKey].Resources += $EstimateOf[[string]$UnitResourceId].Weight }
+        }
+        foreach ($Unit in $EstimateUnits.Values)
+        {
+            $Row = & $EstimateRow $Unit.SubscriptionId
+            $Row.BatchRequests += [long][math]::Ceiling($Unit.Resources / [double]$EstimateBatchSize)
+        }
+        return @($EstimateBySub.Values)
+    }
+
     $WarningPreference = "SilentlyContinue"
     $MetricAzContext = $null
 

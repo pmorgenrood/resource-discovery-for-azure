@@ -1510,3 +1510,146 @@ Describe 'Microsoft.Insights is never registered without -UseBatchMetrics and a 
         }
     }
 }
+
+Describe 'The request estimate counts what the metrics step sends' {
+
+    BeforeAll {
+        # The rows Resource Graph gives for the estimate's query (Get-RdaMetricsEstimateQuery) over
+        # these resources: per subscription, 'count|region|type|owner|master|kind' for each group.
+        function ConvertTo-EstimateData
+        {
+            param([object[]]$Resources)
+            $Types = @(Get-RdaMetricsResourceTypes)
+            $Rows = [ordered]@{}
+            foreach ($Resource in $Resources)
+            {
+                $Type = ([string]$Resource.TYPE).ToLowerInvariant()
+                if ($Types -notcontains $Type) { continue }
+                $Kind = if ($Type -in 'microsoft.sql/servers/databases', 'microsoft.web/sites') { ([string]$Resource.kind).ToLowerInvariant() } else { '' }
+                $Owner = if ($Type -eq 'microsoft.compute/disks' -and -not [string]::IsNullOrEmpty([string]$Resource.ManagedBy)) { '1' } else { '0' }
+                $Master = if ($Type -eq 'microsoft.sql/servers/databases' -and [string]$Resource.Name -eq 'master') { '1' } else { '0' }
+                $SubId = [string]$Resource.subscriptionId
+                if (-not $Rows.Contains($SubId)) { $Rows[$SubId] = [ordered]@{} }
+                $Key = '{0}|{1}|{2}|{3}|{4}' -f ([string]$Resource.Location).ToLowerInvariant(), $Type, $Owner, $Master, $Kind
+                $Rows[$SubId][$Key] = 1 + [int]$Rows[$SubId][$Key]
+            }
+            return @(foreach ($SubId in $Rows.Keys) { [pscustomobject]@{ subscriptionId = $SubId; Rows = @(foreach ($Key in $Rows[$SubId].Keys) { '{0}|{1}' -f $Rows[$SubId][$Key], $Key }) } })
+        }
+        function Get-EstimateFor
+        {
+            param([object[]]$Resources)
+            $script:EstimateData = @(ConvertTo-EstimateData -Resources $Resources)
+            Mock Invoke-AzRestMethod -ParameterFilter { $Method -eq 'POST' -and $Path -like '/providers/Microsoft.ResourceGraph/resources*' } -MockWith { [pscustomobject]@{ StatusCode = 200; Content = (@{ data = $script:EstimateData } | ConvertTo-Json -Depth 6) } }
+            return Get-RdaMetricsRequestEstimate -SubscriptionIds $script:SubscriptionId, $script:OtherSubscriptionId -MetricsScript $script:MetricsScript
+        }
+        # What a run of the metrics step sent: the per-resource requests of its summary line, and with
+        # -UseBatchMetrics the getBatch requests of its batch line added to them.
+        function Get-SentRequests
+        {
+            param($Run)
+            $Plain = @($Run.DebugLines | ForEach-Object { if ($_ -match 'Azure Monitor requests: (\d+) for \d+ metric definition') { [int]$Matches[1] } })
+            $Batch = @($Run.DebugLines | ForEach-Object { if ($_ -match 'Metrics batch \(-UseBatchMetrics\): (\d+) getBatch request') { [int]$Matches[1] } })
+            $Plain.Count | Should -Be 1
+            return [pscustomobject]@{ PerResource = $Plain[0]; Batch = $(if ($Batch.Count -eq 1) { $Batch[0] } else { 0 }) }
+        }
+        $Many = { param([int]$Count, [scriptblock]$Make) @(for ($Index = 1; $Index -le $Count; $Index++) { & $Make $Index }) }
+        # Subscription A: 54 virtual machines in two regions, 101 disks with an owner and 4 without,
+        # 53 databases of three kinds and master, 3 function apps and 2 web apps, and a type with no metrics.
+        $script:EstimateA = @(
+            (& $Many 52 { param($Index) New-TestResource -Type 'microsoft.compute/virtualmachines' -Provider 'Microsoft.Compute/virtualMachines' -Name ('vm-we-{0:D3}' -f $Index) })
+            (& $Many 2 { param($Index) New-TestResource -Type 'microsoft.compute/virtualmachines' -Provider 'Microsoft.Compute/virtualMachines' -Name ('vm-ne-{0:D3}' -f $Index) -Location 'northeurope' })
+            (& $Many 101 { param($Index) New-TestDisk -Name ('disk-{0:D3}' -f $Index) })
+            (& $Many 4 { param($Index) New-TestResource -Type 'microsoft.compute/disks' -Provider 'Microsoft.Compute/disks' -Name ('free-disk-{0:D3}' -f $Index) })
+            (& $Many 48 { param($Index) New-TestResource -Type 'microsoft.sql/servers/databases' -Provider 'Microsoft.Sql/servers/sql-test/databases' -Name ('db-dtu-{0:D3}' -f $Index) -Kind 'v12.0,user' })
+            (& $Many 3 { param($Index) New-TestResource -Type 'microsoft.sql/servers/databases' -Provider 'Microsoft.Sql/servers/sql-test/databases' -Name ('db-vcore-{0:D3}' -f $Index) -Kind 'v12.0,user,vcore' })
+            (& $Many 2 { param($Index) New-TestResource -Type 'microsoft.sql/servers/databases' -Provider 'Microsoft.Sql/servers/sql-test/databases' -Name ('db-serverless-{0:D3}' -f $Index) -Kind 'v12.0,user,vcore,serverless' })
+            (New-TestResource -Type 'microsoft.sql/servers/databases' -Provider 'Microsoft.Sql/servers/sql-test/databases' -Name 'master' -Kind 'v12.0,system')
+            (& $Many 3 { param($Index) New-TestResource -Type 'microsoft.web/sites' -Provider 'Microsoft.Web/sites' -Name ('func-{0:D3}' -f $Index) -Kind 'functionapp,linux' })
+            (& $Many 2 { param($Index) New-TestResource -Type 'microsoft.web/sites' -Provider 'Microsoft.Web/sites' -Name ('web-{0:D3}' -f $Index) -Kind 'app,linux' })
+            (New-TestResource -Type 'microsoft.storage/storageaccounts' -Provider 'Microsoft.Storage/storageAccounts' -Name 'stor01')
+        ) | ForEach-Object { $_ }
+        # Subscription B: one or two of each other type, 51 disks, and a registry in the region 'global', which the batch
+        # plan keeps one request for each resource.
+        $OtherSub = @{ SubscriptionId = $script:OtherSubscriptionId }
+        $script:EstimateB = @(
+            (& $Many 2 { param($Index) New-TestResource -Type 'microsoft.compute/virtualmachinescalesets' -Provider 'Microsoft.Compute/virtualMachineScaleSets' -Name ('vmss-{0:D3}' -f $Index) @OtherSub })
+            (New-TestResource -Type 'microsoft.documentdb/databaseaccounts' -Provider 'Microsoft.DocumentDB/databaseAccounts' -Name 'cosmos-01' @OtherSub)
+            (& $Many 2 { param($Index) New-TestResource -Type 'microsoft.dbforpostgresql/flexibleservers' -Provider 'Microsoft.DBforPostgreSQL/flexibleServers' -Name ('pgflex-{0:D3}' -f $Index) @OtherSub })
+            (New-TestResource -Type 'microsoft.dbformysql/flexibleservers' -Provider 'Microsoft.DBforMySQL/flexibleServers' -Name 'myflex-01' @OtherSub)
+            (New-TestResource -Type 'microsoft.dbformariadb/servers' -Provider 'Microsoft.DBforMariaDB/servers' -Name 'maria-01' @OtherSub)
+            (New-TestResource -Type 'microsoft.dbforpostgresql/servers' -Provider 'Microsoft.DBforPostgreSQL/servers' -Name 'pg-01' @OtherSub)
+            (New-TestResource -Type 'microsoft.dbformysql/servers' -Provider 'Microsoft.DBforMySQL/servers' -Name 'my-01' @OtherSub)
+            (& $Many 51 { param($Index) New-TestDisk -Name ('disk-b-{0:D3}' -f $Index) @OtherSub })
+            (New-TestResource -Type 'microsoft.containerregistry/registries' -Provider 'Microsoft.ContainerRegistry/registries' -Name 'acr01' @OtherSub)
+            (New-TestResource -Type 'microsoft.containerregistry/registries' -Provider 'Microsoft.ContainerRegistry/registries' -Name 'acrglobal' -Location 'global' @OtherSub)
+        ) | ForEach-Object { $_ }
+    }
+
+    It 'gives each subscription the requests the per-resource path and the batch path send for the same resources' {
+        $Estimate = Get-EstimateFor -Resources (@($script:EstimateA) + @($script:EstimateB))
+        $Estimate.Skipped | Should -BeNullOrEmpty
+        @($Estimate.Subscriptions).Count | Should -Be 2
+        $Cases = @(
+            @{ Name = 'a'; SubscriptionId = $script:SubscriptionId; Resources = $script:EstimateA; ByHand = 426; BatchByHand = 19 }
+            @{ Name = 'b'; SubscriptionId = $script:OtherSubscriptionId; Resources = $script:EstimateB; ByHand = 73; BatchByHand = 20 }
+        )
+        foreach ($Case in $Cases)
+        {
+            $Counted = @($Estimate.Subscriptions | Where-Object { $_.SubscriptionId -eq $Case.SubscriptionId })[0]
+            # The per-resource path: every Get-AzMetric call is one request of the summary line.
+            $Plain = Invoke-MetricsRun -Resources $Case.Resources -RunName ('estimate-plain-' + $Case.Name)
+            $PlainSent = Get-SentRequests -Run $Plain
+            $PlainSent.PerResource | Should -Be $Plain.Calls.Count
+            $Counted.Requests | Should -Be $PlainSent.PerResource -Because ('subscription ' + $Case.Name)
+            # The batch path: the getBatch requests, and the per-resource requests of what it cannot express.
+            $Batch = Invoke-MetricsRun -Resources $Case.Resources -RunName ('estimate-batch-' + $Case.Name) -Batch
+            $BatchSent = Get-SentRequests -Run $Batch
+            $BatchSent.Batch | Should -Be $Batch.Posts.Count
+            $BatchSent.PerResource | Should -Be $Batch.Calls.Count
+            $Counted.BatchRequests | Should -Be ($BatchSent.Batch + $BatchSent.PerResource) -Because ('subscription ' + $Case.Name)
+            # The same numbers, worked out by hand from the type lists (see the comment below).
+            $Counted.Requests | Should -Be $Case.ByHand
+            $Counted.BatchRequests | Should -Be $Case.BatchByHand
+        }
+        # By hand, subscription A. Per resource: 54 machines x 2 requests (two aggregations) = 108;
+        # 101 disks x 1 = 101; 51 databases x 4 + 2 serverless x 5 = 214; 3 function apps x 1 = 3; 426.
+        # In batches of up to 50 that share region, type, metric names, window, grain and aggregation:
+        # machines 2 x 2 (52 in one region) + 2 x 1 (2 in the other) = 6; disks 3; databases 9 (the DTU
+        # and vCore names differ in two groups: 1 + 1 + 1 + 1; all 53 share two groups: 2 + 2; serverless
+        # 1); function apps 1; 19. Subscription B: 4 + 4 + 4 + 2 + 2 + 2 + 2 + 51 + 1 + 1 = 73, and
+        # 2 + 4 + 2 + 2 + 2 + 2 + 2 + 2 + 1 + 1 (the registry in 'global', one request of its own) = 20.
+
+        # The lines for these numbers: under the threshold nothing is suggested.
+        Get-RdaMetricsEstimateLine -Subscriptions $Estimate.Subscriptions -UseBatchMetrics $false -Cloud 'AzureCloud' | Should -BeExactly 'Metrics: about 499 Azure Monitor requests in 2 subscriptions (largest: 426).'
+        Get-RdaMetricsEstimateLine -Subscriptions $Estimate.Subscriptions -UseBatchMetrics $true -Cloud 'AzureCloud' | Should -BeExactly 'Metrics: about 39 Azure Monitor requests in 2 subscriptions (largest: 20).'
+    }
+
+    It 'counts a function app on a Flex Consumption plan as any other: the same per-resource requests, and one batch request fewer where both kinds share a region' {
+        $Plan = New-TestResource -Type 'microsoft.web/serverfarms' -Provider 'Microsoft.Web/serverfarms' -Name 'plan-flex'
+        $Plan | Add-Member -NotePropertyName sku -NotePropertyValue ([pscustomobject]@{ name = 'FC1'; tier = 'FlexConsumption' })
+        $Flex = New-TestResource -Type 'microsoft.web/sites' -Provider 'Microsoft.Web/sites' -Name 'func-flex' -Kind 'functionapp,linux'
+        $Flex | Add-Member -NotePropertyName properties -NotePropertyValue ([pscustomobject]@{ serverFarmId = $Plan.Id })
+        $Other = New-TestResource -Type 'microsoft.web/sites' -Provider 'Microsoft.Web/sites' -Name 'func-plain' -Kind 'functionapp,linux'
+        $Other | Add-Member -NotePropertyName properties -NotePropertyValue ([pscustomobject]@{ serverFarmId = $null })
+        $Resources = @($Plan, $Flex, $Other)
+
+        $Counted = @((Get-EstimateFor -Resources $Resources).Subscriptions)[0]
+        $Plain = Get-SentRequests -Run (Invoke-MetricsRun -Resources $Resources -RunName 'estimate-flex-plain')
+        $Batch = Get-SentRequests -Run (Invoke-MetricsRun -Resources $Resources -RunName 'estimate-flex-batch' -Batch)
+
+        $Plain.PerResource | Should -Be 2
+        $Counted.Requests | Should -Be 2
+        ($Batch.Batch + $Batch.PerResource) | Should -Be 2
+        $Counted.BatchRequests | Should -Be 1
+    }
+
+    It 'counts with the batch size of the batch plan itself' {
+        # 51 disks are two batches of the plan (50 and 1); the estimate reads the plan's own size.
+        $Disks = @(1..51 | ForEach-Object { New-TestDisk -Name ('disk-size-{0:D3}' -f $_) })
+        $Counted = @((Get-EstimateFor -Resources $Disks).Subscriptions)[0]
+        $Counted.Requests | Should -Be 51
+        $Counted.BatchRequests | Should -Be 2
+        $Plan = [System.Management.Automation.Language.Parser]::ParseFile($script:MetricsScript, [ref]$null, [ref]$null).FindAll({ param($N) $N -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $N.Name -eq 'New-MetricBatchPlan' }, $true)[0]
+        @($Plan.Body.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'MaxResources' })[0].DefaultValue.Value | Should -Be 50
+    }
+}
