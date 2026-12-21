@@ -134,13 +134,20 @@ Describe 'Invoke-RdaBeforeAfter helpers' {
     }
 
     It 'stops with advice when the After branch is not on GitHub, and deletes the code folder' {
+        # GitHub and the Az module check are stand-ins: GitHub answers 404 for the branch, so no network is used.
+        Mock Invoke-WebRequest { throw [Microsoft.PowerShell.Commands.HttpResponseException]::new('Response status code does not indicate success: 404 (Not Found).', [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::NotFound)) }
+        Mock Invoke-RdaAzModuleCheck { [pscustomobject]@{ Ok = $true; Modules = @() } }
+        Mock Import-Module { } -ParameterFilter { $Name -eq 'Az.Accounts' }
         $D = Join-Path $TestDrive 'o3'
         $Bz = Join-Path $TestDrive 'before-code.zip'
         $T = Join-Path $TestDrive 'bt'; New-Item -ItemType Directory $T | Out-Null; Set-Content (Join-Path $T 'ResourceInventory.ps1') '# stand-in'
         Compress-Archive -Path (Join-Path $T '*') -DestinationPath $Bz
-        $Out = & $script:Pwsh -NoProfile -NonInteractive -File $script:Customer -TenantID $script:S1 -SubscriptionID $script:S1 -OutputDirectory $D -BeforeCodePath $Bz -AfterBranch 'no-such-branch-for-this-test' 2>&1
-        $LASTEXITCODE | Should -Be 1
-        ($Out -join "`n") | Should -Match 'all-fixes-2026-11-02'
+        $Out = @(Invoke-RdaBeforeAfter -TenantID $script:S1 -SubscriptionID $script:S1 -OutputDirectory $D -BeforeCodePath $Bz -AfterBranch 'no-such-branch-for-this-test' 6>&1)
+        @($Out | Where-Object { $_ -is [int] }) | Should -Be @(1)
+        $Text = @($Out | Where-Object { $_ -isnot [int] } | ForEach-Object { [string]$_ }) -join "`n"
+        $Text | Should -Match ([regex]::Escape("Branch 'no-such-branch-for-this-test' was not found on github.com/pmorgenrood/resource-discovery-for-azure."))
+        $Text | Should -Match 'Try -AfterBranch all-fixes-2026-11-02'
+        Should -Invoke Invoke-WebRequest -Times 1 -Exactly
         Test-Path (Join-Path $D 'code') | Should -BeFalse
     }
 
