@@ -1706,6 +1706,29 @@ Describe 'What the README and the run say to do when a run without -Resume conti
         $script:AdviceSection | Should -Not -Match 'a clean run deletes it'
     }
 
+    It 'the README names -Resume and the days of -ResumeMaxAgeDays wherever it says how to continue a run, as the Ctrl+C line does' {
+        $Readme = $script:AdviceReadme -join "`n"
+        # The days the README names are the wrapper's default.
+        $script:AdviceWrapperText | Should -Match ([regex]::Escape('[int]$ResumeMaxAgeDays = 7,'))
+        $Said = [ordered]@{
+            # The first lines on carrying on, at the top of the README.
+            'run the same command without `-Fresh` or `-ResumeFailedOnly`, with `-Resume`: it continues the unfinished run at any age, skipping the subscriptions that already finished, and says so on its first lines. The same command without `-Resume` continues it too, but only until the unfinished run started more than 7 days ago (by default; `-ResumeMaxAgeDays`); after that it starts a new run, which collects every subscription again. To start over instead, run it with `-Fresh` in place of `-Resume`.' = 1
+            # A -SubscriptionID run and a -Service run.
+            'to continue it, run the same command without `-Fresh` or `-ResumeFailedOnly`, with `-Resume` (without `-Resume`, the same command continues it only until it started more than 7 days ago (by default; `-ResumeMaxAgeDays`), and then starts a new run).' = 2
+            # The section on resuming, with its command. The days count from the first start of the unfinished run
+            # (a run that continues it keeps that start), and -ResumeFailedOnly continues it at any age.
+            ('Running the same command without `-Fresh` or `-ResumeFailedOnly`, with `-Resume`, continues the run at any age:' + "`n`n" + '```powershell' + "`n" + './Run-AllSubscriptions.ps1 -TenantID "12345678-1234-1234-1234-123456789012" -Resume' + "`n" + '```' + "`n`n" + 'A run with none of `-Resume`, `-ResumeFailedOnly` or `-Fresh` continues the run only within 7 days (by default; `-ResumeMaxAgeDays`) of when it first started; after that it starts a new run, which collects every subscription again.') = 1
+            'Every run continues the unfinished run if there is one, as `-Resume` does, until that run started more than `-ResumeMaxAgeDays` days ago (7 by default; see below); `-Resume` is still accepted and continues it at any age.' = 1
+            # The exit code 130 row.
+            'and says to run the same command without `-Fresh` or `-ResumeFailedOnly`, with `-Resume`, which continues the run at any age; without `-Resume` the same command continues it only until it started more than `-ResumeMaxAgeDays` days ago (7 by default), and then starts a new run, which collects every subscription again.' = 1
+        }
+        foreach ($Text in $Said.Keys) { [regex]::Matches($Readme, [regex]::Escape($Text)).Count | Should -Be $Said[$Text] -Because $Text }
+        foreach ($Stale in 'run the same command again: it continues', '`-Resume` is not needed for this', 'to continue it, run the same command again', 'Running the same command again continues the run', 'exactly as `-Resume` does', 'the same command again (without `-Fresh`), or with `-Resume`, continues', 'more than 7 days ago (`-ResumeMaxAgeDays`)', 'more than 7 days ago, `-ResumeMaxAgeDays`,', 'Without `-Resume`, the same command continues the run only until')
+        {
+            $Readme.Contains($Stale) | Should -BeFalse -Because $Stale
+        }
+    }
+
     It 'the README says to start a new run with -Fresh after a failed save of the resume state, as the banner does' {
         $Row = @($script:AdviceExitRows | Where-Object { $_.StartsWith('| `2` |') })
         $Row.Count | Should -Be 1

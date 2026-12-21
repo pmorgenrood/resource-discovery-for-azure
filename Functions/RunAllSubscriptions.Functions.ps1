@@ -103,12 +103,15 @@ function Exit-Wrapper
 # $LASTEXITCODE 130 and the session stays open. A `pwsh -Command` run ends
 # with PowerShell's own code for a stopped command, 1. The caller runs this
 # last in a finally block, after its own cleanup; the resume state written so
-# far is left as it is.
+# far is left as it is. The line names -Resume, which continues the run at any
+# age, and the days (-ResumeMaxAgeDays, $MaxAgeDays) from the first start of
+# the unfinished run after which a run with none of -Resume, -ResumeFailedOnly
+# or -Fresh starts a new run instead (Resolve-RunStart).
 function Exit-WrapperInterrupted
 {
-    param([string]$InventoryRoot, [bool]$OwnsProcessExit)
+    param([string]$InventoryRoot, [bool]$OwnsProcessExit, [int]$MaxAgeDays = 7)
     if (Get-Variable -Name 'WrapperExiting' -Scope Script -ValueOnly -ErrorAction SilentlyContinue) { return }
-    Write-Host ("Interrupted (Ctrl+C) before all subscriptions were processed. The resume state is kept in {0}; to continue, run the same command again (without -Fresh), or with -Resume." -f $InventoryRoot) -ForegroundColor Yellow
+    Write-Host ("Interrupted (Ctrl+C) before all subscriptions were processed. The resume state is kept in {0}; to continue, run the same command without -Fresh or -ResumeFailedOnly, with -Resume. A run with none of -Resume, -ResumeFailedOnly or -Fresh continues it only within {1} day(s) of when the unfinished run first started (-ResumeMaxAgeDays); after that it starts a new run, which collects everything this run covers again." -f $InventoryRoot, $MaxAgeDays) -ForegroundColor Yellow
     # Only marks the code: the process ends once the script has returned, so
     # Exit-Wrapper's clean-up still runs.
     if ($OwnsProcessExit) { $Host.SetShouldExit(130) }
@@ -3561,7 +3564,11 @@ function Write-MissingReportBanner
         [string]$GoneFolder = '',
         # A run that continues this one is not safe (Get-ContinueUnsafe): the
         # one way named is a new run.
-        [switch]$FreshOnly)
+        [switch]$FreshOnly,
+        # -ResumeMaxAgeDays: these days after the first start of the unfinished
+        # run, a run with none of -Resume, -ResumeFailedOnly or -Fresh starts a
+        # new run in place of continuing it, so the line names them.
+        [int]$MaxAgeDays = 7)
     if ($MissingReportCount -le 0) { return }
     if (-not [string]::IsNullOrEmpty($GoneFolder))
     {
@@ -3595,7 +3602,7 @@ function Write-MissingReportBanner
     {
         $Which = if ($AtLimit.Count -gt 0) { 'the others above' } else { 'these subscriptions' }
         $Into = if ($ZipBuilt) { 'carries the other reports into a new consolidated zip' } else { 'builds the consolidated zip' }
-        Write-Host ("The resume state is kept. Run the same command again (without -Fresh), or with -Resume: it collects {0} again and {1}." -f $Which, $Into) -ForegroundColor Red
+        Write-Host ("The resume state is kept. Run the same command without -Fresh or -ResumeFailedOnly, with -Resume: it collects {0} again and {1}. A run with none of -Resume, -ResumeFailedOnly or -Fresh does that only within {2} day(s) of when the unfinished run first started (-ResumeMaxAgeDays); after that it starts a new run, which collects everything this run covers again." -f $Which, $Into, $MaxAgeDays) -ForegroundColor Red
     }
     if ($AtLimit.Count -gt 0)
     {

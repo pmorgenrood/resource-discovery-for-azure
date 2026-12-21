@@ -341,9 +341,10 @@ sys.stdout.write('\nPTY-EXIT %s\n' % code)
     }
 
     function script:Get-InterruptedLine { param([string[]]$Text) @($Text | Where-Object { $_ -like ($script:Line + '*') }) }
+    # The line names -Resume, and the days of -ResumeMaxAgeDays (7, as these runs leave it).
     function script:Format-InterruptedLine
     {
-        'Interrupted (Ctrl+C) before all subscriptions were processed. The resume state is kept in {0}; to continue, run the same command again (without -Fresh), or with -Resume.' -f $script:Root
+        'Interrupted (Ctrl+C) before all subscriptions were processed. The resume state is kept in {0}; to continue, run the same command without -Fresh or -ResumeFailedOnly, with -Resume. A run with none of -Resume, -ResumeFailedOnly or -Fresh continues it only within {1} day(s) of when the unfinished run first started (-ResumeMaxAgeDays); after that it starts a new run, which collects everything this run covers again.' -f $script:Root, 7
     }
 
     # The next two runs after an interrupt: -Resume collects only Sub B and
@@ -444,7 +445,7 @@ Describe 'A run stopped by Ctrl+C before every subscription was processed' -Skip
         script:Get-Called -Prefix 'collected' | Should -Be @('sub-b') -Because 'Sub A was collected by the retry'
     }
 
-    It 'a -ResumeFailedOnly run stopped by Ctrl+C, then the same command again: it ends with exit 2 and names -Resume, which collects the rest' {
+    It 'a -ResumeFailedOnly run stopped by Ctrl+C, then the same -ResumeFailedOnly command again: it ends with exit 2 and names -Resume, which collects the rest' {
         $FailedOnly = @($script:Pwsh, '-NoLogo', '-NoProfile', '-NonInteractive', '-File', $script:Wrapper, '-TenantID', $script:Tenant, '-ParallelStreams', '1', '-SkipMetrics', '-SkipConsumption', '-ResumeFailedOnly')
         # Run 1 is stopped while Sub A is collected: Sub A is on the retry list, Sub B is on no list.
         $Run1 = script:Start-Wrapper -Streams 1 -Hold 'sub-a'
@@ -457,7 +458,8 @@ Describe 'A run stopped by Ctrl+C before every subscription was processed' -Skip
         $First.ExitCode | Should -Be 130 -Because ($First.Text -join ' | ')
         script:Clear-Called
 
-        # The retry of the list is stopped the same way, on Sub A. Its line names the same command first.
+        # The retry of the list is stopped the same way, on Sub A. Its line names the same command without
+        # -ResumeFailedOnly, with -Resume.
         $Run2 = script:Start-Run -Hold 'sub-a' -Command $FailedOnly
         $Deadline = (Get-Date).AddSeconds(120)
         while ((Get-Date) -lt $Deadline -and -not $Run2.Process.HasExited -and (script:Get-Called -Prefix 'collecting') -notcontains 'sub-a') { Start-Sleep -Milliseconds 200 }
@@ -469,7 +471,7 @@ Describe 'A run stopped by Ctrl+C before every subscription was processed' -Skip
         script:Get-InterruptedLine -Text $Second.Text | Should -Be @(script:Format-InterruptedLine) -Because ($Second.Text -join ' | ')
         script:Clear-Called
 
-        # The same command again collects Sub A. Sub B is still on no list, so it is not a clean run, and it names -Resume.
+        # The same -ResumeFailedOnly command again collects Sub A. Sub B is still on no list, so it is not a clean run, and it names -Resume.
         $Again = script:Wait-Run -Started (script:Start-Run -Command $FailedOnly) -TimeoutSeconds 150
         script:Get-Called -Prefix 'collected' | Should -Be @('sub-a') -Because ($Again.Text -join ' | ')
         $Again.ExitCode | Should -Be 2 -Because ($Again.Text -join ' | ')

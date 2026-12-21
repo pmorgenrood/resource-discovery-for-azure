@@ -648,20 +648,25 @@ Describe 'Run-AllSubscriptions.ps1: the end of a run without a consolidated zip'
         $Printed | Should -Contain ('The per-subscription report zips of this run are still on disk under {0}.' -f $InventoryRoot)
     }
 
-    It 'the banner says to run the same command again (without -Fresh), or with -Resume, while the resume state is kept, and only to run again without one' {
+    It 'the banner says to run the same command without -Fresh or -ResumeFailedOnly, with -Resume, and names the days of -ResumeMaxAgeDays, while the resume state is kept, and only to run again without one' {
         $InventoryRoot = Join-Path $TestDrive 'inv'
         New-Item -ItemType Directory -Path $InventoryRoot -Force | Out-Null
         $BundleBuildError = 'x was lost while the run summary was added to it: the zip is not on disk.'
         $ResumeStateFile = Join-Path $TestDrive '.resume-state-e3b98a4da31a.json'
         Set-Content -LiteralPath $ResumeStateFile -Value '{}'
+        # Set-Variable: read only by the lifted block, as the wrapper's parameter.
+        Set-Variable -Name ResumeMaxAgeDays -Value 7
         $Kept = @(. $script:BannerBlock 6>&1 | ConvertTo-Lines)
         $Kept | Should -Contain $BundleBuildError
         $Kept | Should -Contain ('The per-subscription report zips of this run are still on disk under {0}.' -f [string]($InventoryRoot))
-        $Kept | Should -Contain 'Fix the cause (for example, free up disk space), then run the same command again (without -Fresh), or with -Resume: it puts these reports into a new consolidated zip without collecting them again.'
+        $Kept | Should -Contain 'Fix the cause (for example, free up disk space), then run the same command without -Fresh or -ResumeFailedOnly, with -Resume: it puts these reports into a new consolidated zip without collecting them again. A run with none of -Resume, -ResumeFailedOnly or -Fresh does that only within 7 day(s) of when the unfinished run first started (-ResumeMaxAgeDays); after that it starts a new run, which collects everything this run covers again.'
+        # The days the run was given, not the default.
+        Set-Variable -Name ResumeMaxAgeDays -Value 12
+        @(. $script:BannerBlock 6>&1 | ConvertTo-Lines) | Should -Contain 'Fix the cause (for example, free up disk space), then run the same command without -Fresh or -ResumeFailedOnly, with -Resume: it puts these reports into a new consolidated zip without collecting them again. A run with none of -Resume, -ResumeFailedOnly or -Fresh does that only within 12 day(s) of when the unfinished run first started (-ResumeMaxAgeDays); after that it starts a new run, which collects everything this run covers again.'
         Remove-Item -LiteralPath $ResumeStateFile -Force
         $None = @(. $script:BannerBlock 6>&1 | ConvertTo-Lines)
         $None | Should -Contain 'Fix the cause (for example, free up disk space), then run again.'
-        $None | Should -Not -Contain 'Fix the cause (for example, free up disk space), then run the same command again (without -Fresh), or with -Resume: it puts these reports into a new consolidated zip without collecting them again.'
+        @($None | Where-Object { $_ -like 'Fix the cause (for example, free up disk space), then run the same command*' }) | Should -BeNullOrEmpty
     }
 
     It 'the banner names only the -Fresh command, while the resume state is kept, when <Case>' -ForEach @(
@@ -683,7 +688,7 @@ Describe 'Run-AllSubscriptions.ps1: the end of a run without a consolidated zip'
         $Printed = @(. $script:BannerBlock 6>&1 | ConvertTo-Lines)
         $Reason = if ($Why) { $Why } else { Get-FreshOnlyReason }
         $Printed | Should -Contain ('Fix the cause (for example, free up disk space), then start a new run: ./Run-AllSubscriptions.ps1 -TenantID t -Fresh. It collects every subscription again: {0}.' -f $Reason)
-        $Printed | Should -Not -Contain 'Fix the cause (for example, free up disk space), then run the same command again (without -Fresh), or with -Resume: it puts these reports into a new consolidated zip without collecting them again.'
+        @($Printed | Where-Object { $_ -like 'Fix the cause (for example, free up disk space), then run the same command*' }) | Should -BeNullOrEmpty
     }
 
     It 'the banner says how many report zips are gone when the output check found some that are gone by then' {
@@ -761,10 +766,34 @@ Describe 'Run-AllSubscriptions.ps1: the end of a run without a consolidated zip'
         ($Lines -join "`n") | Should -Not -Match 'resume state is kept|could not be named|=== FAILED'
     }
 
-    It 'the report-missing banner is unchanged while the inventory folder is there' {
-        $Lines = @(Write-MissingReportBanner -MissingReports @([pscustomobject]@{ Name = 'sub-a'; Id = 'sub-a' }) -MissingReportCount 1 -ZipBuilt $true -TenantID 't' 6>&1 | ConvertTo-Lines)
+    It 'the report-missing banner, while the inventory folder is there, names -Resume and the days of -ResumeMaxAgeDays' {
+        $Lines = @(Write-MissingReportBanner -MissingReports @([pscustomobject]@{ Name = 'sub-a'; Id = 'sub-a' }) -MissingReportCount 1 -ZipBuilt $true -TenantID 't' -MaxAgeDays 7 6>&1 | ConvertTo-Lines)
         $Lines | Should -Contain '================== FAILED (report missing) =================='
-        $Lines | Should -Contain 'The resume state is kept. Run the same command again (without -Fresh), or with -Resume: it collects these subscriptions again and carries the other reports into a new consolidated zip.'
+        $Lines | Should -Contain 'The resume state is kept. Run the same command without -Fresh or -ResumeFailedOnly, with -Resume: it collects these subscriptions again and carries the other reports into a new consolidated zip. A run with none of -Resume, -ResumeFailedOnly or -Fresh does that only within 7 day(s) of when the unfinished run first started (-ResumeMaxAgeDays); after that it starts a new run, which collects everything this run covers again.'
+        # The days the run was given, not the default.
+        $Lines = @(Write-MissingReportBanner -MissingReports @([pscustomobject]@{ Name = 'sub-a'; Id = 'sub-a' }) -MissingReportCount 1 -ZipBuilt $false -TenantID 't' -MaxAgeDays 12 6>&1 | ConvertTo-Lines)
+        $Lines | Should -Contain 'The resume state is kept. Run the same command without -Fresh or -ResumeFailedOnly, with -Resume: it collects these subscriptions again and builds the consolidated zip. A run with none of -Resume, -ResumeFailedOnly or -Fresh does that only within 12 day(s) of when the unfinished run first started (-ResumeMaxAgeDays); after that it starts a new run, which collects everything this run covers again.'
+    }
+
+    It 'the Ctrl+C line names the days of -ResumeMaxAgeDays it is given, not the default (<Days>)' -ForEach @(@{ Days = 12 }, @{ Days = 1 }) {
+        # Exit-Wrapper ends the run; here it is only counted.
+        Mock Exit-Wrapper { }
+        $Lines = @(Exit-WrapperInterrupted -InventoryRoot '/x/inv' -OwnsProcessExit $false -MaxAgeDays $Days 6>&1 | ConvertTo-Lines)
+        $Lines | Should -Be @(('Interrupted (Ctrl+C) before all subscriptions were processed. The resume state is kept in /x/inv; to continue, run the same command without -Fresh or -ResumeFailedOnly, with -Resume. A run with none of -Resume, -ResumeFailedOnly or -Fresh continues it only within {0} day(s) of when the unfinished run first started (-ResumeMaxAgeDays); after that it starts a new run, which collects everything this run covers again.' -f $Days))
+        Should -Invoke Exit-Wrapper -Times 1 -Exactly -ParameterFilter { $Code -eq 130 }
+    }
+
+    It 'the wrapper gives its -ResumeMaxAgeDays to the report-missing banner and to every Ctrl+C line' {
+        $Calls = @($script:WrapperAst.FindAll({ $args[0] -is [System.Management.Automation.Language.CommandAst] -and $args[0].GetCommandName() -in 'Write-MissingReportBanner', 'Exit-WrapperInterrupted' }, $true))
+        @($Calls | Where-Object { $_.GetCommandName() -eq 'Write-MissingReportBanner' }).Count | Should -Be 1
+        @($Calls | Where-Object { $_.GetCommandName() -eq 'Exit-WrapperInterrupted' }).Count | Should -Be 3
+        foreach ($Call in $Calls)
+        {
+            $Elements = @($Call.CommandElements)
+            $At = @(for ($I = 0; $I -lt $Elements.Count; $I++) { if ($Elements[$I] -is [System.Management.Automation.Language.CommandParameterAst] -and $Elements[$I].ParameterName -eq 'MaxAgeDays') { $I } })
+            $At.Count | Should -Be 1 -Because $Call.Extent.Text
+            $Elements[$At[0] + 1].Extent.Text | Should -BeExactly '$ResumeMaxAgeDays' -Because $Call.Extent.Text
+        }
     }
 
     It 'the other exit codes are unchanged when the zip was built' {

@@ -2690,7 +2690,7 @@ if ($ParallelStreams -le 1)
         }
         finally
         {
-            if (-not $SubscriptionHandled) { Exit-WrapperInterrupted -InventoryRoot $InventoryRoot -OwnsProcessExit $WrapperOwnsProcessExit }
+            if (-not $SubscriptionHandled) { Exit-WrapperInterrupted -InventoryRoot $InventoryRoot -OwnsProcessExit $WrapperOwnsProcessExit -MaxAgeDays $ResumeMaxAgeDays }
         }
 
         # Azure could not be reached for the whole network wait while this sub
@@ -2932,7 +2932,7 @@ else
             }
             finally
             {
-                if (-not $SubscriptionHandled) { Exit-WrapperInterrupted -InventoryRoot $InventoryRoot -OwnsProcessExit $WrapperOwnsProcessExit }
+                if (-not $SubscriptionHandled) { Exit-WrapperInterrupted -InventoryRoot $InventoryRoot -OwnsProcessExit $WrapperOwnsProcessExit -MaxAgeDays $ResumeMaxAgeDays }
             }
             # As in the sequential branch: a run the network stopped is not counted,
             # and is named as not collected only when it kept no report or failed.
@@ -3811,7 +3811,7 @@ else
             {
                 $FoldedStreamFiles = @()
                 $FoldedRecordIds = @()
-                Exit-WrapperInterrupted -InventoryRoot $InventoryRoot -OwnsProcessExit $WrapperOwnsProcessExit
+                Exit-WrapperInterrupted -InventoryRoot $InventoryRoot -OwnsProcessExit $WrapperOwnsProcessExit -MaxAgeDays $ResumeMaxAgeDays
             }
         }
     }
@@ -5259,9 +5259,12 @@ if ($null -ne $BundleBuildError)
     # Only while every report zip of the run is still on disk and a run that
     # continues this one is safe: a gone zip cannot be carried (that run puts
     # its subscription back on the retry list), so then the way is a new run.
+    # A run with none of -Resume, -ResumeFailedOnly or -Fresh starts a new run
+    # once the unfinished run's first start is past -ResumeMaxAgeDays, so the
+    # line names the days.
     elseif ($ResumeStateFile -and (Test-Path -LiteralPath $ResumeStateFile -PathType Leaf) -and $GoneZips.Count -eq 0 -and -not $ContinueUnsafe)
     {
-        Write-Host "Fix the cause (for example, free up disk space), then run the same command again (without -Fresh), or with -Resume: it puts these reports into a new consolidated zip without collecting them again." -ForegroundColor Red
+        Write-Host ("Fix the cause (for example, free up disk space), then run the same command without -Fresh or -ResumeFailedOnly, with -Resume: it puts these reports into a new consolidated zip without collecting them again. A run with none of -Resume, -ResumeFailedOnly or -Fresh does that only within {0} day(s) of when the unfinished run first started (-ResumeMaxAgeDays); after that it starts a new run, which collects everything this run covers again." -f $ResumeMaxAgeDays) -ForegroundColor Red
     }
     elseif ($ResumeStateFile -and (Test-Path -LiteralPath $ResumeStateFile -PathType Leaf))
     {
@@ -5343,7 +5346,7 @@ Write-MetricsIncompleteBanner -Entries $Global:MetricsFailedSubs -Advice @(Get-C
 # the others, unless it has now failed 3 runs in a row (then only a run with
 # -RetryLimitReached collects it); sets exit code 2 below.
 # With the inventory folder gone, one line says so instead.
-Write-MissingReportBanner -MissingReports @($MissingReports) -MissingReportCount $MissingReportCount -RetryLimited $RetryLimited -ZipBuilt ($null -ne $OuterZipFile) -TenantID $TenantID -Settings $RetryCommandSettings -GoneFolder $(if ($InventoryFolderGone) { $InventoryRoot } else { '' }) -FreshOnly:$ContinueUnsafe
+Write-MissingReportBanner -MissingReports @($MissingReports) -MissingReportCount $MissingReportCount -RetryLimited $RetryLimited -ZipBuilt ($null -ne $OuterZipFile) -TenantID $TenantID -Settings $RetryCommandSettings -GoneFolder $(if ($InventoryFolderGone) { $InventoryRoot } else { '' }) -FreshOnly:$ContinueUnsafe -MaxAgeDays $ResumeMaxAgeDays
 
 # A save of the resume state that failed this run (Save-CompletedSubscriptionIds
 # warned), with no later save that reached the disk, can leave the file listing

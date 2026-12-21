@@ -123,6 +123,10 @@ Describe 'The commands of the retry-limit summary' {
         $Lines += @(Get-RunReportCoverageLines -Coverage (Get-RunReportCoverage -Visible @($Limited) -RunIds @('sub-a') -InZipIds @() -RetryLimited $Limited))
         $Lines += @(Get-ConsumptionFailedAdvice -Entries @($script:Entry) -FailedAttempts @(& $script:Attempt 3) -TenantID $script:Tenant -Settings $One)
         $Lines += @(script:Get-HostLines { Write-MissingReportBanner -MissingReports @([pscustomobject]@{ Id = 'sub-a'; Name = 'Sub A' }) -MissingReportCount 1 -RetryLimited @(& $script:Attempt 3) -TenantID $script:Tenant -Settings $One })
+        # The banner's line for a missing report not past the limit, with the days after which a run without -Resume starts a new run.
+        $Kept = @(script:Get-HostLines { Write-MissingReportBanner -MissingReports @([pscustomobject]@{ Id = 'sub-a'; Name = 'Sub A' }) -MissingReportCount 1 -TenantID $script:Tenant -Settings $One -MaxAgeDays 7 })
+        @($Kept | Where-Object { $_ -like 'The resume state is kept. Run the same command without -Fresh or -ResumeFailedOnly, with -Resume: *' }).Count | Should -Be 1 -Because 'the line is among the texts checked'
+        $Lines += $Kept
         $Lines += @(Get-RunSummaryLogContent -RetryLimited $Limited -MissingReports @([pscustomobject]@{ Id = 'sub-a'; Name = 'Sub A' }) -MissingReportCount 1 -CommandSettings $One)
         @($Lines | Where-Object { $_ -match 'retry limit reached \(failed' }) | Should -Not -BeNullOrEmpty -Because 'the coverage reason is among the texts checked'
         @($Lines | Where-Object { $_ -match 'every subscription|completed subscriptions|some subscriptions|tenants' }) | Should -BeNullOrEmpty
@@ -343,7 +347,7 @@ Describe 'The ways on at the end of a run when a run that continues it is not sa
         $script:FreshSettings = script:New-Settings -On 'SkipMetrics'
         # A line names a way on that continues the run; the reason a new run is named (Get-FreshOnlyReason) names
         # -ResumeFailedOnly too, so it is taken out first.
-        $script:Wayless = { param([string[]]$Lines) @($Lines | Where-Object { $_.Replace((Get-FreshOnlyReason), '') -match '\./Run-AllSubscriptions\.ps1[^\n]* -Resume' -or $_ -match 'Run the same command again|run the same command again|-ResumeFailedOnly to retry|Re-run with -Resume' }) }
+        $script:Wayless = { param([string[]]$Lines) @($Lines | Where-Object { $_.Replace((Get-FreshOnlyReason), '') -match '\./Run-AllSubscriptions\.ps1[^\n]* -Resume' -or $_ -match 'Run the same command again|run the same command again|run the same command without -Fresh or -ResumeFailedOnly, with -Resume|-ResumeFailedOnly to retry|Re-run with -Resume' }) }
     }
 
     It 'is not safe when the records only stream summaries hold are in no file, or when the last save of a resume state file that is there failed' {
