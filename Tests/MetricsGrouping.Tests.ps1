@@ -109,6 +109,8 @@ function Get-AzMetric
         'ServerError' { throw "Operation returned an invalid status code 'InternalServerError'" }
         'Throttled' { throw "Operation returned an invalid status code 'TooManyRequests'" }
         'NotFound' { throw "Operation returned an invalid status code 'NotFound'" }
+        # Get-AzMetric's own text around the exception it wraps: that exception's whole text, stack trace included.
+        'WrappedWithStackTrace' { throw [System.Management.Automation.PSInvalidOperationException]::new("Exception type: HttpRequestException, Message: System.Net.Http.HttpRequestException: Operation returned an invalid status code 'ServiceUnavailable'`n   at Microsoft.Azure.Management.Monitor.MetricsOperations.ListWithHttpMessagesAsync()`n   at Microsoft.Azure.Commands.Insights.MonitorCmdletBase.ExecuteCmdlet(), Code: Null, Status code:Null, Reason phrase: Null", [System.Net.Http.HttpRequestException]::new("Operation returned an invalid status code 'ServiceUnavailable'", $null, [System.Net.HttpStatusCode]::ServiceUnavailable)) }
     }
     # RDA_TEST_METRIC_SINGLE_ERROR makes every single-name request fail in a chosen way.
     switch ($(if ($Names.Count -eq 1) { $env:RDA_TEST_METRIC_SINGLE_ERROR } else { '' }))
@@ -565,6 +567,17 @@ Describe 'Metrics.ps1 fallback when Azure rejects a grouped request' {
             @($Run.DebugLines | Where-Object { $_ -match ('  Error idx=[0-9]+ .*/{0} interval=.* attempts=4 .*InternalServerError' -f [regex]::Escape($Name)) }).Count | Should -Be 1
         }
         @($Run.DebugLines | Where-Object { $_ -match 'Azure Monitor requests: 1 for 4 metric definition\(s\), of which 0 single-metric fallback request\(s\)' }).Count | Should -Be 1
+    }
+
+    It 'writes the reason of a request that kept failing on one debug-log line, without the stack trace Get-AzMetric puts in its message' {
+        $Run = Invoke-MetricsRun -Resources @($script:Disk) -RunName 'failure-text-one-line' -MultiError 'WrappedWithStackTrace'
+
+        @($Run.Calls | Where-Object { @($_.MetricName).Count -eq 4 }).Count | Should -Be 4
+        foreach ($Name in $script:DiskMetricNames)
+        {
+            @($Run.DebugLines | Where-Object { $_ -match ("  Error idx=[0-9]+ .*/{0} interval=.* attempts=4 [0-9.,]+s Get-AzMetric failed after 4 attempt\(s\): Operation returned an invalid status code 'ServiceUnavailable'$" -f [regex]::Escape($Name)) }).Count | Should -Be 1 -Because ($Run.DebugLines -join "`n")
+        }
+        @($Run.DebugLines | Where-Object { $_ -match '^\s+at ' -or $_.Contains('Status code:Null') }).Count | Should -Be 0 -Because ($Run.DebugLines -join "`n")
     }
 
     It 'retries a throttled grouped request and does not fall back to one request per metric' {

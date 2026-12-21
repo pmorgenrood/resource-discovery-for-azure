@@ -2034,6 +2034,126 @@ function Add-MetricRecord
                     return 'other error'
                 }
 
+                # One line for the debug log about a failed Get-AzMetric attempt. Get-AzMetric
+                # reports an Azure Monitor error as an exception whose message holds the SDK
+                # exception's full text, stack trace included, with "Code: Null, Status
+                # code:Null". The SDK exception it wraps carries Azure's answer: the HTTP status
+                # (Response.StatusCode) and Azure's own error code and message (Body, else the
+                # JSON in Response.Content). So that exception is looked for in the chain
+                # (inner exceptions and a wrapped error record's exception, outermost first, at
+                # most 10). With no HTTP answer in the chain (a network or client failure) the
+                # text is the message of the first exception that is not PowerShell's own and the
+                # messages under it, outer first, joined with ' -> ' (for a timeout: the
+                # HttpClient reason, then the socket's), without stack traces; if they are all
+                # empty, the deepest message that is not. Either way only one line is kept.
+                function Get-MetricFailureText
+                {
+                    param([System.Exception]$Exception)
+
+                    $Chain = [System.Collections.Generic.List[object]]::new()
+                    $Innermost = $null
+                    $InnermostDepth = -1
+                    $FirstMessage = $null
+                    $Pending = [System.Collections.Generic.Queue[object]]::new()
+                    $Pending.Enqueue(@($Exception, 0))
+                    while ($Pending.Count -gt 0 -and $Chain.Count -lt 10)
+                    {
+                        $Ex, $Depth = $Pending.Dequeue()
+                        if ($null -eq $Ex) { continue }
+                        $Chain.Add($Ex)
+                        $HasMessage = -not [string]::IsNullOrWhiteSpace([string]$Ex.Message)
+                        if ($HasMessage -and $null -eq $FirstMessage) { $FirstMessage = [string]$Ex.Message }
+                        if ($HasMessage -and $Depth -gt $InnermostDepth) { $Innermost = $Ex; $InnermostDepth = $Depth }
+                        if ($Ex -is [System.AggregateException])
+                        {
+                            foreach ($Inner in $Ex.InnerExceptions) { $Pending.Enqueue(@($Inner, ($Depth + 1))) }
+                        }
+                        else
+                        {
+                            $Pending.Enqueue(@($Ex.InnerException, ($Depth + 1)))
+                        }
+                        # An error record's exception, unless it is the exception itself or only a
+                        # copy of its message (ParentContainsErrorRecordException).
+                        if ($null -ne $Ex.PSObject.Properties['ErrorRecord'] -and $null -ne $Ex.ErrorRecord -and -not [object]::ReferenceEquals($Ex.ErrorRecord.Exception, $Ex) -and $Ex.ErrorRecord.Exception -isnot [System.Management.Automation.ParentContainsErrorRecordException])
+                        {
+                            $Pending.Enqueue(@($Ex.ErrorRecord.Exception, ($Depth + 1)))
+                        }
+                    }
+                    $Text = $null
+                    foreach ($Ex in $Chain)
+                    {
+                        $Response = if ($null -ne $Ex.PSObject.Properties['Response']) { $Ex.Response } else { $null }
+                        if ($null -eq $Response -or $null -eq $Response.PSObject.Properties['StatusCode'] -or $null -eq $Response.StatusCode) { continue }
+
+                        $Status = $Response.StatusCode
+                        $Text = if ($Status -is [System.Enum] -and [System.Enum]::IsDefined($Status.GetType(), $Status)) { 'HTTP {0} {1}' -f [int]$Status, $Status } elseif ($Status -is [System.Enum]) { 'HTTP {0}' -f [int]$Status } else { 'HTTP ' + [string]$Status }
+
+                        $Code = $null
+                        $Message = $null
+                        $Body = if ($null -ne $Ex.PSObject.Properties['Body']) { $Ex.Body } else { $null }
+                        if ($null -ne $Body)
+                        {
+                            if ($null -ne $Body.PSObject.Properties['Code']) { $Code = [string]$Body.Code }
+                            if ($null -ne $Body.PSObject.Properties['Message']) { $Message = [string]$Body.Message }
+                        }
+                        if ([string]::IsNullOrWhiteSpace($Code) -and [string]::IsNullOrWhiteSpace($Message) -and $null -ne $Response.PSObject.Properties['Content'] -and -not [string]::IsNullOrWhiteSpace([string]$Response.Content))
+                        {
+                            # Azure's error JSON: {"code":..,"message":..}, or the same under "error".
+                            try
+                            {
+                                $Json = [string]$Response.Content | ConvertFrom-Json -ErrorAction Stop
+                                if ($null -ne $Json.PSObject.Properties['error'] -and $null -ne $Json.error) { $Json = $Json.error }
+                                if ($null -ne $Json.PSObject.Properties['code']) { $Code = [string]$Json.code }
+                                if ($null -ne $Json.PSObject.Properties['message']) { $Message = [string]$Json.message }
+                            }
+                            catch
+                            {
+                                $Code = $null
+                                $Message = $null
+                            }
+                        }
+                        if (-not [string]::IsNullOrWhiteSpace($Code)) { $Text += ', Azure error ' + $Code }
+                        if (-not [string]::IsNullOrWhiteSpace($Message)) { $Text += ': ' + $Message }
+                        break
+                    }
+                    if ($null -eq $Text)
+                    {
+                        # The exception Get-AzMetric's wrapper wraps: the first one that is not a
+                        # PowerShell type. Then its own inner exceptions, each message once.
+                        $Wrapped = $null
+                        foreach ($Ex in $Chain)
+                        {
+                            if (-not $Ex.GetType().FullName.StartsWith('System.Management.Automation.', [System.StringComparison]::Ordinal)) { $Wrapped = $Ex; break }
+                        }
+                        # Depth first, so each branch of an AggregateException is followed down
+                        # before the next one.
+                        $Parts = [System.Collections.Generic.List[string]]::new()
+                        $Walk = [System.Collections.Generic.Stack[object]]::new()
+                        if ($null -ne $Wrapped) { $Walk.Push($Wrapped) }
+                        while ($Walk.Count -gt 0 -and $Parts.Count -lt 10)
+                        {
+                            $Ex = $Walk.Pop()
+                            # A stack trace and everything after it are dropped.
+                            $Part = (([string]$Ex.Message) -split '\r?\n\s+at ', 2)[0].Trim()
+                            if ($Part.Length -gt 0 -and -not $Parts.Contains($Part)) { $Parts.Add($Part) }
+                            $Inners = if ($Ex -is [System.AggregateException]) { @($Ex.InnerExceptions) } else { @($Ex.InnerException) }
+                            for ($k = $Inners.Count - 1; $k -ge 0; $k--) { if ($null -ne $Inners[$k]) { $Walk.Push($Inners[$k]) } }
+                        }
+                        if ($Parts.Count -gt 0)
+                        {
+                            $Text = [string]::Join(' -> ', $Parts)
+                        }
+                        else
+                        {
+                            $Text = if ($null -ne $Innermost) { [string]$Innermost.Message } else { [string]$FirstMessage }
+                            $Text = ($Text -split '\r?\n\s+at ', 2)[0]
+                        }
+                    }
+
+                    # One line: any line break becomes a space.
+                    return (($Text -replace '\s*(\r\n|\r|\n)\s*', ' ').Trim())
+                }
+
                 # One Get-AzMetric request with the per-call timeout and retry/backoff.
                 # Returns the outcome rather than throwing, so the caller decides how a
                 # failure is recorded for each definition. BadRequest is true when the
@@ -2159,6 +2279,9 @@ function Add-MetricRecord
                                         # For the network wait's first line on the main thread.
                                         $NetworkRetryFailureQueue.Enqueue($_.Exception)
                                     }
+                                    # The checks above read the message as Get-AzMetric gave it; the
+                                    # debug log gets one line. Should building it fail, that message is kept.
+                                    try { $LastError = Get-MetricFailureText -Exception $_.Exception } catch { $null = $_ }
                                 }
                                 finally
                                 {
