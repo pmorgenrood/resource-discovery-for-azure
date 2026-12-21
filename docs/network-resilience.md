@@ -58,6 +58,18 @@ These failures do **not** start the network wait. Each keeps the retries its cal
 The failure is read from the error's type and code, which are the same on
 Windows, Linux and macOS. The message text is read only when the error carries no code.
 
+On PowerShell 7.0 to 7.3 (.NET Core 3.1 to .NET 7) a TLS handshake cut off by a
+lost link carries no code: it is read from the error's types and source, an
+[IOException](https://learn.microsoft.com/en-us/dotnet/api/system.io.ioexception)
+of the TLS layer inside the HTTP client's
+[HttpRequestException](https://learn.microsoft.com/en-us/dotnet/api/system.net.http.httprequestexception),
+with no
+[AuthenticationException](https://learn.microsoft.com/en-us/dotnet/api/system.security.authentication.authenticationexception)
+(a certificate, trust or protocol rule). On those versions an answer on the TLS
+port that is no TLS at all (for example a plain HTTP page of a captive portal)
+has the same form, so it starts the network wait too; on PowerShell 7.4 it is a
+TLS failure, which does not.
+
 Behind a proxy, a refusal by the proxy is an answer of the proxy, not a lost
 network, so it is not waited for: check that PowerShell reaches Azure through the
 proxy before a long run. The HTTP client takes the proxy from the `HTTPS_PROXY`,

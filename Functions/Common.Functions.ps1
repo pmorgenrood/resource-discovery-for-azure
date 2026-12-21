@@ -4173,11 +4173,17 @@ function Global:Test-RdaBoundedTimeout
 # from 100 to 599 (Azure.RequestFailedException.Status: "Gets the HTTP status code of
 # the response. Returns 0 if response was not received",
 # https://learn.microsoft.com/en-us/dotnet/api/azure.requestfailedexception.status);
-# a TimeoutException or a TaskCanceledException anywhere in the chain counts as a
-# lost network, whatever raised it: the HTTP client cancels a request that got no
-# answer in time with a TaskCanceledException, and the sign-in library's timeout
-# carries one (above). So a local timeout or a cancelled task of another origin
-# reads as a lost network too.
+# a TimeoutException or an OperationCanceledException (a TaskCanceledException is
+# one) anywhere in the chain counts as a lost network, whatever raised it: the
+# HTTP client cancels a request that got no answer in time with one, on .NET Core
+# 3.1 (PowerShell 7.0) a bare OperationCanceledException with no inner error, as
+# when a TLS handshake stalls
+# (https://learn.microsoft.com/en-us/dotnet/api/system.net.http.httpclient.getasync),
+# and the sign-in library's timeout carries one (above). So a local timeout or a
+# cancelled task of another origin reads as a lost network too. A stop of the
+# pipeline (Ctrl+C or Stop(): a PipelineStoppedException anywhere in the chain,
+# https://learn.microsoft.com/en-us/dotnet/api/system.management.automation.pipelinestoppedexception)
+# is no network failure, whatever else the chain holds.
 # Given an error record (what a catch block holds in $_), it reads the exception
 # the record holds; given anything that is no exception, it returns false.
 # It calls Get-RdaExceptionChain only (see the comment above that function).
@@ -4187,6 +4193,7 @@ function Global:Test-RdaNetworkFailure
     if ($Exception -is [System.Management.Automation.ErrorRecord]) { $Exception = $Exception.Exception }
     if ($Exception -isnot [System.Exception]) { return $false }
     $Chain = Get-RdaExceptionChain -Exception $Exception
+    if (@($Chain | Where-Object { $_ -is [System.Management.Automation.PipelineStoppedException] }).Count -gt 0) { return $false }
     foreach ($Ex in $Chain)
     {
         $Props = $Ex.PSObject.Properties
@@ -4222,8 +4229,8 @@ function Global:Test-RdaNetworkFailure
             # Decided after the whole chain is read (below).
             if ([string]$Ex.HttpRequestError -eq 'SecureConnectionError') { $TlsFailed = $true }
         }
-        # A timeout or a cancelled task of any origin (see above).
-        if ($Ex -is [System.TimeoutException] -or $Ex -is [System.Threading.Tasks.TaskCanceledException]) { return $true }
+        # A timeout or a cancelled operation of any origin (see above).
+        if ($Ex -is [System.TimeoutException] -or $Ex -is [System.OperationCanceledException]) { return $true }
     }
     # A TLS handshake that failed. SecureConnectionError says only that the
     # handshake failed, not why. SslStream reports a certificate, trust or protocol
@@ -4238,8 +4245,23 @@ function Global:Test-RdaNetworkFailure
         return ($Io -and -not $Auth)
     }
     if ($HasCode) { return $false }
+    $FromHttpClient = @($Chain | Where-Object { $_ -is [System.Net.Http.HttpRequestException] }).Count -gt 0
+    $Auth = @($Chain | Where-Object { $_ -is [System.Security.Authentication.AuthenticationException] }).Count -gt 0
     foreach ($Ex in $Chain)
     {
+        # A TLS handshake cut off on .NET Core 3.1 to .NET 7 (PowerShell 7.0 to 7.3),
+        # which have no HttpRequestError code: the HTTP client's HttpRequestException
+        # holds a plain IOException that SslStream threw (its Source is the
+        # System.Net.Security assembly), with no inner error. SslStream reports a
+        # failed authentication (a certificate, trust or protocol rule) as an
+        # AuthenticationException
+        # (https://learn.microsoft.com/en-us/dotnet/api/system.net.security.sslstream.authenticateasclientasync),
+        # and a chain that holds one is no network failure. Read from the types and the
+        # source, not from the message. Seen on PowerShell 7.0.13 when the other end
+        # closed or reset the connection during the handshake; there an answer that is
+        # no TLS at all (plain HTTP on the TLS port) has the same shape, so it reads as
+        # a lost network too (on .NET 8 it is an AuthenticationException).
+        if ($Ex.GetType() -eq [System.IO.IOException] -and [string]$Ex.Source -eq 'System.Net.Security' -and $null -eq $Ex.InnerException -and $FromHttpClient -and -not $Auth) { return $true }
         # An answer cut off before its end on .NET Core 3.1 to .NET 7 (PowerShell
         # 7.0 to 7.3), which have no HttpRequestError code: a plain IOException
         # that the HTTP client itself threw (its Source is the System.Net.Http
