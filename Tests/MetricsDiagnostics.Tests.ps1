@@ -240,7 +240,7 @@ Describe 'Metrics phase diagnostics across several batches' {
     }
 
     It 'marks the subscription metrics incomplete for the single-metric request that kept failing without BadRequest (the throttled one) only, not for the metric names Azure rejected with BadRequest' {
-        $script:Run.Log[14] | Should -Be '[Metrics] Metrics incomplete for 1 subscription(s): Azure Monitor requests for 1 resource(s) still failed after their retries (throttling, timeout or server error); their metrics are recorded as errors.'
+        $script:Run.Log[14] | Should -Be '[Metrics] Metrics incomplete for 1 subscription(s): Azure Monitor requests for 1 resource(s) still failed after their retries (throttling); their metrics are recorded as errors.'
     }
 
 

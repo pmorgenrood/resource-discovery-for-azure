@@ -254,7 +254,7 @@ Describe 'A metric request the network did not carry' {
         @($Run.FailedSubs | Where-Object { $_.Complete -eq $false -and $_.Id -eq $script:SubscriptionId }) | Should -HaveCount 1
     }
 
-    It 'waits at most 3 times (4 passes) while each wait ends well and the request keeps failing for network loss, and marks the metrics incomplete' {
+    It 'waits at most 3 times (4 passes) while each wait ends well and the request keeps failing for network loss, and marks the metrics incomplete for the network' {
         # The network stays down and each wait ends well; past 20 waits the wait
         # gives up, so a phase with no cap still ends here.
         $Global:RdaTestWaits = 0
@@ -264,7 +264,11 @@ Describe 'A metric request the network did not carry' {
         @($Run.Calls | Where-Object { -not $_.Down }) | Should -HaveCount 0
         $Run.Records | Should -HaveCount 4
         @($Run.Records | Where-Object { -not $_.MetricError }) | Should -HaveCount 0
-        @($Run.FailedSubs | Where-Object { $_.Complete -eq $false -and $_.Id -eq $script:SubscriptionId }) | Should -HaveCount 1
+        $Entries = @($Run.FailedSubs | Where-Object { $_.Complete -eq $false -and $_.Id -eq $script:SubscriptionId })
+        $Entries | Should -HaveCount 1
+        # The last pass has the wait off, so the request uses its own retries; its
+        # failure is still read as a network failure.
+        $Entries[0].Message | Should -Match 'still failed after their retries \(network\);' -Because $Run.DebugText
     }
 
     It 'sends nothing when an earlier phase''s wait already gave up, and marks the metrics incomplete (<Path>)' -ForEach @(

@@ -2303,6 +2303,28 @@ function Test-MetricsIncompleteEntry
     $null -ne $Entry -and $null -ne $Entry.PSObject.Properties['Complete'] -and $Entry.Complete -eq $false
 }
 
+# Why the Azure Monitor requests of $Entries still failed: the words in brackets
+# after 'still failed after their retries' in each entry's Message (Extension/
+# Metrics.ps1 writes them, for example '(timeout, server error)'), each once, in
+# the order they first appear, joined with ', '. '' when no entry gives any. The
+# Message is read because it is the field a stream's rows and the run summary keep.
+function Get-MetricsIncompleteReasons
+{
+    param([object[]]$Entries)
+    $Words = [System.Collections.Generic.List[string]]::new()
+    foreach ($Entry in @($Entries))
+    {
+        if ($null -eq $Entry -or $null -eq $Entry.PSObject.Properties['Message']) { continue }
+        $Found = [regex]::Match([string]$Entry.Message, 'still failed after their retries \(([^)]*)\)')
+        if (-not $Found.Success) { continue }
+        foreach ($Word in ($Found.Groups[1].Value -split ', '))
+        {
+            if (-not [string]::IsNullOrWhiteSpace($Word) -and -not $Words.Contains($Word)) { $Words.Add($Word) }
+        }
+    }
+    return ($Words -join ', ')
+}
+
 # True for an incomplete entry from a VM size lookup (Get-RdaVmSizeSkus,
 # Source = 'VmSizes'), which the banners name apart from Azure Monitor. An entry
 # without Source (older stream files, offline obfuscation) is a metrics one.
@@ -2346,7 +2368,10 @@ function Write-MetricsIncompleteBanner
     Write-Host ('=================== FAILED ({0}) ===================' -f (Get-MetricsIncompleteHeading -Entries $Incomplete)) -ForegroundColor Red
     if ($Metrics.Count -gt 0)
     {
-        Write-Host ('Metrics are incomplete for {0} subscription(s): Azure Monitor requests still failed after their retries (throttling, timeout or server error):' -f $Metrics.Count) -ForegroundColor Red
+        # The reasons the entries give (Get-MetricsIncompleteReasons), in brackets, or none.
+        $Reasons = Get-MetricsIncompleteReasons -Entries $Metrics
+        $ReasonText = if ($Reasons) { ' ({0})' -f $Reasons } else { '' }
+        Write-Host ('Metrics are incomplete for {0} subscription(s): Azure Monitor requests still failed after their retries{1}:' -f $Metrics.Count, $ReasonText) -ForegroundColor Red
     }
     foreach ($Entry in $Metrics)
     {

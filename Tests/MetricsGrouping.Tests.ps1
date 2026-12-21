@@ -695,7 +695,7 @@ Describe 'Metrics.ps1 subscriptions whose grouped request still fails after its 
         Remove-Variable -Name MetricsFailedSubs -Scope Global -ErrorAction SilentlyContinue
     }
 
-    It 'records the subscription as metrics incomplete when the grouped request fails with <MultiError> on every attempt' -ForEach @(@{ MultiError = 'Throttled' }, @{ MultiError = 'ServerError' }) {
+    It 'records the subscription as metrics incomplete when the grouped request fails with <MultiError> on every attempt' -ForEach @(@{ MultiError = 'Throttled'; Reason = 'throttling' }, @{ MultiError = 'ServerError'; Reason = 'server error' }) {
         $Run = Invoke-MetricsRun -Resources @($script:IncompleteDisk) -RunName ('incomplete-' + $MultiError) -MultiError $MultiError
 
         $Entries = @($Global:MetricsFailedSubs)
@@ -705,7 +705,7 @@ Describe 'Metrics.ps1 subscriptions whose grouped request still fails after its 
         $Entries[0].Complete | Should -BeOfType [bool]
         $Entries[0].Complete | Should -BeFalse
         $Entries[0].ReportFolder | Should -Be 'ResourcesReport_incomplete'
-        $Entries[0].Message | Should -Be 'Azure Monitor requests for 1 resource(s) still failed after their retries (throttling, timeout or server error); their metrics are recorded as errors.'
+        $Entries[0].Message | Should -Be ('Azure Monitor requests for 1 resource(s) still failed after their retries ({0}); their metrics are recorded as errors.' -f $Reason)
         @(Get-MetricsIncompleteEntries -Entries $Global:MetricsFailedSubs).Count | Should -Be 1
 
         # The grouped request is kept: no request for one metric is made.
@@ -752,8 +752,8 @@ Describe 'Metrics.ps1 subscriptions whose grouped request still fails after its 
         $Second.Count | Should -Be 1
         $First[0].Name | Should -Be 'test-subscription'
         $Second[0].Name | Should -Be 'second-subscription'
-        $First[0].Message | Should -Be 'Azure Monitor requests for 2 resource(s) still failed after their retries (throttling, timeout or server error); their metrics are recorded as errors.'
-        $Second[0].Message | Should -Be 'Azure Monitor requests for 1 resource(s) still failed after their retries (throttling, timeout or server error); their metrics are recorded as errors.'
+        $First[0].Message | Should -Be 'Azure Monitor requests for 2 resource(s) still failed after their retries (server error); their metrics are recorded as errors.'
+        $Second[0].Message | Should -Be 'Azure Monitor requests for 1 resource(s) still failed after their retries (server error); their metrics are recorded as errors.'
         # The phase line covers the whole run.
         @($Run.DebugLines | Where-Object { $_ -like '*Metrics incomplete for 2 subscription(s): Azure Monitor requests for 3 resource(s) still failed after their retries*' }).Count | Should -Be 1
     }
@@ -774,7 +774,7 @@ Describe 'Metrics.ps1 subscriptions whose single-metric request still fails afte
         Remove-Variable -Name MetricsFailedSubs -Scope Global -ErrorAction SilentlyContinue
     }
 
-    It 'records the subscription as metrics incomplete when a single-metric request fails with <SingleError> on every attempt' -ForEach @(@{ SingleError = 'Throttled' }, @{ SingleError = 'ServiceUnavailable' }) {
+    It 'records the subscription as metrics incomplete when a single-metric request fails with <SingleError> on every attempt' -ForEach @(@{ SingleError = 'Throttled'; Reason = 'throttling' }, @{ SingleError = 'ServiceUnavailable'; Reason = 'server error' }) {
         # The VM's two metrics are requested one at a time, each with its own request.
         $Run = Invoke-MetricsRun -Resources @($script:IncompleteVm) -RunName ('single-' + $SingleError) -SingleError $SingleError
 
@@ -785,7 +785,7 @@ Describe 'Metrics.ps1 subscriptions whose single-metric request still fails afte
         $Entries[0].Complete | Should -BeOfType [bool]
         $Entries[0].Complete | Should -BeFalse
         $Entries[0].ReportFolder | Should -Be 'ResourcesReport_single'
-        $Entries[0].Message | Should -Be 'Azure Monitor requests for 1 resource(s) still failed after their retries (throttling, timeout or server error); their metrics are recorded as errors.'
+        $Entries[0].Message | Should -Be ('Azure Monitor requests for 1 resource(s) still failed after their retries ({0}); their metrics are recorded as errors.' -f $Reason)
         @(Get-MetricsIncompleteEntries -Entries $Global:MetricsFailedSubs).Count | Should -Be 1
 
         # Each request keeps its retries: 4 attempts for each of the 2 metrics, or 7
@@ -803,7 +803,7 @@ Describe 'Metrics.ps1 subscriptions whose single-metric request still fails afte
         $Entries.Count | Should -Be 1
         $Entries[0].Id | Should -Be $script:SubscriptionId
         $Entries[0].Complete | Should -BeFalse
-        $Entries[0].Message | Should -Be 'Azure Monitor requests for 1 resource(s) still failed after their retries (throttling, timeout or server error); their metrics are recorded as errors.'
+        $Entries[0].Message | Should -Be 'Azure Monitor requests for 1 resource(s) still failed after their retries (server error); their metrics are recorded as errors.'
 
         # One rejected grouped request, then 4 attempts for each of the 4 metrics.
         @($Run.Calls | Where-Object { @($_.MetricName).Count -eq 4 }).Count | Should -Be 1
@@ -973,7 +973,9 @@ Describe 'Metrics.ps1 requests that get no answer within their time limit' {
         {
             @($Run.DebugLines | Where-Object { $_ -match ('  Timeout idx=[0-9]+ .*/{0} interval=.* attempts=2 .*Timed out after 2s' -f [regex]::Escape($Name)) }).Count | Should -Be 1 -Because ($Run.DebugLines -join "`n")
         }
-        # Still a failure after its retries: the subscription is metrics incomplete.
+        # Still a failure after its retries: the subscription is metrics incomplete,
+        # and its entry says why.
         @($Global:MetricsFailedSubs).Count | Should -Be 1
+        $Global:MetricsFailedSubs[0].Message | Should -BeExactly 'Azure Monitor requests for 1 resource(s) still failed after their retries (timeout); their metrics are recorded as errors.'
     }
 }

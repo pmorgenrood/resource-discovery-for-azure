@@ -191,6 +191,42 @@ Describe 'Main summary: metrics incomplete apart from metrics auth-skipped' {
     }
 }
 
+# The banners give the reasons the entries give (Extension/Metrics.ps1 writes them
+# in the Message), not a fixed list of reasons that may not have happened.
+Describe 'End banners: the reasons the Azure Monitor requests still failed' {
+
+    BeforeAll {
+        $script:Reasoned = @(
+            [pscustomobject]@{ Name = 'sub-t'; Id = 'sub-t'; Message = 'Azure Monitor requests for 1 resource(s) still failed after their retries (timeout); their metrics are recorded as errors.'; ReportFolder = 'ResourcesReport_t'; Complete = $false }
+            [pscustomobject]@{ Name = 'sub-u'; Id = 'sub-u'; Message = 'Azure Monitor requests for 3 resource(s) still failed after their retries (server error, timeout); their metrics are recorded as errors.'; ReportFolder = 'ResourcesReport_u'; Complete = $false }
+        )
+    }
+
+    It 'gives each reason once, in the order the entries give them' {
+        Get-MetricsIncompleteReasons -Entries $script:Reasoned | Should -BeExactly 'timeout, server error'
+        Get-MetricsIncompleteReasons -Entries @([pscustomobject]@{ Name = 'x'; Id = 'x'; Message = 'm'; Complete = $false }) | Should -BeExactly ''
+    }
+
+    It 'names those reasons, and no other, in the console banner' {
+        $Lines = @(Write-MetricsIncompleteBanner -Entries $script:Reasoned -Advice @('advice') 6>&1 | ForEach-Object { [string]$_ })
+        $Lines | Should -Contain 'Metrics are incomplete for 2 subscription(s): Azure Monitor requests still failed after their retries (timeout, server error):'
+        ($Lines -join "`n") | Should -Not -MatchExactly 'retries \(throttling'
+    }
+
+    It 'names those reasons in the main summary, with and without names (<Obfuscated>)' -ForEach @(
+        @{ Obfuscated = $false; Tail = ' for: sub-t, sub-u</div>' }
+        @{ Obfuscated = $true; Tail = ' for those subscriptions.</div>' }
+    ) {
+        $Run = Join-Path $TestDrive ('reasons-' + $Obfuscated)
+        New-Item -ItemType Directory -Path $Run -Force | Out-Null
+        $Out = Join-Path $Run 'main.html'
+        New-RdaAllSubHtmlSummary -RunOutputDirectory $Run -HtmlFile $Out -Obfuscated:$Obfuscated -MetricsFailedSubs $script:Reasoned | Out-Null
+        $Html = Get-Content -LiteralPath $Out -Raw
+        $Html.Contains('<b>Metrics incomplete: 2 subscription(s).</b> Azure Monitor requests still failed after their retries (timeout, server error)' + $Tail) | Should -BeTrue -Because $Html
+        $Html | Should -Not -MatchExactly 'retries \(throttling'
+    }
+}
+
 # A VM size lookup that still failed (Get-RdaVmSizeSkus) is filed with the metrics
 # entries so -Resume collects the subscription again, but with Source = 'VmSizes':
 # the banners must name VM sizes, not Azure Monitor, or the operator looks at the
@@ -231,7 +267,7 @@ Describe 'End banners: a VM size entry is named as VM sizes, a metrics entry kee
         $SizesEntry = [pscustomobject]@{ Name = 'sub-e'; Id = 'sub-e'; Message = $script:SizesMessage; ReportFolder = 'ResourcesReport_e'; Complete = $false; Source = 'VmSizes' }
         $Entries = if ($SizesFirst) { @($SizesEntry, $MetricsEntry) } else { @($MetricsEntry, $SizesEntry) }
         $Lines = @(Write-MetricsIncompleteBanner -Entries $Entries -Advice @('advice') 6>&1 | ForEach-Object { [string]$_ })
-        $Lines | Should -Contain 'Metrics are incomplete for 1 subscription(s): Azure Monitor requests still failed after their retries (throttling, timeout or server error):'
+        $Lines | Should -Contain 'Metrics are incomplete for 1 subscription(s): Azure Monitor requests still failed after their retries:'
         $Lines | Should -Contain 'VM sizes incomplete: 1 subscription(s). Compute VM size lookups still failed after their retries for: sub-e (sub-e)'
         $Lines | Should -Contain '=================== FAILED (metrics and VM sizes) ==================='
     }
