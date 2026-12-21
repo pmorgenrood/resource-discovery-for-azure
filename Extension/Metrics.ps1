@@ -24,7 +24,10 @@ param(
     # point it at a local listener.
     [string]$MetricsBatchEndpointFormat = 'https://{0}.metrics.monitor.azure.com',
     # Internal: seconds each Azure Monitor request may take. Tests lower it.
-    [int]$MetricsCallTimeoutSeconds = 120
+    [int]$MetricsCallTimeoutSeconds = 120,
+    # Internal: the fewest seconds between two progress lines of the metrics
+    # phase. Tests lower it.
+    [int]$MetricsProgressSeconds = 300
 )
 
 
@@ -1218,6 +1221,8 @@ function Add-MetricRecord
     $MetricsProcessed = 0
     $BatchGroups = [System.Collections.Generic.List[object]]::new()
     $BatchDefCount = 0
+    # Phase seconds at the last progress line (none yet).
+    $ProgressLineAt = 0.0
 
     # A batch is made of whole groups, so one call's metrics never land in different
     # Metrics_*.json files. A batch closes once it holds at least $RangeBatch
@@ -2542,6 +2547,18 @@ function Add-MetricRecord
             $OutputPath = $FilePath + "_" + $RangeIdx + ".json"
             $Tmp | ConvertTo-Json -depth 5 -compress | Out-File -LiteralPath $OutputPath -Encoding utf8
             $Tmp.Metrics.Clear()
+
+            # The bar is not drawn in every host (a stream process, a transcript), so a
+            # long phase also says where it is, on the console and in the debug log: at
+            # the end of a batch, once $MetricsProgressSeconds have passed since the
+            # start or the last such line. The last batch is followed by the summary.
+            $PhaseSeconds = $PhaseStopwatch.Elapsed.TotalSeconds
+            if ($MetricsProcessed -lt $MetricCount -and ($PhaseSeconds - $ProgressLineAt) -ge $MetricsProgressSeconds)
+            {
+                $ProgressLineAt = $PhaseSeconds
+                $PhaseElapsed = $PhaseStopwatch.Elapsed
+                Write-Log -Message ('Metrics: {0} of {1} metric definition(s) done ({2}%), {3} failed so far; {4}:{5:D2}:{6:D2} elapsed.' -f $MetricsProcessed, $MetricCount, [int][math]::Floor(100 * $MetricsProcessed / $MetricCount), ($DiagTotal - $DiagOutcomeCounts['Success']), [int][math]::Floor($PhaseElapsed.TotalHours), $PhaseElapsed.Minutes, $PhaseElapsed.Seconds) -Severity 'Info' -ToDebugLog
+            }
 
             $RangeIdx++
         }

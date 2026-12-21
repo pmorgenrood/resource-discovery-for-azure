@@ -680,6 +680,10 @@ Before it collects, `Run-AllSubscriptions.ps1` prints one `Metrics:` line beside
 
 The debug log (`-Debug`) has a `Metrics batch` line in the metrics summary: requests sent, resources answered, and how many metrics went one resource at a time, with the reason for each fallback.
 
+### Metrics progress
+
+While metrics are collected, a `Metrics:` line on the console and in the debug log says how many metric definitions are done, of how many, and how many failed so far, for example `Metrics: 2500 of 120000 metric definition(s) done (2%), 14 failed so far; 0:42:10 elapsed.` It comes when a batch of requests (about 250 metric definitions) ends, at most once every 5 minutes, and not after the last batch, which the summary follows. A batch ends when its slowest request ends, so on a slow or throttled tenant the lines can be further apart: a request gets up to 120 seconds an attempt, and a throttled one waits as long as Azure asks, up to 600 seconds in all.
+
 ### Metrics Lookback Window
 
 `MetricsLookbackDays` shortens the history window for the **trend / utilization**

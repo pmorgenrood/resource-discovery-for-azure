@@ -217,7 +217,7 @@ Export-ModuleMember -Function Get-AzMetric
     # diagnostics lines.
     function Invoke-MetricsRun
     {
-        param([object[]]$Resources, [string]$RunName, [string]$Invalid = '', [string]$Omit = '', [string]$MultiError = '', [string]$SingleError = '', [int]$SingleDelayMs = 0, [hashtable]$Points = @{}, [object[]]$Subscriptions = $script:Subscriptions, [string]$ServerErrorFor = '', [int]$CallTimeout = 120)
+        param([object[]]$Resources, [string]$RunName, [string]$Invalid = '', [string]$Omit = '', [string]$MultiError = '', [string]$SingleError = '', [int]$SingleDelayMs = 0, [hashtable]$Points = @{}, [object[]]$Subscriptions = $script:Subscriptions, [string]$ServerErrorFor = '', [int]$CallTimeout = 120, [int]$ProgressSeconds = -1)
 
         $RunDir = Join-Path $TestDrive $RunName
         $CallDir = Join-Path $RunDir 'calls'
@@ -241,7 +241,10 @@ Export-ModuleMember -Function Get-AzMetric
 
         try
         {
-            $null = & $script:MetricsScript -Subscriptions $Subscriptions -Resources $Resources -Task 'Processing' -ConcurrencyLimit 16 -FilePath (Join-Path $RunDir 'Metrics_test') -Obfuscate $false -MetricsCallTimeoutSeconds $CallTimeout *>&1
+            # Only when a test asks for it, so the other tests run the same on a script without it.
+            $Extra = @{}
+            if ($ProgressSeconds -ge 0) { $Extra['MetricsProgressSeconds'] = $ProgressSeconds }
+            $Output = @(& $script:MetricsScript -Subscriptions $Subscriptions -Resources $Resources -Task 'Processing' -ConcurrencyLimit 16 -FilePath (Join-Path $RunDir 'Metrics_test') -Obfuscate $false -MetricsCallTimeoutSeconds $CallTimeout @Extra *>&1)
         }
         finally
         {
@@ -257,6 +260,7 @@ Export-ModuleMember -Function Get-AzMetric
             Files      = $Files
             Records    = @($Files | ForEach-Object { $_.Records })
             DebugLines = @(if (Test-Path -LiteralPath (Join-Path $RunDir 'debug.log')) { Get-Content -LiteralPath (Join-Path $RunDir 'debug.log') })
+            Output     = @($Output | ForEach-Object { [string]$_ })
         }
     }
 
@@ -691,6 +695,30 @@ Describe 'Metrics.ps1 batches' {
         $FilesPerResource.Count | Should -Be 125
         @($FilesPerResource.Keys | Where-Object { $FilesPerResource[$_].Count -ne 1 }) | Should -BeNullOrEmpty
         $Run.Calls.Count | Should -Be 125
+        @($Run.DebugLines | Where-Object { $_ -match 'Metrics: \d+ of \d+ metric definition' }).Count | Should -Be 0 -Because 'the phase ended before 300 s had passed'
+    }
+
+    It 'says how far the phase is at the end of each batch but the last, on the console and in the debug log' {
+        # 130 disks x 4 metrics = 520 definitions: batches of 252, 252 and 16.
+        $Disks = @(1..130 | ForEach-Object { New-TestDisk -Name ('disk-{0:d3}' -f $_) })
+        $Run = Invoke-MetricsRun -Resources $Disks -RunName 'progress-lines' -ProgressSeconds 0
+
+        $Lines = @($Run.DebugLines | Where-Object { $_ -match 'Metrics: \d+ of \d+ metric definition' })
+        $Lines.Count | Should -Be 2 -Because ($Run.DebugLines -join "`n")
+        $Lines[0] | Should -Match 'Metrics: 252 of 520 metric definition\(s\) done \(48%\), 0 failed so far; \d+:\d\d:\d\d elapsed\.$'
+        $Lines[1] | Should -Match 'Metrics: 504 of 520 metric definition\(s\) done \(96%\), 0 failed so far; \d+:\d\d:\d\d elapsed\.$'
+        @($Run.Output | Where-Object { $_ -match 'Metrics: (252|504) of 520 metric definition\(s\) done' }).Count | Should -Be 2 -Because ($Run.Output -join "`n")
+    }
+
+    It 'counts the definitions that failed so far in the progress line' {
+        # 64 disks: a batch of 252 definitions, then one of 4. Every grouped request is
+        # rejected and so is every request for one metric, so all 252 failed.
+        $Disks = @(1..64 | ForEach-Object { New-TestDisk -Name ('disk-{0:d3}' -f $_) })
+        $Run = Invoke-MetricsRun -Resources $Disks -RunName 'progress-failed' -MultiError 'BadRequest' -SingleError 'BadRequest' -ProgressSeconds 0
+
+        $Lines = @($Run.DebugLines | Where-Object { $_ -match 'Metrics: \d+ of \d+ metric definition' })
+        $Lines.Count | Should -Be 1 -Because ($Run.DebugLines -join "`n")
+        $Lines[0] | Should -Match 'Metrics: 252 of 256 metric definition\(s\) done \(98%\), 252 failed so far; '
     }
 }
 
