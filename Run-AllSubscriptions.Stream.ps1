@@ -414,6 +414,12 @@ $Global:RdaVmSizeSkuCache = @{}
 $Global:CollectorFailures = @()
 
 $PairCount = [Math]::Min($SubscriptionIds.Count, $SubscriptionNames.Count)
+# Set once this stream's sign-in ran out (Get-RdaSignInLoss, in the catch
+# below), with why ($StreamSignInKind); $SignInCheck bounds the token checks of
+# this stream's failed subscriptions (New-RdaSignInCheckState).
+$StreamSignInLost = $false
+$StreamSignInKind = $null
+$SignInCheck = New-RdaSignInCheckState
 for ($i = 0; $i -lt $PairCount; $i++)
 {
     $SubId = $SubscriptionIds[$i]
@@ -433,6 +439,16 @@ for ($i = 0; $i -lt $PairCount; $i++)
     if ($Global:RdaNetworkDown)
     {
         $NotAttemptedSubs += [pscustomobject]@{ Id = $SubId; Name = $SubName; Reason = 'not collected: Azure could not be reached for 10 minutes, so this stream stopped; to go on, run the command the run prints at its end'; Network = $true }
+        continue
+    }
+
+    # The sign-in ran out and cannot be renewed without a person (the catch
+    # below): the rest of the slice is not started, since each would fail the
+    # same way. Named with the fixed reason, which the parent reads, and why
+    # (SignIn); nothing is counted for it; -Resume collects it.
+    if ($StreamSignInLost)
+    {
+        $NotAttemptedSubs += [pscustomobject]@{ Id = $SubId; Name = $SubName; Reason = (Get-RdaSignInLostReason); SignIn = [string]$StreamSignInKind }
         continue
     }
 
@@ -620,13 +636,31 @@ for ($i = 0; $i -lt $PairCount; $i++)
         # Stopped because Azure could not be reached for the whole network wait:
         # named as not collected, as the rest of the slice is, so the parent does
         # not count a failed run for it either (its count is set back below).
+        # A sign-in that ran out and cannot be renewed without a person (a token
+        # check made here is refused for that: Get-RdaSignInLoss, kept to a bounded
+        # cost by $SignInCheck): this stream starts no further subscription (the
+        # top of the loop) and says so once; this sub keeps its own error, with
+        # the sign-in's reason added, and names why (SignIn) for the parent.
+        $FailureReason = $ErrRecord.Exception.Message
+        $Loss = Get-RdaSignInLoss -Tenant $TenantID -State $SignInCheck
+        if ($null -ne $Loss)
+        {
+            $StreamSignInLost = $true
+            $StreamSignInKind = $Loss.Kind
+            $FailureReason = Get-RdaSignInLostReason -Failure $FailureReason
+            Write-Stream (Get-RdaSignInLostLine -Tenant $TenantID -Kind $Loss.Kind -DeviceLogin ([bool]$DeviceLogin) -Stream) 'Red'
+        }
         if ($Global:RdaNetworkDown)
         {
             $NotAttemptedSubs += [pscustomobject]@{ Id = $SubId; Name = $SubName; Reason = 'not collected: Azure could not be reached for 10 minutes while it was collected, so this stream stopped; to go on, run the command the run prints at its end'; Network = $true }
         }
+        elseif ($null -ne $Loss)
+        {
+            $FailedSubs += [pscustomobject]@{ Id = $SubId; Name = $SubName; Reason = $FailureReason; SignIn = [string]$Loss.Kind }
+        }
         else
         {
-            $FailedSubs += [pscustomobject]@{ Id = $SubId; Name = $SubName; Reason = $ErrRecord.Exception.Message }
+            $FailedSubs += [pscustomobject]@{ Id = $SubId; Name = $SubName; Reason = $FailureReason }
         }
         # Persist the failure to the per-stream state file. The parent
         # wrapper will fold these entries into the unified FailedAttempts
@@ -636,7 +670,7 @@ for ($i = 0; $i -lt $PairCount; $i++)
         # history to the next -ResumeFailedOnly invocation.
         # The write-ahead step counted this failed run; only the reason is set.
         $FailedAttempts = Set-FailedAttemptReason -Existing $FailedAttempts `
-            -Id $SubId -Name $SubName -Reason $ErrRecord.Exception.Message
+            -Id $SubId -Name $SubName -Reason $FailureReason
         # The write-ahead step already took any earlier completion of it out,
         # so the file and the summary do not list it as both.
         Write-StreamState -Path $StreamStateFile -Completed @($Completed) -FailedAttempts $FailedAttempts -Reports $Reports

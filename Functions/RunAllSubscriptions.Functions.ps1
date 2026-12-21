@@ -5813,7 +5813,9 @@ function Write-StreamState
 #                          empty, Count a whole number of 0 or more, Zip
 #                          empty or a path
 #   Failed                 absent, or a list of rows: Id text, Name text or
-#                          empty, Reason text
+#                          empty, Reason text, and SignIn absent or text (why
+#                          the sign-in ran out, on the row of the subscription
+#                          whose collection met it: Get-RdaSignInLostKind)
 #   ConsumptionRecords     absent, or a whole number of 0 or more
 #   ConsumptionFailedSubs, MetricsFailedSubs, CollectorFailures
 #                          absent, or lists of rows: Id text; Name, Message
@@ -5830,9 +5832,10 @@ function Write-StreamState
 #   NotAttempted           absent, or a list of rows as above, with a Reason:
 #                          the subscriptions the stream did not collect
 #                          because it could not save their write-ahead
-#                          count first, or because Azure could not be
-#                          reached (Network $true when present) (an outcome
-#                          row: nothing is counted)
+#                          count first, because Azure could not be
+#                          reached (Network $true when present), or because
+#                          the sign-in ran out (SignIn as on Failed) (an
+#                          outcome row: nothing is counted)
 #   RunReports             absent, or a list of report records
 #                          (New-CompletedReportRecord): Id text, Name text or
 #                          empty, Zip a path relative to the inventory folder
@@ -5870,6 +5873,9 @@ function Resolve-StreamSummary
     $Field = { param($Object, [string]$Name) $Object.PSObject.Properties[$Name] }
     # The rows of a list field; none when it is absent or empty.
     $ListRows = { param($Object, [string]$Name) $List = & $Field $Object $Name; if ($null -ne $List -and $List.Value -is [array]) { , $List.Value } else { , @() } }
+    # Why a row's sign-in ran out (SignIn): its text, or empty when it is absent
+    # or not text, which the advice reads as a sign-in to make again.
+    $SignInKind = { param($Row) $Value = & $Field $Row 'SignIn'; if ($null -ne $Value -and (& $IsText $Value.Value)) { [string]$Value.Value } else { '' } }
 
     if (-not (& $IsObject $Summary)) { return (& $NotConfirmed 'it is not a JSON object') }
     $RunField = & $Field $Summary 'RunId'
@@ -5978,6 +5984,7 @@ function Resolve-StreamSummary
             Id     = [string]$Id.Value
             Name   = if ($null -eq $RowName) { '' } else { [string]$RowName.Value }
             Reason = [string]$Reason.Value
+            SignIn = (& $SignInKind $Row)
         }
     }
     if ($BadRows -gt 0) { return (& $NotConfirmed ('{0} of its failed row(s) have no Id or Reason text' -f $BadRows)) }
@@ -6052,6 +6059,7 @@ function Resolve-StreamSummary
                 $Network = $Row.PSObject.Properties['Network']
                 $Checked | Add-Member -NotePropertyName Network -NotePropertyValue ($null -ne $Network -and $Network.Value -is [bool] -and $Network.Value)
             }
+            if ($Name -eq 'NotAttempted') { $Checked | Add-Member -NotePropertyName SignIn -NotePropertyValue (& $SignInKind $Row) }
             $Rows += $Checked
         }
         if ($BadRows -gt 0) { return (& $NotConfirmed ('{0} of its {1} row(s) have no Id, or a Name or Reason that is not text' -f $BadRows, $Name)) }

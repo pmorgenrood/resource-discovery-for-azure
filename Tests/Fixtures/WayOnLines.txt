@@ -13,6 +13,7 @@ Functions/Common.Functions.ps1	$Advice = if ([bool](Get-Variable -Name 'RdaDirec
 Functions/Common.Functions.ps1	$Again = if ([bool](Get-Variable -Name 'RdaDirectRun' -Scope Global -ValueOnly -ErrorAction SilentlyContinue)) { 'run the same ResourceInventory.ps1 command again' } else { 'run the same command again' }
 Functions/Common.Functions.ps1	$NoAccessText = if ($ForResourceGroup) { 'Check the resource group name, or grant the identity Reader on the resource group or its subscription, then {0}.' -f $ReRun } else { 'Grant the identity Reader on these subscriptions, then {0}.' -f $ReRun }
 Functions/Common.Functions.ps1	$ReRun = if ($Resume -and $Stopping) { 'run -Resume again' } else { 're-run' }
+Functions/Common.Functions.ps1	$Tail = 'the sign-in to Azure ran out and cannot be renewed without you, so no more subscriptions were started; sign in again, then run the command this run prints at its end'
 Functions/Common.Functions.ps1	$With = if ($StateKept) { ('-Fresh ' + $Switches).Trim() } else { $Switches.Trim() }
 Functions/Common.Functions.ps1	$null = Write-AccessRemedyLines -Inaccessible $Skipped -Lead '  To retry them:' -ReRun $ReRun -Colour Yellow
 Functions/Common.Functions.ps1	Disagree = 'The role assignments and Azure disagree, which usually means roles changed in the last few minutes; wait 5 minutes, then {0}.' -f $ReRun
@@ -26,6 +27,7 @@ Functions/Common.Functions.ps1	if ($FreshCommand) { Write-Host ('  To include th
 Functions/Common.Functions.ps1	if ($ResumeFailedOnly) { return ('run the same command without -ResumeFailedOnly, with {0}' -f $With) }
 Functions/Common.Functions.ps1	if ($StateKept) { return ('start a new run with {0}' -f $With) }
 Functions/Common.Functions.ps1	param($FailedAttempts, $Decision, [string]$ReRun = 'run -ResumeFailedOnly')
+Functions/Common.Functions.ps1	return ("ERROR: The sign-in to Azure for tenant {0} ran out and cannot be renewed without you, so {1}; what it collected is kept. {2}, then run the same command without -Fresh or -ResumeFailedOnly, with -Resume, unless the end of this run says to start a new run." -f $Tenant, $Who, (Get-RdaSignInLostAdvice -Kind $Kind -Tenant $Tenant -DeviceLogin $DeviceLogin))
 Functions/Common.Functions.ps1	return ('re-run with {0}' -f $With)
 Functions/Common.Functions.ps1	return ('role assignments show {0}, but Azure reports {1}{2}; if roles changed in the last few minutes, wait 5 minutes and re-run' -f $AText, $BText, $Target)
 Functions/Common.Functions.ps1	throw ("Az PowerShell sign-in to tenant {0} did not give a usable token; stopping instead of prompting again. Run 'Connect-AzAccount -Tenant {0}' yourself, complete any MFA or Conditional Access prompt, then re-run (or pass -DeviceLogin)." -f $TenantID)
@@ -258,9 +260,12 @@ Run-AllSubscriptions.ps1	Write-Host ("Until their role check passes, every later
 Run-AllSubscriptions.ps1	Write-Host ("{0} It stays in the retry list, so -Resume or -ResumeFailedOnly collects '{1}' again (after 3 failed runs in a row, only with -RetryLimitReached)." -f $IncompleteReason, $Sub.Name) -ForegroundColor Yellow
 Run-AllSubscriptions.ps1	Write-Host ("{0} It stays in the retry list, so -Resume or -ResumeFailedOnly collects '{1}' again (after 3 failed runs in a row, only with -RetryLimitReached)." -f $IncompleteReason, $Sub.Name) -ForegroundColor Yellow
 Run-AllSubscriptions.ps1	Write-Host ("{0} subscription(s) were skipped by -Resume as completed by an earlier run, but that run's report could not be carried into the consolidated zip:" -f @($UncarriedSkipped).Count) -ForegroundColor Red
+Run-AllSubscriptions.ps1	Write-Host ("{0}, then run the same command without -Fresh or -ResumeFailedOnly, with -Resume, to collect what is left:" -f $SignInFix) -ForegroundColor Yellow
+Run-AllSubscriptions.ps1	Write-Host ("{0}, then start a new run to collect what is left ({1}):" -f $SignInFix, (Get-FreshOnlyReason)) -ForegroundColor Yellow
 Run-AllSubscriptions.ps1	Write-Host ('  ' + (Get-WrapperRunCommand -TenantID $TenantID -Mode '-Fresh' -Settings $RetryCommandSettings)) -ForegroundColor Red
 Run-AllSubscriptions.ps1	Write-Host ('  ' + (Get-WrapperRunCommand -TenantID $TenantID -Mode '-Fresh' -Settings $RetryCommandSettings)) -ForegroundColor Red
 Run-AllSubscriptions.ps1	Write-Host ('  ' + (Get-WrapperRunCommand -TenantID $TenantID -Mode '-Fresh' -Settings $RetryCommandSettings)) -ForegroundColor Red
+Run-AllSubscriptions.ps1	Write-Host ('  ' + (Get-WrapperRunCommand -TenantID $TenantID -Mode '-Resume' -Settings $RetryCommandSettings)) -ForegroundColor Yellow
 Run-AllSubscriptions.ps1	Write-Host ('  ' + (Get-WrapperRunCommand -TenantID $TenantID -Mode '-Resume' -Settings $RetryCommandSettings)) -ForegroundColor Yellow
 Run-AllSubscriptions.ps1	Write-Host ('  ' + (Get-WrapperRunCommand -TenantID $TenantID -Mode '-Resume' -Settings $RetryCommandSettings)) -ForegroundColor Yellow
 Run-AllSubscriptions.ps1	Write-Host ('  ' + (Get-WrapperRunCommand -TenantID $TenantID -Mode '-Resume' -Settings $RetryCommandSettings)) -ForegroundColor Yellow

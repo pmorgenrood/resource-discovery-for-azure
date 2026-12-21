@@ -221,6 +221,8 @@ A usable sign-in is never signed out; switching to the chosen tenant applies to 
 
 A run asks you to sign in at most once: the parallel collectors and the `Run-AllSubscriptions.ps1` streams use that one sign-in.
 
+A sign-in can run out part-way through a run that lasts hours: its refresh token expired or was revoked, a Conditional Access sign-in frequency rule asks for a new sign-in, MFA is asked again, a service principal's client secret expired or was removed, the account was disabled or its password expired, or a Conditional Access policy blocks it. When a subscription fails, `Run-AllSubscriptions.ps1` checks the token; when it cannot be renewed without you, the run (or that parallel stream) collects no more subscriptions, prints one line that says what fixes that cause, keeps what it collected, keeps the failed subscription's own error on the retry list, names the rest under `Sign-In Ran Out` at the end, and exits `2`. Fix the sign-in as that line says (most often: sign in again with `Connect-AzAccount -Tenant <tenant>`), then run the same command without `-Fresh` or `-ResumeFailedOnly`, with `-Resume`, as the run says at its end (`-Resume` continues the run at any age; a run without it starts a new run once the run started more than `-ResumeMaxAgeDays` ago), or the new run the end names when it says a run that continues it is not safe. The check costs a failed subscription at most one token request with its 120-second limit, none until 10 minutes before the token the last check got expires, and none after a check that got no answer.
+
 ### Basic Execution
 
 1. **Navigate to the script directory:**
