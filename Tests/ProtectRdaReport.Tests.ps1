@@ -584,9 +584,12 @@ Describe 'Protect-SitePropertiesValue masks the real parts and keeps the shape' 
             Test-RdaSitePropertiesMasked 'DOCKER|private.azurecr.io/custom123' | Should -BeFalse
             # A long number (an account id) is masked; a GUID run into letters is one part, not a GUID and a word.
             Protect-SitePropertiesValue 'DOCKER|123456789012.dkr.ecr.eu-west-1.amazonaws.com/web:1' | Should -Not -Match '123456789012'
+            # A token is random hex, which can hold the digits looked for: the real parts are
+            # looked for with the tokens taken out. This token holds them on purpose.
+            $Global:FreeTextDictionary['x'] = 'prod_22223333-4444-4000-8000-555555555555'
             $Glued = Protect-SitePropertiesValue 'x 11111111-2222-3333-4444-555555555555ab'
             Test-RdaSitePropertiesMasked $Glued | Should -BeTrue
-            $Glued | Should -Not -Match '555555555555ab|2222|3333|4444'
+            ($Glued -replace $T, '') | Should -Not -Match '555555555555ab|2222|3333|4444'
             # A time is kept as it is.
             Protect-SitePropertiesValue '2026-11-15T09:00:00Z' | Should -Be '2026-11-15T09:00:00Z'
             # A time only when it is a real time.
@@ -607,8 +610,10 @@ Describe 'Protect-SitePropertiesValue masks the real parts and keeps the shape' 
             Test-RdaSitePropertiesMasked 'NODE|18-io' | Should -BeFalse
             # An IP is one real part anywhere; a bracketed IPv6 registry host is masked, its port kept.
             Protect-SitePropertiesValue 'note 10.1.2.3 end' | Should -Not -Match '10\.1\.2\.3|\b(10|1|2|3)\b'
+            # With the tokens taken out, as above; this token holds the digits on purpose.
+            $Global:FreeTextDictionary['team'] = 'prod_56789012-5678-4000-8000-901256789012'
             $V6 = Protect-SitePropertiesValue 'DOCKER|[1234:5678:9012:3456:7890:1234:5678:9012]:5000/team/image:1'
-            $V6 | Should -Not -Match '5678|9012'
+            ($V6 -replace $T, '') | Should -Not -Match '5678|9012'
             $V6 | Should -Match (':5000/{0}/{0}:1$' -f $T)
             # A bare IPv6 address, and an IP run into letters, are one real part too.
             Protect-SitePropertiesValue 'conn 2001:db8::8a2e:370:7334 ok' | Should -Match ('^{0} {0} {0}$' -f $T)
