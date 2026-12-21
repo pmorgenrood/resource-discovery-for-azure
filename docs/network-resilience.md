@@ -412,6 +412,18 @@ pwsh -NoProfile -File ./Run-AllSubscriptions.ps1 -TenantID "12345678-1234-1234-1
 - The health check proves only that Azure Resource Manager answers over HTTPS.
   It says nothing about access. A call that still fails after Azure answers uses
   its own retries.
+- The health check asks Azure Resource Manager only, not the host whose call
+  failed. Three kinds of call go to other hosts. When only that host cannot be
+  reached, the wait ends at its first check, and then:
+  - the Logs query of the AVD user counts (`api.loganalytics.io`) waits once for
+    that query, then uses its own retries (next point);
+  - a Microsoft Fabric API call (`api.fabric.microsoft.com`) is made again after
+    each wait until the cap of waits in
+    [Time limits on Azure calls](#time-limits-on-azure-calls) is reached; then
+    its capacity's row is `ApiUnavailable` at once (Fabric calls are tried again
+    only after a `429`);
+  - a batch metric request of `-UseMetricsBatch` (`metrics.monitor.azure.com`)
+    is made again until that cap is reached; then it uses its own retries.
 - The Logs query of the AVD user counts goes to another host than Azure Resource
   Manager, a host the health check does not ask. When such a query fails for the
   network again right after a wait that ended with Azure answering, that query
