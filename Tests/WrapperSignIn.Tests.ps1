@@ -191,6 +191,37 @@ Describe 'Connect-RdaWrapperSession' {
         { Connect-RdaWrapperSession -TenantID $script:Tenant } | Should -Throw
         Should -Invoke Connect-AzAccount -Times 1 -Exactly
     }
+
+    It 'names the next step when the sign-in itself fails: the error, how to sign in, and to run the same command again' {
+        $script:Sim.SignInFails = $true
+
+        $Message = ({ Connect-RdaWrapperSession -TenantID $script:Tenant } | Should -Throw -PassThru).Exception.Message
+
+        $Message | Should -BeLike ('Az PowerShell: sign-in to tenant {0} failed: sign-in was cancelled. Sign in yourself *' -f $script:Tenant)
+        $Message | Should -Match ("Sign in yourself with 'Connect-AzAccount -Tenant {0}'" -f [regex]::Escape($script:Tenant))
+        $Message | Should -Match '-DeviceLogin'
+        $Message | Should -Match 'then run the same command again\.$'
+    }
+
+    It 'says to check the network, not to sign in again, when the network did not carry the sign-in' {
+        Mock Connect-AzAccount { throw [System.Net.Http.HttpRequestException]::new('No such host is known. (login.microsoftonline.com:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound)) }
+
+        $Message = ({ Connect-RdaWrapperSession -TenantID $script:Tenant } | Should -Throw -PassThru).Exception.Message
+
+        $Message | Should -BeExactly ('Az PowerShell: the sign-in to tenant {0} did not reach Microsoft Entra: No such host is known. (login.microsoftonline.com:443). Check that this machine reaches the Microsoft Entra sign-in address (login.microsoftonline.com in the public cloud) through its proxy and firewall, then run the same command again.' -f $script:Tenant)
+        Should -Invoke Connect-AzAccount -Times 1 -Exactly
+    }
+}
+
+Describe 'Get-RdaWrapperSignInErrorLine' {
+
+    It 'gives a line of the sign-in gate, which says what failed and what to do, only the ERROR prefix' {
+        Get-RdaWrapperSignInErrorLine -Message 'Az PowerShell: sign-in to tenant T failed: cancelled. Sign in yourself.' | Should -BeExactly 'ERROR: Az PowerShell: sign-in to tenant T failed: cancelled. Sign in yourself.'
+    }
+
+    It 'names any other error an authentication failure' {
+        Get-RdaWrapperSignInErrorLine -Message 'stand-in: something else ' | Should -BeExactly 'ERROR: Authentication failed. stand-in: something else'
+    }
 }
 
 Describe 'Run-AllSubscriptions.ps1 sign-in gate' -Skip:$IsWindows {
@@ -265,7 +296,8 @@ function Invoke-AzRestMethod { [CmdletBinding()] param($Method, $Path, $Payload,
         $Logged = @(if (Test-Path -LiteralPath $Calls) { Get-Content -LiteralPath $Calls })
 
         $Logged | Should -Contain 'Connect-AzAccount' -Because 'the gate made its one sign-in'
-        $Console | Should -Match 'ERROR: Authentication failed\. .*stand-in: sign-in was cancelled' -Because $Console
+        $Console | Should -Match ('ERROR: Az PowerShell: sign-in to tenant {0} failed: stand-in: sign-in was cancelled\.' -f [regex]::Escape($script:Tenant)) -Because $Console
+        $Console | Should -Not -Match 'Authentication failed\. Az PowerShell' -Because 'the gate''s own line has one prefix'
         $Logged | Should -Not -Contain 'Get-AzSubscription' -Because 'no subscription is listed after the gate stops'
         $Logged | Should -Not -Contain 'Invoke-AzRestMethod' -Because $Console
         $Logged | Should -Not -Contain 'Set-AzContext' -Because $Console

@@ -862,7 +862,7 @@ if ($PreflightOnly)
                 Write-Host (Get-RdaUpFrontNetworkStopLine) -ForegroundColor Red
                 & $PreflightFailed 'Azure could not be reached for the sign-in'
             }
-            Write-Host "ERROR: Authentication failed. $_" -ForegroundColor Red
+            Write-Host (Get-RdaWrapperSignInErrorLine -Message $_.Exception.Message) -ForegroundColor Red
             & $PreflightFailed 'the sign-in'
         }
         Write-Host ('  Sign-in to tenant {0}: ok.' -f $TenantID) -ForegroundColor Green
@@ -1238,7 +1238,7 @@ catch
     # The network wait gave up during the token check (Test-RdaNetworkDown): the
     # run stops as at an up-front check, with no sign-in made.
     if (Test-RdaNetworkDown) { Write-Host (Get-RdaUpFrontNetworkStopLine) -ForegroundColor Red }
-    else { Write-Host "ERROR: Authentication failed. $_" -ForegroundColor Red }
+    else { Write-Host (Get-RdaWrapperSignInErrorLine -Message $_.Exception.Message) -ForegroundColor Red }
     Exit-Wrapper -Code 1
 }
 

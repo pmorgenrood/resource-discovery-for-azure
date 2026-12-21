@@ -2613,6 +2613,18 @@ function Invoke-RdaUnattendedSignIn
     $null = Invoke-RdaBoundedAzCall -CommandName 'Connect-AzAccount' -Parameters $Parameters -ChangesProcessContext -Activity $Activity -TimeoutSeconds (Get-RdaUnattendedSignInSeconds)
 }
 
+# The line the wrapper prints when its sign-in gate (Connect-RdaWrapperSession)
+# throws: the gate's own lines start with "Az PowerShell" and say what failed and
+# what to do, so they get only "ERROR: "; any other error is named an
+# authentication failure.
+function Get-RdaWrapperSignInErrorLine
+{
+    param([string]$Message)
+    $Text = ([string]$Message).Trim()
+    if ($Text.StartsWith('Az PowerShell', [System.StringComparison]::Ordinal)) { return ('ERROR: ' + $Text) }
+    return ('ERROR: Authentication failed. ' + $Text)
+}
+
 # The sign-in gate of Run-AllSubscriptions.ps1, before it starts
 # ResourceInventory.ps1 for each subscription. An Az PowerShell sign-in that
 # is on $TenantID and can still acquire a token silently is reused with no
@@ -2665,8 +2677,24 @@ function Connect-RdaWrapperSession
     {
         throw ("Az PowerShell: no usable sign-in for tenant {0}, and this session has no console to sign in from (non-interactive); stopping instead of opening a browser. Run 'Connect-AzAccount -Tenant {0}' before the run, or pass -DeviceLogin." -f $TenantID)
     }
-    if ($DeviceLogin) { Connect-AzAccount -Tenant $TenantID -UseDeviceAuthentication -ErrorAction Stop | Out-Null }
-    else { Connect-AzAccount -Tenant $TenantID -ErrorAction Stop | Out-Null }
+    # A sign-in that fails (cancelled, MFA not completed, a Conditional Access
+    # rule) is not tried again; the error says what to do next. One the network
+    # did not carry (Test-RdaNetworkFailure) says to check the network instead.
+    try
+    {
+        if ($DeviceLogin) { Connect-AzAccount -Tenant $TenantID -UseDeviceAuthentication -ErrorAction Stop | Out-Null }
+        else { Connect-AzAccount -Tenant $TenantID -ErrorAction Stop | Out-Null }
+    }
+    catch
+    {
+        $Why = ([string]$_.Exception.Message).Trim()
+        if (-not $Why.EndsWith('.')) { $Why += '.' }
+        if (Test-RdaNetworkFailure -Exception $_.Exception)
+        {
+            throw ("Az PowerShell: the sign-in to tenant {0} did not reach Microsoft Entra: {1} Check that this machine reaches the Microsoft Entra sign-in address ({2}) through its proxy and firewall, then run the same command again." -f $TenantID, $Why, (Get-RdaSignInAddress))
+        }
+        throw ("Az PowerShell: sign-in to tenant {0} failed: {1} Sign in yourself with 'Connect-AzAccount -Tenant {0}' (complete any MFA or Conditional Access prompt), or pass -DeviceLogin to sign in with a device code, then run the same command again." -f $TenantID, $Why)
+    }
 
     $After = Get-AzPsTokenProbe -Tenant $TenantID
     if ($After.Kind -eq 'Ok') { return }

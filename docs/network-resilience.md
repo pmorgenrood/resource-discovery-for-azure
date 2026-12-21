@@ -199,6 +199,7 @@ the public cloud, `login.microsoftonline.us` in Azure Government and
 When the check after the run's one sign-in gets no answer, the line says `after
 the sign-in got no answer in time, so the sign-in cannot be checked and no second
 sign-in is started`.
+`Run-AllSubscriptions.ps1` prints the line after `ERROR: `.
 
 A direct run in a session with a console does not stop at the check before a
 user's sign-in: a person is there, so it warns and signs in, and the person can
