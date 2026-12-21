@@ -432,6 +432,9 @@ pwsh -NoProfile -File ./Run-AllSubscriptions.ps1 -TenantID "12345678-1234-1234-1
   query that only ran out of its time limit is not read as such a failure.
 - An outage that comes and goes can start more than one wait for the same call,
   up to the caps in [Time limits on Azure calls](#time-limits-on-azure-calls).
+- Each Azure call except the sign-in (above), and each wait for the network, has
+  a time limit, unless the calls' limits are turned off (below); the run as a
+  whole has none. A run that is slow, and not stuck, takes as long as its work.
 - The time limits can be turned off (below). A call on a dead connection can
   then wait without end.
 

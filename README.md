@@ -373,7 +373,7 @@ For tenants with many subscriptions, the run can be cut short by environment-lev
 ./Run-AllSubscriptions.ps1 -TenantID "12345678-1234-1234-1234-123456789012"
 ```
 
-When the network to Azure drops during a run, the run waits up to 10 minutes for Azure to answer before it stops; see [docs/network-resilience.md](docs/network-resilience.md) for what it keeps and which command to run afterwards.
+When the network to Azure drops during a run, the run waits up to 10 minutes for Azure to answer before it stops; see [docs/network-resilience.md](docs/network-resilience.md) for what it keeps and which command to run afterwards. Each Azure call except the sign-in, and each wait for the network, has a time limit (unless the calls' limits are turned off; see the guide); the run as a whole has none.
 
 Behind a proxy, a proxy that refuses the tunnel to Azure (for example with `407`, proxy sign-in needed) is not read as a network loss: the run does not wait for it, and each call fails after its own retries. Before a long run, check that PowerShell reaches Azure through the proxy. The proxy is read from the `HTTPS_PROXY` (or `ALL_PROXY`) and `NO_PROXY` environment variables, or, when they are not set, from the proxy settings of Windows or macOS ([HttpClient.DefaultProxy](https://learn.microsoft.com/en-us/dotnet/api/system.net.http.httpclient.defaultproxy)).
 
