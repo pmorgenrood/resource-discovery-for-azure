@@ -216,6 +216,47 @@ Describe 'Get-WrapperExitCode' {
         if ($null -eq $Also) { $Lines.Count | Should -Be 1 } else { $Lines.Count | Should -Be 2; $Lines[1] | Should -BeExactly $Also }
     }
 
+    It 'Get-WrapperExitCodeSummary keeps exit 0 for a run that skipped subscriptions as not readable, but does not call it clean: it says how many (<Count>)' -ForEach @(
+        @{ Count = 1 }
+        @{ Count = 3 }
+        @{ Count = 12 }
+    ) {
+        Get-WrapperExitCode -AuthSkipped $false -CollectorsFailed $false | Should -Be 0
+        $Lines = @(Get-WrapperExitCodeSummary -AuthSkipped $false -CollectorsFailed $false -NotReadableSkipped $Count)
+        $Lines.Count | Should -Be 1
+        $Lines[0] | Should -BeExactly ('Exit code 0: completed; {0} subscription(s) skipped as not readable (listed above).' -f $Count)
+        $Lines[0] | Should -Not -Match 'clean'
+    }
+
+    It 'Get-WrapperExitCodeSummary says clean run when no subscription was skipped as not readable, and a skip changes the lines of no other exit code' {
+        $Clean = @(Get-WrapperExitCodeSummary -AuthSkipped $false -CollectorsFailed $false -NotReadableSkipped 0)
+        $Clean.Count | Should -Be 1
+        $Clean[0] | Should -BeExactly 'Exit code 0: clean run, no failures of any kind.'
+        foreach ($Case in @(
+                @{ AuthSkipped = $true; CollectorsFailed = $false }
+                @{ AuthSkipped = $false; CollectorsFailed = $true }
+                @{ AuthSkipped = $true; CollectorsFailed = $true }
+                @{ AuthSkipped = $false; CollectorsFailed = $false; SubscriptionsFailed = $true }
+                @{ AuthSkipped = $false; CollectorsFailed = $false; OtherReasons = @('a per-stream resume state file is kept (named above)') }
+                @{ AuthSkipped = $false; CollectorsFailed = $false; NetworkStopped = $true }
+            ))
+        {
+            $Without = @(Get-WrapperExitCodeSummary @Case)
+            $Without[0] | Should -Not -Match '^Exit code 0'
+            (@(Get-WrapperExitCodeSummary @Case -NotReadableSkipped 3) -join "`n") | Should -BeExactly ($Without -join "`n")
+        }
+    }
+
+    It 'Is given by the wrapper the count of the subscriptions the end of the run lists as not readable' {
+        $Text = Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'Run-AllSubscriptions.ps1') -Raw
+        $Text | Should -MatchExactly ([regex]::Escape('$NotReadableSkippedCount = @(if ($null -ne $AccessDecision) { @($AccessDecision.Inaccessible) | Where-Object { $null -ne $_ } }).Count'))
+        $Text | Should -MatchExactly '\$ExitCodeLines = @\(Get-WrapperExitCodeSummary [^\r\n]*-NotReadableSkipped \$NotReadableSkippedCount -NetworkStopped \(\$NetworkStopKept\.Count -gt 0\)\)'
+        # The list at the end of the run counts the same entries.
+        $Common = Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'Functions/Common.Functions.ps1') -Raw
+        $Common | Should -MatchExactly ([regex]::Escape('$Skipped = @(if ($null -ne $Decision) { @($Decision.Inaccessible) | Where-Object { $null -ne $_ } })'))
+        $Text | Should -MatchExactly ([regex]::Escape('Write-SkippedSubscriptionSummary -Decision $AccessDecision '))
+    }
+
     It 'Get-WrapperExitCodeSummary names a stream summary that could not be read, not as failed subscriptions (zip <Zip>)' -ForEach @(
         @{ Zip = $true; Tail = 'check the consolidated zip for their reports' }
         @{ Zip = $false; Tail = 'no consolidated zip was made' }

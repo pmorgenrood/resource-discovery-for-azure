@@ -15,7 +15,8 @@
 # under Pending Retries names the run that collects the subscription once its
 # role check passes; that line is typed to the letter here
 # (Tests/Helpers/TypedAdviceLine.ps1). A subscription with no read role stays
-# as the README states it: skipped, with no change of the exit code.
+# as the README states it: skipped, with no change of the exit code; the end
+# of such a run says how many it skipped, and does not call the run clean.
 #
 # The seam: Run-AllSubscriptions.ps1 as its own pwsh process against stand-in
 # Azure and a stand-in ResourceInventory.ps1 (Tests/Helpers/WrapperProcessHarness.ps1).
@@ -56,6 +57,9 @@ BeforeAll {
     $script:RoleLine = 'Exit code 2: {0} subscription(s) were not collected because their role check gave no clear answer (see Pending Retries above).'
     $script:ListLine = 'Exit code 2: {0} subscription(s) on the retry list are not in this run''s subscription listing (see Not Listed above).'
     $script:CleanLine = 'Exit code 0: clean run, no failures of any kind.'
+    # The end of a run that skipped {0} subscription(s) as not readable and ends with exit code 0.
+    $script:SkippedLine = 'Exit code 0: completed; {0} subscription(s) skipped as not readable (listed above).'
+    $script:SkippedCleared = 'Resume state cleared (completed; {0} subscription(s) skipped as not readable).'
     $script:DroppedClean = 'Dropped from the list of subscriptions skipped as not readable: {0} is no longer visible to the signed-in identity, so no run can check it again.'
     $script:DroppedWarned = 'Dropped from the list of subscriptions skipped as not readable: {0} is not in this run''s subscription listing, and Get-AzSubscription returned warnings or errors, so the listing may be incomplete. A later run that lists it treats it as any subscription no run has collected.'
     $script:NotListedGuide = '  Not Listed only: while the subscription listing leaves them out, every run ends with exit code 2 again, so no command is named here; see Not Listed above.'
@@ -289,13 +293,29 @@ Describe 'A run that leaves a subscription on the retry list because its role ch
         foreach ($Id in $script:IdOf.Values) { $MaskedText.Contains($Id) | Should -BeFalse -Because $MaskedText }
     }
 
-    It 'keeps a subscription with no read role as it is: skipped, exit code 0, no state kept' {
+    It 'keeps a subscription with no read role as it is: skipped, exit code 0, no state kept; the end of the run says how many it skipped and does not call the run clean, on the console and in the log of its zip, which the offline mask reads' {
         $CaseHome = script:New-CaseHome
         $R1 = script:Invoke-Step -CaseHome $CaseHome -Scenario @{ NoRoleIds = @('B') }
         $R1.ExitCode | Should -Be 0 -Because $R1.Why
-        $R1.ExitLines | Should -Be @($script:CleanLine) -Because $R1.Why
+        $R1.ExitLines | Should -Be @(($script:SkippedLine -f 1)) -Because $R1.Why
+        $R1.LogExit | Should -Be @(($script:SkippedLine -f 1)) -Because ($R1.Log -join "`n")
+        $R1.Text | Should -Contain ($script:SkippedCleared -f 1) -Because $R1.Why
+        @($R1.Text | Where-Object { $_ -match 'clean run' }) | Should -BeNullOrEmpty -Because $R1.Why
+        # The list the exit code line points to comes before it.
+        $ListAt = [array]::IndexOf([string[]]$R1.Text, 'Subscriptions skipped (not readable by the signed-in identity): 1 - they are not in this report:')
+        $ListAt | Should -BeGreaterThan 0 -Because $R1.Why
+        $R1.Text[$ListAt + 1] | Should -BeLike '  - Sub B (*' -Because $R1.Why
+        [array]::IndexOf([string[]]$R1.Text, ($script:SkippedLine -f 1)) | Should -BeGreaterThan $ListAt -Because $R1.Why
         $R1.Reports | Should -Be @('A', 'C') -Because $R1.Why
         $R1.StateKept | Should -BeFalse -Because $R1.Why
+        # The offline mask reads the log of this plain run and writes the log of a masked run with the same line.
+        $Read = ConvertFrom-RdaRunSummaryText -Lines $R1.Log
+        $LogArguments = $Read.Arguments
+        $Masked = @(Get-RunSummaryLogContent @LogArguments -Obfuscated)
+        $Masked | Should -Contain ('  ' + ($script:SkippedLine -f 1)) -Because ($Masked -join "`n")
+        $MaskedText = $Masked -join "`n"
+        $MaskedText | Should -Not -Match 'Sub [A-D]\b' -Because $MaskedText
+        foreach ($Id in $script:IdOf.Values) { $MaskedText.Contains($Id) | Should -BeFalse -Because $MaskedText }
     }
 
     It 'names under Pending Retries, with its fix, only the subscriptions that line counts, and one past the retry limit under its own exit line alone' {

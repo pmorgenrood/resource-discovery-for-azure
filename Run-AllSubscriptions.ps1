@@ -4940,8 +4940,12 @@ if ($RoleCheckNotCollected.Count -gt 0) { $ExitTwoReasons += ('{0} subscription(
 if (@($RetryNotListed).Count -gt 0) { $ExitTwoReasons += ('{0} subscription(s) on the retry list are not in this run''s subscription listing (see Not Listed above)' -f @($RetryNotListed).Count) }
 $ConsumptionIncomplete = @(Get-ConsumptionIncompleteEntries -Entries $Global:ConsumptionFailedSubs).Count -gt 0
 $MetricsIncompleteRun = @(Get-MetricsIncompleteEntries -Entries $Global:MetricsFailedSubs).Count -gt 0
+# The subscriptions the role check skipped as not readable, counted as the list at the end of the run counts them
+# (Write-SkippedSubscriptionSummary). They leave the exit code as it is, but the exit code line and the line of
+# the cleared state count them, so such a run does not call itself clean.
+$NotReadableSkippedCount = @(if ($null -ne $AccessDecision) { @($AccessDecision.Inaccessible) | Where-Object { $null -ne $_ } }).Count
 $WrapperExitCode = Get-WrapperExitCode -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -SubscriptionsFailed ($SubscriptionsFailed -or $UnreadableStreamSummaries.Count -gt 0) -ReportsMissing ($ExitTwoReasons.Count -gt 0) -ConsumptionFailed $ConsumptionIncomplete -MetricsIncomplete $MetricsIncompleteRun -NetworkStopped ($NetworkStopKept.Count -gt 0)
-$ExitCodeLines = @(Get-WrapperExitCodeSummary -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -SubscriptionsFailed $SubscriptionsFailed -UnreadableStreams $UnreadableStreamSummaries -ReportMade ($null -ne $OuterZipFile -and (Test-Path -LiteralPath $OuterZipFile)) -OtherReasons $ExitTwoReasons -ConsumptionFailed $ConsumptionIncomplete -MetricsIncomplete $MetricsIncompleteRun -MetricsEntries $Global:MetricsFailedSubs -NetworkStopped ($NetworkStopKept.Count -gt 0))
+$ExitCodeLines = @(Get-WrapperExitCodeSummary -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -SubscriptionsFailed $SubscriptionsFailed -UnreadableStreams $UnreadableStreamSummaries -ReportMade ($null -ne $OuterZipFile -and (Test-Path -LiteralPath $OuterZipFile)) -OtherReasons $ExitTwoReasons -ConsumptionFailed $ConsumptionIncomplete -MetricsIncomplete $MetricsIncompleteRun -MetricsEntries $Global:MetricsFailedSubs -NotReadableSkipped $NotReadableSkippedCount -NetworkStopped ($NetworkStopKept.Count -gt 0))
 
 # --- Fold run-level extras into the consolidated bundle --------------
 # Make the single AllSubscriptions zip the customer receives self-contained.
@@ -5118,7 +5122,7 @@ if ($null -ne $OuterZipFile)
         if ($ResumeStateSaveFailed) { $ExitTwoReasons[0] = if (Test-Path -LiteralPath $ResumeStateFile -PathType Leaf) { 'the resume state could not be saved (see the FAILED banner above)' } else { $ExitTwoReasons[0] -replace '; .*\z' } }
         $ExitTwoReasons += 'no consolidated zip was made (see the FAILED banner above)'
         $WrapperExitCode = 2
-        $ExitCodeLines = @(Get-WrapperExitCodeSummary -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -SubscriptionsFailed $SubscriptionsFailed -UnreadableStreams $UnreadableStreamSummaries -ReportMade $false -OtherReasons $ExitTwoReasons -ConsumptionFailed $ConsumptionIncomplete -MetricsIncomplete $MetricsIncompleteRun -MetricsEntries $Global:MetricsFailedSubs -NetworkStopped ($NetworkStopKept.Count -gt 0))
+        $ExitCodeLines = @(Get-WrapperExitCodeSummary -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -SubscriptionsFailed $SubscriptionsFailed -UnreadableStreams $UnreadableStreamSummaries -ReportMade $false -OtherReasons $ExitTwoReasons -ConsumptionFailed $ConsumptionIncomplete -MetricsIncomplete $MetricsIncompleteRun -MetricsEntries $Global:MetricsFailedSubs -NotReadableSkipped $NotReadableSkippedCount -NetworkStopped ($NetworkStopKept.Count -gt 0))
     }
 }
 
@@ -5163,9 +5167,12 @@ if (& $ClearStateDue)
         {
             $StateFilesLeft = @(Remove-ResumeStateFiles -StreamFiles $StreamFilesToRemove -StateFile $ResumeStateFile)
         }
+        # A run that skipped subscriptions as not readable is complete, but not clean: the line counts them, as
+        # its exit code line does.
         if ($StateFilesLeft.Count -eq 0 -and @($UnreadableStreamFiles | Where-Object { $null -ne $_ }).Count -eq 0 -and $UnusedListStreamFiles.Count -eq 0 -and $WrongShapeStateFiles.Count -eq 0 -and $StreamStateNotMoved.Count -eq 0 -and -not $ResumeStateSaveFailed)
         {
-            Write-Host "Resume state cleared (clean run)." -ForegroundColor Green
+            if ($NotReadableSkippedCount -gt 0) { Write-Host ('Resume state cleared (completed; {0} subscription(s) skipped as not readable).' -f $NotReadableSkippedCount) -ForegroundColor Green }
+            else { Write-Host "Resume state cleared (clean run)." -ForegroundColor Green }
             $CleanRun = $true
         }
         # A run in which a save of the resume state failed and no later save worked ends with exit 2 (see the

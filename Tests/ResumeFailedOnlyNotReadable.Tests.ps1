@@ -61,6 +61,9 @@ BeforeAll {
 
     $script:NotCollectedLine = 'Exit code 2: 1 subscription(s) are not collected yet (see Not Collected above); this mode retries only the retry list.'
     $script:CleanLine = 'Exit code 0: clean run, no failures of any kind.'
+    # The end of a run that skipped {0} subscription(s) as not readable and ends with exit code 0.
+    $script:SkippedLine = 'Exit code 0: completed; {0} subscription(s) skipped as not readable (listed above).'
+    $script:SkippedCleared = 'Resume state cleared (completed; {0} subscription(s) skipped as not readable).'
     $script:SaveCarriedLine = 'Exit code 2: a save of the resume state failed in this run and no later save worked (see the WARNING above); this run collected no subscription, and the consolidated zip holds only reports carried from an earlier run.'
     $script:SkipEnd = '  To include them, fix the access as the start of the run says, then run the same command without -Fresh or -ResumeFailedOnly, with -Resume.'
     $script:SkipEndRerun = '  To include them, fix the access as the start of the run says, then re-run.'
@@ -254,7 +257,12 @@ Describe 'A -ResumeFailedOnly run after a run that skipped a subscription with n
         $null = script:Invoke-FirstRun $CaseHome
         $R2 = script:Invoke-Step -CaseHome $CaseHome -Scenario @{ NoRoleIds = @('B') } -ExtraArguments $Given
         $R2.ExitCode | Should -Be 0 -Because $R2.Why
-        $R2.ExitLines | Should -Be @($script:CleanLine) -Because $R2.Why
+        # Exit code 0, but not called clean: the line counts Sub B, on the console and in the log of its zip.
+        $R2.ExitLines | Should -Be @(($script:SkippedLine -f 1)) -Because $R2.Why
+        @($R2.Log | Where-Object { $_.Trim() -ceq ($script:SkippedLine -f 1) }).Count | Should -Be 1 -Because ($R2.Log -join "`n")
+        $R2.Text | Should -Contain ($script:SkippedCleared -f 1) -Because $R2.Why
+        @($R2.Text | Where-Object { $_ -match 'clean run' }) | Should -BeNullOrEmpty -Because $R2.Why
+        $R2.Text | Should -Contain 'Subscriptions skipped (not readable by the signed-in identity): 1 - they are not in this report:' -Because $R2.Why
         # The lines of the check count the retry entry only; Sub B stands in its own block under them.
         $R2.Text | Should -Contain 'Verifying subscription access up front for 1 subscription(s)...' -Because $R2.Why
         $R2.Text | Should -Contain '  Access verified: all 1 in-scope subscription(s) are readable.' -Because $R2.Why
@@ -679,14 +687,16 @@ Describe 'A -ResumeFailedOnly run after a run that skipped a subscription with n
             $Last.RetryList | Should -Be @('A', 'C') -Because 'no save of the run reached the file'
         }
         # The folder removed by the command the last run printed: the same command takes Sub A off the list,
-        # collects Sub C and ends clean.
+        # collects Sub C, clears the state and ends with exit code 0.
         script:Remove-ByPrintedCommand $Last $Folder
         $R4 = script:Invoke-Step -CaseHome $CaseHome -Names 'A', 'B', 'C' -Scenario @{ NoRoleIds = @('A') }
         $R4.ExitCode | Should -Be 0 -Because $R4.Why
         $R4.Collected | Should -Be @('C') -Because $R4.Why
         @($R4.Text | Where-Object { $_ -like 'Taken off the retry list: Sub A *' }).Count | Should -Be 1 -Because $R4.Why
         $R4.Reports | Should -Be @('B', 'C') -Because $R4.Why
-        $R4.ExitLines | Should -Be @($script:CleanLine) -Because $R4.Why
+        # Sub A is skipped as not readable: exit code 0, and the end of the run counts it.
+        $R4.ExitLines | Should -Be @(($script:SkippedLine -f 1)) -Because $R4.Why
+        $R4.Text | Should -Contain ($script:SkippedCleared -f 1) -Because $R4.Why
         $R4.StateKept | Should -BeFalse -Because $R4.Why
     }
 
@@ -713,12 +723,12 @@ Describe 'A -ResumeFailedOnly run after a run that skipped a subscription with n
         $R3.ExitCode | Should -Be 2 -Because $R3.Why
         $R3.Collected | Should -BeNullOrEmpty -Because $R3.Why
         @($R3.Text | Where-Object { $_ -like 'ERROR: The resume state file * could not be saved with one more failed run of Sub B before collecting it, so it is not collected and the run stops here (exit 2). Free disk space or fix the folder, then run again.' }).Count | Should -Be 1 -Because $R3.Why
-        # The folder removed by the printed command: the next run collects Sub B and ends clean.
+        # The folder removed by the printed command: the next run collects Sub B and ends with exit code 0.
         script:Remove-ByPrintedCommand $R3 $Folder
         $R4 = script:Invoke-Step -CaseHome $CaseHome -Scenario @{ NoRoleIds = @('A') }
         $R4.ExitCode | Should -Be 0 -Because $R4.Why
         $R4.Collected | Should -Be @('B') -Because $R4.Why
-        $R4.ExitLines | Should -Be @($script:CleanLine) -Because $R4.Why
+        $R4.ExitLines | Should -Be @(($script:SkippedLine -f 1)) -Because $R4.Why
     }
 
     It 'ends with exit code 2 on every run with two streams while such a folder stands there, whether the run collects or has nothing left to collect, and with exit code 0 once the printed command has removed the folder' {
@@ -766,14 +776,15 @@ Describe 'A -ResumeFailedOnly run after a run that skipped a subscription with n
             $Last.StateKept | Should -BeFalse -Because $Last.Why
         }
         # The folder removed by the command the last run printed: the next run saves the state, carries the
-        # reports, clears the state and ends clean.
+        # reports, clears the state and ends with exit code 0.
         script:Remove-ByPrintedCommand $Last $Folder
         $R7 = script:Invoke-Step -CaseHome $CaseHome -Names $Five -Streams 2 -Scenario @{ NoRoleIds = @('A') }
         $R7.ExitCode | Should -Be 0 -Because $R7.Why
         $R7.Collected | Should -BeNullOrEmpty -Because $R7.Why
         $R7.Reports | Should -Be @('B', 'C', 'D', 'E') -Because $R7.Why
-        $R7.Text | Should -Contain 'Resume state cleared (clean run).' -Because $R7.Why
-        $R7.ExitLines | Should -Be @($script:CleanLine) -Because $R7.Why
+        $R7.Text | Should -Contain ($script:SkippedCleared -f 1) -Because $R7.Why
+        $R7.Text | Should -Not -Contain 'Resume state cleared (clean run).' -Because 'Sub A is skipped as not readable'
+        $R7.ExitLines | Should -Be @(($script:SkippedLine -f 1)) -Because $R7.Why
         $R7.StateKept | Should -BeFalse -Because $R7.Why
     }
 

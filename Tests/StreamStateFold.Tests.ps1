@@ -630,7 +630,8 @@ Describe 'The run''s exit code and stream summaries around a resume state that w
 
     It 'says the state was cleared at the end of a clean run only when its removal worked' {
         $script:Src | Should -Match ([regex]::Escape('$StateFilesLeft = @(Remove-ResumeStateFiles -StreamFiles $StreamFilesToRemove -StateFile $ResumeStateFile)'))
-        $script:Src | Should -Match ('if \(\$StateFilesLeft\.Count -eq 0 [^\r\n]*\)\r?\n\s*\{\r?\n\s*' + [regex]::Escape('Write-Host "Resume state cleared (clean run)." -ForegroundColor Green'))
+        # Both lines of a cleared state, the one of a run that skipped subscriptions as not readable first.
+        $script:Src | Should -Match ('if \(\$StateFilesLeft\.Count -eq 0 [^\r\n]*\)\r?\n\s*\{\r?\n\s*' + [regex]::Escape('if ($NotReadableSkippedCount -gt 0) { Write-Host (''Resume state cleared (completed; {0} subscription(s) skipped as not readable).'' -f $NotReadableSkippedCount) -ForegroundColor Green }') + '\r?\n\s*' + [regex]::Escape('else { Write-Host "Resume state cleared (clean run)." -ForegroundColor Green }'))
     }
 
     It 'removes the stream summaries by literal path' {

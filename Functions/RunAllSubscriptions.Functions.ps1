@@ -4215,7 +4215,11 @@ function Get-WrapperExitCodeSummary
         # banner as Write-MetricsIncompleteBanner (metrics, VM sizes or both).
         [object[]]$MetricsEntries = @(),
         # A kept report the network stop left incomplete (Stopped By Network): 3, as Get-WrapperExitCode.
-        [bool]$NetworkStopped = $false
+        [bool]$NetworkStopped = $false,
+        # The subscriptions the up-front role check skipped as not readable, as the list at the end of the
+        # run counts them (Write-SkippedSubscriptionSummary). They do not change the exit code, but a run
+        # that skipped one is not clean: its exit 0 line says how many.
+        [int]$NotReadableSkipped = 0
     )
     $CollectorText = 'one or more collectors failed'
     # The causes of 3, each with its banner, in the order the banners print.
@@ -4237,7 +4241,11 @@ function Get-WrapperExitCodeSummary
     $Lines = [System.Collections.Generic.List[string]]::new()
     switch ($Code)
     {
-        0 { $Lines.Add('Exit code 0: clean run, no failures of any kind.') }
+        0
+        {
+            if ($NotReadableSkipped -gt 0) { $Lines.Add(('Exit code 0: completed; {0} subscription(s) skipped as not readable (listed above).' -f $NotReadableSkipped)) }
+            else { $Lines.Add('Exit code 0: clean run, no failures of any kind.') }
+        }
         2
         {
             if ($VerificationGap)

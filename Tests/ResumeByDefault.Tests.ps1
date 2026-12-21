@@ -1701,6 +1701,11 @@ Describe 'What the README and the run say to do when a run without -Resume conti
         $script:AdviceSection | Should -Not -Match 'for a later `-Resume` to skip on'
     }
 
+    It 'the README says a run that completes deletes the state file, as a run that skipped subscriptions as not readable does, though it is not called clean' {
+        $script:AdviceSection.Contains('A run is unfinished while its state file (below) exists: a run that completes deletes it.') | Should -BeTrue
+        $script:AdviceSection | Should -Not -Match 'a clean run deletes it'
+    }
+
     It 'the README says to start a new run with -Fresh after a failed save of the resume state, as the banner does' {
         $Row = @($script:AdviceExitRows | Where-Object { $_.StartsWith('| `2` |') })
         $Row.Count | Should -Be 1
@@ -2018,7 +2023,7 @@ Describe 'The next runs after more cases, with the exit of every run' -Skip:$IsW
         }
     }
 
-    It 'a subscription on the retry list that loses its read role is taken off it: the run ends clean with exit 0, and the next two runs are new runs with exit 0' {
+    It 'a subscription on the retry list that loses its read role is taken off it: the run clears the state and ends with exit 0, and the next two runs are new runs with exit 0' {
         script:Set-Scenario -Subs 'A', 'B' -Fail 'B'
         $R1 = script:Invoke-Wrapper -Streams 1
         $R1.ExitCode | Should -Be 2
@@ -2029,7 +2034,10 @@ Describe 'The next runs after more cases, with the exit of every run' -Skip:$IsW
         $R2.Text | Should -Contain 'Taken off the retry list: Sub B (sub-b): the signed-in identity has no read role on it, so no run can retry it. It is listed with the subscriptions skipped as not readable; once the role is granted, the next run collects it.'
         @($R2.Text | Where-Object { $_ -like 'Subscriptions skipped (not readable by the signed-in identity): 1*' }).Count | Should -Be 1
         @($R2.Text | Where-Object { $_ -like 'Pending Retries:*' }) | Should -BeNullOrEmpty
-        script:Test-CleanLine $R2 | Should -BeTrue
+        # The state is cleared, but the run is not called clean: the end of the run counts Sub B.
+        @($R2.Text | Where-Object { $_ -ceq 'Resume state cleared (completed; 1 subscription(s) skipped as not readable).' }).Count | Should -Be 1
+        @($R2.Text | Where-Object { $_ -ceq 'Exit code 0: completed; 1 subscription(s) skipped as not readable (listed above).' }).Count | Should -Be 1
+        script:Test-CleanLine $R2 | Should -BeFalse
         script:Read-State | Should -BeNullOrEmpty
         foreach ($N in 3, 4)
         {

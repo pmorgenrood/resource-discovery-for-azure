@@ -2278,6 +2278,9 @@ exit 1
 
         $script:SkippedXLine = '    - Sub X (sub-x-not-readable) - no read access (role assignments not visible to this identity)'
         $script:FinishLine = '  Skipping them and finishing the run: the other 1 subscription(s) were completed by an earlier run, so nothing is left to collect. To include them: Grant the identity Reader on these subscriptions, then re-run.'
+        # The end of a run that skipped {0} subscription(s) as not readable: exit code 0, but not called clean.
+        $script:ClearedSkipped = 'Resume state cleared (completed; {0} subscription(s) skipped as not readable).'
+        $script:ExitSkipped = 'Exit code 0: completed; {0} subscription(s) skipped as not readable (listed above).'
     }
 
     AfterAll {
@@ -2305,16 +2308,22 @@ exit 1
         Test-Path -LiteralPath $script:CaseState | Should -BeFalse
         $Case = $script:CaseHome
 
+        # Exit code 0, but not called clean: the end of the run counts Sub X.
+        @($R1.Text | Where-Object { $_ -cmatch '^Exit code' }) | Should -Be @(($script:ExitSkipped -f 1))
+        @($R1.Text | Where-Object { $_ -match 'clean run' }) | Should -BeNullOrEmpty -Because ($R1.Text -join "`n")
         # The same state with Sub X out of scope: a -Resume with nothing left to
-        # collect and no check. The run above ends its output the same way.
+        # collect and no check. The run above ends its output the same way, but
+        # for the line of the cleared state, which counts Sub X.
         script:Use-WrapperCase
         script:Set-WrapperScenario -Subs $script:SubA, $script:SubX -EndSession $script:SubX.Id
         $null = script:Invoke-WrapperRun
         script:Set-WrapperScenario -Subs $script:SubA, $script:SubX -Disabled $script:SubX.Id
         $Control = script:Invoke-WrapperRun -Arguments '-Resume'
         $Control.ExitCode | Should -Be 0
-        script:Get-RunEndLines $R1 | Should -Be @(script:Get-RunEndLines $Control)
-        @(script:Get-RunEndLines $R1) | Should -Contain 'Resume state cleared (clean run).'
+        $ControlEnd = @(script:Get-RunEndLines $Control)
+        $ControlEnd | Should -Contain 'Resume state cleared (clean run).'
+        script:Get-RunEndLines $R1 | Should -Be @($ControlEnd | ForEach-Object { if ($_ -ceq 'Resume state cleared (clean run).') { $script:ClearedSkipped -f 1 } else { $_ } })
+        @(script:Get-RunEndLines $R1) | Should -Contain ($script:ClearedSkipped -f 1)
 
         # A second -Resume (the first cleared the state) also ends without a stop.
         script:Use-WrapperCase -CaseHome $Case
@@ -2484,7 +2493,7 @@ exit 1
         $R1.Text | Should -Contain 'Skipping (already completed): Sub A (sub-a)'
         $R1.Text | Should -Contain 'Skipping (already completed): Sub B (sub-b)'
         @($R1.Text | Where-Object { $_ -match '^(Processing subscription: |\[stream-\d+\] processing )' }) | Should -BeNullOrEmpty
-        $R1.Text | Should -Contain 'Resume state cleared (clean run).'
+        $R1.Text | Should -Contain ($script:ClearedSkipped -f 1)
         Test-Path -LiteralPath $script:CaseState | Should -BeFalse
         @(script:Get-StreamStateFiles | ForEach-Object { $_.Name }) | Should -BeNullOrEmpty -Because 'the finish case deletes the stream files it folded in'
 
@@ -2503,7 +2512,7 @@ exit 1
         @(script:Get-StreamStateFiles) | Should -BeNullOrEmpty
     }
 
-    It 'takes a subscription on the retry list off it once it has no read role, ends clean, and the next run collects it once the role is granted' {
+    It 'takes a subscription on the retry list off it once it has no read role, ends with exit code 0, and the next run collects it once the role is granted' {
         # Run 0: Sub A completes, Sub X fails. Then Sub X cannot be read.
         script:Set-WrapperScenario -Subs $script:SubA, $script:SubX -Fail $script:SubX.Id
         $null = script:Invoke-WrapperRun -Arguments '-Obfuscate'
@@ -2511,11 +2520,13 @@ exit 1
         script:Set-WrapperScenario -Subs $script:SubA, $script:SubX -Unreadable $script:SubX.Id
 
         # A run that continues it takes Sub X off the retry list, lists it as
-        # skipped, and ends clean: no retry entry keeps the state.
+        # skipped, and ends with exit code 0: no retry entry keeps the state.
         $Plain = script:Invoke-WrapperRun -Arguments '-Obfuscate'
         $Plain.ExitCode | Should -Be 0
         $Plain.Text | Should -Contain ('Taken off the retry list: Sub X ({0}): the signed-in identity has no read role on it, so no run can retry it. It is listed with the subscriptions skipped as not readable; once the role is granted, the next run collects it.' -f $script:SubX.Id)
         $Plain.Text | Should -Contain $script:SkippedXLine
+        $Plain.Text | Should -Contain ($script:ClearedSkipped -f 1)
+        @($Plain.Text | Where-Object { $_ -cmatch '^Exit code' }) | Should -Be @(($script:ExitSkipped -f 1))
         @($Plain.Text | Where-Object { $_ -like 'Pending Retries:*' }) | Should -BeNullOrEmpty
         Test-Path -LiteralPath $script:CaseState | Should -BeFalse
         @(script:Get-WrapperZipEntries | Where-Object { $_.Text.Contains($script:SubX.Id) -or $_.Name.Contains($script:SubX.Id) -or $_.Text.Contains($script:SubX.Name) } | ForEach-Object { '{0} {1}' -f $_.Zip, $_.Name }) | Should -BeNullOrEmpty
@@ -2532,7 +2543,7 @@ exit 1
         Test-Path -LiteralPath $script:CaseState | Should -BeFalse
     }
 
-    It 'after a parallel run left a per-stream state file cut short, warns, moves it aside, collects its subscriptions, and the next -Resume ends clean (<Label>)' -TestCases @(
+    It 'after a parallel run left a per-stream state file cut short, warns, moves it aside, collects its subscriptions, and the next -Resume ends with exit code 0 (<Label>)' -TestCases @(
         @{ Label = '-ParallelStreams 1'; Streams = 1 }
         @{ Label = '-ParallelStreams 2'; Streams = 2 }
         @{ Label = 'automatic stream count'; Streams = 0 }
@@ -2573,7 +2584,8 @@ exit 1
         $R2.ExitCode | Should -Be 0
         @($R2.Text | Where-Object { $_ -like 'WARNING: The per-stream state file *' -or $_ -like 'Recovered per-stream state*' -or $_ -like 'Resume state cleared, but*' -or $_ -like 'Resume state kept*' }) | Should -BeNullOrEmpty
         $R2.Text | Should -Contain 'Resume mode: no previous state found; processing all subscriptions.'
-        $R2.Text | Should -Contain 'Resume state cleared (clean run).'
+        # Sub X is still not readable: the state is cleared, and the line counts it.
+        $R2.Text | Should -Contain ($script:ClearedSkipped -f 1)
         Test-Path -LiteralPath $script:CaseState | Should -BeFalse
         @(script:Get-StateFileNames) | Should -Be @($Moved[0])
         @(script:Get-WrapperZipEntries | Where-Object { $_.Name -like '*.resume-state*' -or $_.Name -like '*unreadable*' -or $_.Text.Contains('unreadable-') } | ForEach-Object { '{0} {1}' -f $_.Zip, $_.Name }) | Should -BeNullOrEmpty
@@ -2687,7 +2699,10 @@ exit 1
         script:Set-WrapperScenario -Subs $script:SubA, $script:SubX -Unreadable $script:SubX.Id
         $R = script:Invoke-WrapperRun
         $R.ExitCode | Should -Be 0
-        $R.Text | Should -Contain 'Resume state cleared (clean run).'
+        # Exit code 0, but not called clean: the end of the run counts Sub X.
+        $R.Text | Should -Contain ($script:ClearedSkipped -f 1)
+        @($R.Text | Where-Object { $_ -cmatch '^Exit code' }) | Should -Be @(($script:ExitSkipped -f 1))
+        @($R.Text | Where-Object { $_ -match 'clean run' }) | Should -BeNullOrEmpty -Because ($R.Text -join "`n")
         Test-Path -LiteralPath $script:CaseState | Should -BeFalse
     }
 
@@ -2792,7 +2807,7 @@ exit 1
         @($R2.Text | Where-Object { $_ -like 'WARNING: Could not remove*' }) | Should -BeNullOrEmpty
         $R2.Text | Should -Contain 'Skipping (already completed): Sub A (sub-a)'
         $R2.Text | Should -Contain 'Skipping (already completed): Sub B (sub-b)'
-        $R2.Text | Should -Contain 'Resume state cleared (clean run).'
+        $R2.Text | Should -Contain ($script:ClearedSkipped -f 1)
         @(script:Get-StateFileNames) | Should -BeNullOrEmpty
     }
 }

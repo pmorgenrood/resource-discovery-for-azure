@@ -1351,10 +1351,11 @@ function ConvertFrom-RdaDiagnosticsText
     return $Out
 }
 
-# Every line Get-WrapperExitCodeSummary writes, but the four that hold a number (a stream's,
+# Every line Get-WrapperExitCodeSummary writes, but the five that hold a number (a stream's,
 # the count of subscriptions a -ResumeFailedOnly run did not collect, the count of retry-list
-# subscriptions whose role check could not finish, and the count of those the listing does not
-# show; the reader matches those by their form): each cause on or off, with no other reason and with
+# subscriptions whose role check could not finish, the count of those the listing does not
+# show, and the count of subscriptions the role check skipped as not readable in a run that
+# ends 0; the reader matches those by their form): each cause on or off, with no other reason and with
 # every reason the wrapper gives ($ExitTwoReasons in Run-AllSubscriptions.ps1, read from
 # its code). A reason's line does not depend on the others, so this is every line.
 function Get-RdaExitCodeLineSet
@@ -1733,10 +1734,11 @@ function ConvertFrom-RdaRunSummaryText
             while ($At -lt @($Lines).Count -and $Lines[$At] -ne '')
             {
                 $Text = [string]$Lines[$At]
-                # Four lines hold a number and are matched by their form: a stream's, the count of
+                # Five lines hold a number and are matched by their form: a stream's, the count of
                 # subscriptions a -ResumeFailedOnly run did not collect, the count whose role check
-                # gave no clear answer, and the count the listing does not show.
-                if (-not $Text.StartsWith('  ') -or -not ($Known.Contains($Text.Substring(2)) -or $Text.Substring(2) -cmatch '^Exit code 2: the summary of stream \d+ (?:is missing|could not be read); its \d+ subscription\(s\) are not confirmed; (?:check the consolidated zip for their reports|no consolidated zip was made)\.\z' -or $Text.Substring(2) -cmatch '^Exit code 2: [1-9]\d* subscription\(s\) are not collected yet \(see Not Collected above\); this mode retries only the retry list\.\z' -or $Text.Substring(2) -cmatch '^Exit code 2: [1-9]\d* subscription\(s\) were not collected because their role check gave no clear answer \(see Pending Retries above\)\.\z' -or $Text.Substring(2) -cmatch '^Exit code 2: [1-9]\d* subscription\(s\) on the retry list are not in this run''s subscription listing \(see Not Listed above\)\.\z'))
+                # gave no clear answer, the count the listing does not show, and the count skipped
+                # as not readable in a run that ends 0.
+                if (-not $Text.StartsWith('  ') -or -not ($Known.Contains($Text.Substring(2)) -or $Text.Substring(2) -cmatch '^Exit code 2: the summary of stream \d+ (?:is missing|could not be read); its \d+ subscription\(s\) are not confirmed; (?:check the consolidated zip for their reports|no consolidated zip was made)\.\z' -or $Text.Substring(2) -cmatch '^Exit code 2: [1-9]\d* subscription\(s\) are not collected yet \(see Not Collected above\); this mode retries only the retry list\.\z' -or $Text.Substring(2) -cmatch '^Exit code 2: [1-9]\d* subscription\(s\) were not collected because their role check gave no clear answer \(see Pending Retries above\)\.\z' -or $Text.Substring(2) -cmatch '^Exit code 2: [1-9]\d* subscription\(s\) on the retry list are not in this run''s subscription listing \(see Not Listed above\)\.\z' -or $Text.Substring(2) -cmatch '^Exit code 0: completed; [1-9]\d* subscription\(s\) skipped as not readable \(listed above\)\.\z'))
                 {
                     throw 'the exit code section of the run summary is not as the run writes it'
                 }
