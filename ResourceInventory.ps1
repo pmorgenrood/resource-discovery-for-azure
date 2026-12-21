@@ -1447,7 +1447,15 @@ Function RunInventorySetup()
         {
             if ($RunAllSubs.IsPresent) { throw }
 
-            Write-Log -Message ("Resource discovery failed, so the inventory would be incomplete. No report was written; fix the cause below and re-run. {0}" -f $_.Exception.Message) -Severity 'Error'
+            # With -SubscriptionID the stop line names that subscription. Without
+            # it one query reads every subscription of the run, so the line says
+            # the stop holds for all of them and names Run-AllSubscriptions.ps1,
+            # which reads each subscription on its own and goes on past one that
+            # fails. This function's -SubscriptionId is the query's scope and
+            # hides the script's -SubscriptionID (names are not case sensitive),
+            # so the line reads the script's own value.
+            $Stop = if (![string]::IsNullOrEmpty($script:SubscriptionID)) { "Resource discovery failed for subscription $script:SubscriptionID, so the inventory would be incomplete. No report was written; fix the cause below and re-run." } else { 'Resource discovery failed, so the inventory would be incomplete. One query reads every subscription of this run, so this stop holds for all of them. No report was written; fix the cause below and re-run, or run Run-AllSubscriptions.ps1, which reads each subscription on its own and goes on past one that fails.' }
+            Write-Log -Message ("{0} {1}" -f $Stop, $_.Exception.Message) -Severity 'Error'
             # Not a plain exit: a Resource Graph call given up after the network wait
             # can keep this process open (see Exit-RdaProcess).
             Exit-RdaProcess -Code 1 -OwnsProcess ([bool]$DirectRunOwnsProcess)
@@ -1563,7 +1571,9 @@ Function RunInventorySetup()
             {
                 $TokenFailure = 'Resource Graph gave no answer to the id query for the skipped network types, so their masked ids cannot be made.'
                 if ($RunAllSubs.IsPresent) { throw $TokenFailure }
-                Write-Log -Message ("Resource discovery failed, so the inventory would be incomplete. No report was written; fix the cause below and re-run. {0}" -f $TokenFailure) -Severity 'Error'
+                # The same stop line as Invoke-DiscoveryGraphQuery.
+                $Stop = if (![string]::IsNullOrEmpty($SubscriptionID)) { "Resource discovery failed for subscription $SubscriptionID, so the inventory would be incomplete. No report was written; fix the cause below and re-run." } else { 'Resource discovery failed, so the inventory would be incomplete. One query reads every subscription of this run, so this stop holds for all of them. No report was written; fix the cause below and re-run, or run Run-AllSubscriptions.ps1, which reads each subscription on its own and goes on past one that fails.' }
+                Write-Log -Message ("{0} {1}" -f $Stop, $TokenFailure) -Severity 'Error'
                 Exit-RdaProcess -Code 1 -OwnsProcess ([bool]$DirectRunOwnsProcess)
             }
             $script:NetworkTokenRows = @($TokenResult.data)
