@@ -2881,10 +2881,11 @@ function Invoke-RdaInsightsProviderPreflight
 #   PowerShell process open until then. Only Exit-RdaProcess, which a top-level
 #   run calls once every result is saved, ends the process.
 # - The limit counts from the moment the call is handed over, so it also counts
-#   the wait for a free runspace (16 per module). It does not count the load of
-#   a pool's first runspace, which comes before that moment: the first call of a
-#   module opens its pool, and until that load ends every other time-limited call
-#   of the process waits, with no limit running. It can count the load of a later
+#   the wait for a free runspace (16 per module). The load of a pool's first
+#   runspace comes before that moment and has a limit of its own, of the same
+#   number of seconds: the first call of a module opens its pool under a lock of
+#   the process, and every other time-limited call of the process waits for that
+#   lock, at most that long for each opening. It can count the load of a later
 #   runspace: when callers come at once, the pool makes runspaces 2 to 16 after
 #   the calls are handed over.
 # - There is no cap for a whole run: each call may wait up to 5 times.
@@ -3122,14 +3123,22 @@ function Global:Get-RdaVmSizeSkus
 # pool (any failure to open is read so): the pool is then made with no module, and
 # one line says so, with the module's name and the type of the error (no part of
 # its message). A module whose import only writes an error leaves the pool open
-# without that module, and no line says so: the version check of the Az modules
-# does that (a Write-Error with -ErrorAction Stop: New-MinimumVersionEntry in
+# without that module: the version check of the Az modules does that (a
+# Write-Error with -ErrorAction Stop: New-MinimumVersionEntry in
 # https://github.com/Azure/azure-powershell/blob/main/tools/UpdateModules.psm1).
+# One look in the pool once it is open (Get-Module there) names each module of
+# the session that is not there, one line each, once a pool.
 # In both cases its cmdlet still answers there, by its command
 # object. The pool that failed to open is disposed. When the pool with no module
 # does not open either, it is disposed too, the call fails, no pool is kept, and
 # the next call tries again and writes the line again. That failure is thrown
 # under the preference Stop (see the comment above Invoke-RdaBoundedCommand).
+# The openings and that look share one time limit, the limit of the call that
+# asks for the pool (-TimeoutSeconds). An opening that has not ended then is left
+# running and counted as a given-up call, no pool is kept, and the call fails
+# with a TimeoutException marked as this helper's own limit:
+# Invoke-RdaBoundedAzCall reads it as a call that ran out of time (at most one
+# network wait and one more try). The next call opens a pool again.
 # The pools are kept in the AppDomain (Get-RdaBoundedCallState), so every runspace
 # of this process, the ones of ForEach-Object -Parallel included, uses the same
 # pool; a RunspacePool runs many PowerShell instances at once.
@@ -3139,8 +3148,16 @@ function Global:Get-RdaVmSizeSkus
 # outages leave many runspaces behind.
 function Global:Get-RdaBoundedCallPool
 {
-    param([Parameter(Mandatory = $true)][System.Management.Automation.CommandInfo]$Command)
+    param(
+        [Parameter(Mandatory = $true)][System.Management.Automation.CommandInfo]$Command,
+        # How long the opening of a new pool may take: the time limit of the call
+        # that asks for it.
+        [ValidateRange(0.001, 86400)][double]$TimeoutSeconds = 120
+    )
     $State = Get-RdaBoundedCallState
+    # A failure is kept here and thrown once, at the end of the body of the lock,
+    # under Stop: no other throw stands in that body.
+    $Failure = $null
     [System.Threading.Monitor]::Enter($State)
     try
     {
@@ -3166,26 +3183,87 @@ function Global:Get-RdaBoundedCallPool
                     if ($null -ne $ManifestVersion -and $ManifestVersion -eq $Loaded.Version) { $Manifest } else { [string]$Loaded.Path }
                 } | Where-Object { $SeenPaths.Add($_) })
             if ($ModulePaths.Count -gt 0) { $Session.ImportPSModule([string[]]$ModulePaths) }
-            $Pool = [runspacefactory]::CreateRunspacePool(1, 16, $Session, $Host)
-            try { $Pool.Open() }
-            catch
+            # The openings and the look below share one limit, $TimeoutSeconds, counted
+            # by $Clock. Each waits in slices of 0.2 s, as a call does, so a stop request
+            # is read at the end of a slice.
+            $Clock = [System.Diagnostics.Stopwatch]::StartNew()
+            $Pool = $null
+            $WithModules = $false
+            foreach ($Try in 1, 2)
             {
-                # An import that throws fails the opening. The pool is then made with no
-                # module, said once a pool: a cmdlet still answers there, by its command
-                # object. The line names the type of the error only: a message can hold a path.
-                Write-Log -Message ('The modules of {0} did not load in the runspaces that run its time-limited calls ({1}); those calls run there without them.' -f $Key, $_.Exception.GetBaseException().GetType().Name) -Severity 'Warning'
-                try { $Pool.Dispose() } catch { $null = $_ }
-                $Pool = [runspacefactory]::CreateRunspacePool(1, 16, [initialsessionstate]::CreateDefault2(), $Host)
-                try { $Pool.Open() }
+                # The second try, after an import that threw, makes the pool with no module.
+                $Candidate = [runspacefactory]::CreateRunspacePool(1, 16, $(if ($Try -eq 1) { $Session } else { [initialsessionstate]::CreateDefault2() }), $Host)
+                $Opening = $Candidate.BeginOpen($null, $null)
+                $Opened = $false
+                while (-not $Opened -and $Clock.Elapsed.TotalSeconds -lt $TimeoutSeconds)
+                {
+                    $Opened = $Opening.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds([math]::Max([math]::Min(0.2, $TimeoutSeconds - $Clock.Elapsed.TotalSeconds), 0.001)))
+                }
+                if (-not $Opened -and -not $Opening.IsCompleted)
+                {
+                    # Left running and counted as a given-up call; no pool is kept. Another
+                    # try would wait as long.
+                    $State.Abandoned++
+                    $Failure = [System.TimeoutException]::new(('The runspaces for the time-limited calls of {0} did not open within {1} s' -f $Key, $TimeoutSeconds.ToString([cultureinfo]::InvariantCulture)))
+                    $Failure.Data['RdaBoundedTimeout'] = $true
+                    $Failure.Data['RdaBoundedTimeoutSeconds'] = $TimeoutSeconds
+                    break
+                }
+                try
+                {
+                    $Candidate.EndOpen($Opening)
+                    $Pool = $Candidate
+                    $WithModules = $Try -eq 1
+                    break
+                }
                 catch
                 {
-                    try { $Pool.Dispose() } catch { $null = $_ }
-                    $ErrorActionPreference = 'Stop'
-                    throw
+                    try { $Candidate.Dispose() } catch { $null = $_ }
+                    if ($Try -eq 2) { $Failure = $_; break }
+                    # An import that throws fails the opening. The pool is then made with no
+                    # module, said once a pool: a cmdlet still answers there, by its command
+                    # object. The line names the type of the error only: a message can hold a path.
+                    Write-Log -Message ('The modules of {0} did not load in the runspaces that run its time-limited calls ({1}); those calls run there without them.' -f $Key, $_.Exception.GetBaseException().GetType().Name) -Severity 'Warning'
                 }
             }
-            $State.Pools[$Key] = $Pool
+            if ($null -ne $Pool -and $WithModules -and $ModulePaths.Count -gt 0)
+            {
+                # An import that only writes an error opens the pool without that module.
+                # One look in the pool, in what is left of the same limit, names each module
+                # of the session that is not there, once a pool. A look that does not end in
+                # time is given up as a call is, names nothing, and the pool is kept.
+                $Wanted = @(@(Get-Module -Name 'Az.Accounts') + @($Command.Module) | Where-Object { $null -ne $_ -and $_.Path } | ForEach-Object { [string]$_.Name } | Select-Object -Unique)
+                $Look = [powershell]::Create()
+                $Look.RunspacePool = $Pool
+                $null = $Look.AddScript('param($Names) @(Get-Module -Name $Names | ForEach-Object { [string]$_.Name })').AddArgument([string[]]$Wanted)
+                $Looking = $Look.BeginInvoke()
+                $Answered = $false
+                while (-not $Answered -and $Clock.Elapsed.TotalSeconds -lt $TimeoutSeconds)
+                {
+                    $Answered = $Looking.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds([math]::Max([math]::Min(0.2, $TimeoutSeconds - $Clock.Elapsed.TotalSeconds), 0.001)))
+                }
+                if ($Answered -or $Looking.IsCompleted)
+                {
+                    $Found = try { @($Look.EndInvoke($Looking) | ForEach-Object { [string]$_ }) } catch { $null }
+                    $Look.Dispose()
+                    if ($null -ne $Found)
+                    {
+                        foreach ($Name in @($Wanted | Where-Object { $Found -notcontains $_ }))
+                        {
+                            Write-Log -Message ('The module {0} did not load in the runspaces that run the time-limited calls of {1}; those calls run there without it.' -f $Name, $Key) -Severity 'Warning'
+                        }
+                    }
+                }
+                else
+                {
+                    $null = $Look.BeginStop($null, $null)
+                    $State.Abandoned++
+                    (Get-RdaAbandonedCallQueue -Kind Runspace).Enqueue($Look)
+                }
+            }
+            if ($null -ne $Pool) { $State.Pools[$Key] = $Pool }
         }
+        if ($null -ne $Failure) { $ErrorActionPreference = 'Stop'; throw $Failure }
         return $State.Pools[$Key]
     }
     finally
@@ -3293,10 +3371,11 @@ function Global:Get-RdaBoundedCallState
 # The caller waits in slices of 0.2 s, so a stop request (Ctrl+C) is read within a
 # slice; the call is then given up as at the limit. The limit is kept to within one
 # slice. It counts from the hand-over, so it includes the wait for a free runspace.
-# It does not include the load of a pool's first runspace, which comes before the
-# hand-over: the first call of a module opens its pool under a lock of the
-# process, and every other time-limited call waits for that lock with no limit
-# running. It can include the load of a later runspace, when callers come at once.
+# The load of a pool's first runspace comes before the hand-over, with a limit of
+# its own of the same number of seconds (Get-RdaBoundedCallPool): the first call
+# of a module opens its pool under a lock of the process, and every other
+# time-limited call waits for that lock, at most that long for each opening. It
+# can include the load of a later runspace, when callers come at once.
 # The cmdlet runs in another runspace of this process, so it sees the same Azure
 # sign-in; its context is passed in as -DefaultProfile so it also reads the same
 # subscription. A caller that passes a context of its own passes it under the
@@ -3492,7 +3571,9 @@ function Global:Invoke-RdaBoundedCommand
     }
 
     $Shell = [powershell]::Create()
-    $Shell.RunspacePool = Get-RdaBoundedCallPool -Command $Command
+    # A pool that cannot be opened, or not within the call's limit, is thrown under Stop: the command is not run.
+    try { $Shell.RunspacePool = Get-RdaBoundedCallPool -Command $Command -TimeoutSeconds $TimeoutSeconds }
+    catch { $Shell.Dispose(); $ErrorActionPreference = 'Stop'; throw }
     $Packed = $null -ne $Warnings -or $null -ne $Errors
     if ($Packed)
     {

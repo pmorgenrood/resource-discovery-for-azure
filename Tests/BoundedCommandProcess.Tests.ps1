@@ -24,7 +24,12 @@
 #    pool when a newer one is also installed, and that a manifest that cannot be
 #    read, or names no version, leaves the import as it was and does not throw.
 #    A module whose import throws in the pool would fail every call of its cmdlet:
-#    the pool is then made with no module, kept, and one line says so, once.
+#    the pool is then made with no module, kept, and one line says so, once. A
+#    module whose import only writes an error is not in the pool either: one line
+#    names it, once. The opening of a pool has its own time limit, equal to that
+#    of the call that asks for it: a module whose import hangs would otherwise
+#    hold that call, and every time-limited call of the process behind it, with
+#    no limit.
 # 3. A run of ResourceInventory.ps1 without -Debug sets $ErrorActionPreference to
 #    SilentlyContinue, and under it (or Ignore) a plain throw that no try takes is
 #    skipped. These tests prove that, where the call is a statement of a script
@@ -257,8 +262,14 @@ Say 'done'
         $script:Mod.Lines | Should -Contain 'call Get-RdaStandInNeedsSession W answered [RdaStandInNeedsSession answered] warnings=1'
     }
 
-    It 'says nothing when a module''s import only writes an error in the pool' {
-        @($script:Mod.Lines | Where-Object { $_ -like 'log *' -and $_ -like '*Rda.StandInNeedsSession*' }) | Should -HaveCount 0
+    It 'says once, with the module''s name, when a module''s import only writes an error in the pool' {
+        $Said = @($script:Mod.Lines | Where-Object { $_ -like 'log *' -and $_ -like '*Rda.StandInNeedsSession*' })
+        $Said | Should -HaveCount 1
+        $Said[0] | Should -BeExactly 'log Warning: The module Rda.StandInNeedsSession did not load in the runspaces that run the time-limited calls of Rda.StandInNeedsSession; those calls run there without it.'
+    }
+
+    It 'names no module that did load in its pool' {
+        @($script:Mod.Lines | Where-Object { $_ -like 'log *The module * did not load*' -and $_ -notlike '*Rda.StandInNeedsSession*' }) | Should -HaveCount 0
     }
 
     It 'makes the pool with no module when a module''s import throws there, and the call answers, in each form of the call' {
@@ -277,7 +288,7 @@ Say 'done'
     }
 
     It 'says so once over the four calls, with the module''s name and the type of the error, and with no part of its message' {
-        $Said = @($script:Mod.Lines | Where-Object { $_ -like 'log *' -and $_ -like '*did not load*' })
+        $Said = @($script:Mod.Lines | Where-Object { $_ -like 'log *' -and $_ -like '*did not load*' -and $_ -like '*Rda.StandInThrows*' })
         $Said | Should -HaveCount 1
         $Said[0] | Should -BeExactly 'log Warning: The modules of Rda.StandInThrows did not load in the runspaces that run its time-limited calls (RuntimeException); those calls run there without them.'
         @($script:Mod.Lines | Where-Object { $_ -like '*this module does not load here*' }) | Should -HaveCount 0
@@ -289,6 +300,63 @@ Say 'done'
         $Session | Should -Be 'session Rda.StandInPath 0.0'
         $Pool | Should -Match 'Rda\.StandInPath 0\.0'
         $script:Mod.Lines | Should -Contain 'call Get-RdaStandInPath W answered [RdaStandInPath answered] warnings=1'
+    }
+}
+
+Describe 'The opening of the pool of runspaces of a bounded cmdlet, within the time limit of the call' {
+
+    BeforeAll {
+        $script:SlowMods = Join-Path $script:Root 'slow-mods'
+        # A module whose import takes 20 s once the variable its script reads is set (it loads in the session first).
+        New-RdaTestModule -Base $script:SlowMods -Name 'Rda.StandInSlowOpen' -Version '1.0.0' -Noun 'RdaStandInSlowOpen' -ScriptHead "if (`$env:RDA_TEST_SLOW) { Start-Sleep -Seconds 20 }"
+        $Text = @'
+param()
+$ErrorActionPreference = 'Continue'
+. '__COMMON__'
+function Global:Write-Log { param([string]$Message, [string]$Severity, [switch]$NoConsole, [switch]$ToDebugLog) [Console]::Out.WriteLine(('log {0}: {1}' -f $Severity, $Message)) }
+$env:PSModulePath = '__MODS__' + [IO.Path]::PathSeparator + $env:PSModulePath
+Import-Module Rda.StandInSlowOpen
+function Say([string]$Text) { [Console]::Out.WriteLine($Text) }
+$State = Get-RdaBoundedCallState
+$Before = $State.Abandoned
+$env:RDA_TEST_SLOW = '1'
+$Clock = [System.Diagnostics.Stopwatch]::StartNew()
+try { $null = Invoke-RdaBoundedCommand -CommandName 'Get-RdaStandInSlowOpen' -TimeoutSeconds 2 -Warnings ([System.Collections.Generic.List[object]]::new()); Say 'first answered' }
+catch { Say ('first THROWS {0} own {1}' -f $_.Exception.GetType().Name, (Test-RdaBoundedTimeout -Exception $_.Exception)) }
+Say ('first took {0}' -f $Clock.Elapsed.TotalSeconds.ToString('0.0', [cultureinfo]::InvariantCulture))
+Say ('kept {0}, given up {1}' -f $State.Pools.ContainsKey('Rda.StandInSlowOpen'), ($State.Abandoned - $Before))
+$env:RDA_TEST_SLOW = ''
+$Clock.Restart()
+try { $Out = Invoke-RdaBoundedCommand -CommandName 'Get-RdaStandInSlowOpen' -TimeoutSeconds 20 -Warnings ([System.Collections.Generic.List[object]]::new()); Say ('second answered [{0}]' -f (@($Out) -join ',')) }
+catch { Say ('second THROWS {0}' -f $_.Exception.GetType().Name) }
+Say ('second took {0}' -f $Clock.Elapsed.TotalSeconds.ToString('0.0', [cultureinfo]::InvariantCulture))
+Say ('kept {0}' -f $State.Pools.ContainsKey('Rda.StandInSlowOpen'))
+Say 'done'
+[Console]::Out.Flush()
+[Environment]::Exit(0)
+'@
+        $script:Slow = Invoke-RdaTestChild -Text $Text.Replace('__COMMON__', $script:Common).Replace('__MODS__', $script:SlowMods) -TimeoutSeconds 90
+    }
+
+    It 'ran the child to its end' {
+        $script:Slow.Ended | Should -BeTrue
+        $script:Slow.Lines | Should -Contain 'done'
+    }
+
+    It 'fails the call with its own time limit error when the pool does not open within the limit, and does not wait for the opening' {
+        $script:Slow.Lines | Should -Contain 'first THROWS TimeoutException own True'
+        $Took = [double](@($script:Slow.Lines | Where-Object { $_ -like 'first took *' })[0].Substring(11))
+        # A limit of 2 s, an import of 20 s: the call ends within a few slices of its limit.
+        $Took | Should -BeLessThan 8
+    }
+
+    It 'keeps no pool that did not open, and counts the opening it left running as a given-up call' {
+        $script:Slow.Lines | Should -Contain 'kept False, given up 1'
+    }
+
+    It 'opens a new pool on the next call, which answers' {
+        $script:Slow.Lines | Should -Contain 'second answered [RdaStandInSlowOpen answered]'
+        $script:Slow.Lines | Should -Contain 'kept True'
     }
 }
 

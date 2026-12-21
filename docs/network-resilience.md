@@ -96,6 +96,13 @@ failed, the run waits up to 120 seconds more for it to end before it checks the
 context, and the log says so when it has not ended by then. Each usage page is
 read only after a check that the context is on its own subscription.
 
+The first time-limited call of each Az module in a process also starts the
+PowerShell runspaces that run those calls, and loads the module there. That start
+has its own time limit, equal to the call's, and the call's own limit counts from
+after it, so a first call can take about twice its limit. A start that has not
+ended within its limit is read as a call that ran out of time. When a module of
+the session does not load there, the log says so once, with the module's name.
+
 ## The ten-minute wait and its health checks
 
 After a network failure, the run pauses and checks whether Azure can be reached:
