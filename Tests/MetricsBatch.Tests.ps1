@@ -202,7 +202,7 @@ Export-ModuleMember -Function Get-AzMetric
             if ($Status -eq 429 -and $Control.ContainsKey('RetryAfter')) { $Context.Response.AddHeader('Retry-After', [string]$Control['RetryAfter']) }
             if ($Status -eq 429 -and $Control.ContainsKey('RetryAfterDateSeconds')) { $Context.Response.AddHeader('Retry-After', [DateTimeOffset]::UtcNow.AddSeconds([int]$Control['RetryAfterDateSeconds']).ToString('r')) }
             $Context.Response.ContentType = 'application/json'
-            if ($Control['StallBodySeconds'])
+            if ($Control['StallBodySeconds'] -and $Status -eq 200)
             {
                 # Headers and half the body, then a stall: only a timeout on the whole request ends it.
                 $Context.Response.ContentLength64 = $Bytes.Length
@@ -295,7 +295,11 @@ Export-ModuleMember -Function Get-AzMetric
     # the records and the debug log lines.
     function Invoke-MetricsRun
     {
-        param([object[]]$Resources, [string]$RunName, [switch]$Batch, [string]$BatchName = 'UseBatchMetrics', [hashtable]$Control = @{}, [int]$Concurrency = 16, [switch]$Obfuscate, [hashtable]$Dictionaries, [string[]]$PerCallSubscriptions = @(), [object[]]$Subscriptions = $script:Subscriptions, [int]$CallTimeout = 120)
+        param([object[]]$Resources, [string]$RunName, [switch]$Batch, [string]$BatchName = 'UseBatchMetrics', [hashtable]$Control = @{}, [int]$Concurrency = 16, [switch]$Obfuscate, [hashtable]$Dictionaries, [string[]]$PerCallSubscriptions = @(), [object[]]$Subscriptions = $script:Subscriptions, [int]$CallTimeout = 120, [string]$Endpoint = $script:Endpoint, [switch]$KeepOffRegions)
+
+        # Each run starts as a new run does, with no region whose batch endpoint did
+        # not answer; -KeepOffRegions runs it as the next subscription of the same run.
+        if (-not $KeepOffRegions) { $Global:RdaMetricsBatchOffRegions = $null }
 
         $RunDir = Join-Path $TestDrive $RunName
         $CallDir = Join-Path $RunDir 'calls'
@@ -315,7 +319,7 @@ Export-ModuleMember -Function Get-AzMetric
             ConcurrencyLimit           = $Concurrency
             FilePath                   = (Join-Path $RunDir 'Metrics_test')
             Obfuscate                  = [bool]$Obfuscate
-            MetricsBatchEndpointFormat = $script:Endpoint
+            MetricsBatchEndpointFormat = $Endpoint
             MetricsCallTimeoutSeconds  = $CallTimeout
         }
         $Arguments[$BatchName] = [bool]$Batch
@@ -333,9 +337,10 @@ Export-ModuleMember -Function Get-AzMetric
         }
         $Global:MetricsFailedSubs = @()
         $Clock = [System.Diagnostics.Stopwatch]::StartNew()
+        $Output = @()
         try
         {
-            $null = & $script:MetricsScript @Arguments *>&1
+            $Output = @(& $script:MetricsScript @Arguments *>&1)
         }
         finally
         {
@@ -353,6 +358,7 @@ Export-ModuleMember -Function Get-AzMetric
             ArmCalls     = @($Global:RdaTestBatchArmCalls)
             FailedSubs   = @($Global:MetricsFailedSubs)
             Seconds      = $Clock.Elapsed.TotalSeconds
+            Output       = @($Output | ForEach-Object { [string]$_ })
         }
     }
 
@@ -388,7 +394,7 @@ AfterAll {
     $env:PSModulePath = $script:OriginalModulePath
     $Global:DebugLogFile = $script:OriginalDebugLogFile
     Remove-Item -Path 'Env:RDA_TEST_METRIC_CALL_DIR', 'Env:RDA_TEST_METRIC_NOTFOUND' -ErrorAction SilentlyContinue
-    Remove-Variable -Scope Global -Name RdaTestBatchEnvironment, RdaTestBatchTokenCalls, RdaTestBatchProviderStates, RdaTestBatchArmCalls, RdaTestBatchTokenMinutes, RdaTestBatchTokenSecure -ErrorAction SilentlyContinue
+    Remove-Variable -Scope Global -Name RdaTestBatchEnvironment, RdaTestBatchTokenCalls, RdaTestBatchProviderStates, RdaTestBatchArmCalls, RdaTestBatchTokenMinutes, RdaTestBatchTokenSecure, RdaMetricsBatchOffRegions -ErrorAction SilentlyContinue
 }
 
 Describe 'Metrics.ps1 batch work items' {
@@ -919,7 +925,102 @@ $null = & (Join-Path $RepoRoot 'Extension/Metrics.ps1') -Subscriptions @([pscust
         $Run.Calls.Count | Should -Be 1
         $Run.Records.Count | Should -Be 4
         @($Run.Records | Where-Object { $_.MetricError }).Count | Should -Be 0
-        @($Run.DebugLines | Where-Object { $_ -match 'Batch request failed after 4 attempt\(s\) \(Timed out after 2s\)' }).Count | Should -Be 1
+        # The region's batch endpoint gave no answer in time and had not answered before: not retried.
+        @($Run.DebugLines | Where-Object { $_ -match 'Batch request failed after 1 attempt\(s\) \(Timed out after 2s\)' }).Count | Should -Be 1
+    }
+
+    Context 'a region whose batch endpoint does not answer' {
+
+        BeforeAll {
+            # A port that takes connections and never answers, as when a firewall
+            # drops the packets to the batch endpoint: each request waits out its
+            # time limit. The per-resource path (the stand-in Get-AzMetric) works.
+            $script:Silent = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $script:Silent.Start()
+            $script:SilentEndpoint = 'http://127.0.0.1:{0}/{{0}}' -f $script:Silent.LocalEndpoint.Port
+            # A request whose own time limit ends first is taken as lost by the
+            # network: the wait for the network finds Azure at once.
+            Mock Wait-RdaNetworkRecovery { $Global:RdaTestSilentWaits++; $true }
+        }
+
+        AfterAll {
+            $script:Silent.Stop()
+            $Global:RdaMetricsBatchOffRegions = $null
+            Remove-Variable -Name RdaTestSilentWaits -Scope Global -ErrorAction SilentlyContinue
+        }
+
+        It 'sends no more batch requests to that region after the first batch of requests, and says so once' {
+            # 130 disks: getBatch requests of 50, 50 and 30 disks; the first two
+            # make the first batch of requests (400 definitions), the third the second.
+            $Disks = @(1..130 | ForEach-Object { New-TestDisk -Name ('disk-{0:d3}' -f $_) })
+            $Expected = Invoke-MetricsRun -Resources $Disks -RunName 'per-silent'
+            $Global:RdaTestSilentWaits = 0
+            $Run = Invoke-MetricsRun -Resources $Disks -RunName 'batch-silent' -Batch -Endpoint $script:SilentEndpoint -CallTimeout 2
+
+            $Text = $Run.DebugLines -join "`n"
+            # The first two were sent, each once; the third was not sent. An attempt ends
+            # on the first of two time limits of 2 s: the one of its thread job starts
+            # first, so it ends first and the attempt timed out. Should the request's own
+            # limit end first, the request was lost by the network and is sent once more
+            # after the wait, which finds Azure at once: 3 or 4 attempts in all.
+            # -match here, not Should -Match, so $Matches is set in this scope.
+            $Text -match 'Metrics batch \(-UseBatchMetrics\): 2 getBatch request\(s\) \((\d+) attempt\(s\)\)' | Should -BeTrue -Because $Text
+            [int]$Matches[1] | Should -BeIn $(if ($Global:RdaTestSilentWaits -eq 0) { @(2) } else { @(3, 4) }) -Because $Text
+            @($Run.DebugLines | Where-Object { $_ -match 'Batch request failed after 1 attempt\(s\)' }).Count | Should -Be 2 -Because $Text
+            # Every metric still collected, on the per-resource path.
+            Assert-SameRecords -Expected $Expected -Actual $Run
+            @($Run.Records | Where-Object { $_.MetricError }).Count | Should -Be 0
+            $Run.FailedSubs.Count | Should -Be 0
+            # One line on the console and in the debug log, naming the region and the endpoint.
+            $Line = 'the Azure Monitor batch endpoint for region westeurope \(http://127\.0\.0\.1:\d+/westeurope\) did not answer'
+            @($Run.Output | Where-Object { $_ -match $Line }).Count | Should -Be 1 -Because ($Run.Output -join "`n")
+            @($Run.DebugLines | Where-Object { $_ -match $Line }).Count | Should -Be 1
+        }
+
+        It 'keeps that region on the per-resource path for the next subscription of the run, and tries it again in a new run' {
+            $Disks = @(1..3 | ForEach-Object { New-TestDisk -Name ('disk-{0:d3}' -f $_) })
+            $null = Invoke-MetricsRun -Resources $Disks -RunName 'batch-silent-first' -Batch -Endpoint $script:SilentEndpoint -CallTimeout 2
+            # The next subscription of the same run: the endpoint answers again, but is not asked.
+            $Next = Invoke-MetricsRun -Resources $Disks -RunName 'batch-silent-next' -Batch -KeepOffRegions
+            $Next.Posts.Count | Should -Be 0
+            $Next.Calls.Count | Should -Be 3
+            $Next.Records.Count | Should -Be 12
+            @($Next.Output | Where-Object { $_ -match 'did not answer' }).Count | Should -Be 0
+            # A new run (the wrapper and a direct run call Reset-RdaNetworkState as they start) asks it again.
+            Reset-RdaNetworkState
+            $NewRun = Invoke-MetricsRun -Resources $Disks -RunName 'batch-silent-new-run' -Batch -KeepOffRegions
+            $NewRun.Posts.Count | Should -Be 1
+            $NewRun.Calls.Count | Should -Be 0
+            $NewRun.Records.Count | Should -Be 12
+        }
+
+        It 'retries a request that timed out in a region that answered before, and keeps batching it' {
+            # A 500 first: the region has answered. Its next request then gets no
+            # answer in time (the body stalls), and is retried as before.
+            $Run = Invoke-MetricsRun -Resources @($script:Mixed[2]) -RunName 'batch-answered-then-stall' -Batch -Control @{ StatusSequence = @(500); StallBodySeconds = 4 } -CallTimeout 2
+            @($Run.DebugLines | Where-Object { $_ -match 'Batch request failed after 4 attempt\(s\) \(Timed out after 2s\)' }).Count | Should -Be 1 -Because ($Run.DebugLines -join "`n")
+            @($Run.Output | Where-Object { $_ -match 'did not answer' }).Count | Should -Be 0
+            $Run.Records.Count | Should -Be 4
+        }
+
+        It 'keeps batching a region that answered in an earlier subscription of the run when a request there then gets no answer in time' {
+            $Global:RdaMetricsBatchOffRegions = $null
+            # The first subscription's request is answered.
+            $First = Invoke-MetricsRun -Resources @($script:Mixed[2]) -RunName 'batch-answered-first-sub' -Batch -KeepOffRegions
+            $First.Posts.Count | Should -Be 1
+            # In the next one each attempt gets no answer in time (the body stalls): the
+            # region answered in this run, so the request keeps its retries; its metrics
+            # then go one resource at a time.
+            $Next = Invoke-MetricsRun -Resources @($script:Mixed[2]) -RunName 'batch-answered-next-sub' -Batch -Control @{ StallBodySeconds = 4 } -CallTimeout 2 -KeepOffRegions
+            @($Next.Output | Where-Object { $_ -match 'did not answer' }).Count | Should -Be 0 -Because ($Next.Output -join "`n")
+            @($Next.DebugLines | Where-Object { $_ -match 'Batch request failed after 4 attempt\(s\) \(Timed out after 2s\)' }).Count | Should -Be 1 -Because ($Next.DebugLines -join "`n")
+            $Next.Records.Count | Should -Be 4
+            # The subscription after it still sends its batch request there.
+            $Third = Invoke-MetricsRun -Resources @($script:Mixed[2]) -RunName 'batch-answered-third-sub' -Batch -KeepOffRegions
+            $Third.Posts.Count | Should -Be 1
+            $Third.Calls.Count | Should -Be 0
+            $Global:RdaMetricsBatchOffRegions = $null
+        }
     }
 
     It 'waits for a batch answer whose body stalls until it ends when RDA_BOUNDED_CALLS is 0' {

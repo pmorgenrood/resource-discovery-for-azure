@@ -922,6 +922,32 @@ if ($Task -eq 'Processing' -or $Task -eq 'Estimate')
     $MetricBatchTokenRenewed = @{}
     $MetricBatchTokens = @{}
     $MetricBatchTenantOfSub = @{}
+    # Region -> why its batch endpoint is not used: a batch request there got no
+    # HTTP answer at all (it timed out, or the connection failed) before any
+    # batch request of that region was answered in this run.
+    # Packets a firewall drops cost a full time limit per attempt, so the rest of
+    # the run sends that region's metrics on the per-resource path, which talks
+    # to Azure Resource Manager instead. Kept for the whole run, the next
+    # subscriptions' too, and dropped when a new run starts: the wrapper and a
+    # direct run of ResourceInventory.ps1 call Reset-RdaNetworkState once as
+    # they start, which makes a new $Global:RdaAbandonedBaseline, so the list is
+    # kept with the baseline it was made under. A stream process makes none
+    # (it stays $null), and keeps the list for its whole life, which is its run.
+    $OffRegionsRun = Get-Variable -Name 'RdaAbandonedBaseline' -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+    $OffRegionsHeld = Get-Variable -Name 'RdaMetricsBatchOffRegions' -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+    if ($null -eq $OffRegionsHeld -or $OffRegionsHeld.Regions -isnot [System.Collections.Concurrent.ConcurrentDictionary[string, string]] -or $OffRegionsHeld.Answered -isnot [System.Collections.Concurrent.ConcurrentDictionary[string, int]] -or -not [object]::ReferenceEquals($OffRegionsHeld.Run, $OffRegionsRun))
+    {
+        $Global:RdaMetricsBatchOffRegions = [pscustomobject]@{
+            Run      = $OffRegionsRun
+            Regions  = [System.Collections.Concurrent.ConcurrentDictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            Answered = [System.Collections.Concurrent.ConcurrentDictionary[string, int]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        }
+    }
+    $MetricBatchOffRegions = $Global:RdaMetricsBatchOffRegions.Regions
+    # The regions whose batch endpoint gave an HTTP answer (any status) in this
+    # run, kept with the list above under the same run: a later request there
+    # that gets no answer, in this subscription or the next, uses its retries.
+    $MetricBatchRegionAnswered = $Global:RdaMetricsBatchOffRegions.Answered
     if ($UseBatchMetrics -and $MetricGroups.Count -gt 0)
     {
         $BatchEnvironment = if ($null -ne $MetricAzContext -and $null -ne $MetricAzContext.Environment) { [string]$MetricAzContext.Environment.Name } else { '' }
@@ -1229,6 +1255,7 @@ function Add-MetricRecord
                 # renewed earlier whose new token has not worked since, sends its groups to
                 # the per-resource path and stops batching that tenant this phase.
                 $PassUnits = $BatchUnits
+                $OffRegionsBefore = [System.Collections.Generic.HashSet[string]]::new([string[]]@($MetricBatchOffRegions.Keys), [System.StringComparer]::OrdinalIgnoreCase)
                 for ($BatchPass = 1; $BatchPass -le 2 -and @($PassUnits).Count -gt 0; $BatchPass++)
                 {
                     $LastBatchPass = ($BatchPass -eq 2)
@@ -1274,6 +1301,8 @@ function Add-MetricRecord
                         $NetworkWaitOn = [bool]$using:BatchNetworkWaitOn
                         $NetFnDef = $using:MetricNetworkFnDef
                         $NetworkGaveUp = [bool]$using:MetricNetworkGaveUp
+                        $OffRegions = $using:MetricBatchOffRegions
+                        $RegionAnswered = $using:MetricBatchRegionAnswered
                         if ($NetworkWaitOn)
                         {
                             Set-Item -Path function:Get-RdaExceptionChain -Value ([scriptblock]::Create($NetFnDef.Chain))
@@ -1445,7 +1474,7 @@ function Add-MetricRecord
                         }
 
                         $Reason = $null
-                        if ($OffSubs.TryGetValue($Unit.SubscriptionId, [ref]$Reason))
+                        if ($OffSubs.TryGetValue($Unit.SubscriptionId, [ref]$Reason) -or $OffRegions.ContainsKey([string]$Unit.Region))
                         {
                             Send-AllGroupsOn
                             return
@@ -1505,6 +1534,7 @@ function Add-MetricRecord
                             # request does: -TimeoutSec alone does not cover reading the body. Wait-Job
                             # bounds it when $CallTimeoutSeconds is positive; zero waits until it ends.
                             $Failure = $null
+                            $Status = $null
                             $Job = Start-ThreadJob -ScriptBlock { param($RequestArgs) Invoke-WebRequest @RequestArgs } -ArgumentList @{ Method = 'Post'; Uri = $Uri; Headers = @{ Authorization = 'Bearer ' + $Token }; ContentType = 'application/json'; Body = $Body; TimeoutSec = $CallTimeoutSeconds; ErrorAction = 'Stop' } -ThrottleLimit $ThreadJobLimit
                             $WaitTimeoutSeconds = -1
                             if ($CallTimeoutSeconds -gt 0)
@@ -1518,10 +1548,12 @@ function Add-MetricRecord
                                 if ($null -eq $Failure)
                                 {
                                     $Kind = $null
+                                    [void]$RegionAnswered.TryAdd([string]$Unit.Region, 1)
                                     break
                                 }
                                 $LastError = [string]$Failure.Exception.Message
                                 $Status = Get-BatchStatusCode -Exception $Failure.Exception
+                                if ($null -ne $Status) { [void]$RegionAnswered.TryAdd([string]$Unit.Region, 1) }
                                 $RetryAfter = Get-BatchRetryAfter -Exception $Failure.Exception
                                 $Kind = if ($Status -eq 401) { 'TokenRefused' }
                                 elseif ($Status -eq 403) { 'Refused' }
@@ -1541,6 +1573,17 @@ function Add-MetricRecord
                                 $LastError = ('Timed out after {0}s' -f $CallTimeoutSeconds)
                             }
                             if ($Kind -in 'Refused', 'TokenRefused', 'BadRequest', 'NetworkLost') { break }
+                            # No HTTP answer at all (the request timed out, or the connection
+                            # failed), and no batch request of this region has been answered in
+                            # this run: its batch endpoint is taken as not reachable from here.
+                            # Not retried; once this batch of requests ends, the rest of the run
+                            # sends that region's metrics on the per-resource path (see
+                            # $MetricBatchOffRegions).
+                            if ($Kind -eq 'Error' -and $null -eq $Status -and -not $RegionAnswered.ContainsKey([string]$Unit.Region))
+                            {
+                                [void]$OffRegions.TryAdd([string]$Unit.Region, $LastError)
+                                break
+                            }
                             if ($Attempt -lt $CallMaxRetries)
                             {
                                 $Throttled = $Kind -eq 'Throttled'
@@ -1733,6 +1776,14 @@ function Add-MetricRecord
                     }
                 }
 
+                # A region turned off in this batch of requests: one line on the console.
+                foreach ($OffRegion in @($MetricBatchOffRegions.Keys | Sort-Object))
+                {
+                    if ($OffRegionsBefore.Contains($OffRegion)) { continue }
+                    $OffLine = ('Metrics: the Azure Monitor batch endpoint for region {0} ({1}) did not answer ({2}). The rest of this run collects the metrics of that region one resource at a time, as without -UseBatchMetrics. To batch them, let this computer reach {1} over HTTPS.' -f $OffRegion, ($MetricsBatchEndpointFormat -f $OffRegion), $MetricBatchOffRegions[$OffRegion])
+                    Write-MetricsDiag ('[batch] ' + $OffLine)
+                    Write-Log -Message $OffLine -Severity 'Warning'
+                }
                 foreach ($Outcome in $BatchOutcomes) { $DispatchItems.Add($Outcome.Group) }
                 $BatchOutcomes = $null
                 $BatchUnits = $null
