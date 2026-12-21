@@ -63,6 +63,22 @@ BeforeAll {
         (Get-Item -LiteralPath $Folder).LastWriteTime = $When
     }
 
+    # The start of a run as file times read it: the last-write time of a new file. The
+    # post-processing block below takes the zips written at or after the run start as this run's
+    # own reports. On Linux a file's time is the time of the kernel's last timer tick, which "may
+    # be as much as 10ms in the past (for CONFIG_HZ=100)", so a zip written just after a Get-Date
+    # can carry an earlier time than it and would be read as an earlier run's. No file written
+    # after this one is earlier.
+    # https://www.kernel.org/doc/html/latest/core-api/timekeeping.html
+    function script:Get-RunStart
+    {
+        param([string]$Root)
+        $Mark = Join-Path $Root ('.run-start-' + [guid]::NewGuid().ToString('N'))
+        [System.IO.File]::WriteAllText($Mark, '')
+        try { return [System.IO.File]::GetLastWriteTime($Mark) }
+        finally { [System.IO.File]::Delete($Mark) }
+    }
+
     function script:Get-InnerZipNames
     {
         param([string]$OuterZip)
@@ -526,7 +542,7 @@ Describe 'Sequential path, end to end: interrupted run, then -Resume' {
             $Zip = Get-ChildItem -LiteralPath $_.FullName -Filter '*.zip' | Select-Object -First 1
             script:Set-ReportAge -Zip $Zip.FullName -When (Get-Date).AddHours(-2)
         }
-        $script:Since = Get-Date
+        $script:Since = script:Get-RunStart -Root $script:Root
     }
 
     It 'the interrupted run recorded sub-a and its zip in the resume state' {
@@ -649,7 +665,7 @@ Describe 'Parallel path, end to end: interrupted stream, then -Resume' {
         # The parent leaves out what the fold lists as completed before it slices
         # (it prints the skip and records it for the carry), so the stream gets
         # only what is left.
-        $Since = Get-Date
+        $Since = script:Get-RunStart -Root $Root
         $ParentSkipped = @([pscustomobject]@{ Id = 'sub-a'; Name = 'Sub A' })
         $Summary = script:Invoke-Worker -Root $Root -Ids @('sub-b') -Names @('Sub B') -Resume
 
@@ -771,7 +787,7 @@ Describe 'A failed attempt, or a run that leaves no zip, clears the completed re
             param($Root, $State)
             $Global:RdaCarryTestFailIds = @()
             $Global:RdaCarryTestNoZipIds = @()
-            $Since = Get-Date
+            $Since = script:Get-RunStart -Root $Root
             $S = script:Read-State -Path $State
             $Run = & $script:SeqBlock $script:FailRoot @($script:A, $script:B) $true $S.Completed @(Get-FailedAttempts -Path $State -Tenant 't') $S.Reports $Root $State 't' $false 6>$null
             $Post = script:Invoke-Post -Root $Root -Since $Since -ThisRun $Run.SubResourceCounts -Skipped $Run.SkippedSubscriptions -Reports $Run.CompletedReports
@@ -1056,7 +1072,7 @@ Describe 'A failed attempt, or a run that leaves no zip, clears the completed re
         $Run1Zip = Split-Path -Path (script:Read-State -Path $script:State).Reports[0].Zip -Leaf
         $Global:RdaCarryTestNoZipIds = @('sub-a')
         $S = script:Read-State -Path $script:State
-        $Since2 = Get-Date
+        $Since2 = script:Get-RunStart -Root $script:Root
         $Run2 = & $script:SeqBlock $script:FailRoot @($script:A) $false $S.Completed @() $S.Reports $script:Root $script:State 't' $false 6>$null
         $Post2 = script:Invoke-PostUntilExit -Root $script:Root -Since $Since2 -ThisRun $Run2.SubResourceCounts
         $After2 = script:Read-State -Path $script:State
@@ -1400,7 +1416,7 @@ Describe 'A -Resume run on a state file written before CompletedReports existed'
             $Start = @(& $script:StartupBlock $Root 't' $State $true 6>&1)
             $Loaded = $Start | Where-Object { $_ -is [pscustomobject] -and $_.PSObject.Properties['CompletedIds'] } | Select-Object -Last 1
             $StartText = @($Start | Where-Object { $_ -is [System.Management.Automation.InformationRecord] } | ForEach-Object { [string]$_.MessageData })
-            $Since = Get-Date
+            $Since = script:Get-RunStart -Root $Root
             $Run = & $script:SequentialBlock $script:FakeRoot @($script:A, $script:B) $true @($Loaded.CompletedIds) @($Loaded.FailedAttempts) @($Loaded.CompletedReports) $Root $State 't' $false 6>$null
             $Post = script:Invoke-Post -Root $Root -Since $Since -ThisRun $Run.SubResourceCounts -Skipped $Run.SkippedSubscriptions -Reports $Run.CompletedReports
             return [pscustomobject]@{ Loaded = $Loaded; StartText = $StartText; Run = $Run; Post = $Post }
