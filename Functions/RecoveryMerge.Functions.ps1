@@ -49,6 +49,99 @@ if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'InventoryJson.Functio
 }
 . (Join-Path $PSScriptRoot 'InventoryJson.Functions.ps1')
 
+# -- Summarise a consumption CSV for the -RecoverConsumption checks: the row count,
+#    the distinct start and end times and the earliest start and latest end. The file
+#    is read one row at a time and only the distinct time texts that read are kept (one
+#    per billing day), so a file of millions of rows needs no more memory than a small one.
+#    Times are read in the forms the collector and ISO text write ('M/d/yyyy h:mm:ss tt',
+#    which the collector writes with the invariant culture (ResourceInventory.ps1); a
+#    file of an earlier build, written with the en-US culture's own pattern, can have a
+#    narrow no-break space U+202F (newer ICU) or nothing before AM/PM
+#    ('M/d/yyyy h:mm:sstt'); and ISO dates and times with up to seven
+#    fraction digits), as UTC when they name no zone,
+#    so one instant written two ways is one time whatever the merge host's zone; a time
+#    in another form (a dotted day-first date, a text) or an empty cell is counted
+#    (UnreadTimes) and left out. A time with no zone is read as written, so the gap and
+#    recovery bundles line up only when their collector hosts share a time zone.
+#    shortcut: a slashed day-first text with a day of 12 or less fits the en-US form and
+#    reads month first; the collector never writes one.
+#    Each side keeps at most $TimeCap distinct times (instants; the collector writes one per
+#    billing day, and hourly times for over a year still fit) and at most $TimeCap read
+#    texts. Past that the times are still read for the endpoints and the unread count, but
+#    no more are kept, and TimesCapped says the distinct times are not all there.
+function Get-RdaConsumptionCsvSummary([string]$Path, [int]$TimeCap = 10000)
+{
+    # The U+202F form is named for .NET before 5 (PowerShell 7.0), where a space in a form
+    # matches no U+202F.
+    $Forms = [string[]]@('M/d/yyyy h:mm:ss tt', ('M/d/yyyy h:mm:ss' + [char]0x202F + 'tt'), 'M/d/yyyy h:mm:sstt', 'yyyy-MM-dd', 'yyyy-MM-ddTHH:mm:ss.FFFFFFFK')
+    $Styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+    $RowCount = 0
+    $UnreadTimes = 0
+    # Each time is read as its row is read. Only the texts that read are kept, with their
+    # ticks (a few per billing day), as a cache; a text that does not read is counted and
+    # dropped, so a file of unreadable times needs no more memory than a good one. The
+    # distinct instants are kept apart, so two texts of one instant are one time.
+    $Sides = foreach ($Column in 'UsageStartTime', 'UsageEndTime')
+    {
+        $IsStart = ($Column -ceq 'UsageStartTime')
+        @{
+            Column   = $Column
+            Cache    = [System.Collections.Generic.Dictionary[string, long]]::new([System.StringComparer]::Ordinal)
+            Instants = [System.Collections.Generic.HashSet[long]]::new()
+            AtTick   = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+            Text     = $null
+            First    = $IsStart
+            Capped   = $false
+            Tick     = $(if ($IsStart) { [long]::MaxValue } else { [long]::MinValue })
+        }
+    }
+    Import-Csv -LiteralPath $Path -ErrorAction Stop | ForEach-Object {
+        $RowCount++
+        foreach ($Side in $Sides)
+        {
+            $Text = [string]$_.($Side.Column)
+            $Tick = 0L
+            if (-not $Side.Cache.TryGetValue($Text, [ref]$Tick))
+            {
+                $When = [datetime]::MinValue
+                if (-not [datetime]::TryParseExact($Text, $Forms, [cultureinfo]::InvariantCulture, $Styles, [ref]$When)) { $UnreadTimes++; continue }
+                $Tick = $When.Ticks
+                if ($Side.Cache.Count -lt $TimeCap) { $Side.Cache[$Text] = $Tick }
+            }
+            if (-not $Side.Instants.Contains($Tick))
+            {
+                if ($Side.Instants.Count -lt $TimeCap) { [void]$Side.Instants.Add($Tick) } else { $Side.Capped = $true }
+            }
+            # The earliest start is the first text read at that instant; the latest end the
+            # last new text read at that instant (AtTick holds the texts seen at the latest
+            # instant so far; the endpoints are texts, compared by ticks).
+            if ($Side.First) { if ($Tick -lt $Side.Tick) { $Side.Tick = $Tick; $Side.Text = $Text } }
+            elseif ($Tick -gt $Side.Tick) { $Side.Tick = $Tick; $Side.Text = $Text; $Side.AtTick.Clear(); [void]$Side.AtTick.Add($Text) }
+            elseif ($Tick -eq $Side.Tick -and $Side.AtTick.Add($Text)) { $Side.Text = $Text }
+        }
+    }
+    # The distinct instants of a side, sorted as numbers (the ticks), which no culture changes.
+    function Get-DistinctInstant
+    {
+        param($Instants)
+        $Instants | Sort-Object -Property { [long]$_ }
+    }
+    $FirstStart = $Sides[0].Text
+    $LastEnd = $Sides[1].Text
+    [PSCustomObject]@{
+        RowCount     = $RowCount
+        StartTimes   = @(Get-DistinctInstant $Sides[0].Instants)
+        EndTimes     = @(Get-DistinctInstant $Sides[1].Instants)
+        MinStart     = $FirstStart
+        MaxEnd       = $LastEnd
+        MinStartDate = $(if ($null -ne $FirstStart) { [datetime]::new($Sides[0].Tick, [System.DateTimeKind]::Utc) } else { $null })
+        MaxEndDate   = $(if ($null -ne $LastEnd) { [datetime]::new($Sides[1].Tick, [System.DateTimeKind]::Utc) } else { $null })
+        UnreadTimes  = $UnreadTimes
+        TimesCapped  = ($Sides[0].Capped -or $Sides[1].Capped)
+        TimeCap      = $TimeCap
+    }
+}
+
 function Merge-RecoveryData
 {
     [CmdletBinding()]
@@ -103,23 +196,6 @@ function Merge-RecoveryData
     {
         Write-Warning ('Merge-RecoveryData: ' + $Message)
         $MergeWarnings.Add($Message)
-    }
-
-    # -- Summarise a consumption CSV (row count + billing window endpoints) so
-    #    the -RecoverConsumption path can flag a shrunk row set or a shifted
-    #    billing period. Endpoints are compared as strings only (same tool, same
-    #    format on both sides), so equality/inequality is a reliable drift signal
-    #    without needing culture-aware date parsing. -----------------------------
-    function Get-ConsumptionCsvStats([string]$Path)
-    {
-        $Rows = @(Import-Csv -Path $Path -ErrorAction Stop)
-        $Starts = @($Rows | ForEach-Object { $_.UsageStartTime } | Where-Object { $_ } | Sort-Object -Unique)
-        $Ends = @($Rows | ForEach-Object { $_.UsageEndTime } | Where-Object { $_ } | Sort-Object -Unique)
-        [PSCustomObject]@{
-            RowCount = @($Rows).Count
-            MinStart = ($Starts | Select-Object -First 1)
-            MaxEnd   = ($Ends | Select-Object -Last 1)
-        }
     }
 
     # -- The DISTINCT masked tokens in one inventory file's text. The pattern
@@ -555,15 +631,57 @@ function Merge-RecoveryData
         {
             try
             {
-                $GapConsumptionStats = Get-ConsumptionCsvStats -Path $GapConsumptionFile.FullName
-                $RecoveryConsumptionStats = Get-ConsumptionCsvStats -Path $RecoveryConsumptionFile.FullName
+                $GapConsumptionStats = Get-RdaConsumptionCsvSummary -Path $GapConsumptionFile.FullName
+                $RecoveryConsumptionStats = Get-RdaConsumptionCsvSummary -Path $RecoveryConsumptionFile.FullName
                 if ($GapConsumptionStats.RowCount -gt 0 -and $RecoveryConsumptionStats.RowCount -lt $GapConsumptionStats.RowCount)
                 {
                     Add-MergeWarning ('the recovery consumption CSV has FEWER rows than the gap CSV ({0} vs {1}). -RecoverConsumption whole-file-replaces, so the extra gap rows will be dropped. Confirm the recovery consumption pull completed fully before shipping.' -f $RecoveryConsumptionStats.RowCount, $GapConsumptionStats.RowCount)
                 }
-                if ($GapConsumptionStats.RowCount -gt 0 -and $RecoveryConsumptionStats.RowCount -gt 0 -and ($GapConsumptionStats.MinStart -ne $RecoveryConsumptionStats.MinStart -or $GapConsumptionStats.MaxEnd -ne $RecoveryConsumptionStats.MaxEnd))
+                foreach ($Side in @(@('gap', $GapConsumptionStats), @('recovery', $RecoveryConsumptionStats)))
                 {
-                    Add-MergeWarning ('the recovery consumption billing window differs from the gap bundle''s (gap: {0}..{1}; recovery: {2}..{3}). The recovery run pulls a NOW-relative window, so the merged bundle''s consumption will reflect the recovery date, not the original run''s. Re-run recovery close to the original run date if the billing period must match.' -f $GapConsumptionStats.MinStart, $GapConsumptionStats.MaxEnd, $RecoveryConsumptionStats.MinStart, $RecoveryConsumptionStats.MaxEnd)
+                    if ($Side[1].UnreadTimes -gt 0) { Add-MergeWarning ('the {0} consumption CSV has {1} start or end time(s) that do not read as a date; the billing-window check, when it runs, uses the times that read.' -f $Side[0], $Side[1].UnreadTimes) }
+                }
+                if ($GapConsumptionStats.RowCount -gt 0 -and $RecoveryConsumptionStats.RowCount -gt 0)
+                {
+                    # By time read as a date: the two windows are the same when both files hold
+                    # the same start and end times; when the endpoints match, some time is in
+                    # one file only. With an endpoint that no time gives, the window cannot be
+                    # told.
+                    $Known = ($null -ne $GapConsumptionStats.MinStartDate -and $null -ne $GapConsumptionStats.MaxEndDate -and $null -ne $RecoveryConsumptionStats.MinStartDate -and $null -ne $RecoveryConsumptionStats.MaxEndDate)
+                    # A file with more distinct times than the summary keeps is compared by its
+                    # endpoints only.
+                    $Capped = ($GapConsumptionStats.TimesCapped -or $RecoveryConsumptionStats.TimesCapped)
+                    if ($Capped -and $Known) { Add-MergeWarning ('the gap or the recovery consumption CSV holds more than {0} distinct start times, or more than {0} distinct end times; only the first start and the last end of the two files were compared.' -f $GapConsumptionStats.TimeCap) }
+                    $SameTimes = if ($Capped) { ($GapConsumptionStats.MinStartDate -eq $RecoveryConsumptionStats.MinStartDate -and $GapConsumptionStats.MaxEndDate -eq $RecoveryConsumptionStats.MaxEndDate) }
+                    else { (($GapConsumptionStats.StartTimes -join '|') -eq ($RecoveryConsumptionStats.StartTimes -join '|') -and ($GapConsumptionStats.EndTimes -join '|') -eq ($RecoveryConsumptionStats.EndTimes -join '|')) }
+                    if (-not $Known)
+                    {
+                        Add-MergeWarning ('the billing window of the gap or the recovery consumption CSV could not be told (in one file no start time, or no end time, reads as a date); the two windows were not compared.')
+                    }
+                    elseif (-not $SameTimes -and $GapConsumptionStats.MinStartDate -eq $RecoveryConsumptionStats.MinStartDate -and $GapConsumptionStats.MaxEndDate -eq $RecoveryConsumptionStats.MaxEndDate)
+                    {
+                        # The times in one file only, counted with set lookups (each side holds up to
+                        # TimeCap times, so a list search per time would take seconds).
+                        function Get-TimeOnlyInFirst
+                        {
+                            param($First, $Second)
+                            $Seen = [System.Collections.Generic.HashSet[long]]::new()
+                            foreach ($T in $Second) { [void]$Seen.Add([long]$T) }
+                            $Only = 0
+                            foreach ($T in $First) { if (-not $Seen.Contains([long]$T)) { $Only++ } }
+                            $Only
+                        }
+                        $StartsOnlyRecovery = Get-TimeOnlyInFirst $RecoveryConsumptionStats.StartTimes $GapConsumptionStats.StartTimes
+                        $StartsOnlyGap = Get-TimeOnlyInFirst $GapConsumptionStats.StartTimes $RecoveryConsumptionStats.StartTimes
+                        $EndsOnlyRecovery = Get-TimeOnlyInFirst $RecoveryConsumptionStats.EndTimes $GapConsumptionStats.EndTimes
+                        $EndsOnlyGap = Get-TimeOnlyInFirst $GapConsumptionStats.EndTimes $RecoveryConsumptionStats.EndTimes
+                        $Dropped = if ($StartsOnlyGap + $EndsOnlyGap -gt 0) { ' -RecoverConsumption whole-file-replaces, so the rows of the times only in the gap CSV are dropped.' } else { '' }
+                        Add-MergeWarning (('the recovery consumption CSV and the gap CSV cover the same billing window ({0}..{1}) but not the same start and end times: {2} start and {3} end time(s) only in the recovery CSV, {4} start and {5} end time(s) only in the gap CSV.' -f $GapConsumptionStats.MinStart, $GapConsumptionStats.MaxEnd, $StartsOnlyRecovery, $EndsOnlyRecovery, $StartsOnlyGap, $EndsOnlyGap) + $Dropped)
+                    }
+                    elseif (-not $SameTimes)
+                    {
+                        Add-MergeWarning ('the recovery consumption billing window differs from the gap bundle''s (gap: {0}..{1}; recovery: {2}..{3}). The recovery run pulls a NOW-relative window, so the merged bundle''s consumption will reflect the recovery date, not the original run''s. Re-run recovery close to the original run date if the billing period must match.' -f $GapConsumptionStats.MinStart, $GapConsumptionStats.MaxEnd, $RecoveryConsumptionStats.MinStart, $RecoveryConsumptionStats.MaxEnd)
+                    }
                 }
             }
             catch
