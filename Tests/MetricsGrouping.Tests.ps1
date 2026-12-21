@@ -215,7 +215,7 @@ Export-ModuleMember -Function Get-AzMetric
     # diagnostics lines.
     function Invoke-MetricsRun
     {
-        param([object[]]$Resources, [string]$RunName, [string]$Invalid = '', [string]$Omit = '', [string]$MultiError = '', [string]$SingleError = '', [int]$SingleDelayMs = 0, [hashtable]$Points = @{}, [object[]]$Subscriptions = $script:Subscriptions, [string]$ServerErrorFor = '')
+        param([object[]]$Resources, [string]$RunName, [string]$Invalid = '', [string]$Omit = '', [string]$MultiError = '', [string]$SingleError = '', [int]$SingleDelayMs = 0, [hashtable]$Points = @{}, [object[]]$Subscriptions = $script:Subscriptions, [string]$ServerErrorFor = '', [int]$CallTimeout = 120)
 
         $RunDir = Join-Path $TestDrive $RunName
         $CallDir = Join-Path $RunDir 'calls'
@@ -239,7 +239,7 @@ Export-ModuleMember -Function Get-AzMetric
 
         try
         {
-            $null = & $script:MetricsScript -Subscriptions $Subscriptions -Resources $Resources -Task 'Processing' -ConcurrencyLimit 16 -FilePath (Join-Path $RunDir 'Metrics_test') -Obfuscate $false *>&1
+            $null = & $script:MetricsScript -Subscriptions $Subscriptions -Resources $Resources -Task 'Processing' -ConcurrencyLimit 16 -FilePath (Join-Path $RunDir 'Metrics_test') -Obfuscate $false -MetricsCallTimeoutSeconds $CallTimeout *>&1
         }
         finally
         {
@@ -950,5 +950,30 @@ Describe 'Metrics.ps1 requests Azure Monitor answers with NotFound (404)' {
         $Run = Invoke-MetricsRun -Resources @($script:NotFoundVm) -RunName ('notfound-kept-' + $SingleError) -SingleError $SingleError
 
         $Run.Calls.Count | Should -Be $Calls
+    }
+}
+
+Describe 'Metrics.ps1 requests that get no answer within their time limit' {
+    BeforeAll {
+        $script:SlowVm = New-TestResource -Type 'microsoft.compute/virtualmachines' -Provider 'Microsoft.Compute/virtualMachines' -Name 'vm-slow'
+    }
+    BeforeEach {
+        $Global:MetricsFailedSubs = @()
+    }
+    AfterAll {
+        Remove-Variable -Name MetricsFailedSubs -Scope Global -ErrorAction SilentlyContinue
+    }
+
+    It 'sends a request that timed out once more, not 3 more times' {
+        # The VM's two metrics are requested one at a time; each takes 4 s, past the 2 s limit.
+        $Run = Invoke-MetricsRun -Resources @($script:SlowVm) -RunName 'timeout-twice' -SingleDelayMs 4000 -CallTimeout 2
+
+        $Run.Calls.Count | Should -Be 4 -Because 'two attempts for each of the 2 metrics'
+        foreach ($Name in 'Percentage CPU', 'Available Memory Bytes')
+        {
+            @($Run.DebugLines | Where-Object { $_ -match ('  Timeout idx=[0-9]+ .*/{0} interval=.* attempts=2 .*Timed out after 2s' -f [regex]::Escape($Name)) }).Count | Should -Be 1 -Because ($Run.DebugLines -join "`n")
+        }
+        # Still a failure after its retries: the subscription is metrics incomplete.
+        @($Global:MetricsFailedSubs).Count | Should -Be 1
     }
 }

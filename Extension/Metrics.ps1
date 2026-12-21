@@ -814,6 +814,11 @@ if ($Task -eq 'Processing' -or $Task -eq 'Estimate')
         $MetricTimeoutSeconds = 0
     }
     $MetricMaxRetries = 3
+    # Of those retries, at most this many follow an attempt that got no answer within
+    # its time limit: a request Azure Monitor did not answer in 120 s rarely answers
+    # on the third or fourth try, and each such try costs the whole time limit
+    # (2 attempts: about 242 s, not about 487 s). Per-resource and batch.
+    $MetricMaxTimeoutRetries = 1
     # Throttling (429) has its OWN retry budget and honours the server's Retry-After: a throttle wave used to exhaust
     # the 3 generic retries in ~28s and record the metric as failed, when waiting the directed few seconds would have succeeded.
     $MetricMaxThrottleRetries = 6
@@ -1301,6 +1306,7 @@ function Add-MetricRecord
                         $EndpointFormat = $using:MetricsBatchEndpointFormat
                         $CallTimeoutSeconds = $using:MetricTimeoutSeconds
                         $CallMaxRetries = $using:MetricMaxRetries
+                        $CallMaxTimeoutRetries = $using:MetricMaxTimeoutRetries
                         $CallMaxRetryAfterSeconds = $using:MetricMaxRetryAfterSeconds
                         $ThreadJobLimit = $using:ConcurrencyLimit
                         $DiagBag = $using:MetricDiagnostics
@@ -1517,9 +1523,11 @@ function Add-MetricRecord
                         $Kind = $null
                         $RetryAfter = 0
                         $RetryAfterWaited = 0
+                        $TimedOutAttempts = 0
                         # Same rules as one Get-AzMetric request: at most 1 + $CallMaxRetries
-                        # attempts. When $CallTimeoutSeconds is positive, each attempt is bounded by
-                        # it; 401, 403, 400 and 404 end at once (the same request is refused the
+                        # attempts, of which at most 1 + $CallMaxTimeoutRetries run out of their
+                        # time limit. When $CallTimeoutSeconds is positive, each attempt is bounded
+                        # by it; 401, 403, 400 and 404 end at once (the same request is refused the
                         # same way again).
                         while ($Attempt -le $CallMaxRetries)
                         {
@@ -1581,6 +1589,7 @@ function Add-MetricRecord
                                 $AbandonedCalls.Enqueue($Job)
                                 $Kind = 'Error'
                                 $LastError = ('Timed out after {0}s' -f $CallTimeoutSeconds)
+                                $TimedOutAttempts++
                             }
                             if ($Kind -in 'Refused', 'TokenRefused', 'BadRequest', 'NetworkLost') { break }
                             # No HTTP answer at all (the request timed out, or the connection
@@ -1594,6 +1603,7 @@ function Add-MetricRecord
                                 [void]$OffRegions.TryAdd([string]$Unit.Region, $LastError)
                                 break
                             }
+                            if ($TimedOutAttempts -gt $CallMaxTimeoutRetries) { break }
                             if ($Attempt -lt $CallMaxRetries)
                             {
                                 $Throttled = $Kind -eq 'Throttled'
@@ -1810,6 +1820,7 @@ function Add-MetricRecord
                 $AzContext = $using:MetricAzContext
                 $CallTimeoutSeconds = $using:MetricTimeoutSeconds
                 $CallMaxRetries = $using:MetricMaxRetries
+                $CallMaxTimeoutRetries = $using:MetricMaxTimeoutRetries
                 $CallMaxThrottleRetries = $using:MetricMaxThrottleRetries
                 $CallMaxRetryAfterSeconds = $using:MetricMaxRetryAfterSeconds
                 $RetryAfterFnDef = $using:MetricRetryAfterFnDef
@@ -1846,13 +1857,18 @@ function Add-MetricRecord
                 # longer) longer than what is left ends it, unsent.
                 # $JitterSeconds (drawn by the caller, under 1 s) is part of the wait: SleepSeconds is
                 # the exact sleep, and the budget counts it whole.
+                # An attempt that ran out of its time limit ($TimedOut; $TimedOutAttempts counts this
+                # one too) is retried only while at most $MaxTimeoutRetries of them have been
+                # retried, within the generic budget.
                 function Get-RdaMetricRetryPlan
                 {
                     param(
                         [int]$Attempt, [bool]$Throttled, [int]$ThrottledAttempts, [double]$RetryAfterSeconds, [bool]$Permanent,
-                        [int]$MaxRetries, [int]$MaxThrottleRetries, [double]$MaxRetryAfterSeconds, [double]$RetryAfterWaited = 0, [double]$JitterSeconds = 0
+                        [int]$MaxRetries, [int]$MaxThrottleRetries, [double]$MaxRetryAfterSeconds, [double]$RetryAfterWaited = 0, [double]$JitterSeconds = 0,
+                        [bool]$TimedOut = $false, [int]$TimedOutAttempts = 0, [int]$MaxTimeoutRetries = [int]::MaxValue
                     )
                     if ($Permanent) { return @{ Retry = $false; SleepSeconds = 0 } }
+                    if ($TimedOut -and $TimedOutAttempts -gt $MaxTimeoutRetries) { return @{ Retry = $false; SleepSeconds = 0 } }
                     $Retry = if ($Throttled) { $ThrottledAttempts -le $MaxThrottleRetries } else { $Attempt -lt $MaxRetries }
                     if (-not $Retry) { return @{ Retry = $false; SleepSeconds = 0 } }
                     $Backoff = [math]::Min([math]::Pow(2, $Attempt), 30)
@@ -2010,6 +2026,7 @@ function Add-MetricRecord
                     {
                         $Attempt = 0
                         $ThrottledAttempts = 0
+                        $TimedOutAttempts = 0
                         $RetryAfterWaited = 0
                         $Succeeded = $false
                         $LastError = $null
@@ -2099,6 +2116,7 @@ function Add-MetricRecord
                             {
                                 # Timed out: treat as a failed attempt.
                                 $TimedOut = $true
+                                $TimedOutAttempts++
                                 $LastError = ("Timed out after {0}s" -f $CallTimeoutSeconds)
                                 # Not Stop-Job / Remove-Job -Force: they wait for the stuck call to
                                 # return, which on a dead connection is never. Told to stop and left.
@@ -2137,7 +2155,8 @@ function Add-MetricRecord
                             # so the budget counts the exact sleep.
                             $Jitter = (Get-Random -Minimum 0 -Maximum 1000) / 1000.0
                             $Plan = Get-RdaMetricRetryPlan -Attempt $Attempt -Throttled $Throttled -ThrottledAttempts $ThrottledAttempts -RetryAfterSeconds $RetryAfterSeconds -Permanent $NotFound `
-                                -MaxRetries $CallMaxRetries -MaxThrottleRetries $CallMaxThrottleRetries -MaxRetryAfterSeconds $CallMaxRetryAfterSeconds -RetryAfterWaited $RetryAfterWaited -JitterSeconds $Jitter
+                                -MaxRetries $CallMaxRetries -MaxThrottleRetries $CallMaxThrottleRetries -MaxRetryAfterSeconds $CallMaxRetryAfterSeconds -RetryAfterWaited $RetryAfterWaited -JitterSeconds $Jitter `
+                                -TimedOut $TimedOut -TimedOutAttempts $TimedOutAttempts -MaxTimeoutRetries $CallMaxTimeoutRetries
                             if ($Plan.Retry)
                             {
                                 if ($Throttled -and $RetryAfterSeconds -gt 0) { $RetryAfterWaited += $Plan.SleepSeconds }

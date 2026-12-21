@@ -105,6 +105,26 @@ Describe 'Get-RdaMetricRetryPlan - unchanged behaviour for other failures' {
     }
 }
 
+Describe 'Get-RdaMetricRetryPlan - attempts that ran out of their time limit' {
+    BeforeAll {
+        $script:MaxTimeout = [int]([regex]::Match($script:MetricsSrc, '(?m)^\s*\$MetricMaxTimeoutRetries\s*=\s*(\d+)').Groups[1].Value)
+    }
+
+    It 'retries the first one and not the second, so a request waits out at most 2 time limits' {
+        $script:MaxTimeout | Should -Be 1
+        (Plan @{ Attempt = 0; TimedOut = $true; TimedOutAttempts = 1; MaxTimeoutRetries = $script:MaxTimeout }).Retry | Should -BeTrue
+        (Plan @{ Attempt = 1; TimedOut = $true; TimedOutAttempts = 2; MaxTimeoutRetries = $script:MaxTimeout }).Retry | Should -BeFalse
+    }
+
+    It 'keeps the generic retries of a failure that got an answer after a time-out' {
+        (Plan @{ Attempt = 2; TimedOut = $false; TimedOutAttempts = 2; MaxTimeoutRetries = $script:MaxTimeout }).Retry | Should -BeTrue
+    }
+
+    It 'gives the loop the time-out count' {
+        $script:MetricsSrc | Should -Match '-TimedOut \$TimedOut -TimedOutAttempts \$TimedOutAttempts -MaxTimeoutRetries \$CallMaxTimeoutRetries'
+    }
+}
+
 Describe 'Retry-After reaches the runspace' {
     It 'Get-RdaRetryAfterSeconds reads the header from a real TooManyRequests CloudException' {
         if (-not $script:RealTypesAvailable) { Set-ItResult -Skipped -Because 'Az.Monitor (Microsoft.Rest types) is not installed here' }

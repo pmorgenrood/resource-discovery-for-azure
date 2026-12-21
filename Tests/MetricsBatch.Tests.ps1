@@ -995,10 +995,10 @@ $null = & (Join-Path $RepoRoot 'Extension/Metrics.ps1') -Subscriptions @([pscust
         }
 
         It 'retries a request that timed out in a region that answered before, and keeps batching it' {
-            # A 500 first: the region has answered. Its next request then gets no
-            # answer in time (the body stalls), and is retried as before.
+            # A 500 first: the region has answered. The next two attempts get no answer
+            # in time (the body stalls): the first of them is retried, the second is not.
             $Run = Invoke-MetricsRun -Resources @($script:Mixed[2]) -RunName 'batch-answered-then-stall' -Batch -Control @{ StatusSequence = @(500); StallBodySeconds = 4 } -CallTimeout 2
-            @($Run.DebugLines | Where-Object { $_ -match 'Batch request failed after 4 attempt\(s\) \(Timed out after 2s\)' }).Count | Should -Be 1 -Because ($Run.DebugLines -join "`n")
+            @($Run.DebugLines | Where-Object { $_ -match 'Batch request failed after 3 attempt\(s\) \(Timed out after 2s\)' }).Count | Should -Be 1 -Because ($Run.DebugLines -join "`n")
             @($Run.Output | Where-Object { $_ -match 'did not answer' }).Count | Should -Be 0
             $Run.Records.Count | Should -Be 4
         }
@@ -1009,11 +1009,11 @@ $null = & (Join-Path $RepoRoot 'Extension/Metrics.ps1') -Subscriptions @([pscust
             $First = Invoke-MetricsRun -Resources @($script:Mixed[2]) -RunName 'batch-answered-first-sub' -Batch -KeepOffRegions
             $First.Posts.Count | Should -Be 1
             # In the next one each attempt gets no answer in time (the body stalls): the
-            # region answered in this run, so the request keeps its retries; its metrics
-            # then go one resource at a time.
+            # region answered in this run, so the first time-out is retried and the
+            # second ends the request; its metrics go one resource at a time.
             $Next = Invoke-MetricsRun -Resources @($script:Mixed[2]) -RunName 'batch-answered-next-sub' -Batch -Control @{ StallBodySeconds = 4 } -CallTimeout 2 -KeepOffRegions
             @($Next.Output | Where-Object { $_ -match 'did not answer' }).Count | Should -Be 0 -Because ($Next.Output -join "`n")
-            @($Next.DebugLines | Where-Object { $_ -match 'Batch request failed after 4 attempt\(s\) \(Timed out after 2s\)' }).Count | Should -Be 1 -Because ($Next.DebugLines -join "`n")
+            @($Next.DebugLines | Where-Object { $_ -match 'Batch request failed after 2 attempt\(s\) \(Timed out after 2s\)' }).Count | Should -Be 1 -Because ($Next.DebugLines -join "`n")
             $Next.Records.Count | Should -Be 4
             # The subscription after it still sends its batch request there.
             $Third = Invoke-MetricsRun -Resources @($script:Mixed[2]) -RunName 'batch-answered-third-sub' -Batch -KeepOffRegions

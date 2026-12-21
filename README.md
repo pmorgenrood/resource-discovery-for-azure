@@ -663,7 +663,7 @@ By default the tool asks Azure Monitor for the metrics of one resource at a time
 What stays the same:
 
 - The `Metrics_*.json` records: same fields, same values, same masked tokens with `-Obfuscate`.
-- Nothing is lost. A metric the batch cannot answer, a resource missing from its answer, a request that still fails after 3 retries, or a request Azure refuses is collected one resource at a time, as without the switch.
+- Nothing is lost. A metric the batch cannot answer, a resource missing from its answer, a request that still fails after its retries (up to 3; a request that got no answer within its time limit is sent once more), or a request Azure refuses is collected one resource at a time, as without the switch.
 
 What it needs:
 
