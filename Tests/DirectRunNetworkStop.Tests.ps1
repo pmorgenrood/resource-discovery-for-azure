@@ -55,7 +55,7 @@ Describe 'The consumption phase of a direct run over every subscription after ne
 
     BeforeEach {
         $script:SavedGlobals = @{}
-        foreach ($Name in @('Subscriptions', 'ConsumptionFileCsv', 'ConsumptionRecordCount', 'ConsumptionFailedSubs', 'RdaNetworkDown'))
+        foreach ($Name in @('Subscriptions', 'ConsumptionFileCsv', 'ConsumptionRecordCount', 'ConsumptionFailedSubs', 'RdaNetworkDown', 'RdaTestWaitsEndingWell'))
         {
             $Saved = Get-Variable -Scope Global | Where-Object { $_.Name -eq $Name }
             $script:SavedGlobals[$Name] = if ($null -ne $Saved) { $Saved.Value } else { $null }
@@ -160,6 +160,54 @@ Describe 'The consumption phase of a direct run over every subscription after ne
         Should -Invoke Set-AzContext -Times 2 -Exactly
         Should -Invoke Get-UsageAggregates -Times 0 -Exactly
         @($Global:ConsumptionFailedSubs | Where-Object { $null -ne $_ -and $_.Id -eq 'sub-a' -and $_.Complete -eq $false }).Count | Should -Be 1
+    }
+
+    It 'names the network, not access, when the switch to a subscription failed because <Case>' -ForEach @(
+        @{ Case = 'its name could not be looked up after each of the 5 waits'; Waits = 20; Throw = 'dns' }
+        @{ Case = 'the network wait gave up'; Waits = 0; Throw = 'dns' }
+        @{ Case = 'it only ran out of its own time limit, twice'; Waits = 20; Throw = 'timeout' }
+    ) {
+        $Global:Subscriptions = @([pscustomobject]@{ Id = 'sub-a'; Name = 'Alpha' })
+        $Global:RdaTestWaits = 0
+        $Global:RdaTestWaitsEndingWell = $Waits
+        Mock Wait-RdaNetworkRecovery { $Global:RdaTestWaits++; if ($Global:RdaTestWaits -gt $Global:RdaTestWaitsEndingWell) { $Global:RdaNetworkDown = $true; return $false }; $true }
+        $script:SwitchThrows = $Throw
+        Mock Set-AzContext {
+            if ($script:SwitchThrows -eq 'timeout')
+            {
+                $Timeout = [System.TimeoutException]::new('Set-AzContext did not answer within 120 s')
+                $Timeout.Data['RdaBoundedTimeout'] = $true
+                $Timeout.Data['RdaBoundedTimeoutSeconds'] = 120
+                throw $Timeout
+            }
+            throw [System.Net.Http.HttpRequestException]::new('No such host is known. (management.azure.com:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound))
+        }
+        GetResorceConsumption
+        $Gaps = @($Global:ConsumptionFailedSubs | Where-Object { $null -ne $_ -and $_.Id -eq 'sub-a' })
+        $Gaps | Should -HaveCount 1
+        $Gaps[0].Message | Should -BeLike 'Consumption SKIPPED: could not switch the Azure context to this subscription (*). The cause is the network (Azure could not be reached, or did not answer in time), not missing access. Skipped to avoid*'
+        $Gaps[0].Message | Should -Not -BeLike '*lacks access*'
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Error' -and ([string]$Message).StartsWith('Consumption: Alpha - Consumption SKIPPED: ', [System.StringComparison]::Ordinal) -and ([string]$Message).Contains('The cause is the network', [System.StringComparison]::Ordinal) }
+    }
+
+    It 'names access when <Case>' -ForEach @(
+        @{ Case = 'Azure refuses the switch'; Refuse = $true }
+        @{ Case = 'the context does not match the subscription after the switch'; Refuse = $false }
+    ) {
+        $Global:Subscriptions = @([pscustomobject]@{ Id = 'sub-a'; Name = 'Alpha' })
+        $script:Refuse = $Refuse
+        Mock Set-AzContext {
+            if ($script:Refuse) { throw [System.InvalidOperationException]::new('stand-in: The client does not have authorization to perform this action.') }
+            [pscustomobject]@{ Subscription = [pscustomobject]@{ Id = 'sub-other' } }
+        }
+        Mock Get-AzContext { [pscustomobject]@{ Subscription = [pscustomobject]@{ Id = 'sub-other' } } }
+        Mock Wait-RdaNetworkRecovery { $true }
+        GetResorceConsumption
+        Should -Invoke Wait-RdaNetworkRecovery -Times 0 -Exactly
+        $Gaps = @($Global:ConsumptionFailedSubs | Where-Object { $null -ne $_ -and $_.Id -eq 'sub-a' })
+        $Gaps | Should -HaveCount 1
+        $Gaps[0].Message | Should -BeLike 'Consumption SKIPPED: could not switch the Azure context to this subscription (*). The signed-in identity likely lacks access to it. Skipped to avoid*'
+        $Gaps[0].Message | Should -Not -BeLike '*network*'
     }
 
     It 'sends no call at all when the network was marked down before the phase' {

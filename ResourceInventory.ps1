@@ -2642,6 +2642,9 @@ function ExecuteInventoryProcessing()
 
             $ContextOk = $false
             $ContextSwitchError = $null
+            # Whether the last switch failed because the network did not carry it
+            # (Test-RdaNetworkFailure): the skip then names the network, not access.
+            $ContextSwitchNetwork = $false
             # For this run only: -Scope Process keeps the switch out of the user's saved default
             # subscription. The switch asks Azure for the subscription, so it has a time limit
             # (Invoke-RdaBoundedCommand; -ChangesProcessContext, so it switches the context this
@@ -2656,20 +2659,23 @@ function ExecuteInventoryProcessing()
                     $null = Invoke-RdaBoundedCommand -CommandName 'Set-AzContext' -Parameters @{ Subscription = $sub.id; Scope = 'Process' } -TimeoutSeconds (Get-RdaCallTimeoutSeconds -Kind Graph) -ChangesProcessContext
                     $ContextOk = ((Get-AzContext).Subscription.Id -eq $sub.id)
                     $ContextSwitchError = $null
+                    $ContextSwitchNetwork = $false
                     break
                 }
                 catch
                 {
                     $ContextSwitchError = $_.Exception.Message
+                    $ContextSwitchNetwork = Test-RdaNetworkFailure -Exception $_.Exception
                     $SwitchOwnTimeout = Test-RdaBoundedTimeout -Exception $_.Exception
-                    if (-not ($SwitchWaits -lt 5 -and -not ($SwitchOwnTimeout -and $SwitchTimeoutWaits -ge 1) -and (Test-RdaNetworkFailure -Exception $_.Exception) -and (Wait-RdaNetworkRecovery -Activity 'a switch to the subscription' -Exception $_.Exception))) { break }
+                    if (-not ($SwitchWaits -lt 5 -and -not ($SwitchOwnTimeout -and $SwitchTimeoutWaits -ge 1) -and $ContextSwitchNetwork -and (Wait-RdaNetworkRecovery -Activity 'a switch to the subscription' -Exception $_.Exception))) { break }
                     if ($SwitchOwnTimeout) { $SwitchTimeoutWaits++ }
                 }
             }
 
             if (-not $ContextOk)
             {
-                $SkipMessage = ("Consumption SKIPPED: could not switch the Azure context to this subscription{0}. The signed-in identity likely lacks access to it. Skipped to avoid attributing another subscription's billing data to this one." -f $(if ($ContextSwitchError) { " ($ContextSwitchError)" } else { ' (context did not match the target after Set-AzContext)' }))
+                $SkipCause = if ($ContextSwitchNetwork) { 'The cause is the network (Azure could not be reached, or did not answer in time), not missing access.' } else { 'The signed-in identity likely lacks access to it.' }
+                $SkipMessage = ("Consumption SKIPPED: could not switch the Azure context to this subscription{0}. {1} Skipped to avoid attributing another subscription's billing data to this one." -f $(if ($ContextSwitchError) { " ($ContextSwitchError)" } else { ' (context did not match the target after Set-AzContext)' }), $SkipCause)
                 Write-Log -Message ("Consumption: {0} - {1}" -f $sub.Name, $SkipMessage) -Severity 'Error'
 
                 if ($null -eq $Global:ConsumptionRecordCount) { $Global:ConsumptionRecordCount = 0 }
