@@ -95,8 +95,9 @@ function Merge-RecoveryData
     # collected here so it is returned in the result's .Warnings property (lets
     # callers/tests assert them). These guards catch operator-discipline traps
     # that would otherwise produce a bundle that LOOKS complete but is subtly
-    # wrong (mismatched obfuscation tokens, a shifted billing window, a silent
-    # record downgrade). They never block the merge - they surface the risk.
+    # wrong (a shifted billing window, a silent record downgrade). They never
+    # block the merge - they surface the risk. Masking that differs between
+    # the two bundles is not a warning: it stops the merge (below).
     $MergeWarnings = [System.Collections.Generic.List[string]]::new()
     function Add-MergeWarning([string]$Message)
     {
@@ -119,6 +120,23 @@ function Merge-RecoveryData
             MinStart = ($Starts | Select-Object -First 1)
             MaxEnd   = ($Ends | Select-Object -Last 1)
         }
+    }
+
+    # -- The DISTINCT masked tokens in one inventory file's text. The pattern
+    #    counts every prod_/nonprod_<guid> token that is not joined to a letter,
+    #    digit or '_' on either side (\b).
+    function Get-InventoryMaskedToken
+    {
+        param([string]$InventoryPath)
+
+        $InventoryText = Get-Content -Path $InventoryPath -Raw
+        $InventoryTokens = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($TokenMatch in [regex]::Matches($InventoryText, '(?i)\b(?:prod|nonprod)_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b'))
+        {
+            [void]$InventoryTokens.Add($TokenMatch.Value)
+        }
+        # The comma keeps PowerShell from unrolling the set into its items.
+        return , $InventoryTokens
     }
 
     # -- Verify an ObfuscationDictionary actually BELONGS to a given inventory.
@@ -146,16 +164,9 @@ function Merge-RecoveryData
             }
         }
 
-        # Collect the DISTINCT obfuscation tokens present in the inventory text.
-        # The pattern counts every prod_/nonprod_<guid> token in the inventory text that
-        # is not joined to a letter, digit or '_' on either side (\b); each must be a key
-        # of one of the dictionary's maps.
-        $InventoryText = Get-Content -Path $InventoryPath -Raw
-        $InventoryTokens = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-        foreach ($TokenMatch in [regex]::Matches($InventoryText, '(?i)\b(?:prod|nonprod)_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b'))
-        {
-            [void]$InventoryTokens.Add($TokenMatch.Value)
-        }
+        # Each distinct token in the inventory must be a key of one of the
+        # dictionary's maps.
+        $InventoryTokens = Get-InventoryMaskedToken -InventoryPath $InventoryPath
 
         $Unmatched = @($InventoryTokens | Where-Object { -not $DictKeys.Contains($_) })
         [PSCustomObject]@{
@@ -286,32 +297,71 @@ function Merge-RecoveryData
     # resources will not join - silent referential corruption in a bundle that
     # otherwise looks complete. We cannot repair that here, but we CAN detect the
     # tell-tale: a seeded recovery's ResourceIdMap shares (almost) all of the gap's
-    # tokens, whereas an unseeded one shares none. Warn loudly on zero overlap.
+    # tokens, whereas an unseeded one shares none. Zero overlap STOPS the merge.
+    # Every guard in this block runs before the output folder is created, so a
+    # stopped merge writes, zips and leaves nothing; the way out is to fix the
+    # named bundle and run the same merge again.
     if ($GapDictionaryFile -and $RecoveryDictionaryFile)
     {
+        # Counted inside the try, thrown after it, so the stop is never turned
+        # into the "could not compare" warning below.
+        $SharedIdKeyCount = $null
         try
         {
             $GapDictCheck = Get-Content -Path $GapDictionaryFile.FullName -Raw | ConvertFrom-Json
             $RecoveryDictCheck = Get-Content -Path $RecoveryDictionaryFile.FullName -Raw | ConvertFrom-Json
-            $GapIdKeys = @($GapDictCheck.ResourceIdMap.PSObject.Properties.Name)
-            $RecoveryIdKeys = @($RecoveryDictCheck.ResourceIdMap.PSObject.Properties.Name)
+            # Drop the $null that an empty or missing map yields, so an empty
+            # ResourceIdMap (a run that found no resources) counts as 0 keys and
+            # the check below is skipped instead of stopping a merge that no
+            # re-run could ever get past.
+            $GapIdKeys = @($GapDictCheck.ResourceIdMap.PSObject.Properties.Name | Where-Object { $_ })
+            $RecoveryIdKeys = @($RecoveryDictCheck.ResourceIdMap.PSObject.Properties.Name | Where-Object { $_ })
             if (@($GapIdKeys).Count -gt 0 -and @($RecoveryIdKeys).Count -gt 0)
             {
-                $SharedIdKeys = @($RecoveryIdKeys | Where-Object { $_ -in $GapIdKeys })
-                if (@($SharedIdKeys).Count -eq 0)
-                {
-                    Add-MergeWarning ('the recovery and gap obfuscation dictionaries share NO ResourceIdMap tokens. This almost always means the recovery run was NOT seeded with the gap bundle''s dictionary (-ObfuscationDictionary <gap dict>). Cross-references in the recovered service(s) will carry mismatched tokens and will not join, so the merged bundle''s referential integrity is likely broken. Re-run the recovery seeded with the gap dictionary, or confirm the two bundles belong together.')
-                }
+                $SharedIdKeyCount = @($RecoveryIdKeys | Where-Object { $_ -in $GapIdKeys }).Count
             }
         }
         catch
         {
             Add-MergeWarning ('could not compare the gap/recovery obfuscation dictionaries for compatibility (seed check skipped): {0}' -f $_.Exception.Message)
         }
+        if ($SharedIdKeyCount -eq 0)
+        {
+            throw ("Merge-RecoveryData: the recovery bundle's dictionary '{0}' and the gap bundle's dictionary '{1}' share no ResourceIdMap token. The recovery run was almost certainly not seeded with the gap dictionary, so the same resource would carry different tokens in different files of the merged bundle. Nothing was written to '{2}'. Re-run the recovery with -Obfuscate -ObfuscationDictionary '{3}' into a new folder (the default when -OutputDirectory is not set; a reused folder still holds the old files), then run this merge again with -RecoveryBundlePath pointing at it." -f $RecoveryDictionaryFile.Name, $GapDictionaryFile.Name, $OutputPath, $GapDictionaryFile.FullName)
+        }
     }
-    elseif (($null -ne $GapDictionaryFile) -ne ($null -ne $RecoveryDictionaryFile))
+    elseif ($GapDictionaryFile)
     {
-        Add-MergeWarning ('only one of the gap/recovery bundles has an ObfuscationDictionary. Mixed obfuscation state suggests the two bundles were produced with different -Obfuscate settings; confirm they belong together before shipping the merged bundle.')
+        # Masked gap, recovery without a dictionary: the recovery inventory may
+        # hold real names and ids, which would ship inside a masked zip.
+        throw ("Merge-RecoveryData: the recovery bundle '{0}' has no ObfuscationDictionary_*.json, but the gap bundle has '{1}'. The recovery run was probably not masked, so its real names and ids would ship inside a masked bundle. Nothing was written to '{2}'. Re-run the recovery with -Obfuscate -ObfuscationDictionary '{3}' into a new folder (the default when -OutputDirectory is not set; a reused folder still holds the old files), then run this merge again with -RecoveryBundlePath pointing at it. If the recovery run was masked and its dictionary was moved, put it back in that folder." -f $RecoveryBundlePath, $GapDictionaryFile.Name, $OutputPath, $GapDictionaryFile.FullName)
+    }
+    elseif ($RecoveryDictionaryFile)
+    {
+        # Masked recovery, gap without a dictionary: the gap inventory may hold
+        # real names and ids next to masked recovered rows.
+        throw ("Merge-RecoveryData: the gap bundle '{0}' has no ObfuscationDictionary_*.json, but the recovery bundle has '{1}'. The gap run was probably not masked, so real names and ids would sit next to masked rows in one bundle. Nothing was written to '{2}'. If the gap run was masked and its dictionary was moved, put it back in that folder. Otherwise re-run the gap bundle with -Obfuscate, or re-run the recovery without -Obfuscate to match it, into a new folder (the default when -OutputDirectory is not set; a reused folder still holds the old files), then run this merge again pointed at the new folder." -f $GapBundlePath, $RecoveryDictionaryFile.Name, $OutputPath)
+    }
+    else
+    {
+        # Neither bundle has a dictionary. A masked run writes its dictionary
+        # in its report folder, outside the report zip, so a masked bundle can
+        # come here without one; its inventory still holds prod_/nonprod_
+        # tokens. Merged with a plain bundle, real names and ids would sit next
+        # to masked rows; and with no dictionary the masked rows cannot be
+        # revealed or checked against each other.
+        $MaskedSides = @(foreach ($Side in @(
+                    @{ Label = 'gap'; Path = $GapBundlePath; Inv = $GapInventoryFile },
+                    @{ Label = 'recovery'; Path = $RecoveryBundlePath; Inv = $RecoveryInventoryFile }
+                ))
+            {
+                $MaskedCount = (Get-InventoryMaskedToken -InventoryPath $Side.Inv.FullName).Count
+                if ($MaskedCount -gt 0) { "the {0} bundle '{1}' ({2} masked token(s) in '{3}')" -f $Side.Label, $Side.Path, $MaskedCount, $Side.Inv.Name }
+            })
+        if ($MaskedSides.Count -gt 0)
+        {
+            throw ("Merge-RecoveryData: neither bundle has an ObfuscationDictionary_*.json, but masked names and ids were found in {0}. Merged without a dictionary, masked rows could sit next to real names and ids, and could not be revealed. Nothing was written to '{1}'. Put each masked run's ObfuscationDictionary_*.json back in its bundle folder (a masked run writes it in its report folder, outside the report zip), then run this merge again. If a dictionary is lost, re-run that bundle into a new folder (the default when -OutputDirectory is not set), masked the same way as the other bundle, then run this merge again pointed at it." -f ($MaskedSides -join ' and '), $OutputPath)
+        }
     }
 
     # -- Guard: dictionary-belongs-to-its-inventory (HARD FAIL) ---------------
