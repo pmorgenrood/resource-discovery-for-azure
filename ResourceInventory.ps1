@@ -1474,13 +1474,18 @@ Function RunInventorySetup()
         # matches the count. Empty with -IncludeNetworkResources.
         $SkipFilter = Get-RdaNetworkSkipFilter -IncludeNetworkResources:$IncludeNetworkResources.IsPresent
 
+        # Every resource of the scope is read, Logic Apps with large
+        # definitions too: a page too large for one answer is asked for again
+        # with fewer rows (Invoke-AzGraphPage). Without -ResourceGroup the
+        # where clause matches every resource; the id query and the skipped
+        # count below take the same clause.
         if (![string]::IsNullOrEmpty($ResourceGroup) -and ![string]::IsNullOrEmpty($SubscriptionID))
         {
             Write-Log -Message ('Extracting Resources from Subscription: ' + $SubscriptionID + '. And from Resource Group: ' + $ResourceGroup) -Severity 'Success'
 
             $Subscri = $SubscriptionID
             $ScopeIds = @($Subscri)
-            $Where = "resourceGroup == '$ResourceGroup' and (isnull(properties.definition.actions) or strlen(properties.definition.actions) < 123000)"
+            $Where = "resourceGroup == '$ResourceGroup'"
 
             $GraphQuery = "resources | where $Where$SkipFilter | summarize count()"
             $EnvSize = Invoke-DiscoveryGraphQuery -Query $GraphQuery -SubscriptionId $ScopeIds -HideRawOutput:$Obfuscate.IsPresent
@@ -1499,7 +1504,7 @@ Function RunInventorySetup()
         {
             Write-Log -Message ('Extracting Resources from Subscription: ' + $SubscriptionID) -Severity 'Success'
             $ScopeIds = @($SubscriptionID)
-            $Where = "(isnull(properties.definition.actions) or strlen(properties.definition.actions) < 123000)"
+            $Where = 'isnotempty(id)'
 
             $GraphQuery = "resources | where $Where$SkipFilter | summarize count()"
             $EnvSize = Invoke-DiscoveryGraphQuery -Query $GraphQuery -SubscriptionId $ScopeIds -HideRawOutput:$Obfuscate.IsPresent
@@ -1520,7 +1525,7 @@ Function RunInventorySetup()
             # 1000), rather than whatever scope Resource Graph defaults to.
             $RunSubscriptionIds = @($Global:Subscriptions | ForEach-Object { [string]$_.id })
             $ScopeIds = $RunSubscriptionIds
-            $Where = "(isnull(properties.definition.actions) or strlen(properties.definition.actions) < 123000)"
+            $Where = 'isnotempty(id)'
             $GraphQuery = "resources | where $Where$SkipFilter | summarize count()"
             $EnvSize = Invoke-DiscoveryGraphQuery -Query $GraphQuery -SubscriptionId $ScopeIds -HideRawOutput:$Obfuscate.IsPresent
             $EnvSizeCount = Get-AzGraphCount -Result $EnvSize
