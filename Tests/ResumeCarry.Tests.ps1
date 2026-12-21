@@ -30,6 +30,7 @@ BeforeAll {
     # commands, which imports Az.Accounts, and that import looks up
     # management.azure.com.
     function script:Disable-AzContextAutosave { [CmdletBinding()] param([string]$Scope) }
+    function script:Get-AzContextAutosaveSetting { [CmdletBinding()] param([string]$Scope) }
     function script:Import-AzContext { [CmdletBinding()] param([string]$Path) }
 
     $TmpBase = if ($env:TMPDIR) { $env:TMPDIR } elseif ($env:TEMP) { $env:TEMP } else { '/tmp' }
