@@ -649,8 +649,8 @@ Describe 'Metrics.ps1 with -UseBatchMetrics' {
             $Record.MetricPercentile | Should -Be 0
         }
         @($Run.Records | Where-Object { $_.ID -notlike '*/disk-002' -and $_.MetricError }).Count | Should -Be 0
-        # Still counted as incomplete, as before.
-        $Run.FailedSubs.Count | Should -Be 1
+        # Gone since discovery, not failed: the subscription is not metrics incomplete for it.
+        $Run.FailedSubs.Count | Should -Be 0
         @($Run.DebugLines | Where-Object { $_ -match 'disk-002/.* attempts=1 .*Get-AzMetric failed after 1 attempt\(s\)' }).Count | Should -Be 4
     }
 

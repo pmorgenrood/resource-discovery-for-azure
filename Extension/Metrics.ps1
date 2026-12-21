@@ -857,10 +857,20 @@ if ($Task -eq 'Processing' -or $Task -eq 'Estimate')
     $MetricRequestCounts = [long[]]::new(2)
 
     # The resource id of every request, grouped or for one metric, that still failed
-    # after its retries for a reason other than BadRequest (throttling, timeout,
-    # server error). Their subscriptions are recorded as metrics incomplete at the
-    # end of the phase.
+    # after its retries for a reason other than BadRequest or NotFound (throttling,
+    # timeout, server error). Their subscriptions are recorded as metrics incomplete
+    # at the end of the phase.
     $MetricFailedGroupIds = [System.Collections.Concurrent.ConcurrentBag[string]]::new()
+    # The resource id of every request Azure answered with NotFound (404): Azure
+    # Resource Manager finds no such resource, because it was deleted (or moved)
+    # after discovery
+    # (https://learn.microsoft.com/en-us/azure/azure-resource-manager/troubleshooting/error-not-found).
+    # Azure Monitor gives the failure as an ErrorResponse with its code
+    # (https://learn.microsoft.com/en-us/rest/api/monitor/metrics/list?view=rest-monitor-2023-10-01).
+    # Such a resource is gone, not failed: its metrics are recorded as errors, and
+    # it does not make its subscription metrics incomplete, since no later run can
+    # collect it either.
+    $MetricGoneIds = [System.Collections.Concurrent.ConcurrentBag[string]]::new()
 
     # $MetricCount is $MetricDefs.Count, set above. The guard keeps a run with no
     # definitions from building groups or making any Get-AzMetric call.
@@ -1809,6 +1819,7 @@ function Add-MetricRecord
                 $MetricBag = ($using:Tmp).Metrics
                 $RequestCounts = $using:MetricRequestCounts
                 $FailedGroupIds = $using:MetricFailedGroupIds
+                $GoneIds = $using:MetricGoneIds
                 # Network loss: the group goes in this list, unrecorded, and is sent again
                 # after the wait on the main thread (see $MetricNetworkFnDef).
                 $NetworkRetryGroups = $using:NetworkRetry
@@ -2180,7 +2191,11 @@ function Add-MetricRecord
                         $NetworkRetryGroups.Add([object[]]$GroupDefs)
                         return
                     }
-                    if (-not $Request.Succeeded -and -not $Request.BadRequest)
+                    if ($Request.NotFound)
+                    {
+                        $GoneIds.Add([string]$GroupDefs[0].Id)
+                    }
+                    elseif (-not $Request.Succeeded -and -not $Request.BadRequest)
                     {
                         $FailedGroupIds.Add([string]$GroupDefs[0].Id)
                     }
@@ -2200,7 +2215,11 @@ function Add-MetricRecord
                     # reports this time even when it is recorded after a fallback request
                     # for another metric of the group.
                     $GroupSeconds = $CallStopwatch.Elapsed.TotalSeconds
-                    if (-not $Request.Succeeded -and -not $Request.BadRequest)
+                    if ($Request.NotFound)
+                    {
+                        $GoneIds.Add([string]$GroupDefs[0].Id)
+                    }
+                    elseif (-not $Request.Succeeded -and -not $Request.BadRequest)
                     {
                         $FailedGroupIds.Add([string]$GroupDefs[0].Id)
                     }
@@ -2250,7 +2269,11 @@ function Add-MetricRecord
                                 $NetworkRetryGroups.Add([object[]]@($Def))
                                 continue
                             }
-                            if (-not $SingleRequest.Succeeded -and -not $SingleRequest.BadRequest)
+                            if ($SingleRequest.NotFound)
+                            {
+                                $GoneIds.Add([string]$Def.Id)
+                            }
+                            elseif (-not $SingleRequest.Succeeded -and -not $SingleRequest.BadRequest)
                             {
                                 $FailedGroupIds.Add([string]$Def.Id)
                             }
@@ -2354,6 +2377,12 @@ function Add-MetricRecord
         }
     }
 
+    $GoneIdSet = [System.Collections.Generic.HashSet[string]]::new([string[]]@($MetricGoneIds), [System.StringComparer]::OrdinalIgnoreCase)
+    if ($GoneIdSet.Count -gt 0)
+    {
+        Write-MetricsDiag ("Not found by Azure Monitor (HTTP 404, not retried): {0} resource(s), deleted or moved after discovery. Their metrics are recorded as errors; they do not make their subscription metrics incomplete." -f $GoneIdSet.Count)
+    }
+
     if ($DiagTotal -gt 0)
     {
         $Slowest = $DiagSlowest
@@ -2365,7 +2394,7 @@ function Add-MetricRecord
     }
 
     # A subscription with a request that still failed after its retries (not
-    # BadRequest) is metrics incomplete: one entry in $Global:MetricsFailedSubs,
+    # BadRequest, not NotFound) is metrics incomplete: one entry in $Global:MetricsFailedSubs,
     # as for metrics skipped for the sign-in, with Complete = $false so the wrapper
     # tells the two apart. The wrapper lists it at the end of the run and keeps it
     # on the retry list; the failed records stay in the report with MetricError true.
