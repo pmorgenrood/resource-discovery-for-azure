@@ -67,7 +67,8 @@ BeforeAll {
         $Disks = if ($null -ne $Json) { @((Get-Content -LiteralPath $Json.FullName -Raw | ConvertFrom-Json).VMDisk) } else { $null }
         $Csv = @(Get-ChildItem -LiteralPath $Out -Filter 'Consumption_*.csv' -File)[0]
         $Usage = if ($null -ne $Csv) { [string[]][System.IO.File]::ReadAllLines($Csv.FullName) } else { $null }
-        return [pscustomobject]@{ Exit = $Exit; Console = ($Console -join "`n"); Disks = $Disks; Usage = $Usage }
+        $Names = @(Get-ChildItem -LiteralPath $Out -Recurse -Force | ForEach-Object { $_.Name })
+        return [pscustomobject]@{ Exit = $Exit; Console = ($Console -join "`n"); Disks = $Disks; Usage = $Usage; Names = $Names }
     }
 }
 
@@ -139,5 +140,29 @@ Describe 'Direct run in .NET globalization-invariant mode' -Skip:$IsWindows {
     It 'signs in itself, picks the tenant and lists the disk' {
         $script:SignIn.Exit | Should -Be 0 -Because $script:SignIn.Console
         @($script:SignIn.Disks).Count | Should -Be 1 -Because $script:SignIn.Console
+    }
+}
+
+# th-TH writes dates in the Thai Buddhist calendar (2026 is 2569). The stamp in
+# the names of a run's files is the Gregorian date on every host.
+Describe 'Direct run under th-TH' -Skip:$IsWindows {
+    BeforeAll {
+        $script:Thai = Invoke-CultureRun -Culture 'th-TH'
+        # DateTime.Year is the Gregorian year whatever the host's calendar.
+        $script:Years = @((Get-Date).Year, ((Get-Date).Year - 1)) | ForEach-Object { [string]$_ }
+    }
+
+    It 'finishes with exit 0' {
+        $script:Thai.Exit | Should -Be 0 -Because $script:Thai.Console
+    }
+
+    It 'names the report files and the zip with the Gregorian year' {
+        $Stamped = @($script:Thai.Names | Where-Object { $_ -match '^(Inventory_ResourcesReport_|ResourcesReport_|ResourcesReport)(\d{17})' })
+        $Stamped.Count | Should -BeGreaterThan 0 -Because ($script:Thai.Names -join ', ')
+        foreach ($Name in $Stamped)
+        {
+            $null = $Name -match '^(Inventory_ResourcesReport_|ResourcesReport_|ResourcesReport)(\d{17})'
+            $Matches[2].Substring(0, 4) | Should -BeIn $script:Years -Because $Name
+        }
     }
 }

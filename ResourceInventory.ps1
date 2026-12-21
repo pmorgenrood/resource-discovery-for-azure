@@ -942,7 +942,10 @@ Function RunInventorySetup()
         }
 
         $ProcDiscriminator = ('{0:x4}' -f ($PID -band 0xffff))
-        $Global:CurrentDateTime = ((get-date -Format "yyyyMMddHHmmssfff") + $ProcDiscriminator)
+        # The stamp in the name of every report file and zip of this run, in the
+        # invariant culture: the Gregorian date on every host (th-TH would write
+        # the Buddhist year, ar-SA a Hijri date).
+        $Global:CurrentDateTime = ((Get-Date).ToString('yyyyMMddHHmmssfff', [cultureinfo]::InvariantCulture) + $ProcDiscriminator)
         $Global:FolderName = $Global:ReportName + $CurrentDateTime
 
         if ($Global:PlatformOS -eq 'Azure CloudShell' -or $Global:PlatformOS -eq 'PowerShell Unix')

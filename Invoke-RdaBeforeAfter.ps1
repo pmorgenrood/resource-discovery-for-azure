@@ -1406,7 +1406,8 @@ function Invoke-RdaBeforeAfter
     if ($AfterBranch -notmatch '^[A-Za-z0-9._/-]{1,100}$') { Write-Bad '-AfterBranch holds characters a branch name cannot have.'; return 1 }
 
     $RunStart = [datetime]::UtcNow
-    if (-not $OutputDirectory) { $OutputDirectory = Join-Path (Get-Location).ProviderPath ('rda-before-after-' + $RunStart.ToString('yyyyMMdd-HHmmss')) }
+    # The Gregorian date on every host (the invariant culture).
+    if (-not $OutputDirectory) { $OutputDirectory = Join-Path (Get-Location).ProviderPath ('rda-before-after-' + $RunStart.ToString('yyyyMMdd-HHmmss', [cultureinfo]::InvariantCulture)) }
     # PowerShell's own location, not the process folder: Set-Location does not move that.
     $OutputDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
     if ((Test-Path -LiteralPath $OutputDirectory) -and @(Get-ChildItem -LiteralPath $OutputDirectory -Force).Count -gt 0)

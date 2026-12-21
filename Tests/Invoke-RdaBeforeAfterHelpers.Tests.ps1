@@ -143,6 +143,27 @@ Describe 'Invoke-RdaBeforeAfter helpers' {
         ($Out -join "`n") | Should -Match 'all-fixes-2026-11-02'
         Test-Path (Join-Path $D 'code') | Should -BeFalse
     }
+
+    It 'on a th-TH host names the default output folder with the Gregorian date' {
+        # th-TH writes dates in the Thai Buddhist calendar (2026 is 2569). DateTime.Year is the Gregorian year.
+        # The Az module check is a stand-in that fails, so the run stops once it has named the folder.
+        Mock Invoke-RdaAzModuleCheck { [pscustomobject]@{ Ok = $false; Modules = @() } }
+        $Here = Join-Path $TestDrive 'thai-default'; New-Item -ItemType Directory $Here | Out-Null
+        $Was = [System.Globalization.CultureInfo]::CurrentCulture
+        Push-Location -LiteralPath $Here
+        try
+        {
+            [System.Globalization.CultureInfo]::CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('th-TH')
+            $Out = @(Invoke-RdaBeforeAfter -TenantID $script:S1 -SubscriptionID $script:S1 -AfterBranch 'main' 6>&1)
+        }
+        finally { [System.Globalization.CultureInfo]::CurrentCulture = $Was; Pop-Location }
+        @($Out | Where-Object { $_ -is [int] }) | Should -Be @(1)
+        $Line = @($Out | ForEach-Object { [string]$_ } | Where-Object { $_ -like 'Output folder: *' })
+        $Line.Count | Should -Be 1 -Because ($Out -join "`n")
+        $Name = Split-Path -Leaf $Line[0].Substring('Output folder: '.Length)
+        $Name | Should -Match '^rda-before-after-\d{8}-\d{6}$'
+        $Name.Substring('rda-before-after-'.Length, 4) | Should -BeIn @([string][datetime]::UtcNow.Year, [string]([datetime]::UtcNow.Year - 1)) -Because $Name
+    }
 }
 
 Describe 'Invoke-RdaBeforeAfter report counts, run arguments and result' {

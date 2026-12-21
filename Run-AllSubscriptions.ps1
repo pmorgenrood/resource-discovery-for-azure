@@ -1031,8 +1031,11 @@ $PreRunReportDirs = [System.Collections.Generic.HashSet[string]]::new([string[]]
 # console session, so the file is a complete record of one wrapper invocation.
 # Start-Transcript is idempotent in the sense that we Stop it on every exit
 # path via Exit-Wrapper.
+# The time in a file name of the run is written in the invariant culture: the
+# Gregorian date on every host (th-TH would write the Buddhist year, ar-SA a
+# Hijri date). Get-Date -Format follows the host's calendar.
 $WrapperTranscriptStarted = $false
-$WrapperTranscriptStem = "RunAllSubscriptions_transcript_{0}" -f (Get-Date -Format 'yyyy-MM-dd_HH-mm-ss')
+$WrapperTranscriptStem = "RunAllSubscriptions_transcript_{0}" -f (Get-Date).ToString('yyyy-MM-dd_HH-mm-ss', [cultureinfo]::InvariantCulture)
 $WrapperTranscriptFile = Join-Path $InventoryRoot ($WrapperTranscriptStem + '.txt')
 $WrapperTranscriptReserved = $false
 try
@@ -2531,7 +2534,7 @@ if ($ParallelStreams -le 1)
                     try { New-Item -ItemType Directory -Path $InventoryRoot -Force | Out-Null }
                     catch { Write-Verbose ("InventoryRoot create failed at {0}: {1}" -f $InventoryRoot, $_.Exception.Message) }
                 }
-                $DiagFile = Join-Path $InventoryRoot ("RunAllSubscriptions_failures_{0}_{1}.log" -f (Get-Date -Format 'yyyy-MM-dd_HH-mm-ss-fff'), [guid]::NewGuid().ToString().Substring(0, 4))
+                $DiagFile = Join-Path $InventoryRoot ("RunAllSubscriptions_failures_{0}_{1}.log" -f (Get-Date).ToString('yyyy-MM-dd_HH-mm-ss-fff', [cultureinfo]::InvariantCulture), [guid]::NewGuid().ToString().Substring(0, 4))
             }
             try { $DiagLines | Out-File -LiteralPath $DiagFile -Append -Encoding utf8 }
             catch { Write-Verbose ("DiagFile write failed at {0}: {1}" -f $DiagFile, $_.Exception.Message) }
@@ -2775,7 +2778,7 @@ else
                 $DiagLines += ""
                 if ($null -eq $DiagFile)
                 {
-                    $DiagFile = Join-Path $InventoryRoot ("RunAllSubscriptions_failures_{0}_{1}.log" -f (Get-Date -Format 'yyyy-MM-dd_HH-mm-ss-fff'), [guid]::NewGuid().ToString().Substring(0, 4))
+                    $DiagFile = Join-Path $InventoryRoot ("RunAllSubscriptions_failures_{0}_{1}.log" -f (Get-Date).ToString('yyyy-MM-dd_HH-mm-ss-fff', [cultureinfo]::InvariantCulture), [guid]::NewGuid().ToString().Substring(0, 4))
                 }
                 try { $DiagLines | Out-File -LiteralPath $DiagFile -Append -Encoding utf8 }
                 catch { Write-Verbose ("DiagFile write failed at {0}: {1}" -f $DiagFile, $_.Exception.Message) }
@@ -2929,7 +2932,7 @@ else
                 # Named with this run's key, so a run for another tenant in the
                 # same folder never reads or removes them.
                 $SummaryPath = Join-Path $InventoryRoot (".rda-stream-{0}-{1}-summary.json" -f $RunKey, $S)
-                $FailuresPath = Join-Path $InventoryRoot ("RunAllSubscriptions_failures_{0}_{1}_stream-{2}.log" -f (Get-Date -Format 'yyyy-MM-dd_HH-mm-ss'), $RunKey, $S)
+                $FailuresPath = Join-Path $InventoryRoot ("RunAllSubscriptions_failures_{0}_{1}_stream-{2}.log" -f (Get-Date).ToString('yyyy-MM-dd_HH-mm-ss', [cultureinfo]::InvariantCulture), $RunKey, $S)
 
                 # The subscriptions this stream will run: under -Resume the
                 # worker skips those in its own resume file's Completed list
@@ -3263,7 +3266,7 @@ else
                     {
                         if ($null -eq $DiagFile)
                         {
-                            $DiagFile = Join-Path $InventoryRoot ("RunAllSubscriptions_failures_{0}_{1}.log" -f (Get-Date -Format 'yyyy-MM-dd_HH-mm-ss-fff'), [guid]::NewGuid().ToString().Substring(0, 4))
+                            $DiagFile = Join-Path $InventoryRoot ("RunAllSubscriptions_failures_{0}_{1}.log" -f (Get-Date).ToString('yyyy-MM-dd_HH-mm-ss-fff', [cultureinfo]::InvariantCulture), [guid]::NewGuid().ToString().Substring(0, 4))
                         }
                         try
                         {
@@ -4089,7 +4092,8 @@ if (Test-Path -LiteralPath $InventoryRoot -PathType Container)
         {
             Write-Host ("WARNING: {0} is a consolidated zip an earlier run did not finish. It may be incomplete or unchecked, and it holds copies of that run's reports (with real names unless that run used -Obfuscate). Delete it; do not share it. Only if that run said it kept this file after its checks, rename it to a .zip name to use it." -f $LeftZip.FullName) -ForegroundColor Yellow
         }
-        $Timestamp = Get-Date -Format "yyyy-MM-dd_HH-mm-ss"
+        # The Gregorian date on every host (the invariant culture).
+        $Timestamp = (Get-Date).ToString('yyyy-MM-dd_HH-mm-ss', [cultureinfo]::InvariantCulture)
         # The name it ships under: today's, or the next free one (-2, -3, ...)
         # when another run of the same second has it (Move-RunOutputFile, at
         # the last check below).
@@ -4218,7 +4222,7 @@ if ($null -ne $OuterZipFile)
         }
         . $AllSubSummaryFunctions
         # Never another run's main summary of the same second (New-RunOutputFile).
-        $MainSummaryFile = New-RunOutputFile -Directory $InventoryRoot -Stem ("MainSummary_{0}" -f (Get-Date -Format 'yyyy-MM-dd_HH-mm-ss')) -Extension '.html'
+        $MainSummaryFile = New-RunOutputFile -Directory $InventoryRoot -Stem ("MainSummary_{0}" -f (Get-Date).ToString('yyyy-MM-dd_HH-mm-ss', [cultureinfo]::InvariantCulture)) -Extension '.html'
         # Source the version from Version.json rather than $Global:Version:
         # in parallel mode the inner script runs in child processes, so the
         # wrapper's $Global:Version is never set. Fall back to it (and then
@@ -4389,7 +4393,7 @@ if ($EmptySubs.Count -gt 0)
     # creates one.
     if ($null -eq $DiagFile)
     {
-        $DiagFile = Join-Path $InventoryRoot ("RunAllSubscriptions_diagnostics_{0}_{1}.log" -f (Get-Date -Format 'yyyy-MM-dd_HH-mm-ss-fff'), [guid]::NewGuid().ToString().Substring(0, 4))
+        $DiagFile = Join-Path $InventoryRoot ("RunAllSubscriptions_diagnostics_{0}_{1}.log" -f (Get-Date).ToString('yyyy-MM-dd_HH-mm-ss-fff', [cultureinfo]::InvariantCulture), [guid]::NewGuid().ToString().Substring(0, 4))
     }
     $EmptyDiag = @()
     $EmptyDiag += "==== Subscriptions with 0 resources - access verdict ===="
