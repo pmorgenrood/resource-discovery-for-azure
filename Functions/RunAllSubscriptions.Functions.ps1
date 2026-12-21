@@ -1089,10 +1089,10 @@ function Save-CompletedSubscriptionIds
     # One report record per completed id (the last one given wins), none for an
     # id that is not completed. See New-CompletedReportRecord for the shape.
     $LatestReports = Get-LatestCompletedReports -Reports $Reports
-    # Only the access check passes -NotReadable; every other save keeps the list
-    # this run gave for the same file (so a later save puts it right when the
-    # access check's own save did not reach the disk), else the list the file
-    # already holds.
+    # The access check, and the drop of an entry the listing does not show, pass
+    # -NotReadable; every other save keeps the list this run gave for the same
+    # file (so a later save puts it right when such a save did not reach the
+    # disk), else the list the file already holds.
     $Given = Get-Variable -Name RdaNotReadableForState -Scope Script -ValueOnly -ErrorAction SilentlyContinue
     if ($PSBoundParameters.ContainsKey('NotReadable')) { $script:RdaNotReadableForState = @{ Path = $Path; Ids = @($NotReadable) } }
     elseif ($null -ne $Given -and $Given.Path -eq $Path) { $NotReadable = @($Given.Ids) }
@@ -1620,6 +1620,9 @@ function Write-StartOfRunId
     catch
     {
         Remove-ResumeStateTempPath -Path "$Path.tmp"
+        # As after a failed Save-CompletedSubscriptionIds: the wrapper reads this at the end of the run, and a
+        # later save of the whole state that reaches the disk clears it.
+        $script:ResumeStateSaveFailed = $true
     }
     $Back = Read-ResumeRunInfo -Path $Path -Tenant $Tenant
     $IdOk = [string]::IsNullOrEmpty([string]$Record.RunId) -or (Get-ResumeStateRunId -Path $Path -Tenant $Tenant) -eq [string]$Record.RunId
@@ -2237,9 +2240,9 @@ function Resolve-RunStart
         if ($OneSubscription) { $Text = $Text.Replace('every subscription', 'the subscription').Replace('processing all subscriptions', 'processing the subscription').Replace('resume state file for this tenant', 'resume state file for this subscription') }
         $Lines.Add([pscustomobject]@{ Text = $Text; Colour = $Colour })
     }
-    # How to start over: -Fresh, which -ResumeFailedOnly does not take.
-    $FreshHow = if ($ResumeFailedOnly) { 'run the same command without -ResumeFailedOnly, with -Fresh,' } else { 'pass -Fresh' }
-    $FreshAgain = if ($ResumeFailedOnly) { 'end this run and run the same command without -ResumeFailedOnly, with -Fresh' } else { 'end this run and start again with -Fresh' }
+    # How to start over: -Fresh, which -ResumeFailedOnly and -Resume do not take.
+    $FreshHow = if ($ResumeFailedOnly) { 'run the same command without -ResumeFailedOnly or -Resume, with -Fresh,' } else { 'pass -Fresh' }
+    $FreshAgain = if ($ResumeFailedOnly) { 'end this run and run the same command without -ResumeFailedOnly or -Resume, with -Fresh' } else { 'end this run and start again with -Fresh' }
     # Every setting a continuing run must keep (Get-RunDataSettingNames), for the
     # warnings of a run whose settings cannot be checked: '-A, -B or -C'.
     $SettingSwitches = @(Get-RunDataSettingNames | ForEach-Object { '-' + $_ })
@@ -2463,7 +2466,7 @@ function Get-RunContinueLine
     $Lead = if ($null -ne $Info.StartedAt) { 'Continuing the run started {0} ({1})' -f (Format-RunStartTime -Time $Info.StartedAt), $Counts }
     elseif ($Info.Legacy) { 'Continuing the unfinished run (its start time is not recorded; {0})' -f $Counts }
     else { 'Continuing the unfinished run (its start time cannot be read; {0})' -f $Counts }
-    $Over = if ($ResumeFailedOnly) { 'To start over, run the same command without -ResumeFailedOnly, with -Fresh.' } else { 'Pass -Fresh to start over.' }
+    $Over = if ($ResumeFailedOnly) { 'To start over, run the same command without -ResumeFailedOnly or -Resume, with -Fresh.' } else { 'Pass -Fresh to start over.' }
     return ('{0}. Settings: {1}. {2}' -f $Lead, (Format-RunDataSettings -Settings $Settings), $Over)
 }
 
@@ -3131,9 +3134,11 @@ function Clear-StreamStateCompletions
 # instead (Move-UntrackedStreamStateFiles); -Moved, when given, collects those.
 # Otherwise keep them all, with a warning naming them, so a later -Resume folds
 # them in again and nothing is lost. That holds while the resume state file
-# holds this run's id ($RunId, the script's when not given); when it does not
-# (its write failed from the start of the run), a later -Resume does not read
-# these files, and the warning says so. Used for the files a run folded in at
+# holds this run's id ($RunId, the script's when not given), and while no
+# resume state file is there (the next run then starts from these files); when
+# a file is there that does not hold that id (its write failed from the start
+# of the run), a later -Resume does not read these files, and the warning says
+# so. Used for the files a run folded in at
 # startup when it keeps the resume state or ends early, and for the files of a
 # parallel run's streams at its end-of-run merge ($Source says which, for the
 # warning). Returns the paths left on disk.
@@ -3158,7 +3163,7 @@ function Invoke-FoldedStreamStateCleanup
     {
         $StateName = Split-Path -Path $ResumeStateFile -Leaf
         $Names = @($Left | ForEach-Object { $_.Name }) -join ', '
-        if ([string](Get-ResumeStateRunId -Path $ResumeStateFile -Tenant $Tenant) -eq [string]$RunId)
+        if (-not (Test-Path -LiteralPath $ResumeStateFile -PathType Leaf) -or [string](Get-ResumeStateRunId -Path $ResumeStateFile -Tenant $Tenant) -eq [string]$RunId)
         {
             Write-Host ("WARNING: The resume state file {0} could not be written or read back with every record of the per-stream state files {1}, so they are kept and a later -Resume reads them again: {2}" -f $StateName, $Source, $Names) -ForegroundColor Yellow
         }
@@ -3253,7 +3258,16 @@ function Update-ResumeStateRetryList
     catch
     {
         Write-Host ("WARNING: Failed to persist resume state to {0}: $_" -f $Path) -ForegroundColor Yellow
-        Remove-Item -LiteralPath "$Path.tmp" -Force -ErrorAction SilentlyContinue
+        # As after a failed Save-CompletedSubscriptionIds: the file on disk is older than this run's lists, the
+        # wrapper reads this at the end of the run, and only a later save of the whole state that reaches the
+        # disk clears it (this function writes the lists and the run's record, not the whole state).
+        $script:ResumeStateSaveFailed = $true
+        # Only a temp file or an empty folder is removed, as in
+        # Save-CompletedSubscriptionIds: a folder with content is named with
+        # the command that removes it (Remove-ResumeStateTempPath).
+        # Remove-Item on it would ask to confirm, which ends a run with no
+        # console.
+        try { Remove-ResumeStateTempPath -Path "$Path.tmp" } catch { $null = $_ }
     }
 }
 
@@ -3334,16 +3348,21 @@ function Get-NotCollectedSubscriptions
 # Name the subscriptions Get-NotCollectedSubscriptions returned on a
 # -ResumeFailedOnly run, which keeps the resume state for them. Prints nothing
 # for an empty list. -FreshCommand: a run that continues this one is not safe
-# (Get-ContinueUnsafe), so the way named is that new run.
+# (Get-ContinueUnsafe), so the way named is that new run. -StateNotSaved: a
+# save of the resume state failed in this run and no state file is there, so
+# the second line says that in place of naming a kept file.
 function Write-NotCollectedSummary
 {
-    param([object]$NotCollected, [string]$ResumeStateFile, [string]$FreshCommand = '')
+    param([object]$NotCollected, [string]$ResumeStateFile, [string]$FreshCommand = '', [switch]$StateNotSaved)
     $List = @(@($NotCollected) | Where-Object { $null -ne $_ })
     if ($List.Count -eq 0) { return }
     Write-Host ("Not Collected:           {0} ({1}) - no run has completed these and -ResumeFailedOnly retries only the retry list" -f $List.Count, (@($List | ForEach-Object { $_.Name }) -join ', ')) -ForegroundColor Yellow
-    Write-Host ("Resume State:            {0} (kept)" -f $ResumeStateFile) -ForegroundColor Yellow
+    if ($StateNotSaved) { Write-Host 'Resume State:            not saved (see the WARNING above); fix its cause, then:' -ForegroundColor Yellow }
+    else { Write-Host ("Resume State:            {0} (kept)" -f $ResumeStateFile) -ForegroundColor Yellow }
     if ($FreshCommand) { Write-Host ("Start a new run to collect them: {0}. It collects every subscription: {1}." -f $FreshCommand, (Get-FreshOnlyReason)) -ForegroundColor Yellow }
-    else { Write-Host "Re-run with -Resume to collect them; it skips the subscriptions already completed." -ForegroundColor Yellow }
+    # Not 'with -Resume' alone: the same command plus -Resume is still a
+    # -ResumeFailedOnly run, which leaves them out again.
+    else { Write-Host "Run the same command without -ResumeFailedOnly, with -Resume, to collect them; it skips the subscriptions already completed, and one that is still without a read role is named and not collected." -ForegroundColor Yellow }
 }
 
 # The number of failed runs a retry-list entry records (its Attempts): one more
@@ -3491,7 +3510,7 @@ function Write-RetryLimitSummary
     $NotReadable = @($List | Where-Object { @($NotReadableIds) -contains [string]$_.Id })
     if ($NotReadable.Count -gt 0)
     {
-        Write-Host ("  {0} skipped by the access check at the start of this run (the reason and the fix are printed there). Once the check passes for {1}, run the same command with -Resume -RetryLimitReached in place of -Fresh or -ResumeFailedOnly (it keeps what the unfinished run completed; or start a new run with -Fresh), for example:" -f ((@($NotReadable | ForEach-Object { $_.Name }) -join ', ') + $(if ($NotReadable.Count -eq 1) { ' was' } else { ' were' })), $(if ($NotReadable.Count -eq 1) { 'it' } else { 'them' })) -ForegroundColor Yellow
+        Write-Host ("  {0} skipped by the access check at the start of this run (the reason and the fix are printed there). Once the check passes for {1}, run the same command without -Fresh or -ResumeFailedOnly, with -Resume and -RetryLimitReached (it keeps what the unfinished run completed; or start a new run with -Fresh), for example:" -f ((@($NotReadable | ForEach-Object { $_.Name }) -join ', ') + $(if ($NotReadable.Count -eq 1) { ' was' } else { ' were' })), $(if ($NotReadable.Count -eq 1) { 'it' } else { 'them' })) -ForegroundColor Yellow
         Write-Host ('    ' + (Get-RetryLimitReachedCommand -TenantID $TenantID -Settings $Settings)) -ForegroundColor Yellow
     }
     $List = @($List | Where-Object { @($NotReadableIds) -notcontains [string]$_.Id })
@@ -6479,7 +6498,10 @@ function Get-RunReportCoverage
         # A run that continues this one is not safe (Get-ContinueUnsafe): a
         # reason that names a way on names only a new run with -Fresh. Each
         # reason keeps its first words (the offline mask reads the kind by them).
-        [switch]$FreshOnly
+        [switch]$FreshOnly,
+        # A -ResumeFailedOnly run: the run that collects a subscription it did
+        # not reach is the same command without that switch, with -Resume.
+        [switch]$ResumeFailedOnly
     )
     $Ids = { param($Items) @(@($Items) | Where-Object { $null -ne $_ } | ForEach-Object { if ($_ -is [string]) { $_ } else { [string]$_.Id } } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) }
     $VisibleSubs = @(@($Visible) | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.Id) })
@@ -6496,7 +6518,7 @@ function Get-RunReportCoverage
         param($Id)
         $Entry = @($Limited | Where-Object { [string]$_.Id -eq $Id })[0]
         if ($FreshOnly) { 'retry limit reached (failed {0} runs in a row; to try it again, start a new run with -Fresh)' -f (Get-FailedAttemptCount -Entry $Entry) }
-        else { 'retry limit reached (failed {0} runs in a row; to try it again, run the same command with -Resume -RetryLimitReached in place of -Fresh or -ResumeFailedOnly (it keeps what the unfinished run completed), or start a new run with -Fresh)' -f (Get-FailedAttemptCount -Entry $Entry) }
+        else { 'retry limit reached (failed {0} runs in a row; to try it again, run the same command without -Fresh or -ResumeFailedOnly, with -Resume and -RetryLimitReached (it keeps what the unfinished run completed), or start a new run with -Fresh)' -f (Get-FailedAttemptCount -Entry $Entry) }
     }
     $Next = if ($FreshOnly) { 'a new run with -Fresh collects it' } else { 'the next run collects it' }
     $Without = @(foreach ($Sub in $VisibleSubs)
@@ -6516,7 +6538,7 @@ function Get-RunReportCoverage
                 $Entry = @($Retry | Where-Object { [string]$_.Id -eq $Id })[0]
                 'collection failed', ('collection failed: {0}' -f [string]$Entry.Reason)
             }
-            else { 'not collected', ('not collected by this run (for example an interrupted run; {0})' -f $Next) }
+            else { 'not collected', ('not collected by this run (for example an interrupted run; {0})' -f $(if ($ResumeFailedOnly -and -not $FreshOnly) { 'the same command without -ResumeFailedOnly, with -Resume, collects it; while it still has no read role it is named and not collected' } else { $Next })) }
             [pscustomobject]@{ Name = [string]$Sub.Name; Id = $Id; Kind = $Kind; Reason = $Reason }
         })
     # A subscription completed this run whose report is missing but which could
@@ -6604,6 +6626,9 @@ function Get-RunSummaryLogContent
         # Retry-list entries past the retry limit ({ Name; Id; Attempts; Reason }),
         # from Get-RetryLimitedAttempts.
         $RetryLimited = @(),
+        # Retry-list entries this run's subscription listing did not show ({ Name; Id }):
+        # no run can collect them while the listing leaves them out.
+        $RetryNotListed = @(),
         # Subscriptions completed this run whose report zip is missing, so the
         # consolidated zip does not hold them: the count (some may not be
         # nameable) and the ones named ({ Name; Id }).
@@ -6633,6 +6658,10 @@ function Get-RunSummaryLogContent
         # state file that cannot be removed or read) leave no work to continue. The guide
         # shows whenever it is set or a count below says the run is not complete.
         [switch]$WorkLeft,
+        # The only work left is retry-list entries the listing does not show (the
+        # wrapper's Not Listed): every command of the guide ends with exit code 2
+        # again while the listing leaves them out, so the guide names none.
+        [switch]$NotListedOnly,
         # Get-WrapperExitCodeSummary's lines (fixed text, no identifiers), so
         # emitted in both modes. None given: the section is omitted.
         [string[]]$ExitCodeLines = @(),
@@ -6669,6 +6698,7 @@ function Get-RunSummaryLogContent
     $ConsumptionView = Get-ConsumptionFailureView -ConsumptionFailedSubs $ConsumptionFailedSubs
     $Consumption = @($ConsumptionView.Subscriptions)
     $Limited = @(@($RetryLimited) | Where-Object { $null -ne $_ })
+    $NotListed = @(@($RetryNotListed) | Where-Object { $null -ne $_ })
     $Missing = @(@($MissingReports) | Where-Object { $null -ne $_ })
     $MissingTotal = [math]::Max($MissingReportCount, $Missing.Count)
     # A report missing on the run that takes it to the retry limit is not
@@ -6792,6 +6822,14 @@ function Get-RunSummaryLogContent
     {
         $Lines.Add(('  Report missing, retry limit reached : {0} (not in this zip; a run that continues this one does not collect these without -RetryLimitReached; to try them again, see Which flag to use below)' -f $MissingAtLimit.Count))
     }
+    # In the words of the console's Not Listed line, which the exit line points to. The resume state files are
+    # named by their pattern, as the README names them: this log never records the target. As on the console,
+    # the log of a -ResumeFailedOnly run names the command without that switch for the run after the delete.
+    if ($NotListed.Count -gt 0)
+    {
+        $AfterDelete = if ($null -ne $InvocationParameters -and @($InvocationParameters.Keys) -contains 'ResumeFailedOnly' -and ([string]$InvocationParameters['ResumeFailedOnly']) -eq 'True') { '; then run the same command without -ResumeFailedOnly: it starts a new run that collects every subscription' } else { ', so the next run collects every subscription' }
+        $Lines.Add(('  Not Listed : {0} (on the retry list, but not in this run''s subscription listing, so this run could not collect them. If they are gone for good, delete the resume state files .resume-state-<key>.json and .resume-state-<key>-stream-*.json in the inventory folder to drop them; that also forgets every completion and other retry entry{1})' -f $NotListed.Count, $AfterDelete))
+    }
     $Lines.Add(('  0 resources - no access   : {0}' -f $NoAccess.Count))
     $Lines.Add(('  0 resources - empty       : {0}' -f $Empty.Count))
     $Lines.Add(('  0 resources - undetermined: {0}' -f $Undetermined.Count))
@@ -6846,6 +6884,10 @@ function Get-RunSummaryLogContent
         if ($FreshOnly)
         {
             $Guide = @(('  Start over: {0} (collects everything this run covers again: {1})' -f (& $Command '-Fresh'), (Get-FreshOnlyReason)))
+        }
+        elseif ($NotListedOnly -and $NotListed.Count -gt 0)
+        {
+            $Guide = @('  Not Listed only: while the subscription listing leaves them out, every run ends with exit code 2 again, so no command is named here; see Not Listed above.')
         }
         else
         {
@@ -6951,6 +6993,12 @@ function Get-RunSummaryLogContent
             $Lines.Add('')
             $Lines.Add('Consumption failed subscriptions (detail):')
             foreach ($ConsumpSub in $Consumption) { $Lines.Add(('  - {0} ({1}): {2}' -f [string]$ConsumpSub.Name, [string]$ConsumpSub.Id, [string]$ConsumpSub.Message)) }
+        }
+        if ($NotListed.Count -gt 0)
+        {
+            $Lines.Add('')
+            $Lines.Add('Not Listed (detail):')
+            foreach ($NotListedSub in $NotListed) { $Lines.Add(('  - {0} ({1})' -f [string]$NotListedSub.Name, [string]$NotListedSub.Id)) }
         }
     }
 

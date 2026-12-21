@@ -1272,7 +1272,7 @@ Describe 'AVDUsers collector' {
     }
 
     It 'points to the way on in the log line for the pools not read after their retries: <Case>' -ForEach @(
-        @{ Case = 'a run of Run-AllSubscriptions.ps1 is pointed to what that run names at its end for going on with it'; Direct = $false; Want = 'to read them, run what the end of this run names for going on with it: the command printed under Retry Limit Reached when the end lists this subscription there; otherwise the same command with -Resume in place of -Fresh or -ResumeFailedOnly, or a new run with -Fresh where the end names only that (a run that stops before its end prints no command, and its next start says what to do).' }
+        @{ Case = 'a run of Run-AllSubscriptions.ps1 is pointed to what that run names at its end for going on with it'; Direct = $false; Want = 'to read them, run what the end of this run names for going on with it: the command printed under Retry Limit Reached when the end lists this subscription there; otherwise the same command without -Fresh or -ResumeFailedOnly, with -Resume, or a new run with -Fresh where the end names only that (a run that stops before its end prints no command, and its next start says what to do).' }
         @{ Case = 'a direct ResourceInventory.ps1 run is told to run its own command again'; Direct = $true; Want = 'to read them, run the same ResourceInventory.ps1 command again later.' }
     ) {
         # Run-AllSubscriptions.ps1 names the way on at its end, and not always the same one: a run that continues
@@ -1308,7 +1308,7 @@ Describe 'AVDUsers collector' {
 
 
     It 'gives the same advice whether or not the network wait gave up when the collector ends: <Case>' -ForEach @(
-        @{ Case = 'a run of Run-AllSubscriptions.ps1'; Direct = $false; Want = 'to read them, run what the end of this run names for going on with it: the command printed under Retry Limit Reached when the end lists this subscription there; otherwise the same command with -Resume in place of -Fresh or -ResumeFailedOnly, or a new run with -Fresh where the end names only that (a run that stops before its end prints no command, and its next start says what to do).' }
+        @{ Case = 'a run of Run-AllSubscriptions.ps1'; Direct = $false; Want = 'to read them, run what the end of this run names for going on with it: the command printed under Retry Limit Reached when the end lists this subscription there; otherwise the same command without -Fresh or -ResumeFailedOnly, with -Resume, or a new run with -Fresh where the end names only that (a run that stops before its end prints no command, and its next start says what to do).' }
         @{ Case = 'a direct ResourceInventory.ps1 run'; Direct = $true; Want = 'to read them, run the same ResourceInventory.ps1 command again later.' }
     ) {
         # What Run-AllSubscriptions.ps1 names at its end is not known when the collector ends: the network can stop
@@ -1377,7 +1377,7 @@ Describe 'AVDUsers collector' {
         @($CollectorIncomplete) | Should -Be @('AVD user counts: 1 of 2 host pool(s) not read after their retries (QueryFailed).')
         # The log line says that the wait gave up: the pools left were not asked for again. Its advice is the one
         # every run of Run-AllSubscriptions.ps1 gets.
-        @($global:AvdUsersLog | Where-Object { $_ -ceq 'AVD user counts: 1 of 2 host pool(s) not read after their retries (QueryFailed). The network wait gave up, so no further call was sent. Those pools have no AVDUsers row; to read them, run what the end of this run names for going on with it: the command printed under Retry Limit Reached when the end lists this subscription there; otherwise the same command with -Resume in place of -Fresh or -ResumeFailedOnly, or a new run with -Fresh where the end names only that (a run that stops before its end prints no command, and its next start says what to do).' }).Count | Should -Be 1
+        @($global:AvdUsersLog | Where-Object { $_ -ceq 'AVD user counts: 1 of 2 host pool(s) not read after their retries (QueryFailed). The network wait gave up, so no further call was sent. Those pools have no AVDUsers row; to read them, run what the end of this run names for going on with it: the command printed under Retry Limit Reached when the end lists this subscription there; otherwise the same command without -Fresh or -ResumeFailedOnly, with -Resume, or a new run with -Fresh where the end names only that (a run that stops before its end prints no command, and its next start says what to do).' }).Count | Should -Be 1
         # A collector that runs after the wait gave up sends no call at all.
         $Before = $global:AvdUsersTest.Calls.Count
         $global:AvdUsersLog = [System.Collections.Generic.List[string]]::new()
@@ -1424,7 +1424,7 @@ Describe 'AVDUsers collector' {
         ([string[]]$global:AvdUsersLog -join "`n") | Should -MatchExactly 'host pool pool-a not read: Throttled\.'
         @($CollectorIncomplete) | Should -Be @('AVD user counts: 1 of 2 host pool(s) not read after their retries (Throttled).')
         # Throttling spent its retries: the advice is what to run, not to set up diagnostics or rights.
-        @($global:AvdUsersLog | Where-Object { $_ -ceq 'AVD user counts: 1 of 2 host pool(s) not read after their retries (Throttled). Those pools have no AVDUsers row; to read them, run what the end of this run names for going on with it: the command printed under Retry Limit Reached when the end lists this subscription there; otherwise the same command with -Resume in place of -Fresh or -ResumeFailedOnly, or a new run with -Fresh where the end names only that (a run that stops before its end prints no command, and its next start says what to do).' }).Count | Should -Be 1
+        @($global:AvdUsersLog | Where-Object { $_ -ceq 'AVD user counts: 1 of 2 host pool(s) not read after their retries (Throttled). Those pools have no AVDUsers row; to read them, run what the end of this run names for going on with it: the command printed under Retry Limit Reached when the end lists this subscription there; otherwise the same command without -Fresh or -ResumeFailedOnly, with -Resume, or a new run with -Fresh where the end names only that (a run that stops before its end prints no command, and its next start says what to do).' }).Count | Should -Be 1
         @($global:AvdUsersLog | Where-Object { $_ -like '*diagnostic settings*' -or $_ -like '*Log Analytics Reader*' }) | Should -BeNullOrEmpty
         # Counts and reason words only: no pool name in the line that goes to the retry list.
         $CollectorIncomplete[0] | Should -Not -Match 'pool-a'
@@ -1451,7 +1451,7 @@ Describe 'AVDUsers collector' {
         @($Rows | Where-Object { $_.ID -eq $script:PoolB })[0].MonthlyUsers | Should -Be 3
         ([string[]]$global:AvdUsersLog -join "`n") | Should -MatchExactly 'host pool pool-a not read: QueryFailed\.'
         @($CollectorIncomplete) | Should -Be @('AVD user counts: 1 of 2 host pool(s) not read after their retries (QueryFailed).')
-        @($global:AvdUsersLog | Where-Object { $_ -ceq 'AVD user counts: 1 of 2 host pool(s) not read after their retries (QueryFailed). Those pools have no AVDUsers row; to read them, run what the end of this run names for going on with it: the command printed under Retry Limit Reached when the end lists this subscription there; otherwise the same command with -Resume in place of -Fresh or -ResumeFailedOnly, or a new run with -Fresh where the end names only that (a run that stops before its end prints no command, and its next start says what to do).' }).Count | Should -Be 1
+        @($global:AvdUsersLog | Where-Object { $_ -ceq 'AVD user counts: 1 of 2 host pool(s) not read after their retries (QueryFailed). Those pools have no AVDUsers row; to read them, run what the end of this run names for going on with it: the command printed under Retry Limit Reached when the end lists this subscription there; otherwise the same command without -Fresh or -ResumeFailedOnly, with -Resume, or a new run with -Fresh where the end names only that (a run that stops before its end prints no command, and its next start says what to do).' }).Count | Should -Be 1
         @($global:AvdUsersLog | Where-Object { $_ -like '*diagnostic settings*' -or $_ -like '*Log Analytics Reader*' }) | Should -BeNullOrEmpty
     }
 
@@ -1603,7 +1603,7 @@ Describe 'The AVDUsers README text' {
         $Same[0] | Should -Match 'When a new try would not read it'
         $Same[0] | Should -Not -Match 'Throttled'
         $Section.Contains('A pool still not read after its retries (`Throttled`, or `QueryFailed` for a timeout, a `408` or `5xx` answer, a partial answer, or a failure of the network that is not waited for) changes the exit code', [System.StringComparison]::Ordinal) | Should -BeTrue
-        $Section.Contains('The log line for those pools points to what the run names at its end for going on with it: the command printed under `Retry Limit Reached` when the end lists the subscription there; otherwise the same command with `-Resume` in place of `-Fresh` or `-ResumeFailedOnly`, or a new run with `-Fresh` where the end names only that (a run that stops before its end prints no command, and its next start says what to do). In a direct `ResourceInventory.ps1` run the log line points to the same command, run again later.', [System.StringComparison]::Ordinal) | Should -BeTrue
+        $Section.Contains('The log line for those pools points to what the run names at its end for going on with it: the command printed under `Retry Limit Reached` when the end lists the subscription there; otherwise the same command without `-Fresh` or `-ResumeFailedOnly`, with `-Resume`, or a new run with `-Fresh` where the end names only that (a run that stops before its end prints no command, and its next start says what to do). In a direct `ResourceInventory.ps1` run the log line points to the same command, run again later.', [System.StringComparison]::Ordinal) | Should -BeTrue
     }
 
     It 'says a session open at the window start is found as far back as the workspaces keep logs, not in WindowDays days' {

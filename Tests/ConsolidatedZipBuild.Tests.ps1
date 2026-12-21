@@ -5,7 +5,8 @@
 # MainSummary.html to it. When either write fails (a full disk, or a report zip
 # another process holds open), Compress-Archive removes the zip. These tests check
 # that the run then says so, does not print the zip's path as written, and ends
-# with exit code 2, and that the path is printed only after the last check.
+# with exit code 2 and last lines that say so, and that the path is printed only
+# after the last check.
 #
 # The report zip check, the bundling block, the fold block, the check after it,
 # the banner and the exit-code statements are taken from the wrapper's parsed source and run as written. The wrapper itself
@@ -395,10 +396,23 @@ Describe 'Run-AllSubscriptions.ps1: adding the run summary to the consolidated z
             Set-Variable -Name RunStartTime -Value ((Get-Date).AddMinutes(-5))
             Set-Variable -Name MainSummaryFile -Value $null
             Set-Variable -Name FailedSubscriptions -Value @()
+            # The exit code and its lines as worked out above the fold, for a run with nothing else wrong; the check
+            # works them out again when it finds the zip lost or kept under its private name.
+            Set-Variable -Name ExitTwoReasons -Value @()
+            Set-Variable -Name ResumeStateSaveFailed -Value $false
+            Set-Variable -Name AuthSkipped -Value $false
+            Set-Variable -Name CollectorsFailed -Value $false
+            Set-Variable -Name SubscriptionsFailed -Value $false
+            Set-Variable -Name UnreadableStreamSummaries -Value @()
+            Set-Variable -Name ConsumptionIncomplete -Value $false
+            Set-Variable -Name MetricsIncompleteRun -Value $false
+            Set-Variable -Name NetworkStopKept -Value @()
+            $WrapperExitCode = 0
+            $ExitCodeLines = @('Exit code 0: clean run, no failures of any kind.')
             $BundleBuildError = $null
             $Printed = @(. { . $script:FoldBlock; . $script:FinalCheckBlock } 6>&1 | ConvertTo-Lines)
             # Path: the name the zip ships under after the last check (a failed check sets OuterZipFile back to $null).
-            [pscustomobject]@{ Path = Join-Path $Root 'AllSubscriptions_ResourcesReport_2026-01-01_00-00-00.zip'; OuterZipFile = $OuterZipFile; BundleBuildError = $BundleBuildError; Printed = $Printed }
+            [pscustomobject]@{ Path = Join-Path $Root 'AllSubscriptions_ResourcesReport_2026-01-01_00-00-00.zip'; OuterZipFile = $OuterZipFile; BundleBuildError = $BundleBuildError; Printed = $Printed; WrapperExitCode = $WrapperExitCode; ExitCodeLines = $ExitCodeLines }
         }
 
         function script:Get-PathLines
@@ -435,6 +449,9 @@ Describe 'Run-AllSubscriptions.ps1: adding the run summary to the consolidated z
         @($R.Printed | Where-Object { $_ -like 'Bundle finalized*' }).Count | Should -Be 0
         @($R.Printed | Where-Object { $_ -eq ('ERROR: {0}' -f $R.BundleBuildError) }).Count | Should -Be 1
         @($R.Printed | Where-Object { $_ -like 'Reporting Data File:*' -or $_ -like 'Consolidated Report:*' }).Count | Should -Be 0
+        # The last lines are worked out again: no clean-run line, and exit code 2 for the zip.
+        $R.WrapperExitCode | Should -Be 2
+        $R.ExitCodeLines | Should -Be @('Exit code 2: no consolidated zip was made (see the FAILED banner above).')
     }
 
     It 'a zip that is gone before the run summary is added is reported as lost too' {
@@ -489,6 +506,8 @@ Describe 'Run-AllSubscriptions.ps1: adding the run summary to the consolidated z
         Test-Path -LiteralPath $Kept | Should -BeTrue
         $R.OuterZipFile | Should -BeNullOrEmpty
         @($R.Printed | Where-Object { $_ -like 'Reporting Data File:*' -or $_ -like 'Consolidated Report:*' }).Count | Should -Be 0
+        $R.WrapperExitCode | Should -Be 2
+        $R.ExitCodeLines | Should -Be @('Exit code 2: no consolidated zip was made (see the FAILED banner above).')
     }
 
     It 'a zip that goes away as it takes its name is reported as lost, not as kept' {
@@ -506,6 +525,9 @@ Describe 'Run-AllSubscriptions.ps1: adding the run summary to the consolidated z
         @($R.Printed | Where-Object { $_ -like 'WARNING: Could not fold run-summary*No space left on device*' }).Count | Should -Be 1
         @($R.Printed | Where-Object { $_ -like 'ERROR:*' }).Count | Should -Be 0
         (Get-PathLines $R).Count | Should -Be 2
+        # The zip is the run's: its last lines are the ones worked out above the fold.
+        $R.WrapperExitCode | Should -Be 0
+        $R.ExitCodeLines | Should -Be @('Exit code 0: clean run, no failures of any kind.')
     }
 
     It 'a fold that works keeps every report and adds the run summary, then prints the path' {
