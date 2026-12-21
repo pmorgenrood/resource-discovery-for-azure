@@ -687,6 +687,25 @@ Describe 'Protect-SitePropertiesValue masks the real parts and keeps the shape' 
         }
         finally { $Global:FreeTextDictionary = $Saved }
     }
+
+    It 'masks an image the same on a host set to Thai (th-TH), whose text rules skip marks such as / and :' {
+        $Saved = $Global:FreeTextDictionary
+        $SavedCulture = [cultureinfo]::CurrentCulture
+        try
+        {
+            $Global:FreeTextDictionary = New-Object 'System.Collections.Generic.Dictionary[string,string]'
+            $Values = @('DOCKER|myreg.azurecr.io/web:2', 'DOCKER|r.azurecr.io:5000/team2/web:42')
+            $Default = @($Values | ForEach-Object { Protect-SitePropertiesValue $_ })
+            $Default[0] | Should -Be ('DOCKER|{0}.azurecr.io/{1}:2' -f $Global:FreeTextDictionary['myreg'], $Global:FreeTextDictionary['web'])
+            [cultureinfo]::CurrentCulture = [cultureinfo]::new('th-TH')
+            @($Values | ForEach-Object { Protect-SitePropertiesValue $_ }) | Should -Be $Default
+        }
+        finally
+        {
+            [cultureinfo]::CurrentCulture = $SavedCulture
+            $Global:FreeTextDictionary = $Saved
+        }
+    }
 }
 
 Describe 'Get-RdaPageFailedCollector' {

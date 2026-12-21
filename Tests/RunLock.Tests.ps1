@@ -369,14 +369,16 @@ $Runs = @(foreach ($Number in 2, 3)
 
     # One run of the wrapper as its own process, stdin closed, started and
     # left running. -Run names it in the stand-in's markers; -Hold lists the
-    # subscriptions (by letter) it is held at until Clear-Hold.
+    # subscriptions (by letter) it is held at until Clear-Hold; -Environment
+    # sets more variables of the process (a language setting, say).
     function script:Start-Wrapper
     {
-        param([string[]]$Arguments = @(), [int]$Streams = 1, [string]$Run = 'run', [string[]]$Hold = @(), [string]$Wrapper = $script:Wrapper, [string]$Tenant = $script:Tenant)
+        param([string[]]$Arguments = @(), [int]$Streams = 1, [string]$Run = 'run', [string[]]$Hold = @(), [string]$Wrapper = $script:Wrapper, [string]$Tenant = $script:Tenant, [hashtable]$Environment = @{})
         $All = @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $Wrapper, '-TenantID', $Tenant, '-ParallelStreams', [string]$Streams) + @($Arguments)
         $Info = script:New-CaseProcessInfo -Arguments $All
         $Info.Environment['RDA_STANDIN_RUN'] = $Run
         $Info.Environment['RDA_STANDIN_HOLD'] = (@($Hold | ForEach-Object { $script:Subs[$_].Id }) -join ',')
+        foreach ($Name in $Environment.Keys) { $Info.Environment[$Name] = $Environment[$Name] }
         $Proc = [System.Diagnostics.Process]::Start($Info)
         $Proc.StandardInput.Close()
         $script:Started.Add($Proc)
@@ -444,8 +446,8 @@ $Runs = @(foreach ($Number in 2, 3)
 
     function script:Invoke-Wrapper
     {
-        param([string[]]$Arguments = @(), [int]$Streams = 1, [string]$Run = 'run', [string]$Wrapper = $script:Wrapper, [string]$Tenant = $script:Tenant)
-        script:Wait-Wrapper -Started (script:Start-Wrapper -Arguments $Arguments -Streams $Streams -Run $Run -Wrapper $Wrapper -Tenant $Tenant)
+        param([string[]]$Arguments = @(), [int]$Streams = 1, [string]$Run = 'run', [string]$Wrapper = $script:Wrapper, [string]$Tenant = $script:Tenant, [hashtable]$Environment = @{})
+        script:Wait-Wrapper -Started (script:Start-Wrapper -Arguments $Arguments -Streams $Streams -Run $Run -Wrapper $Wrapper -Tenant $Tenant -Environment $Environment)
     }
 
     # Waits until the run has reached every listed held subscription.
@@ -529,7 +531,7 @@ $Runs = @(foreach ($Number in 2, 3)
     {
         param([int]$ProcessId)
         $Text = Get-Content -LiteralPath ('/proc/{0}/stat' -f $ProcessId) -Raw
-        ($Text.Substring($Text.LastIndexOf(')') + 2) -split ' ')[19]
+        ($Text.Substring($Text.LastIndexOf([char]')') + 2) -split ' ')[19]
     }
 
     # The lock file's values as written (text), by name.
@@ -1678,6 +1680,28 @@ Remove-RunLock -Lock $Lock
 Describe 'Runs of the wrapper that find a lock' -Skip:$IsWindows {
     BeforeEach { script:New-Case }
     AfterEach { script:Stop-Started }
+
+    It 'on a Linux host set to Thai (th_TH.UTF-8), whose text rules skip marks such as '')'': a run takes the lock with its start in ticks since boot; a second run while it runs stops with exit 1 and no remove command; once the first ends, the next two runs proceed' -Skip:(-not $IsLinux) {
+        $Thai = @{ LANG = 'th_TH.UTF-8'; LC_ALL = 'th_TH.UTF-8' }
+        script:Set-Scenario -Subs 'A', 'B'
+        $First = script:Start-Wrapper -Run 'r1' -Hold 'B' -Environment $Thai
+        script:Wait-Held -Run 'r1' -Letters 'B'
+        (script:Get-LockValues)['ProcessStartTicks'] | Should -Be (script:Get-StartTicks -ProcessId $First.Process.Id)
+        $Second = script:Invoke-Wrapper -Run 'r2' -Environment $Thai
+        $Second.ExitCode | Should -Be 1
+        script:Get-Collected -Run 'r2' | Should -BeNullOrEmpty
+        $Second.Text | Should -Contain ('  Process {0} on this machine is still running, so a run is using this folder.' -f $First.Process.Id)
+        script:Get-RemoveLines -Text $Second.Text | Should -BeNullOrEmpty
+        script:Clear-Hold -Run 'r1' -Letters 'B'
+        (script:Wait-Wrapper -Started $First).ExitCode | Should -Be 0
+        foreach ($Next in 'r3', 'r4')
+        {
+            $Run = script:Invoke-Wrapper -Run $Next -Environment $Thai
+            $Run.ExitCode | Should -Be 0 -Because ($Run.Text -join "`n")
+            script:Get-Collected -Run $Next | Should -Be @('A', 'B')
+            @(Get-ChildItem -LiteralPath $script:Root -Force -File -Filter '.run-lock-*') | Should -BeNullOrEmpty
+        }
+    }
 
     It 'the tenant id in capitals: a run stops on the lock of a live run that gave it in small letters, with no remove command, and no second lock file appears; once the first ends, a run with capitals and one with small letters proceed' {
         script:Set-Scenario -Subs 'A', 'B' -Tenant $script:TenantB

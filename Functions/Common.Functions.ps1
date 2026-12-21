@@ -354,7 +354,7 @@ function Get-RoleReadExclusion
     {
         $Text = [string]$Pattern
         if ([string]::IsNullOrEmpty($Text)) { continue }
-        $FirstStar = $Text.IndexOf('*')
+        $FirstStar = $Text.IndexOf([char]'*')
         if ($FirstStar -lt 0)
         {
             $CanMatchRead = $Text.EndsWith('/read', $IgnoreCase)
@@ -362,7 +362,7 @@ function Get-RoleReadExclusion
         }
         else
         {
-            $Tail = $Text.Substring($Text.LastIndexOf('*') + 1)
+            $Tail = $Text.Substring($Text.LastIndexOf([char]'*') + 1)
             $CanMatchRead = '/read'.EndsWith($Tail, $IgnoreCase) -or $Tail.EndsWith('/read', $IgnoreCase)
             $FixedStart = $Text.Substring(0, $FirstStar)
         }

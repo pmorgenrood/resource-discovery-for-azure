@@ -156,7 +156,7 @@ Function Global:Protect-SitePropertiesValue($Value, [string]$Context = 'Setting'
         if ($Value -eq '' -or $Global:RdaSiteWords.SettingNames.Contains($Value) -or $Global:RdaSiteWords.StackWords.Contains($Value) -or (Test-RdaSiteTime $Value)) { return $Value }
         # A number is kept only where Azure writes one: a runtime version, an image tag, a port.
         # Anywhere else (an app setting's value, an image path) it can be the customer's.
-        $Bar = $Value.IndexOf('|')
+        $Bar = $Value.IndexOf([char]'|')
         if ($Bar -lt 0) { return (Protect-RdaSiteText $Value $None) }
         $Stack = $Value.Substring(0, $Bar)
         $Rest = $Value.Substring($Bar + 1)
@@ -166,11 +166,11 @@ Function Global:Protect-SitePropertiesValue($Value, [string]$Context = 'Setting'
         if ($Stack -iin 'docker', 'compose', 'kube', 'sitecontainers')
         {
             # <host>/<path>[:<tag>]: the host's Azure words, a tag of digits or 'latest'.
-            $Slash = $Rest.IndexOf('/')
+            $Slash = $Rest.IndexOf([char]'/')
             $HostPart = if ($Slash -gt 0 -and ($Rest.Substring(0, $Slash).Contains('.') -or $Rest.StartsWith('['))) { $Rest.Substring(0, $Slash) } else { '' }
             $PathPart = $Rest.Substring($HostPart.Length)
-            $Colon = $PathPart.LastIndexOf(':')
-            $Tag = if ($Colon -ge 0 -and $PathPart.IndexOf('/', $Colon) -lt 0) { $PathPart.Substring($Colon + 1) } else { $null }
+            $Colon = $PathPart.LastIndexOf([char]':')
+            $Tag = if ($Colon -ge 0 -and $PathPart.IndexOf([char]'/', $Colon) -lt 0) { $PathPart.Substring($Colon + 1) } else { $null }
             if ($null -ne $Tag) { $PathPart = $PathPart.Substring(0, $Colon) }
             # The host's labels are masked but Azure's (a numeric one too: an IP is real); a port stays.
             $Port = ''
@@ -894,7 +894,7 @@ function Get-RdaResourceTypeFromId
     param([AllowEmptyString()][AllowNull()][string]$Id)
     if ([string]::IsNullOrEmpty($Id)) { return $null }
     $Lower = $Id.ToLowerInvariant()
-    $At = $Lower.LastIndexOf('/providers/')
+    $At = $Lower.LastIndexOf('/providers/', [StringComparison]::Ordinal)
     if ($At -lt 0) { return $null }
     $Parts = @($Lower.Substring($At + '/providers/'.Length).Trim('/') -split '/' | Where-Object { $_ })
     if ($Parts.Count -lt 3) { return $null }

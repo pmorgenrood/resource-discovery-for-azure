@@ -4699,7 +4699,7 @@ function Get-RunLockLinuxStart
     if (-not $IsLinux) { return $null }
     try { $Text = [System.IO.File]::ReadAllText(('/proc/{0}/stat' -f $ProcessId)) }
     catch { return $null }
-    $End = $Text.LastIndexOf(')')
+    $End = $Text.LastIndexOf([char]')')
     if ($End -lt 0) { return $null }
     $Fields = $Text.Substring($End + 1).Trim().Split(' ')
     # $Fields[0] is field 3 (the state), so field 22 is $Fields[19].

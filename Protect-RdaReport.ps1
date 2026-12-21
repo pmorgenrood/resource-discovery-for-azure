@@ -620,7 +620,7 @@ try
                 foreach ($V in $Unmasked)
                 {
                     # A full id in any form (with or without its first '/', URL-encoded): its parts are real values.
-                    $CellIds = if ($V.IndexOf('%') -ge 0 -or $V.IndexOf('subscriptions', [StringComparison]::OrdinalIgnoreCase) -ge 0) { @(Get-RdaFullIdInValue -Value $V) } else { @() }
+                    $CellIds = if ($V.IndexOf([char]'%') -ge 0 -or $V.IndexOf('subscriptions', [StringComparison]::OrdinalIgnoreCase) -ge 0) { @(Get-RdaFullIdInValue -Value $V) } else { @() }
                     if ($CellIds.Count -gt 0) { $ExtraReal.AddRange([string[]]$CellIds) }
                     elseif (-not $Exempt.Contains($V) -and (Test-RdaAzureWordCandidate $V)) { [void]$Exempt.Add($V) }
                 }
