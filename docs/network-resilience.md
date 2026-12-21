@@ -58,6 +58,13 @@ These failures do **not** start the network wait. Each keeps the retries its cal
 The failure is read from the error's type and code, which are the same on
 Windows, Linux and macOS. The message text is read only when the error carries no code.
 
+Behind a proxy, a refusal by the proxy is an answer of the proxy, not a lost
+network, so it is not waited for: check that PowerShell reaches Azure through the
+proxy before a long run. The HTTP client takes the proxy from the `HTTPS_PROXY`,
+`HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` environment variables, or, when they are
+not set, from the user's proxy settings on Windows and the system's on macOS
+([HttpClient.DefaultProxy](https://learn.microsoft.com/en-us/dotnet/api/system.net.http.httpclient.defaultproxy)).
+
 ## Time limits on Azure calls
 
 Every Azure call the run makes, except signing in with `Connect-AzAccount`, has a
