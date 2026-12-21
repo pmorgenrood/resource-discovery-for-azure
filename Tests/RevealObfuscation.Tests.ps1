@@ -1528,3 +1528,202 @@ Describe 'Reveal atomic output packaging (F3)' {
         Test-Path -LiteralPath $Partial | Should -BeFalse -Because 'the temp .partial.zip must be renamed away, never left behind on a successful reveal'
     }
 }
+
+Describe 'Reveal of date-like text and of resources with no resource group' {
+    BeforeAll {
+        $Sub = '12345678-1234-1234-1234-123456789012'   # Azure docs placeholder
+        $script:DtTag = 'prod_' + [guid]::NewGuid().ToString()
+        $script:DtFree = 'prod_' + [guid]::NewGuid().ToString()
+        $script:DtRgSub = 'prod_' + [guid]::NewGuid().ToString()
+        $script:DtRgTenant = 'prod_' + [guid]::NewGuid().ToString()
+        $script:DtRgReal = 'prod_' + [guid]::NewGuid().ToString()
+        $script:DtTagText = '2024-05-01T10:00:00Z'
+        $script:DtFreeText = '2024-05-01T10:00:00.0000000+02:00'
+        $Dict = [ordered]@{
+            GeneratedAt      = '2026-06-30 00:00:00'
+            ResourceGroupMap = [ordered]@{
+                $script:DtRgSub    = "/subscriptions/$Sub/providers/Microsoft.Web/certificates/cert-a"
+                $script:DtRgTenant = '/providers/Microsoft.Management/managementGroups/mg-a'
+                $script:DtRgReal   = "/subscriptions/$Sub/resourceGroups/rg-dt/providers/Microsoft.Web/sites/app-a"
+            }
+            TagMap           = [ordered]@{ $script:DtTag = $script:DtTagText }
+            FreeTextMap      = [ordered]@{ $script:DtFree = $script:DtFreeText }
+        }
+        $Inventory = [ordered]@{
+            Certificates = @(
+                [ordered]@{ ResourceGroup = $script:DtRgSub; Description = $script:DtFree; Tags = @([ordered]@{ Name = 'created'; Value = $script:DtTag }) }
+                [ordered]@{ ResourceGroup = $script:DtRgTenant }
+                [ordered]@{ ResourceGroup = $script:DtRgReal }
+            )
+        }
+        $script:DtDir = Join-Path ([System.IO.Path]::GetTempPath()) ('RevealDt_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        $Stage = Join-Path $script:DtDir 'stage'
+        New-Item -ItemType Directory -Path $Stage -Force | Out-Null
+        $Inventory | ConvertTo-Json -Depth 8 | Set-Content -Path (Join-Path $Stage 'Inventory_Dt.json') -Encoding utf8
+        $script:DtZip = Join-Path $script:DtDir 'ResourcesReport_Dt.zip'
+        Compress-Archive -Path (Join-Path $Stage '*') -DestinationPath $script:DtZip -Force
+        # The date-like values are text in the file: ConvertTo-Json writes strings as given.
+        $script:DtDict = Join-Path $script:DtDir 'ObfuscationDictionary_Dt.json'
+        $Dict | ConvertTo-Json -Depth 6 | Set-Content -Path $script:DtDict -Encoding utf8
+        function script:Invoke-DtReveal
+        {
+            param([string[]]$Fields, [switch]$All)
+            $Out = Join-Path $script:DtDir ('out_' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.zip')
+            $Splat = @{ InputZip = $script:DtZip; DictionaryPath = $script:DtDict; OutputZip = $Out }
+            if ($Fields) { $Splat['Fields'] = $Fields }
+            if ($All) { $Splat['All'] = $true }
+            & $script:RevealScript @Splat *>&1 | Out-Null
+            $Ex = Join-Path $script:DtDir ('ex_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+            Expand-Archive -Path $Out -DestinationPath $Ex -Force
+            $Text = Get-Content -LiteralPath (Get-ChildItem $Ex -Filter 'Inventory_*.json')[0].FullName -Raw
+            # Read as text: ConvertFrom-Json would turn the revealed date back into a date.
+            $Doc = [System.Text.Json.JsonDocument]::Parse($Text)
+            try
+            {
+                $Rows = $Doc.RootElement.GetProperty('Certificates')
+                [pscustomobject]@{
+                    Groups = @(0..2 | ForEach-Object { $Rows[$_].GetProperty('ResourceGroup').GetString() })
+                    Tag    = $Rows[0].GetProperty('Tags')[0].GetProperty('Value').GetString()
+                    Free   = $Rows[0].GetProperty('Description').GetString()
+                }
+            }
+            finally { $Doc.Dispose() }
+        }
+    }
+
+    AfterAll { Remove-Item -LiteralPath $script:DtDir -Recurse -Force -ErrorAction SilentlyContinue }
+
+    It 'gives a tag or free-text value that looks like a date and time back as written' {
+        $R = Invoke-DtReveal -All
+        $R.Tag | Should -BeExactly $script:DtTagText
+        $R.Free | Should -BeExactly $script:DtFreeText
+    }
+
+    It 'gives an empty resource group back for a subscription- or tenant-scope resource' {
+        $R = Invoke-DtReveal -Fields ResourceGroup
+        $R.Groups[0] | Should -BeExactly ''
+        $R.Groups[1] | Should -BeExactly ''
+        $R.Groups[2] | Should -BeExactly 'rg-dt'
+    }
+
+    It 'keeps the last value of a key written twice, and reads comments anywhere' {
+        $Dict = Join-Path $script:DtDir 'ObfuscationDictionary_Twice2.json'
+        Set-Content -LiteralPath $Dict -Value ('/* a */ {"TagMap": /* b */ {"' + $script:DtTag + '": /* c */ "first", "' + $script:DtTag + '": "' + $script:DtTagText + '" /* d */ }, "FreeTextMap": {"' + $script:DtFree + '": "' + $script:DtFreeText + '"}} // e') -Encoding utf8
+        $Out = Join-Path $script:DtDir ('out_' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.zip')
+        & $script:RevealScript -InputZip $script:DtZip -DictionaryPath $Dict -Fields Tag -OutputZip $Out *>&1 | Out-Null
+        $Ex = Join-Path $script:DtDir ('ex_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        Expand-Archive -Path $Out -DestinationPath $Ex -Force
+        $Doc = [System.Text.Json.JsonDocument]::Parse((Get-Content -LiteralPath (Get-ChildItem $Ex -Filter 'Inventory_*.json')[0].FullName -Raw))
+        try { $Doc.RootElement.GetProperty('Certificates')[0].GetProperty('Tags')[0].GetProperty('Value').GetString() | Should -BeExactly $script:DtTagText }
+        finally { $Doc.Dispose() }
+    }
+
+    It 'reveals a report in a folder whose name holds [ ], beside its dictionary' {
+        $Dir = Join-Path $script:DtDir 'reports[2]'
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+        Copy-Item -LiteralPath $script:DtZip -Destination (Join-Path $Dir 'ResourcesReport_Dt.zip')
+        Copy-Item -LiteralPath $script:DtDict -Destination (Join-Path $Dir 'ObfuscationDictionary_Dt.json')
+        $Out = Join-Path $Dir 'out.zip'
+        { & $script:RevealScript -InputZip (Join-Path $Dir 'ResourcesReport_Dt.zip') -SearchDirectory $Dir -Fields Tag -OutputZip $Out *>&1 | Out-Null } | Should -Not -Throw
+        Test-Path -LiteralPath $Out | Should -BeTrue
+    }
+
+    It 'writes ResourcesReport_Dt_revealed.zip beside the report when no -OutputZip is given, in a folder named <Name>' -ForEach @(
+        @{ Name = 'plain' }
+        @{ Name = 'reports[3]' }
+    ) {
+        $Dir = Join-Path $script:DtDir $Name
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+        Copy-Item -LiteralPath $script:DtZip -Destination (Join-Path $Dir 'ResourcesReport_Dt.zip')
+        { & $script:RevealScript -InputZip (Join-Path $Dir 'ResourcesReport_Dt.zip') -DictionaryPath $script:DtDict -Fields Tag *>&1 | Out-Null } | Should -Not -Throw
+        Test-Path -LiteralPath (Join-Path $Dir 'ResourcesReport_Dt_revealed.zip') | Should -BeTrue
+    }
+
+    It 'writes ResourcesReport_Dt_revealed.zip beside the report when -InputZip is a bare file name in the current folder' {
+        $Dir = Join-Path $script:DtDir ('bare_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+        Copy-Item -LiteralPath $script:DtZip -Destination (Join-Path $Dir 'ResourcesReport_Dt.zip')
+        Push-Location -LiteralPath $Dir
+        try { { & $script:RevealScript -InputZip 'ResourcesReport_Dt.zip' -DictionaryPath $script:DtDict -Fields Tag *>&1 | Out-Null } | Should -Not -Throw }
+        finally { Pop-Location }
+        Test-Path -LiteralPath (Join-Path $Dir 'ResourcesReport_Dt_revealed.zip') | Should -BeTrue
+    }
+
+    It 'writes a relative -OutputZip in the current folder' {
+        $Dir = Join-Path $script:DtDir ('rel_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+        Push-Location -LiteralPath $Dir
+        try { { & $script:RevealScript -InputZip $script:DtZip -DictionaryPath $script:DtDict -Fields Tag -OutputZip 'out-rel.zip' *>&1 | Out-Null } | Should -Not -Throw }
+        finally { Pop-Location }
+        Test-Path -LiteralPath (Join-Path $Dir 'out-rel.zip') | Should -BeTrue
+    }
+
+    It 'keeps a no-group token masked where it is a part of a path, and gives the cell value back empty' {
+        $Sub = '12345678-1234-1234-1234-123456789012'   # Azure docs placeholder
+        $Id = '/subscriptions/' + $Sub + '/resourceGroups/' + $script:DtRgSub + '/providers/Microsoft.Compute/virtualMachines/vm-a'
+        $Dir = Join-Path $script:DtDir ('path_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        $Stage = Join-Path $Dir 'stage'
+        New-Item -ItemType Directory -Path $Stage -Force | Out-Null
+        [ordered]@{ VirtualMachines = @([ordered]@{ ID = $Id; ResourceGroup = $script:DtRgSub }) } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $Stage 'Inventory_P.json') -Encoding utf8
+        $Zip = Join-Path $Dir 'ResourcesReport_P.zip'
+        Compress-Archive -Path (Join-Path $Stage '*') -DestinationPath $Zip -Force
+        $Out = Join-Path $Dir 'out.zip'
+        & $script:RevealScript -InputZip $Zip -DictionaryPath $script:DtDict -Fields ResourceGroup -OutputZip $Out *>&1 | Out-Null
+        $Ex = Join-Path $Dir 'ex'
+        Expand-Archive -Path $Out -DestinationPath $Ex -Force
+        $Row = (Get-Content -LiteralPath (Join-Path $Ex 'Inventory_P.json') -Raw | ConvertFrom-Json).VirtualMachines[0]
+        $Row.ID | Should -BeExactly $Id
+        $Row.ResourceGroup | Should -BeExactly ''
+    }
+
+    It 'gives an empty group back for a row with no id and no group, and its stand-in id as written' {
+        # A row with no id is filed under a stand-in id that writes a missing group '~norg'.
+        $Sub = '12345678-1234-1234-1234-123456789012'   # Azure docs placeholder
+        $StandIn = '/subscriptions/' + $Sub + '/resourcegroups/~norg/providers/rda.noid/avdusers/user-a~0a1b2c3d'
+        $RgTok = 'prod_' + [guid]::NewGuid().ToString()
+        $Dir = Join-Path $script:DtDir ('norg_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        $Stage = Join-Path $Dir 'stage'
+        New-Item -ItemType Directory -Path $Stage -Force | Out-Null
+        $Dict = Join-Path $Dir 'ObfuscationDictionary_NoRg.json'
+        [ordered]@{ ResourceGroupMap = [ordered]@{ $RgTok = $StandIn } } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Dict -Encoding utf8
+        $Masked = '/subscriptions/' + $Sub + '/resourcegroups/' + $RgTok + '/providers/rda.noid/avdusers/user-a~0a1b2c3d'
+        [ordered]@{ AVDUsers = @([ordered]@{ ID = $Masked; ResourceGroup = $RgTok }) } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $Stage 'Inventory_N.json') -Encoding utf8
+        $Zip = Join-Path $Dir 'ResourcesReport_N.zip'
+        Compress-Archive -Path (Join-Path $Stage '*') -DestinationPath $Zip -Force
+        $Out = Join-Path $Dir 'out.zip'
+        & $script:RevealScript -InputZip $Zip -DictionaryPath $Dict -Fields ResourceGroup -OutputZip $Out *>&1 | Out-Null
+        $Ex = Join-Path $Dir 'ex'
+        Expand-Archive -Path $Out -DestinationPath $Ex -Force
+        $Row = (Get-Content -LiteralPath (Join-Path $Ex 'Inventory_N.json') -Raw | ConvertFrom-Json).AVDUsers[0]
+        $Row.ResourceGroup | Should -BeExactly ''
+        $Row.ID | Should -BeExactly $StandIn
+    }
+
+    It 'finds the dictionary in a folder whose name holds [ ]' {
+        $Dir = Join-Path $script:DtDir 'dict[1]'
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+        Copy-Item -LiteralPath $script:DtDict -Destination (Join-Path $Dir 'ObfuscationDictionary_Dt.json')
+        $Out = Join-Path $script:DtDir ('out_' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.zip')
+        { & $script:RevealScript -InputZip $script:DtZip -SearchDirectory $Dir -Fields Tag -OutputZip $Out *>&1 | Out-Null } | Should -Not -Throw
+        Test-Path -LiteralPath $Out | Should -BeTrue
+    }
+
+    It 'stops, as ConvertFrom-Json does, on a dictionary with text after its root object' {
+        $Bad = Join-Path $script:DtDir 'ObfuscationDictionary_Twice.json'
+        Set-Content -LiteralPath $Bad -Value ('{"TagMap":{"' + $script:DtTag + '":"a"}} {"TagMap":{"' + $script:DtTag + '":"b"}}') -Encoding utf8
+        { & $script:RevealScript -InputZip $script:DtZip -DictionaryPath $Bad -Fields Tag -OutputZip (Join-Path $script:DtDir 'twice.zip') *>&1 | Out-Null } | Should -Throw -ExpectedMessage '*Additional text*'
+    }
+
+    It 'stops with the same message as before on an empty dictionary file' {
+        $Empty = Join-Path $script:DtDir 'ObfuscationDictionary_Empty.json'
+        # A file of 0 bytes.
+        [System.IO.File]::WriteAllText($Empty, '')
+        { & $script:RevealScript -InputZip $script:DtZip -DictionaryPath $Empty -Fields Tag -OutputZip (Join-Path $script:DtDir 'empty.zip') *>&1 | Out-Null } | Should -Throw -ExpectedMessage '*Nothing to reveal*'
+    }
+
+    It 'stops, as ConvertFrom-Json does, on a dictionary with two keys that differ only in letter case' {
+        $Bad = Join-Path $script:DtDir 'ObfuscationDictionary_Case.json'
+        Set-Content -LiteralPath $Bad -Value ('{"TagMap":{"' + $script:DtTag + '":"a","' + $script:DtTag.ToUpperInvariant() + '":"b"}}') -Encoding utf8
+        { & $script:RevealScript -InputZip $script:DtZip -DictionaryPath $Bad -Fields Tag -OutputZip (Join-Path $script:DtDir 'case.zip') *>&1 | Out-Null } | Should -Throw -ExpectedMessage '*different casing*'
+    }
+}

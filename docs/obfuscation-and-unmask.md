@@ -331,6 +331,29 @@ comma, or a free-text tag value) cannot corrupt the output:
 > (with a warning); those that predate tag obfuscation have no `TagMap`, so
 > `-Fields Tag` is skipped with a warning.
 
+### What Reveal cannot give back
+
+A masked run keeps no real value for these fields, so `-All` leaves them as
+the masked report has them:
+
+| Inventory part | Field | Masked report |
+|---|---|---|
+| `ARCServers` | `DomainName` | `obfuscated` |
+| `NetApp` | `NetAppAccount`, `CapacityPool`, `Volume` | `obfuscated` |
+| `VirtualWAN` | `HUBName`, `LinkProviderName` | `obfuscated` |
+| `ExpressRoute` | `Provider` | `obfuscated` |
+| `ARO` | `Clusters` | `obfuscated` |
+| `Databricks` | `StorageAccount` | `obfuscated` |
+| `Synapse` | `ManagedResourceGroup` | `obfuscated` |
+| Consumption CSV | `ReservationId`, `ReservationOrderId` | `obfuscated` |
+| `DataExplorerCluster` | `StateReason` | empty |
+| HTML report | tenant id | not shown |
+
+A field that points at another resource holds that resource's token when the
+run collected it. When the run did not (another subscription, or a type the
+tool does not read), the field holds `obfuscated`, which Reveal cannot give
+back either.
+
 ### 5.1 All-subscriptions mode (whole-tree reveal + consolidation)
 
 A multi-subscription run (`Run-AllSubscriptions.ps1 -Obfuscate`) leaves, under
