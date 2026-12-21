@@ -2520,6 +2520,16 @@ function Add-MetricRecord
                 if ($rec.Outcome -ne 'Success') { $DiagNonSuccess.Add($rec) }
             }
             $DiagSlowest = @($DiagSlowest + $BatchDiag | Sort-Object ElapsedSec -Descending | Select-Object -First 5)
+            # A batch with metric definitions that failed says so in the debug log when it
+            # ends, so a phase stopped before its summary still shows them; the summary
+            # lists each one.
+            $BatchFailed = @($BatchDiag | Where-Object { $_.Outcome -ne 'Success' })
+            if ($BatchFailed.Count -gt 0)
+            {
+                $BatchSlowestFailed = @($BatchFailed | Sort-Object ElapsedSec -Descending)[0]
+                Write-MetricsDiag ("Batch {0}: {1} of {2} metric definition(s) failed in {3}s (Timeout: {4}, Throttled: {5}, Error: {6}); the slowest: {7} idx={8} {9}/{10}/{11} interval={12}: {13}" -f $RangeIdx, $BatchFailed.Count, $BatchDiag.Count, [math]::Round($BatchStopwatch.Elapsed.TotalSeconds, 1), @($BatchFailed | Where-Object { $_.Outcome -eq 'Timeout' }).Count, @($BatchFailed | Where-Object { $_.Outcome -eq 'Throttled' }).Count, @($BatchFailed | Where-Object { $_.Outcome -eq 'Error' }).Count, $BatchSlowestFailed.Outcome, $BatchSlowestFailed.MetricIndex, $BatchSlowestFailed.Service, $BatchSlowestFailed.Name, $BatchSlowestFailed.Metric, $BatchSlowestFailed.Interval, $BatchSlowestFailed.Error)
+            }
+            $BatchFailed = $null
             $BatchDiag = $null
 
             Write-Verbose ("[Metrics] Batch {0} complete in {1}s. Cumulative diagnostics: {2} metric definition record(s) so far." -f $RangeIdx, [math]::Round($BatchStopwatch.Elapsed.TotalSeconds, 1), $DiagTotal)

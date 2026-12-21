@@ -151,7 +151,7 @@ Export-ModuleMember -Function Get-AzMetric
 
     function Hide-Seconds([string]$Line)
     {
-        $Line -replace '^(\[Metrics\]   )[\d.,]+s idx=', '$1<s>s idx=' -replace ' attempts=(\d+) [\d.,]+s ', ' attempts=$1 <s>s ' -replace 'Elapsed: [\d.,]+s$', 'Elapsed: <s>s' -replace 'complete in [\d.,]+s\.', 'complete in <s>s.'
+        $Line -replace '^(\[Metrics\]   )[\d.,]+s idx=', '$1<s>s idx=' -replace ' attempts=(\d+) [\d.,]+s ', ' attempts=$1 <s>s ' -replace 'Elapsed: [\d.,]+s$', 'Elapsed: <s>s' -replace 'complete in [\d.,]+s\.', 'complete in <s>s.' -replace ' failed in [\d.,]+s \(', ' failed in <s>s ('
     }
 
     function Get-Seconds([string]$Line)
@@ -230,26 +230,31 @@ Describe 'Metrics phase diagnostics across several batches' {
 
     It 'writes the summary sections in order' {
         $Log = $script:Run.Log
-        # 14 summary lines, then the metrics-incomplete line (the next case).
-        $Log.Count | Should -Be 15
+        # The start line, a line for each of the 2 batches with failed calls, 13 summary lines, then the metrics-incomplete line.
+        $Log.Count | Should -Be 17
         $Log[0] | Should -Be '[Metrics] Starting metrics collection: 800 metric definition(s), ThrottleLimit=16, per-call timeout=120s, max retries=3, throttle retries=6 (honours Retry-After up to 600s), lookback=31 day(s).'
-        $Log[1] | Should -Be '[Metrics] ===== Metrics phase summary ====='
-        $Log[3] | Should -Be '[Metrics] Azure Monitor requests: 207 for 800 metric definition(s), of which 7 single-metric fallback request(s); retries not counted'
-        $Log[4] | Should -Be '[Metrics] Non-success metric definitions (where it got stuck):'
-        $Log[8] | Should -Be '[Metrics] Slowest 5 metric definitions:'
+        $Log[3] | Should -Be '[Metrics] ===== Metrics phase summary ====='
+        $Log[5] | Should -Be '[Metrics] Azure Monitor requests: 207 for 800 metric definition(s), of which 7 single-metric fallback request(s); retries not counted'
+        $Log[6] | Should -Be '[Metrics] Non-success metric definitions (where it got stuck):'
+        $Log[10] | Should -Be '[Metrics] Slowest 5 metric definitions:'
     }
 
     It 'marks the subscription metrics incomplete for the single-metric request that kept failing without BadRequest (the throttled one) only, not for the metric names Azure rejected with BadRequest' {
-        $script:Run.Log[14] | Should -Be '[Metrics] Metrics incomplete for 1 subscription(s): Azure Monitor requests for 1 resource(s) still failed after their retries (throttling); their metrics are recorded as errors.'
+        $script:Run.Log[16] | Should -Be '[Metrics] Metrics incomplete for 1 subscription(s): Azure Monitor requests for 1 resource(s) still failed after their retries (throttling); their metrics are recorded as errors.'
     }
 
+    It 'writes a line for each batch with failed calls as that batch ends, with its slowest failed call' {
+        Hide-Seconds $script:Run.Log[1] | Should -Be ('[Metrics] Batch 1: 2 of 252 metric definition(s) failed in <s>s (Timeout: 0, Throttled: 1, Error: 1); the slowest: Throttled {0}: Get-AzMetric failed after 7 attempt(s): {1}' -f $script:Throttled, $script:ThrottleMessage)
+        Hide-Seconds $script:Run.Log[2] | Should -Be ('[Metrics] Batch 3: 1 of 252 metric definition(s) failed in <s>s (Timeout: 0, Throttled: 0, Error: 1); the slowest: Error {0}: Get-AzMetric failed after 1 attempt(s): {1}' -f $script:BadMetricB, $script:BadMetricMessage)
+        @($script:Run.Log | Where-Object { $_ -like '`[Metrics`] Batch *' }).Count | Should -Be 2 -Because 'batches 2 and 4 have no failed call'
+    }
 
     It 'counts every call by outcome, including a status seen only in the first batch' {
-        Hide-Seconds $script:Run.Log[2] | Should -Be '[Metrics] Metric definitions: 800 | Success: 797 | Timeout: 0 | Throttled: 1 | Error: 2 | Elapsed: <s>s'
+        Hide-Seconds $script:Run.Log[4] | Should -Be '[Metrics] Metric definitions: 800 | Success: 797 | Timeout: 0 | Throttled: 1 | Error: 2 | Elapsed: <s>s'
     }
 
     It 'lists every non-success call from every batch, slowest first' {
-        $Lines = $script:Run.Log[5..7]
+        $Lines = $script:Run.Log[7..9]
         $Expected = @(
             ('[Metrics]   Throttled {0} attempts=7 <s>s Get-AzMetric failed after 7 attempt(s): {1}' -f $script:Throttled, $script:ThrottleMessage)
             ('[Metrics]   Error {0} attempts=1 <s>s Get-AzMetric failed after 1 attempt(s): {1}' -f $script:BadMetricA, $script:BadMetricMessage)
@@ -261,7 +266,7 @@ Describe 'Metrics phase diagnostics across several batches' {
     }
 
     It 'lists the five slowest calls across all batches, slowest first' {
-        $Lines = $script:Run.Log[9..13]
+        $Lines = $script:Run.Log[11..15]
         $Expected = @(
             ('[Metrics]   <s>s {0} (Throttled)' -f $script:Throttled)
             ('[Metrics]   <s>s {0} (Error)' -f $script:BadMetricA)
@@ -277,8 +282,8 @@ Describe 'Metrics phase diagnostics across several batches' {
     It 'gives each failed call the same duration in both lists' {
         foreach ($Prefix in @($script:Throttled, $script:BadMetricA, $script:BadMetricB))
         {
-            $InNonSuccess = @($script:Run.Log[5..7] | Where-Object { $_.Contains(' ' + $Prefix + ' attempts=') })
-            $InSlowest = @($script:Run.Log[9..13] | Where-Object { $_.Contains('s ' + $Prefix + ' (') })
+            $InNonSuccess = @($script:Run.Log[7..9] | Where-Object { $_.Contains(' ' + $Prefix + ' attempts=') })
+            $InSlowest = @($script:Run.Log[11..15] | Where-Object { $_.Contains('s ' + $Prefix + ' (') })
             $InNonSuccess.Count | Should -Be 1
             $InSlowest.Count | Should -Be 1
             Get-Seconds $InSlowest[0] | Should -Be (Get-Seconds $InNonSuccess[0])
