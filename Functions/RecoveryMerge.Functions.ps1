@@ -205,7 +205,7 @@ function Merge-RecoveryData
     {
         param([string]$InventoryPath)
 
-        $InventoryText = Get-Content -Path $InventoryPath -Raw
+        $InventoryText = Get-Content -LiteralPath $InventoryPath -Raw
         $InventoryTokens = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
         foreach ($TokenMatch in [regex]::Matches($InventoryText, '(?i)\b(?:prod|nonprod)_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b'))
         {
@@ -229,7 +229,7 @@ function Merge-RecoveryData
         param([string]$DictionaryPath, [string]$InventoryPath)
 
         $DictKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-        $Dict = Get-Content -Path $DictionaryPath -Raw | ConvertFrom-Json
+        $Dict = Get-Content -LiteralPath $DictionaryPath -Raw | ConvertFrom-Json
         foreach ($MapProp in $Dict.PSObject.Properties)
         {
             # Only object-valued properties are token maps; skip scalar metadata
@@ -256,7 +256,7 @@ function Merge-RecoveryData
     function Get-BundleFile
     {
         param([string]$Directory, [string]$Filter, [switch]$Optional)
-        $MatchingFiles = @(Get-ChildItem -Path $Directory -Filter $Filter -File -ErrorAction SilentlyContinue |
+        $MatchingFiles = @(Get-ChildItem -LiteralPath $Directory -Filter $Filter -File -ErrorAction SilentlyContinue |
                 Sort-Object LastWriteTime -Descending)
         if (@($MatchingFiles).Count -gt 1)
         {
@@ -274,8 +274,8 @@ function Merge-RecoveryData
         return $Found
     }
 
-    if (-not (Test-Path -Path $GapBundlePath -PathType Container)) { throw ("Merge-RecoveryData: GapBundlePath not found: {0}" -f $GapBundlePath) }
-    if (-not (Test-Path -Path $RecoveryBundlePath -PathType Container)) { throw ("Merge-RecoveryData: RecoveryBundlePath not found: {0}" -f $RecoveryBundlePath) }
+    if (-not (Test-Path -LiteralPath $GapBundlePath -PathType Container)) { throw ("Merge-RecoveryData: GapBundlePath not found: {0}" -f $GapBundlePath) }
+    if (-not (Test-Path -LiteralPath $RecoveryBundlePath -PathType Container)) { throw ("Merge-RecoveryData: RecoveryBundlePath not found: {0}" -f $RecoveryBundlePath) }
     # Full path with every link (symbolic link or junction) on it followed,
     # so a link and its target compare equal. Parts that do not exist yet are
     # kept as written. Read against the PowerShell location, '~' expanded.
@@ -384,8 +384,8 @@ function Merge-RecoveryData
         $SharedIdKeyCount = $null
         try
         {
-            $GapDictCheck = Get-Content -Path $GapDictionaryFile.FullName -Raw | ConvertFrom-Json
-            $RecoveryDictCheck = Get-Content -Path $RecoveryDictionaryFile.FullName -Raw | ConvertFrom-Json
+            $GapDictCheck = Get-Content -LiteralPath $GapDictionaryFile.FullName -Raw | ConvertFrom-Json
+            $RecoveryDictCheck = Get-Content -LiteralPath $RecoveryDictionaryFile.FullName -Raw | ConvertFrom-Json
             # Drop the $null that an empty or missing map yields, so an empty
             # ResourceIdMap (a run that found no resources) counts as 0 keys and
             # the check below is skipped instead of stopping a merge that no
@@ -482,8 +482,8 @@ function Merge-RecoveryData
     }
 
     # -- Load inventories -----------------------------------------------------
-    $GapInventory = Get-Content -Path $GapInventoryFile.FullName -Raw | ConvertFrom-Json
-    $RecoveryInventory = Get-Content -Path $RecoveryInventoryFile.FullName -Raw | ConvertFrom-Json
+    $GapInventory = Get-Content -LiteralPath $GapInventoryFile.FullName -Raw | ConvertFrom-Json
+    $RecoveryInventory = Get-Content -LiteralPath $RecoveryInventoryFile.FullName -Raw | ConvertFrom-Json
 
     # Determine which service keys to splice in. Default = every collector key the
     # recovery run produced (excluding the 'Version' marker); -Service narrows it.
@@ -566,19 +566,19 @@ function Merge-RecoveryData
     $RecoveryMetricsFiles = @()
     if ($RecoverMetrics)
     {
-        $RecoveryMetricsFiles = @(Get-ChildItem -Path $RecoveryBundlePath -Filter 'Metrics_*.json' -File -ErrorAction SilentlyContinue)
+        $RecoveryMetricsFiles = @(Get-ChildItem -LiteralPath $RecoveryBundlePath -Filter 'Metrics_*.json' -File -ErrorAction SilentlyContinue)
         if ($RecoveryMetricsFiles.Count -eq 0)
         {
             throw ("Merge-RecoveryData: -RecoverMetrics was requested but the recovery bundle '{0}' has no Metrics_*.json. Re-run the recovery WITHOUT -SkipMetrics. Nothing was written." -f $RecoveryBundlePath)
         }
     }
     $SummaryScript = Join-Path (Split-Path -Path $PSScriptRoot -Parent) 'Extension/Summary.ps1'
-    if (-not (Test-Path -Path $SummaryScript -PathType Leaf))
+    if (-not (Test-Path -LiteralPath $SummaryScript -PathType Leaf))
     {
         throw ("Merge-RecoveryData: report generator not found at '{0}'. Keep the Extension folder with the Functions folder. Nothing was written." -f $SummaryScript)
     }
 
-    if (-not (Test-Path -Path $OutputPath -PathType Container))
+    if (-not (Test-Path -LiteralPath $OutputPath -PathType Container))
     {
         New-Item -Path $OutputPath -ItemType Directory -Force | Out-Null
     }
@@ -692,11 +692,11 @@ function Merge-RecoveryData
     }
     if ($ConsumptionSourceFile)
     {
-        Copy-Item -Path $ConsumptionSourceFile.FullName -Destination $OutConsumptionFile -Force
+        Copy-Item -LiteralPath $ConsumptionSourceFile.FullName -Destination $OutConsumptionFile -Force
     }
     else
     {
-        "InstanceData,MeterCategory,MeterId,MeterName,MeterRegion,MeterSubCategory,Quantity,Unit,UsageStartTime,UsageEndTime,ResourceId,ResourceLocation,ConsumptionMeter,ReservationId,ReservationOrderId" | Out-File -FilePath $OutConsumptionFile -Encoding utf8
+        "InstanceData,MeterCategory,MeterId,MeterName,MeterRegion,MeterSubCategory,Quantity,Unit,UsageStartTime,UsageEndTime,ResourceId,ResourceLocation,ConsumptionMeter,ReservationId,ReservationOrderId" | Out-File -LiteralPath $OutConsumptionFile -Encoding utf8
     }
     # -- Metrics source. By default carry ALL gap Metrics_*.json forward verbatim.
     #    The metrics phase writes one file per batch (Metrics_<base>__<idx>.json),
@@ -717,7 +717,7 @@ function Merge-RecoveryData
         {
             $Suffix = $MetricsFile.BaseName -replace ('^Metrics_' + [regex]::Escape($RecoveryBase)), ''
             $RebasedName = 'Metrics_' + $BundleBase + $Suffix + '.json'
-            Copy-Item -Path $MetricsFile.FullName -Destination (Join-Path $OutputPath $RebasedName) -Force
+            Copy-Item -LiteralPath $MetricsFile.FullName -Destination (Join-Path $OutputPath $RebasedName) -Force
             $OutMetricsFiles.Add((Join-Path $OutputPath $RebasedName))
         }
         $MetricsSource = 'recovery'
@@ -730,18 +730,18 @@ function Merge-RecoveryData
     }
     else
     {
-        $GapMetricsFiles = @(Get-ChildItem -Path $GapBundlePath -Filter 'Metrics_*.json' -File -ErrorAction SilentlyContinue)
+        $GapMetricsFiles = @(Get-ChildItem -LiteralPath $GapBundlePath -Filter 'Metrics_*.json' -File -ErrorAction SilentlyContinue)
         if ($GapMetricsFiles.Count -gt 0)
         {
             foreach ($MetricsFile in $GapMetricsFiles)
             {
-                Copy-Item -Path $MetricsFile.FullName -Destination (Join-Path $OutputPath $MetricsFile.Name) -Force
+                Copy-Item -LiteralPath $MetricsFile.FullName -Destination (Join-Path $OutputPath $MetricsFile.Name) -Force
                 $OutMetricsFiles.Add((Join-Path $OutputPath $MetricsFile.Name))
             }
         }
         else
         {
-            @{ Metrics = @() } | ConvertTo-Json -Depth 5 -Compress | Out-File -FilePath $OutMetricsFile -Encoding utf8
+            @{ Metrics = @() } | ConvertTo-Json -Depth 5 -Compress | Out-File -LiteralPath $OutMetricsFile -Encoding utf8
             $OutMetricsFiles.Add($OutMetricsFile)
         }
         $MetricsSource = 'gap'
@@ -755,10 +755,10 @@ function Merge-RecoveryData
     $DictionaryMerged = $false
     if ($GapDictionaryFile)
     {
-        $MergedDictionary = Get-Content -Path $GapDictionaryFile.FullName -Raw | ConvertFrom-Json
+        $MergedDictionary = Get-Content -LiteralPath $GapDictionaryFile.FullName -Raw | ConvertFrom-Json
         if ($RecoveryDictionaryFile)
         {
-            $RecoveryDictionary = Get-Content -Path $RecoveryDictionaryFile.FullName -Raw | ConvertFrom-Json
+            $RecoveryDictionary = Get-Content -LiteralPath $RecoveryDictionaryFile.FullName -Raw | ConvertFrom-Json
             foreach ($MapProp in $RecoveryDictionary.PSObject.Properties)
             {
                 $MapName = $MapProp.Name
@@ -777,7 +777,7 @@ function Merge-RecoveryData
                 }
             }
         }
-        $MergedDictionary | ConvertTo-Json -Depth 5 | Out-File -FilePath $OutDictionaryFile -Encoding utf8
+        $MergedDictionary | ConvertTo-Json -Depth 5 | Out-File -LiteralPath $OutDictionaryFile -Encoding utf8
         $DictionaryMerged = $true
     }
 
@@ -793,8 +793,35 @@ function Merge-RecoveryData
     #    batches), and those must not ship in this zip. The dictionary is
     #    deliberately NOT zipped. ---
     $ZipPaths = @($OutHtmlFile, $OutConsumptionFile, $OutInventoryFile) + @($OutMetricsFiles)
-    if (Test-Path -Path $OutZipFile) { Remove-Item -Path $OutZipFile -Force }
-    Compress-Archive -Path $ZipPaths -CompressionLevel Fastest -DestinationPath $OutZipFile
+    if (Test-Path -LiteralPath $OutZipFile) { Remove-Item -LiteralPath $OutZipFile -Force }
+    # Written with ZipFile, not Compress-Archive: Compress-Archive resolves the folder of its
+    # -DestinationPath as a wildcard pattern, so for an -OutputPath 'out[1]' it writes the zip
+    # into a folder 'out1' when there is one. Each file is an entry of its own name at the top
+    # level, in this order, as Compress-Archive writes a list of files. The zip is built under a
+    # temporary name in the output folder and moved into place once complete. .NET reads a
+    # relative path against the process folder, so each path is first made full against the
+    # PowerShell location.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $ZipFull = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutZipFile)
+    $ZipTemp = [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName($ZipFull), ('.rda-{0}.partial' -f [guid]::NewGuid().ToString('N')))
+    try
+    {
+        $Archive = [System.IO.Compression.ZipFile]::Open($ZipTemp, [System.IO.Compression.ZipArchiveMode]::Create)
+        try
+        {
+            foreach ($ZipPath in $ZipPaths)
+            {
+                $SourceFull = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ZipPath)
+                [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($Archive, $SourceFull, [System.IO.Path]::GetFileName($SourceFull), [System.IO.Compression.CompressionLevel]::Fastest)
+            }
+        }
+        finally { $Archive.Dispose() }
+        [System.IO.File]::Move($ZipTemp, $ZipFull)
+    }
+    finally
+    {
+        if ([System.IO.File]::Exists($ZipTemp)) { [System.IO.File]::Delete($ZipTemp) }
+    }
 
     # -- Report what was done -------------------------------------------------
     return [PSCustomObject]@{

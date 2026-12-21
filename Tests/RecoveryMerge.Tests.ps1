@@ -192,6 +192,45 @@ Describe 'Merge-RecoveryData inventory splice' {
         Test-Path -Path $Result.OutputZip | Should -BeTrue
         Test-Path -Path $Result.OutputHtml | Should -BeTrue
     }
+
+    It 'merges bundles in folders with [ or ] in their names and writes only to the output folder (<Label>)' -ForEach @(
+        @{ Label = 'gap consumption and metrics'; Recover = $false },
+        @{ Label = '-RecoverConsumption -RecoverMetrics'; Recover = $true }
+    ) {
+        $Plain = New-Case
+        $Csv = "$script:CsvHeader`n{},Compute,m1,A-METER,eastus,vm,1,Hours,2026-01-01,2026-01-02,/id,eastus,,,"
+        New-Bundle -Dir $Plain.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -ConsumptionCsv $Csv -MetricsFiles @{ '__0' = '{"Metrics":["gap-metric"]}' }
+        New-Bundle -Dir $Plain.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) }) -ConsumptionCsv $Csv -MetricsFiles @{ '__0' = '{"Metrics":["rec-metric"]}' }
+        # Read as a wildcard pattern, 'gap[1]_x' is 'gap1_x' and 'out[1]_x' is 'out1_x': that
+        # folder is made here, and nothing may be written to it.
+        $Id = [guid]::NewGuid().ToString('N').Substring(0, 8)
+        $Gap = Join-Path $script:TmpRoot ('gap[1]_' + $Id)
+        $Rec = Join-Path $script:TmpRoot ('rec[ab]_' + $Id)
+        $Out = Join-Path $script:TmpRoot ('out[1]_' + $Id)
+        $Decoy = Join-Path $script:TmpRoot ('out1_' + $Id)
+        [System.IO.Directory]::Move($Plain.Gap, $Gap)
+        [System.IO.Directory]::Move($Plain.Recovery, $Rec)
+        [void][System.IO.Directory]::CreateDirectory($Decoy)
+
+        $Result = Merge-RecoveryData -GapBundlePath $Gap -RecoveryBundlePath $Rec -OutputPath $Out -RecoverConsumption:$Recover -RecoverMetrics:$Recover -WarningAction SilentlyContinue
+
+        $Result.OutputZip | Should -Be (Join-Path $Out ('{0}.zip' -f $script:GapBase))
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $Zip = [System.IO.Compression.ZipFile]::OpenRead($Result.OutputZip)
+        try { $Names = @($Zip.Entries | ForEach-Object { $_.FullName }) } finally { $Zip.Dispose() }
+        $Names | Should -Contain ('Inventory_{0}.json' -f $script:GapBase)
+        $Names | Should -Contain ('{0}.html' -f $script:GapBase)
+        $Names | Should -Contain ('Consumption_{0}.csv' -f $script:GapBase)
+        $Names | Should -Contain ('Metrics_{0}__0.json' -f $script:GapBase)
+        $Merged = [System.IO.File]::ReadAllText($Result.OutputInventory) | ConvertFrom-Json
+        $Merged.PSObject.Properties.Name | Should -Contain 'VirtualMachines'
+        $Merged.PSObject.Properties.Name | Should -Contain 'AppServices'
+        $Source = if ($Recover) { 'recovery' } else { 'gap' }
+        $Result.ConsumptionSource | Should -Be $Source
+        $Result.MetricsSource | Should -Be $Source
+        [System.IO.File]::ReadAllText((Join-Path $Out ('Metrics_{0}__0.json' -f $script:GapBase))) | Should -Match ('{0}-metric' -f $(if ($Recover) { 'rec' } else { 'gap' }))
+        @([System.IO.Directory]::GetFileSystemEntries($Decoy)).Count | Should -Be 0
+    }
 }
 
 Describe 'Merge-RecoveryData -Service selection and fail-loud guards' {
