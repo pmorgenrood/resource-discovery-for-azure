@@ -3720,13 +3720,48 @@ function Global:Invoke-RdaBoundedAzCall
 
 # Points this process's Azure context at $Tenant with the sign-in it holds (no
 # new sign-in), bounded and with the network wait (Invoke-RdaBoundedAzCall). A
-# switch that fails is logged as a warning and the run goes on; each caller
-# checks the context afterwards.
+# switch that fails is logged as a warning and the run goes on. The callers in
+# the sign-in steps of ResourceInventory.ps1 check the context afterwards; the
+# one for a run under -RunAllSubs does not, and a switch that lands late there
+# moves the process to the tenant that run asked for.
+# A switch given up on its time limit is left running (Invoke-RdaBoundedCommand)
+# and can still land later: it then moves this process to $Tenant after the
+# caller has read the context. So once the switch has failed, this waits up to
+# $SettleSeconds (by default the switch's own limit, 120 s) for every call given
+# up since it began to end, in slices of 0.2 s, and the caller's check reads the
+# context as it is once they have ended. One still running after that is
+# logged: it can still move the context, and each usage page is read only after
+# a check of the context (ResourceInventory.ps1). Calls given up in other
+# runspaces in that time are waited for too; the wait ends at $SettleSeconds.
 function Global:Switch-RdaProcessTenant
 {
-    param([Parameter(Mandatory = $true)][string]$Tenant)
+    param(
+        [Parameter(Mandatory = $true)][string]$Tenant,
+        [ValidateRange(0, 86400)][double]$SettleSeconds = 120
+    )
+    $Queue = Get-RdaAbandonedCallQueue -Kind Runspace
+    $Before = $Queue.Count
     try { $null = Invoke-RdaBoundedAzCall -CommandName 'Set-AzContext' -Parameters @{ Tenant = $Tenant; Scope = 'Process' } -ChangesProcessContext -Activity 'a switch to the tenant' }
-    catch { Write-Log -Message ('Could not switch this process to tenant {0}: {1}' -f $Tenant, $_.Exception.Message) -Severity 'Warning' }
+    catch
+    {
+        Write-Log -Message ('Could not switch this process to tenant {0}: {1}' -f $Tenant, $_.Exception.Message) -Severity 'Warning'
+        $Left = @($Queue.ToArray() | Select-Object -Skip $Before | Where-Object { $_ -is [powershell] })
+        if ($Left.Count -gt 0)
+        {
+            $Done = @('Completed', 'Failed', 'Stopped')
+            $Clock = [System.Diagnostics.Stopwatch]::StartNew()
+            $Running = @($Left | Where-Object { $Done -notcontains [string]$_.InvocationStateInfo.State })
+            while ($Running.Count -gt 0 -and $Clock.Elapsed.TotalSeconds -lt $SettleSeconds)
+            {
+                [System.Threading.Thread]::Sleep([int][math]::Max(1, [math]::Min(200, ($SettleSeconds - $Clock.Elapsed.TotalSeconds) * 1000)))
+                $Running = @($Left | Where-Object { $Done -notcontains [string]$_.InvocationStateInfo.State })
+            }
+            if ($Running.Count -gt 0)
+            {
+                Write-Log -Message ('A switch to tenant {0} that was given up was still running {1} s later; it can still move this process to that tenant, so each usage page is read only after a check of the context.' -f $Tenant, $SettleSeconds.ToString([cultureinfo]::InvariantCulture)) -Severity 'Warning'
+            }
+        }
+    }
 }
 
 # The calls of this process given up while still running, kept in the

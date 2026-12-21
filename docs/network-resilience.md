@@ -90,6 +90,12 @@ A Logs query of the AVD user counts shared by the pools of several
 subscriptions (a direct run) waits only while each of those subscriptions
 has a wait left, and each wait counts for each of them.
 
+A switch to a tenant that runs out of its time limit is left running, and it
+could still land later and move the run to that tenant. So when the switch has
+failed, the run waits up to 120 seconds more for it to end before it checks the
+context, and the log says so when it has not ended by then. Each usage page is
+read only after a check that the context is on its own subscription.
+
 ## The ten-minute wait and its health checks
 
 After a network failure, the run pauses and checks whether Azure can be reached:

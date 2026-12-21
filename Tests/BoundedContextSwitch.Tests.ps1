@@ -19,6 +19,13 @@
 # process), that the bounded switch is the context this runspace reads, and
 # that ResourceInventory.ps1 switches that way.
 #
+# A switch to a tenant (Switch-RdaProcessTenant) that ran out of its time limit
+# is left running and can still land after the caller has read the context.
+# These tests prove, with a call left running in another runspace as that
+# switch, that Switch-RdaProcessTenant waits for it to end before it returns,
+# and that when it has not ended in the time given it says the switch can still
+# move the context.
+#
 # Run with:
 #   Invoke-Pester ./Tests/BoundedContextSwitch.Tests.ps1 -Output Detailed
 # =============================================================================
@@ -74,6 +81,61 @@ Describe 'A context switch run with a time limit' {
         if (-not $script:HasAz) { Set-ItResult -Skipped -Because 'Az.Accounts is not installed here'; return }
         $null = Invoke-RdaBoundedCommand -CommandName 'Set-AzContext' -Parameters @{ Context = $script:B; Scope = 'Process' } -TimeoutSeconds 60
         (Get-AzContext).Subscription.Id | Should -Be '11111111-0000-0000-0000-00000000000a'
+    }
+}
+
+Describe 'A switch to a tenant that was given up on its time limit (Switch-RdaProcessTenant)' {
+
+    BeforeEach {
+        Mock Write-Log { }
+        $script:Left = [System.Collections.Generic.List[powershell]]::new()
+        # Stands for a switch given up on its time limit: a call left running in another
+        # runspace for the given milliseconds, in the list of given-up calls, and the
+        # error of the time limit.
+        $script:GiveUp = {
+            param([int]$RunsMilliseconds)
+            $Ps = [powershell]::Create()
+            $null = $Ps.AddScript(('[System.Threading.Thread]::Sleep({0})' -f $RunsMilliseconds))
+            $null = $Ps.BeginInvoke()
+            $script:Left.Add($Ps)
+            (Get-RdaAbandonedCallQueue -Kind Runspace).Enqueue($Ps)
+            $Timeout = [System.TimeoutException]::new('Set-AzContext did not answer within 120 s')
+            $Timeout.Data['RdaBoundedTimeout'] = $true
+            $Timeout.Data['RdaBoundedTimeoutSeconds'] = 120
+            throw $Timeout
+        }
+    }
+
+    AfterEach {
+        foreach ($Ps in $script:Left) { try { $Ps.Stop() } catch { $null = $_ }; $Ps.Dispose() }
+    }
+
+    It 'waits for the switch it gave up to end before it returns, so the caller reads the context that switch left' {
+        Mock Invoke-RdaBoundedAzCall { & $script:GiveUp 1500 }
+        $Clock = [System.Diagnostics.Stopwatch]::StartNew()
+        Switch-RdaProcessTenant -Tenant 'aaaaaaaa-0000-0000-0000-000000000001'
+        $Clock.Elapsed.TotalSeconds | Should -BeLessThan 60
+        [string]$script:Left[0].InvocationStateInfo.State | Should -Be 'Completed'
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { ([string]$Message).StartsWith('Could not switch this process to tenant aaaaaaaa-0000-0000-0000-000000000001: ', [System.StringComparison]::Ordinal) }
+        Should -Invoke Write-Log -Times 0 -Exactly -ParameterFilter { ([string]$Message).StartsWith('A switch to tenant', [System.StringComparison]::Ordinal) }
+    }
+
+    It 'returns once the time it was given is over, and says the switch can still move the context, when that switch has not ended' {
+        Mock Invoke-RdaBoundedAzCall { & $script:GiveUp 60000 }
+        $Clock = [System.Diagnostics.Stopwatch]::StartNew()
+        Switch-RdaProcessTenant -Tenant 'aaaaaaaa-0000-0000-0000-000000000001' -SettleSeconds 1
+        $Clock.Elapsed.TotalSeconds | Should -BeGreaterOrEqual 1
+        $Clock.Elapsed.TotalSeconds | Should -BeLessThan 20
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { [string]$Message -ceq 'A switch to tenant aaaaaaaa-0000-0000-0000-000000000001 that was given up was still running 1 s later; it can still move this process to that tenant, so each usage page is read only after a check of the context.' }
+    }
+
+    It 'waits for nothing when the switch failed and left no call running' {
+        Mock Invoke-RdaBoundedAzCall { throw [System.InvalidOperationException]::new('stand-in: the switch was refused') }
+        $Clock = [System.Diagnostics.Stopwatch]::StartNew()
+        Switch-RdaProcessTenant -Tenant 'aaaaaaaa-0000-0000-0000-000000000001'
+        $Clock.Elapsed.TotalSeconds | Should -BeLessThan 5
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { [string]$Message -ceq 'Could not switch this process to tenant aaaaaaaa-0000-0000-0000-000000000001: stand-in: the switch was refused' }
+        Should -Invoke Write-Log -Times 0 -Exactly -ParameterFilter { ([string]$Message).StartsWith('A switch to tenant', [System.StringComparison]::Ordinal) }
     }
 }
 

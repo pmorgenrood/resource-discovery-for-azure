@@ -176,11 +176,12 @@ Describe 'An Azure call outside collection whose cmdlet never answers' {
         $Run.Value | Should -BeFalse
     }
 
-    It 'a switch of the process to a tenant (Set-AzContext -Tenant) ends within its time limit' {
-        $Run = Measure-StuckCall { Switch-RdaProcessTenant -Tenant 'aaaaaaaa-0000-0000-0000-000000000009' }
+    It 'a switch of the process to a tenant (Set-AzContext -Tenant) ends within its time limit and the time it waits for the switch it gave up, and says that switch still runs' {
+        $Run = Measure-StuckCall { Switch-RdaProcessTenant -Tenant 'aaaaaaaa-0000-0000-0000-000000000009' -SettleSeconds 1 }
         $Run.Seconds | Should -BeLessThan 30
         $Run.Thrown | Should -BeNullOrEmpty
         Should -Invoke Write-Log -Times 1 -ParameterFilter { ([string]$Message) -cmatch '^Could not switch this process to tenant.*did not answer within 2 s' }
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { ([string]$Message).StartsWith('A switch to tenant aaaaaaaa-0000-0000-0000-000000000009 that was given up was still running 1 s later', [System.StringComparison]::Ordinal) }
     }
 
     It 'the subscription list (Get-AzSubscription -TenantId) ends within its time limit, reads as empty and names its failure' {
