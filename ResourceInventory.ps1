@@ -1272,8 +1272,12 @@ Function RunInventorySetup()
                 $DebugPreference = "SilentlyContinue"
                 if ($DeviceLogin.IsPresent) { Write-Log -Message ('Calling Login, using device login.') -Severity 'Info' }
                 # With no console, Invoke-AzPsUserSignIn stops instead of
-                # opening a browser, so the line is only for a console.
-                elseif (Test-RdaInteractiveSession) { Write-Log -Message ('Calling Login, the browser will open and prompt you to login.') -Severity 'Info' }
+                # opening a browser, so the line is only for a console. From Az
+                # 12.0.0 the sign-in on Windows is the Windows sign-in window (Web
+                # Account Manager) unless that is turned off (Update-AzConfig
+                # -EnableLoginByWam $false), on Linux and macOS the browser
+                # (https://learn.microsoft.com/en-us/powershell/azure/authenticate-interactive).
+                elseif (Test-RdaInteractiveSession) { Write-Log -Message ('Calling Login: a sign-in window opens (on Windows the Windows sign-in window, or the browser when Web Account Manager is turned off; elsewhere the browser); sign in there.') -Severity 'Info' }
 
                 try { Invoke-AzPsUserSignIn }
                 finally { $DebugPreference = $SavedDebugPreference }
@@ -2243,7 +2247,7 @@ function ExecuteInventoryProcessing()
                     Write-Log -Message ("{0}: reconnecting via device login." -f $Phase) -Severity 'Info'
                     $SignInArgs.UseDeviceAuthentication = $true
                 }
-                else { Write-Log -Message ("{0}: reconnecting via interactive browser login." -f $Phase) -Severity 'Info' }
+                else { Write-Log -Message ("{0}: reconnecting: a sign-in window opens (on Windows the Windows sign-in window, or the browser when Web Account Manager is turned off; elsewhere the browser); sign in there." -f $Phase) -Severity 'Info' }
                 Connect-AzAccount @SignInArgs -ErrorAction Stop | Out-Null
             }
         }

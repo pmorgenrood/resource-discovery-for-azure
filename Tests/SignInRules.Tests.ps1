@@ -603,7 +603,8 @@ Describe 'Choosing the tenant after a fresh sign-in' {
         $script:Run = Invoke-SignIn -Answers @('') -Sim @{ Tenants = @($script:TenantA, $script:TenantB) }
 
         $script:Run.ExitCode | Should -Be 0
-        $script:Run.Output | Should -Match 'the browser will open' -Because 'a session with a console signs in in the browser'
+        $script:Run.Output | Should -Match ([regex]::Escape('a sign-in window opens (on Windows the Windows sign-in window, or the browser when Web Account Manager is turned off; elsewhere the browser)')) -Because 'a session with a console signs in in a sign-in window, which on Windows is not the browser'
+        $script:Run.Output | Should -Not -Match 'the browser will open'
         $script:Run.ReadHosts.Count | Should -Be 1
         $script:Run.Subscriptions | Should -Be ('subscriptions {0}' -f $script:Sorted[0])
     }
@@ -628,7 +629,7 @@ Describe 'A direct run with nothing to collect, or nobody to sign in, stops' {
         $script:Run.Connects.Count | Should -Be 0
         $script:Run.Returned | Should -BeFalse
         $script:Run.Output | Should -Match 'non-interactive'
-        $script:Run.Output | Should -Not -Match 'the browser will open' -Because 'no browser is opened'
+        $script:Run.Output | Should -Not -Match 'a sign-in window opens' -Because 'no sign-in window is opened'
     }
 
     It 'stops with exit 1, without opening a browser, in a session with no console when the cached sign-in is stale' {

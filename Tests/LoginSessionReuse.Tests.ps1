@@ -807,6 +807,7 @@ Describe 'Data-plane reconnect for a user' {
 
         Should -Invoke -CommandName Connect-AzAccount -Times 1 -Exactly
         Should -Invoke -CommandName Connect-AzAccount -Times 1 -Exactly -ParameterFilter { $Tenant -eq $script:TenantB -and -not $Identity -and -not $ServicePrincipal }
+        @($script:LogLines | Where-Object { $_ -like 'Info: Metrics: reconnecting: a sign-in window opens (on Windows the Windows sign-in window, *' }) | Should -HaveCount 1 -Because 'the reconnect names the window that opens, as the sign-in line does'
     }
 
     It 'signs in on the tenant the run chose when -TenantID is not given' {
