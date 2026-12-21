@@ -445,12 +445,12 @@ Describe 'The ways on at the end of a run when a run that continues it is not sa
         $Wrapper | Should -Match ([regex]::Escape("-ReRun `$(if (`$ContinueUnsafe) { 'start a new run with -Fresh (below)' } else { 'run -ResumeFailedOnly' })"))
         $Wrapper | Should -Match ([regex]::Escape('if ($ContinueUnsafe)') + '\r?\n\s*\{\r?\n\s*' + [regex]::Escape('Write-Host ("Not finished: -ResumeFailedOnly puts only the reports it collected into its consolidated zip, so the reports of {0} subscription(s) completed earlier in this run are not in it, and the resume state is kept. To get every report into one consolidated zip, start a new run ({1}):" -f $ZipOwedIds.Count, (Get-FreshOnlyReason)) -ForegroundColor Yellow') + '\r?\n\s*' + [regex]::Escape("Write-Host ('  ' + `$FreshCommand) -ForegroundColor Yellow"))
         foreach ($Pair in @(
-                , @('Write-Host ''  Re-authenticate (Connect-AzAccount) or pass -appid/-secret/-tenant, then start a new run with -Fresh.'' -ForegroundColor Yellow', 'Write-Host "  Re-authenticate (Connect-AzAccount) or pass -appid/-secret/-tenant, then re-run." -ForegroundColor Yellow')
+                , @('Write-Host ("  Sign in again ({0}), then start a new run with -Fresh." -f $SignInAgainHow) -ForegroundColor Yellow', 'Write-Host ("  Sign in again ({0}), then run the same command without -Fresh or -ResumeFailedOnly, with -Resume." -f $SignInAgainHow) -ForegroundColor Yellow')
                 , @('Write-Host ''  To retry, start a new run with -Fresh; investigate the error(s) above if they repeat.'' -ForegroundColor Yellow', 'Write-Host "  Re-run to retry, or investigate the error(s) above if they repeat." -ForegroundColor Yellow')
                 , @('Write-Host ("  Fix that, then start a new run: {0}. It collects every subscription: {1}." -f $FreshCommand, (Get-FreshOnlyReason)) -ForegroundColor Yellow', 'Write-Host ("  Fix that and run again, or delete the resume state files {0} in the inventory folder to start over with an empty retry list." -f (Get-ResumeStateFileNames -Scope $ResumeScope)) -ForegroundColor Yellow')
                 , @($Fresh, 'Write-Host "Re-run with -ResumeFailedOnly to retry them." -ForegroundColor Yellow')
                 , @('Write-Host ("Start a new run to collect them: {0}. It collects every subscription: {1}." -f $FreshCommand, (Get-FreshOnlyReason)) -ForegroundColor Yellow', 'Write-Host "Re-run with -Resume to collect any subscription of that stream that did not complete." -ForegroundColor Yellow')
-                , @('Write-Host ''Fix: run Connect-AzAccount (or pass -appid/-secret/-tenant), then start a new run with -Fresh.'' -ForegroundColor Red', 'Write-Host "Fix: run Connect-AzAccount (or pass -appid/-secret/-tenant), then re-run." -ForegroundColor Red')
+                , @('Write-Host ("Fix: sign in again ({0}), then start a new run with -Fresh." -f $SignInAgainHow) -ForegroundColor Red', 'Write-Host ("Fix: sign in again ({0}), then run the same command without -Fresh or -ResumeFailedOnly, with -Resume." -f $SignInAgainHow) -ForegroundColor Red')
                 , @('Write-Host ''To retry, start a new run with -Fresh; investigate the error(s) above if they repeat.'' -ForegroundColor Red', 'Write-Host "Re-run to retry, or investigate the error(s) above if they repeat." -ForegroundColor Red')
             ))
         {
@@ -458,7 +458,7 @@ Describe 'The ways on at the end of a run when a run that continues it is not sa
             $Wrapper | Should -Match ([regex]::Escape(('if ($ContinueUnsafe) {{ {0} }}' -f $Pair[0])) + '\r?\n\s*' + [regex]::Escape(('else {{ {0} }}' -f $Pair[1]))) -Because $Pair[1]
         }
         # No line that names a way on is left ungated: each safe text above is in the wrapper once, in its else.
-        foreach ($Safe in @('-appid/-secret/-tenant), then re-run.', 'Re-run to retry, or investigate', 'Fix that and run again', 'Re-run with -ResumeFailedOnly to retry them.', 'Re-run with -Resume to collect any subscription of that stream'))
+        foreach ($Safe in @('), then run the same command without -Fresh or -ResumeFailedOnly, with -Resume.', 'Re-run to retry, or investigate', 'Fix that and run again', 'Re-run with -ResumeFailedOnly to retry them.', 'Re-run with -Resume to collect any subscription of that stream'))
         {
             $Lines = @($Wrapper -split '\r?\n' | Where-Object { $_.Contains($Safe) -and $_.TrimStart() -notlike '#*' })
             $Lines.Count | Should -BeGreaterThan 0 -Because $Safe

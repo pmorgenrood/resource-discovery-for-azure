@@ -2214,7 +2214,9 @@ function ExecuteInventoryProcessing()
             }
             elseif ($RunAllSubs.IsPresent)
             {
-                Write-Log -Message ("{0}: running under -RunAllSubs without Service Principal credentials - cannot prompt for interactive login in this context. Authenticate before the run (e.g. Connect-AzAccount) or supply -appid/-secret/-tenant." -f $Phase) -Severity 'Error'
+                # Under Run-AllSubscriptions.ps1 the advice names only what that
+                # command takes: it has no service principal options.
+                Write-Log -Message ("{0}: running under -RunAllSubs (Run-AllSubscriptions.ps1), which signs in once before it collects, so no sign-in is made here. Sign in again (Connect-AzAccount{1}), then re-run." -f $Phase, $(if ($RunTenant) { " -Tenant $RunTenant" })) -Severity 'Error'
                 return $false
             }
             elseif ($RunTenant -and ($RunTenantKind = (Get-AzPsTokenProbe -Tenant $RunTenant).Kind) -eq 'Ok')
@@ -2233,7 +2235,7 @@ function ExecuteInventoryProcessing()
             }
             elseif (-not (Test-RdaInteractiveSession))
             {
-                Write-Log -Message ("{0}: no usable Azure context and no interactive console to prompt for login (non-interactive session). Authenticate before the run (Connect-AzAccount) or supply -appid/-secret/-tenant, then re-run." -f $Phase) -Severity 'Error'
+                Write-Log -Message ("{0}: no usable Azure context and no interactive console to prompt for login (non-interactive session). Authenticate before the run (Connect-AzAccount) or supply -Appid/-Secret/-TenantID, then re-run." -f $Phase) -Severity 'Error'
                 return $false
             }
             else
@@ -2284,7 +2286,9 @@ function ExecuteInventoryProcessing()
         {
             if (-not (Test-DataPlaneAuthReady -Phase 'Metrics'))
             {
-                Write-Log -Message ('Metrics: SKIPPED - could not establish a usable Azure context/token after one reconnect attempt. Metrics were requested (no -SkipMetrics) but cannot be collected. Re-authenticate (Connect-AzAccount) or pass -appid/-secret/-tenant, then re-run. The rest of the inventory will continue.') -Severity 'Error'
+                # Under -RunAllSubs only what Run-AllSubscriptions.ps1 takes: no
+                # service principal options.
+                Write-Log -Message ('Metrics: SKIPPED - could not establish a usable Azure context/token after one reconnect attempt. Metrics were requested (no -SkipMetrics) but cannot be collected. Re-authenticate (Connect-AzAccount){0}, then re-run. The rest of the inventory will continue.' -f $(if ($RunAllSubs.IsPresent) { '' } else { ' or pass -Appid/-Secret/-TenantID' })) -Severity 'Error'
 
                 $Global:AzMetrics = New-Object PSObject
                 $Global:AzMetrics | Add-Member -MemberType NoteProperty -Name Metrics -Value NotSet
@@ -2629,7 +2633,8 @@ function ExecuteInventoryProcessing()
 
         if (-not (Test-DataPlaneAuthReady -Phase 'Consumption'))
         {
-            Write-Log -Message ('Consumption: SKIPPED - could not establish a usable Azure context/token after one reconnect attempt. Consumption was requested (no -SkipConsumption) but cannot be collected. Re-authenticate (Connect-AzAccount) or pass -appid/-secret/-tenant, then re-run. The rest of the inventory will continue.') -Severity 'Error'
+            # Under -RunAllSubs only what Run-AllSubscriptions.ps1 takes, as for metrics.
+            Write-Log -Message ('Consumption: SKIPPED - could not establish a usable Azure context/token after one reconnect attempt. Consumption was requested (no -SkipConsumption) but cannot be collected. Re-authenticate (Connect-AzAccount){0}, then re-run. The rest of the inventory will continue.' -f $(if ($RunAllSubs.IsPresent) { '' } else { ' or pass -Appid/-Secret/-TenantID' })) -Severity 'Error'
 
             if ($null -eq $Global:ConsumptionRecordCount) { $Global:ConsumptionRecordCount = 0 }
             if ($null -eq $Global:ConsumptionFailedSubs) { $Global:ConsumptionFailedSubs = @() }

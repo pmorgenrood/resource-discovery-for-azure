@@ -3743,6 +3743,10 @@ $ConsumptionAuthSkipped = @(
 ) | Where-Object { $_.Id -eq '(auth)' }
 if ($ConsumptionAuthSkipped.Count -gt 0) { $AuthSkippedPhases += 'Consumption' }
 $AuthSkipped = $AuthSkippedPhases.Count -gt 0
+# How the lines of a phase skipped for the sign-in (Metrics Auth Failures and
+# FAILED (auth)) say to sign in again: a run with -DeviceLogin signs in with a
+# device code, so they name that sign-in and not the switch.
+$SignInAgainHow = if ($DeviceLogin) { 'Connect-AzAccount -Tenant {0} -UseDeviceAuthentication' -f $TenantID } else { 'Connect-AzAccount -Tenant {0}, or pass -DeviceLogin to sign in with a device code' -f $TenantID }
 $CollectorsFailed = @($Global:CollectorFailures).Count -gt 0
 
 # Whether a run that continues this one is safe (Get-ContinueUnsafe, one call
@@ -4510,8 +4514,8 @@ if ($MetricsFailures.Count -gt 0)
     {
         Write-Host ("  Reason: {0}" -f $FirstMsg) -ForegroundColor Yellow
     }
-    if ($ContinueUnsafe) { Write-Host '  Re-authenticate (Connect-AzAccount) or pass -appid/-secret/-tenant, then start a new run with -Fresh.' -ForegroundColor Yellow }
-    else { Write-Host "  Re-authenticate (Connect-AzAccount) or pass -appid/-secret/-tenant, then re-run." -ForegroundColor Yellow }
+    if ($ContinueUnsafe) { Write-Host ("  Sign in again ({0}), then start a new run with -Fresh." -f $SignInAgainHow) -ForegroundColor Yellow }
+    else { Write-Host ("  Sign in again ({0}), then run the same command without -Fresh or -ResumeFailedOnly, with -Resume." -f $SignInAgainHow) -ForegroundColor Yellow }
     Write-Host "  Note: the metrics sheet in the output report will be empty for these subscriptions." -ForegroundColor Yellow
     Write-Host ""
 }
@@ -5069,8 +5073,8 @@ if ($AuthSkippedPhases.Count -gt 0)
     Write-Host ("Could not collect: {0}" -f ($AuthSkippedPhases -join ' and ')) -ForegroundColor Red
     Write-Host "Reason: no usable Azure context/token (even after one reconnect attempt)." -ForegroundColor Red
     Write-Host "These were requested (no matching -Skip switch) but returned no data." -ForegroundColor Red
-    if ($ContinueUnsafe) { Write-Host 'Fix: run Connect-AzAccount (or pass -appid/-secret/-tenant), then start a new run with -Fresh.' -ForegroundColor Red }
-    else { Write-Host "Fix: run Connect-AzAccount (or pass -appid/-secret/-tenant), then re-run." -ForegroundColor Red }
+    if ($ContinueUnsafe) { Write-Host ("Fix: sign in again ({0}), then start a new run with -Fresh." -f $SignInAgainHow) -ForegroundColor Red }
+    else { Write-Host ("Fix: sign in again ({0}), then run the same command without -Fresh or -ResumeFailedOnly, with -Resume." -f $SignInAgainHow) -ForegroundColor Red }
     Write-Host "The rest of the inventory completed and the report was still produced." -ForegroundColor Yellow
     Write-Host "=========================================================" -ForegroundColor Red
 }
