@@ -60,13 +60,41 @@ foreach ($Name in 'LoginSession', 'CheckPowerShell')
 function global:Log([string]$Line) { Add-Content -LiteralPath $Global:CallLog -Value $Line }
 function global:Resolve-SimTenant([string]$T) { if ($Global:Sim.Domains -and $Global:Sim.Domains.ContainsKey($T)) { return $Global:Sim.Domains[$T] } return $T }
 function global:Test-RdaInteractiveSession { $Global:Interactive }
-function global:Write-Log { param($Message, $Severity) Write-Output ('{0}: {1}' -f $Severity, $Message) }
+# On the host, as the tool's own Write-Log: a line on the output stream would join
+# the value of the function that logs it.
+function global:Write-Log { param($Message, $Severity) Write-Host ('{0}: {1}' -f $Severity, $Message) }
 function global:Read-Host { param($Prompt) Log 'Read-Host'; if ($Global:Answers.Count -gt 0) { $Global:Answers.Dequeue() } else { '' } }
 function global:az { Log ('az ' + ($args -join ' ')) }
 function global:Get-CloudDrive { if ($Global:Sim.CloudShell) { [pscustomobject]@{ Name = 'clouddrive' } } else { throw 'not Cloud Shell' } }
+# PoolSignIn: Connect-AzAccount is a compiled cmdlet (the module at that path),
+# which Invoke-RdaBoundedCommand runs in another runspace with its time limit, as
+# it runs Az's own. What it signs in to is kept for the whole process (static
+# fields), as Az keeps its context, and the stand-ins here read it from there.
+# It logs each call with the runspace it ran in; this runspace is logged first.
+if ($S.PoolSignIn)
+{
+    $env:RDA_POOL_CALL_LOG = $CallLog
+    $env:RDA_POOL_HOLD_MS = [string][int]$S.PoolHoldMs
+    Import-Module -Name $S.PoolSignIn
+    Log ('main runspace ' + [runspace]::DefaultRunspace.InstanceId)
+    function global:Sync-PoolSignIn
+    {
+        $Signed = [RdaPoolSignInTest.SignInState]::Tenant
+        if ([string]::IsNullOrEmpty($Signed)) { return }
+        $Global:Sim.PsTenant = $Signed
+        $Global:Sim.PsReach = @($Signed)
+        $Global:Sim.AccountType = [RdaPoolSignInTest.SignInState]::AccountType
+        $Global:Sim.AccountId = [RdaPoolSignInTest.SignInState]::AccountId
+        $Global:Sim.PsTokenOk = $true
+    }
+}
+else { function global:Sync-PoolSignIn { } }
+# SignInSeconds: the time limit of a sign-in that needs no person, for this case.
+if ($S.SignInSeconds) { $SignInSeconds = [double]$S.SignInSeconds; function Get-RdaUnattendedSignInSeconds { $SignInSeconds } }
 function global:Get-AzContext
 {
     [CmdletBinding()] param()
+    Sync-PoolSignIn
     if (-not $Global:Sim.PsTenant) { return $null }
     [pscustomobject]@{
         Account     = [pscustomobject]@{ Id = $Global:Sim.AccountId; Type = $Global:Sim.AccountType }
@@ -77,15 +105,25 @@ function global:Get-AzContext
 function global:Get-AzAccessToken
 {
     [CmdletBinding()] param([string]$TenantId, [string]$ResourceUrl)
+    Sync-PoolSignIn
     $T = Resolve-SimTenant $TenantId
     Log ('probe ' + $T)
+    # ProbeTimesOut: the token check runs out of its time limit (the bounded call's
+    # own mark); ProbeTimesOutFor: only for those tenants.
+    if ($Global:Sim.ProbeTimesOut -or ($Global:Sim.ProbeTimesOutFor -and $T -in @($Global:Sim.ProbeTimesOutFor))) { $Timeout = [System.TimeoutException]::new('Get-AzAccessToken did not answer within 120 s'); $Timeout.Data['RdaBoundedTimeout'] = $true; throw $Timeout }
     if ($Global:Sim.PsTenant -and $Global:Sim.PsTokenOk -and $T -in @($Global:Sim.PsReach)) { return [pscustomobject]@{ Token = 'token'; TenantId = $T } }
     throw 'Unable to acquire token for tenant. User interaction is required.'
 }
+# The network wait finds Azure answering at once.
+function global:Wait-RdaNetworkRecovery { param($Activity, $Exception, $BudgetSeconds) Log 'network wait'; $true }
+if (-not $S.PoolSignIn) {
 function global:Connect-AzAccount
 {
     [CmdletBinding()] param([string]$Tenant, [switch]$Identity, [switch]$UseDeviceAuthentication, [switch]$ServicePrincipal, [pscredential]$Credential, [string]$Scope)
-    Log ('Connect-AzAccount' + $(if ($ServicePrincipal) { ' -ServicePrincipal' }) + $(if ($Identity) { ' -Identity' }) + $(if ($UseDeviceAuthentication) { ' -UseDeviceAuthentication' }) + $(if ($Tenant) { ' -Tenant ' + $Tenant }) + $(if ($Scope) { ' -Scope ' + $Scope }))
+    # ' (bounded)': called through the time-limited call helper (a function
+    # defined as Global:<name> can show with that prefix on the call stack).
+    $Bounded = @(Get-PSCallStack | Where-Object { $_.FunctionName -match '^(Global:)?Invoke-RdaBoundedCommand$' }).Count -gt 0
+    Log ('Connect-AzAccount' + $(if ($ServicePrincipal) { ' -ServicePrincipal' }) + $(if ($Identity) { ' -Identity' }) + $(if ($UseDeviceAuthentication) { ' -UseDeviceAuthentication' }) + $(if ($Tenant) { ' -Tenant ' + $Tenant }) + $(if ($Scope) { ' -Scope ' + $Scope }) + $(if ($Bounded) { ' (bounded)' }))
     if ($Global:Sim.ConnectThrows) { throw 'AADSTS7000215: Invalid client secret provided.' }
     if ($Global:Sim.ConnectLeavesContext) { return }
     $T = Resolve-SimTenant $Tenant
@@ -94,6 +132,9 @@ function global:Connect-AzAccount
     $Global:Sim.AccountType = if ($ServicePrincipal) { 'ServicePrincipal' } elseif ($Identity) { 'ManagedService' } else { 'User' }
     $Global:Sim.AccountId = if ($ServicePrincipal) { $Credential.UserName } elseif ($Identity) { 'managed-identity' } else { 'signed-in' }
     $Global:Sim.PsTokenOk = -not $Global:Sim.ConnectNoToken
+    # ProbeAnswersAfterSignIn: the token check that got no answer before answers after it.
+    if ($Global:Sim.ProbeAnswersAfterSignIn) { $Global:Sim.ProbeTimesOut = $false }
+}
 }
 function global:Disconnect-AzAccount { Log 'Disconnect-AzAccount' }
 function global:Set-AzContext
@@ -140,6 +181,8 @@ if ($S.Entry -eq 'CloudShell')
 else
 {
     $Global:RdaSessionInitialized = $true
+    # A direct run, as ResourceInventory.ps1 marks it before it signs in.
+    $Global:RdaDirectRun = $true
     LoginSession
 }
 Log ('context ' + $Global:Sim.PsTenant + ' ' + $Global:Sim.AccountType)
@@ -152,7 +195,7 @@ exit 0
     # Answers (for Read-Host) and the simulated sign-in state.
     function Invoke-SignIn
     {
-        param([string]$Entry = 'LoginSession', [hashtable]$Params = @{}, [bool]$Interactive = $true, [string[]]$Answers = @(), [hashtable]$Sim)
+        param([string]$Entry = 'LoginSession', [hashtable]$Params = @{}, [bool]$Interactive = $true, [string[]]$Answers = @(), [hashtable]$Sim, [string]$PoolSignIn = '', [int]$PoolHoldMs = 0, [double]$SignInSeconds = 0)
         $Base = @{
             PsTenant = $null; PsTokenOk = $true; PsReach = @(); AccountType = 'User'; AccountId = 'cached-user'
             HomeTenant = $script:TenantA; Tenants = @($script:TenantA); CloudShell = ($Entry -eq 'CloudShell')
@@ -162,7 +205,7 @@ exit 0
         $Id = [guid]::NewGuid().ToString('N').Substring(0, 8)
         $ScenarioFile = Join-Path $TestDrive ('scenario-' + $Id + '.json')
         $CallLog = Join-Path $TestDrive ('calls-' + $Id + '.log')
-        @{ Entry = $Entry; Params = $Params; Interactive = $Interactive; Answers = @($Answers); Sim = $Base } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $ScenarioFile -Encoding utf8
+        @{ Entry = $Entry; Params = $Params; Interactive = $Interactive; Answers = @($Answers); Sim = $Base; PoolSignIn = $PoolSignIn; PoolHoldMs = $PoolHoldMs; SignInSeconds = $SignInSeconds } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $ScenarioFile -Encoding utf8
         $Output = & (Join-Path $PSHOME 'pwsh') -NoProfile -NonInteractive -File $script:Harness -Root $script:RepoRoot -ScenarioFile $ScenarioFile -CallLog $CallLog *>&1 | Out-String
         $Code = $LASTEXITCODE
         $Calls = if (Test-Path -LiteralPath $CallLog) { @(Get-Content -LiteralPath $CallLog) } else { @() }
@@ -183,6 +226,71 @@ exit 0
 
     $script:Sp = @{ TenantID = $script:TenantA; Appid = $script:AppId; Secret = $true }
     $script:Mi = @{ TenantID = $script:TenantA; UseManagedIdentity = $true }
+
+    # The compiled Connect-AzAccount of the PoolSignIn cases: a cmdlet, so
+    # Invoke-RdaBoundedCommand runs it in another runspace of the process. It waits
+    # RDA_POOL_HOLD_MS (and ends when told to stop), then keeps what it signed in
+    # to in static fields, which every runspace of the process reads.
+    $script:PoolSignIn = Join-Path $TestDrive 'RdaPoolSignInTest.dll'
+    Add-Type -OutputAssembly $script:PoolSignIn -OutputType Library -TypeDefinition @'
+namespace RdaPoolSignInTest
+{
+    using System;
+    using System.Management.Automation;
+    public static class SignInState
+    {
+        public static string Tenant;
+        public static string AccountType;
+        public static string AccountId;
+    }
+    [Cmdlet(VerbsCommunications.Connect, "AzAccount")]
+    public class ConnectAzAccountCommand : PSCmdlet
+    {
+        private volatile bool stopping;
+        [Parameter] public string Tenant { get; set; }
+        [Parameter] public SwitchParameter ServicePrincipal { get; set; }
+        [Parameter] public SwitchParameter Identity { get; set; }
+        [Parameter] public SwitchParameter UseDeviceAuthentication { get; set; }
+        [Parameter] public PSCredential Credential { get; set; }
+        [Parameter] public string Scope { get; set; }
+        protected override void ProcessRecord()
+        {
+            string runspace = System.Management.Automation.Runspaces.Runspace.DefaultRunspace.InstanceId.ToString();
+            string kind = ServicePrincipal.IsPresent ? " -ServicePrincipal" : (Identity.IsPresent ? " -Identity" : "");
+            System.IO.File.AppendAllText(Environment.GetEnvironmentVariable("RDA_POOL_CALL_LOG"), "pool Connect-AzAccount" + kind + " runspace " + runspace + Environment.NewLine);
+            int hold = 0;
+            int.TryParse(Environment.GetEnvironmentVariable("RDA_POOL_HOLD_MS"), out hold);
+            DateTime until = DateTime.UtcNow.AddMilliseconds(hold);
+            while (DateTime.UtcNow < until && !stopping) { System.Threading.Thread.Sleep(50); }
+            if (stopping) { return; }
+            SignInState.Tenant = Tenant;
+            SignInState.AccountType = ServicePrincipal.IsPresent ? "ServicePrincipal" : (Identity.IsPresent ? "ManagedService" : "User");
+            SignInState.AccountId = ServicePrincipal.IsPresent ? Credential.UserName : (Identity.IsPresent ? "managed-identity" : "signed-in");
+        }
+        protected override void StopProcessing() { stopping = true; }
+    }
+}
+'@
+    # The runspace this run's own code runs in, and the ones the pool sign-ins ran in.
+    function script:Get-PoolRunspaces
+    {
+        param($Run)
+        [pscustomobject]@{
+            Main  = @($Run.Calls | Where-Object { $_ -like 'main runspace *' } | ForEach-Object { ($_ -split ' ')[-1] })
+            Calls = @($Run.Calls | Where-Object { $_ -like 'pool Connect-AzAccount*' })
+            Pool  = @($Run.Calls | Where-Object { $_ -like 'pool Connect-AzAccount*' } | ForEach-Object { ($_ -split ' ')[-1] })
+        }
+    }
+}
+
+Describe 'The time limit of a sign-in that needs no person' {
+
+    BeforeAll { . (Join-Path $script:RepoRoot 'Functions/Common.Functions.ps1') }
+
+    It 'is the length of the whole network wait, far above a token check''s limit, so a slow but healthy sign-in is not stopped' {
+        Get-RdaUnattendedSignInSeconds | Should -Be 600
+        Get-RdaUnattendedSignInSeconds | Should -BeGreaterThan (Get-RdaCallTimeoutSeconds -Kind Graph)
+    }
 }
 
 Describe 'Service principal and managed identity never fall back to a cached user' {
@@ -233,6 +341,93 @@ Describe 'Service principal and managed identity never fall back to a cached use
         $script:Run.ExitCode | Should -Be 0
         $script:Run.Context | Should -Be ('context {0} ServicePrincipal' -f $script:TenantA)
         $script:Run.Subscriptions | Should -Be ('subscriptions {0}' -f $script:TenantA)
+    }
+
+    It 'signs in as the <What> with a time limit, since no person takes part' -ForEach @(
+        @{ What = 'service principal'; Key = 'Sp' }
+        @{ What = 'managed identity'; Key = 'Mi' }
+    ) {
+        $script:Run = Invoke-SignIn -Params $(if ($Key -eq 'Sp') { $script:Sp } else { $script:Mi }) -Sim @{}
+
+        $script:Run.ExitCode | Should -Be 0
+        $script:Run.Connects.Count | Should -Be 1
+        $script:Run.Connects[0] | Should -Match ' \(bounded\)$' -Because 'the sign-in goes through Invoke-RdaBoundedCommand'
+    }
+
+    It 'signs in as the <What> through the runspace pool when Connect-AzAccount is a cmdlet, and this runspace reads the sign-in it made' -ForEach @(
+        @{ What = 'service principal'; Key = 'Sp'; Flag = '-ServicePrincipal'; Type = 'ServicePrincipal' }
+        @{ What = 'managed identity'; Key = 'Mi'; Flag = '-Identity'; Type = 'ManagedService' }
+    ) {
+        $script:Run = Invoke-SignIn -Params $(if ($Key -eq 'Sp') { $script:Sp } else { $script:Mi }) -Sim @{} -PoolSignIn $script:PoolSignIn
+
+        $script:Run.ExitCode | Should -Be 0 -Because $script:Run.Output
+        $Runspaces = Get-PoolRunspaces -Run $script:Run
+        $Runspaces.Calls | Should -HaveCount 1
+        $Runspaces.Calls[0] | Should -BeLike ('pool Connect-AzAccount {0} runspace *' -f $Flag)
+        $Runspaces.Main | Should -HaveCount 1
+        $Runspaces.Pool[0] | Should -Not -Be $Runspaces.Main[0] -Because 'the cmdlet ran in the pool, not in the run''s own runspace'
+        $script:Run.Context | Should -Be ('context {0} {1}' -f $script:TenantA, $Type) -Because 'the sign-in made in the pool is the one the run reads (one context per process)'
+    }
+
+    It 'stops a service principal sign-in that does not answer within its time limit, after one more try, with exit 1' {
+        $Started = Get-Date
+        $script:Run = Invoke-SignIn -Params $script:Sp -Sim @{} -PoolSignIn $script:PoolSignIn -PoolHoldMs 60000 -SignInSeconds 2
+
+        $script:Run.ExitCode | Should -Be 1 -Because $script:Run.Output
+        ((Get-Date) - $Started).TotalSeconds | Should -BeLessThan 45 -Because 'the sign-in is given up at its limit, not waited for'
+        (Get-PoolRunspaces -Run $script:Run).Calls | Should -HaveCount 2 -Because 'a call that ran out of its time limit is tried once more'
+        $script:Run.Output | Should -Match 'Connect-AzAccount did not answer within 2 s'
+        $script:Run.Returned | Should -BeFalse
+        $script:Run.Listed.Count | Should -Be 0
+    }
+}
+
+Describe 'A token check that gets no answer starts no sign-in' {
+
+    AfterEach { $script:Run.AzCalls.Count | Should -Be 0 }
+
+    It 'stops with exit 1 and the no-answer line, without a sign-in, when the cached sign-in''s token check gets no answer in a session with no console' {
+        $script:Run = Invoke-SignIn -Interactive $false -Params @{ TenantID = $script:TenantA } -Sim @{ PsTenant = $script:TenantA; ProbeTimesOut = $true }
+
+        $script:Run.ExitCode | Should -Be 1
+        $script:Run.Connects.Count | Should -Be 0 -Because 'a sign-in would wait on the same sign-in address with no time limit'
+        $script:Run.Returned | Should -BeFalse
+        $script:Run.Output | Should -Match ('the token check for tenant {0} got no answer in time, so no sign-in is started' -f [regex]::Escape($script:TenantA))
+        $script:Run.Output | Should -Match 'then run the same ResourceInventory\.ps1 command again\.'
+    }
+
+    It 'signs in, with a warning, when that check gets no answer in a session with a console: a person is there to stop a sign-in that waits' {
+        $script:Run = Invoke-SignIn -Params @{ TenantID = $script:TenantA } -Sim @{ PsTenant = $script:TenantA; ProbeTimesOut = $true; ProbeAnswersAfterSignIn = $true }
+
+        $script:Run.ExitCode | Should -Be 0 -Because $script:Run.Output
+        $script:Run.Connects | Should -Be @(('Connect-AzAccount -Tenant {0}' -f $script:TenantA))
+        $script:Run.Output | Should -Match ('Warning: Az PowerShell: the token check for tenant {0} got no answer in time; signing in, since this session has a console: if the sign-in waits too, stop it \(Ctrl\+C\)' -f [regex]::Escape($script:TenantA))
+        $script:Run.Subscriptions | Should -Be ('subscriptions {0}' -f $script:TenantA)
+    }
+
+    It 'stops with exit 1 and the after-sign-in line, with no second sign-in, when the check after that sign-in gets no answer too' {
+        $script:Run = Invoke-SignIn -Params @{ TenantID = $script:TenantA } -Sim @{ PsTenant = $script:TenantA; ProbeTimesOut = $true }
+
+        $script:Run.ExitCode | Should -Be 1
+        $script:Run.Connects.Count | Should -Be 1 -Because 'one sign-in, never a second'
+        $script:Run.Output | Should -Match ('the token check for tenant {0} after the sign-in got no answer in time, so the sign-in cannot be checked and no second sign-in is started; stopping' -f [regex]::Escape($script:TenantA))
+        $script:Run.Returned | Should -BeFalse
+    }
+
+    It 'checks only the tenant asked for: a cached sign-in on another tenant whose check would get no answer is not checked' {
+        $script:Run = Invoke-SignIn -Interactive $false -Params @{ TenantID = $script:TenantB } -Sim @{ PsTenant = $script:TenantA; PsReach = @($script:TenantA, $script:TenantB); ProbeTimesOutFor = @($script:TenantA) }
+
+        $script:Run.ExitCode | Should -Be 0 -Because $script:Run.Output
+        $script:Run.Calls | Should -Not -Contain ('probe {0}' -f $script:TenantA)
+        $script:Run.Connects.Count | Should -Be 0
+        $script:Run.Context | Should -Be ('context {0} User' -f $script:TenantB)
+    }
+
+    It 'signs in to a user tenant with no time limit: a person takes part' {
+        $script:Run = Invoke-SignIn -Params @{ TenantID = $script:TenantA } -Sim @{}
+
+        $script:Run.ExitCode | Should -Be 0
+        $script:Run.Connects | Should -Be @(('Connect-AzAccount -Tenant {0}' -f $script:TenantA))
     }
 }
 

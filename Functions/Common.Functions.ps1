@@ -2491,7 +2491,17 @@ function Get-AzPsSignedInTenant
     }
 }
 
-# Probe whether Az PowerShell can silently acquire a token for $TenantID.
+# What a silent token check for tenant $Tenant (the context's tenant when
+# $Tenant is empty) found. The check is Get-AzAccessToken, which needs no
+# person and has no time limit of its own
+# (https://learn.microsoft.com/en-us/powershell/module/az.accounts/get-azaccesstoken),
+# run with a time limit and the network wait (Invoke-RdaBoundedAzCall). Kind:
+#  'Ok'         a token came back, with no warning but the known harmless ones;
+#  'Unanswered' no answer came: the check ran out of its time limit, or the
+#               network did not carry it, after the waits of the bounded call
+#               (Test-RdaBoundedTimeout, Test-RdaNetworkFailure);
+#  'Refused'    any other failure: an error, a warning, or no token.
+# Text is the error or the warnings, for the caller to read.
 # Get-AzAccessToken in this configuration emits a non-terminating warning
 # instead of throwing on token-acquisition failure, so we capture warnings
 # explicitly and treat any warning as a failure signal in addition to
@@ -2499,34 +2509,108 @@ function Get-AzPsSignedInTenant
 # deprecation banner as a failure - that warning fires on every successful
 # call now that the SecureString-output cmdlet is the recommended path,
 # and ignoring it lets users on the new module version skip re-auth.
-function Test-AzPsTokenSilent
+function Get-AzPsTokenProbe
 {
-    param([Parameter(Mandatory = $true)][string]$Tenant)
-    $Warnings = @()
+    param([string]$Tenant)
+    $Warnings = [System.Collections.Generic.List[object]]::new()
+    $Parameters = @{}
+    if (-not [string]::IsNullOrWhiteSpace($Tenant)) { $Parameters['TenantId'] = $Tenant }
     try
     {
-        $Warnings = [System.Collections.Generic.List[object]]::new()
-        $Token = Invoke-RdaBoundedAzCall -CommandName 'Get-AzAccessToken' -Parameters @{ TenantId = $Tenant } -Warnings $Warnings -Activity 'a token check'
-        if ($null -eq $Token -or [string]::IsNullOrWhiteSpace($Token.Token)) { return $false }
-        # Filter out known-benign warnings before deciding the call failed.
-        # Az.Accounts >= 4.x emits a deprecation banner about the plain-string
-        # output every time the cmdlet returns successfully; treating that as
-        # failure forces users to re-authenticate every run.
-        $RealWarnings = @($Warnings | Where-Object {
-                $Msg = $_.Message
-                -not (
-                    $Msg -match 'Get-AzAccessToken\s*:?\s*Upcoming breaking changes' -or
-                    $Msg -match 'AsSecureString' -or
-                    $Msg -match 'plain string token output is deprecated'
-                )
-            })
-        if ($RealWarnings.Count -gt 0) { return $false }
-        return $true
+        $Token = Invoke-RdaBoundedAzCall -CommandName 'Get-AzAccessToken' -Parameters $Parameters -Warnings $Warnings -Activity 'a token check'
     }
     catch
     {
-        return $false
+        $Failure = $_.Exception
+        $Kind = if ((Test-RdaBoundedTimeout -Exception $Failure) -or (Test-RdaNetworkFailure -Exception $Failure)) { 'Unanswered' } else { 'Refused' }
+        return [pscustomobject]@{ Kind = $Kind; Text = [string]$Failure.Message }
     }
+    # Filter out known-benign warnings before deciding the call failed.
+    # Az.Accounts >= 4.x emits a deprecation banner about the plain-string
+    # output every time the cmdlet returns successfully; treating that as
+    # failure forces users to re-authenticate every run.
+    $RealWarnings = @($Warnings | Where-Object {
+            $Msg = $_.Message
+            -not (
+                $Msg -match 'Get-AzAccessToken\s*:?\s*Upcoming breaking changes' -or
+                $Msg -match 'AsSecureString' -or
+                $Msg -match 'plain string token output is deprecated'
+            )
+        })
+    $WarningText = [string](@($RealWarnings | ForEach-Object { [string]$_.Message }) -join ' ')
+    if ($RealWarnings.Count -gt 0) { return [pscustomobject]@{ Kind = 'Refused'; Text = $WarningText } }
+    if ($null -eq $Token -or [string]::IsNullOrWhiteSpace($Token.Token)) { return [pscustomobject]@{ Kind = 'Refused'; Text = 'no token came back' } }
+    return [pscustomobject]@{ Kind = 'Ok'; Text = '' }
+}
+
+# Probe whether Az PowerShell can silently acquire a token for $TenantID
+# (Get-AzPsTokenProbe gives a token).
+function Test-AzPsTokenSilent
+{
+    param([Parameter(Mandatory = $true)][string]$Tenant)
+    return ((Get-AzPsTokenProbe -Tenant $Tenant).Kind -eq 'Ok')
+}
+
+# The host of the Microsoft Entra sign-in address of the context's cloud: its
+# ActiveDirectoryAuthority, login.microsoftonline.com in the public cloud and
+# another host in Azure China or Azure Government
+# (https://learn.microsoft.com/en-us/powershell/module/az.accounts/get-azenvironment).
+# Get-AzContext reads this process's context and asks no service. With no
+# context that names one, the public cloud's, said as such.
+function Get-RdaSignInAddress
+{
+    $Context = try { Get-AzContext -ErrorAction Stop } catch { $null }
+    $Authority = $null
+    if ($null -ne $Context -and $null -ne $Context.PSObject.Properties['Environment'] -and $null -ne $Context.Environment -and $null -ne $Context.Environment.PSObject.Properties['ActiveDirectoryAuthority'])
+    {
+        $Authority = [string]$Context.Environment.ActiveDirectoryAuthority
+    }
+    $Uri = $null
+    if (-not [string]::IsNullOrWhiteSpace($Authority) -and [System.Uri]::TryCreate($Authority, [System.UriKind]::Absolute, [ref]$Uri)) { return $Uri.Host }
+    return 'login.microsoftonline.com in the public cloud'
+}
+
+# The stop line for a silent token check that got no answer (Get-AzPsTokenProbe
+# Kind 'Unanswered') while the network wait still found Azure: no sign-in is
+# started, since a sign-in asks the same sign-in address for its token and
+# Connect-AzAccount has no time limit
+# (https://learn.microsoft.com/en-us/powershell/module/az.accounts/connect-azaccount).
+# -AfterSignIn: the check after the run's one sign-in, which starts no second one.
+# A direct run names its own command ($Global:RdaDirectRun).
+function Get-RdaSignInUnansweredLine
+{
+    param([string]$Tenant, [switch]$AfterSignIn)
+    $Again = if ([bool](Get-Variable -Name 'RdaDirectRun' -Scope Global -ValueOnly -ErrorAction SilentlyContinue)) { 'run the same ResourceInventory.ps1 command again' } else { 'run the same command again' }
+    $What = if ($AfterSignIn) { 'after the sign-in got no answer in time, so the sign-in cannot be checked and no second sign-in is started' } else { 'got no answer in time, so no sign-in is started (it would wait on the same sign-in address with no time limit)' }
+    return ("Az PowerShell: the token check for tenant {0} {1}; stopping. Check that this machine reaches the Microsoft Entra sign-in address ({2}) through its proxy and firewall, then {3}." -f [string]($Tenant), $What, (Get-RdaSignInAddress), $Again)
+}
+
+# The time limit of a sign-in that needs no person (Connect-AzAccount
+# -ServicePrincipal or -Identity), and of its reconnect: 600 s, the length of the
+# whole network wait (Wait-RdaNetworkRecovery). Such a sign-in asks for a token
+# and lists the subscriptions the identity sees to fill its contexts (25 of them by
+# default: -MaxContextPopulation,
+# https://learn.microsoft.com/en-us/powershell/module/az.accounts/connect-azaccount),
+# a few calls that each take seconds while the service answers. A slow one (a
+# principal that sees very many subscriptions, a slow managed identity endpoint)
+# stays far under the limit; one still running after 10 minutes waits on an answer
+# that is not coming. The bounded call tries it at most twice
+# (Invoke-RdaBoundedAzCall), so a sign-in that never answers stops the run after
+# about 20 minutes (docs/network-resilience.md).
+function Get-RdaUnattendedSignInSeconds
+{
+    return 600
+}
+
+# A sign-in or reconnect that needs no person ($Parameters for Connect-AzAccount
+# with ServicePrincipal or Identity), with its time limit
+# (Get-RdaUnattendedSignInSeconds) and the network wait. It sets this process's
+# context, so it is not handed this runspace's context (-ChangesProcessContext).
+# Throws what the sign-in throws, and the time limit.
+function Invoke-RdaUnattendedSignIn
+{
+    param([Parameter(Mandatory = $true)][hashtable]$Parameters, [string]$Activity = 'the sign-in')
+    $null = Invoke-RdaBoundedAzCall -CommandName 'Connect-AzAccount' -Parameters $Parameters -ChangesProcessContext -Activity $Activity -TimeoutSeconds (Get-RdaUnattendedSignInSeconds)
 }
 
 # The sign-in gate of Run-AllSubscriptions.ps1, before it starts
@@ -2543,18 +2627,24 @@ function Test-AzPsTokenSilent
 # The token check waits for the network (Invoke-RdaBoundedAzCall). When that
 # wait has given up (Test-RdaNetworkDown), no sign-in is started: Connect-AzAccount
 # has no time limit and would wait on the same lost network. It throws the
-# up-front network stop line (Get-RdaUpFrontNetworkStopLine) instead.
+# up-front network stop line (Get-RdaUpFrontNetworkStopLine) instead. A token
+# check that got no answer while Azure itself still answered (Kind 'Unanswered')
+# starts no sign-in either, before or after the one sign-in: it throws the
+# no-answer stop line (Get-RdaSignInUnansweredLine). The sign-in itself, where a
+# person signs in, has no time limit (docs/network-resilience.md, Limits).
 function Connect-RdaWrapperSession
 {
     param([Parameter(Mandatory = $true)][string]$TenantID, [switch]$DeviceLogin)
 
     $PsTenant = Get-AzPsSignedInTenant
-    if ($PsTenant -eq $TenantID -and (Test-AzPsTokenSilent -Tenant $TenantID))
+    $Probe = if ($PsTenant -eq $TenantID) { Get-AzPsTokenProbe -Tenant $TenantID } else { $null }
+    if ($null -ne $Probe -and $Probe.Kind -eq 'Ok')
     {
         Write-Host ("Existing session detected for tenant {0} (token probe ok); skipping interactive login." -f $TenantID) -ForegroundColor Green
         return
     }
     if (Test-RdaNetworkDown) { throw (Get-RdaUpFrontNetworkStopLine) }
+    if ($null -ne $Probe -and $Probe.Kind -eq 'Unanswered') { throw (Get-RdaSignInUnansweredLine -Tenant $TenantID) }
 
     if ($null -eq $PsTenant)
     {
@@ -2578,10 +2668,11 @@ function Connect-RdaWrapperSession
     if ($DeviceLogin) { Connect-AzAccount -Tenant $TenantID -UseDeviceAuthentication -ErrorAction Stop | Out-Null }
     else { Connect-AzAccount -Tenant $TenantID -ErrorAction Stop | Out-Null }
 
-    if (-not (Test-AzPsTokenSilent -Tenant $TenantID))
-    {
-        throw ("Az PowerShell sign-in to tenant {0} did not give a usable token; stopping instead of prompting again. Run 'Connect-AzAccount -Tenant {0}' yourself, complete any MFA or Conditional Access prompt, then re-run (or pass -DeviceLogin)." -f $TenantID)
-    }
+    $After = Get-AzPsTokenProbe -Tenant $TenantID
+    if ($After.Kind -eq 'Ok') { return }
+    if (Test-RdaNetworkDown) { throw (Get-RdaUpFrontNetworkStopLine) }
+    if ($After.Kind -eq 'Unanswered') { throw (Get-RdaSignInUnansweredLine -Tenant $TenantID -AfterSignIn) }
+    throw ("Az PowerShell sign-in to tenant {0} did not give a usable token; stopping instead of prompting again. Run 'Connect-AzAccount -Tenant {0}' yourself, complete any MFA or Conditional Access prompt, then re-run (or pass -DeviceLogin)." -f $TenantID)
 }
 
 # The per-subscription count line, shared by the wrapper, the stream worker and

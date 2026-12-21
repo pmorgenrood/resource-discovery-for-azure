@@ -143,6 +143,48 @@ Describe 'Connect-RdaWrapperSession' {
         Should -Invoke Write-Host -Times 0 -Exactly -ParameterFilter { ([string]$Object).Contains('re-authenticating', [System.StringComparison]::Ordinal) }
     }
 
+    It 'starts no sign-in, and throws the no-answer stop line, when the token check got no answer in time while Azure answered' {
+        $script:Sim.Tenant = $script:Tenant
+        # The token check runs out of its time limit twice (the bounded call repeats it
+        # once), and each network wait finds Azure answering.
+        Mock Get-AzAccessToken { $Timeout = [System.TimeoutException]::new('Get-AzAccessToken did not answer within 120 s'); $Timeout.Data['RdaBoundedTimeout'] = $true; throw $Timeout }
+        Mock Wait-RdaNetworkRecovery { $true }
+
+        $Message = ({ Connect-RdaWrapperSession -TenantID $script:Tenant } | Should -Throw -PassThru).Exception.Message
+
+        $Message | Should -BeLike ('Az PowerShell: the token check for tenant {0} got no answer in time, so no sign-in is started*' -f $script:Tenant)
+        $Message | Should -Match 'login\.microsoftonline\.com' -Because 'it names the address to check'
+        $Message | Should -Match 'then run the same command again\.$'
+        Should -Invoke Connect-AzAccount -Times 0 -Exactly -Because 'a sign-in would wait on the same address with no time limit'
+        Should -Invoke Get-AzAccessToken -Times 2 -Exactly
+    }
+
+    It 'throws the no-answer stop line, and prompts no second time, when the token check after the sign-in got no answer' {
+        Mock Connect-AzAccount { $script:Sim.Tenant = $Tenant; $script:Sim.Answer = $false }
+        $script:Sim.Answer = $true
+        Mock Get-AzAccessToken {
+            if ($script:Sim.Answer) { throw 'User interaction is required.' }
+            $Timeout = [System.TimeoutException]::new('Get-AzAccessToken did not answer within 120 s'); $Timeout.Data['RdaBoundedTimeout'] = $true; throw $Timeout
+        }
+        Mock Wait-RdaNetworkRecovery { $true }
+
+        $Message = ({ Connect-RdaWrapperSession -TenantID $script:Tenant } | Should -Throw -PassThru).Exception.Message
+        $Message | Should -BeLike ('Az PowerShell: the token check for tenant {0} after the sign-in got no answer in time, so the sign-in cannot be checked and no second sign-in is started; stopping.*' -f $script:Tenant)
+        Should -Invoke Connect-AzAccount -Times 1 -Exactly
+    }
+
+    It 'names the sign-in address of the context''s cloud in the no-answer stop line' {
+        $script:Sim.Tenant = $script:Tenant
+        Mock Get-AzContext { [pscustomobject]@{ Account = [pscustomobject]@{ Id = 'user' }; Tenant = [pscustomobject]@{ Id = $script:Sim.Tenant }; Environment = [pscustomobject]@{ Name = 'AzureUSGovernment'; ActiveDirectoryAuthority = 'https://login.microsoftonline.us/' } } }
+        Mock Get-AzAccessToken { $Timeout = [System.TimeoutException]::new('Get-AzAccessToken did not answer within 120 s'); $Timeout.Data['RdaBoundedTimeout'] = $true; throw $Timeout }
+        Mock Wait-RdaNetworkRecovery { $true }
+
+        $Message = ({ Connect-RdaWrapperSession -TenantID $script:Tenant } | Should -Throw -PassThru).Exception.Message
+
+        $Message | Should -Match ([regex]::Escape('Check that this machine reaches the Microsoft Entra sign-in address (login.microsoftonline.us) through its proxy and firewall')) -Because $Message
+        $Message | Should -Not -Match 'login\.microsoftonline\.com'
+    }
+
     It 'throws after one attempt when the sign-in itself fails' {
         $script:Sim.SignInFails = $true
 

@@ -10,6 +10,7 @@ Functions/AzModules.Functions.ps1	$Messages += 'Then run again.'
 Functions/AzModules.Functions.ps1	$Messages += ('{0}{1} it, then run again:' -f $Verb.Substring(0, 1).ToUpperInvariant(), $Verb.Substring(1))
 Functions/Common.Functions.ps1	$Advice = if ([bool](Get-Variable -Name 'RdaDirectRun' -Scope Global -ValueOnly -ErrorAction SilentlyContinue)) { 'Once Azure can be reached, run the same ResourceInventory.ps1 command again.' } else { 'Once Azure can be reached, run the command this run prints at its end to go on.' }
 Functions/Common.Functions.ps1	$Advice = if ([bool](Get-Variable -Name 'RdaDirectRun' -Scope Global -ValueOnly -ErrorAction SilentlyContinue)) { 'run the same ResourceInventory.ps1 command again' } else { 'run the same command again' }
+Functions/Common.Functions.ps1	$Again = if ([bool](Get-Variable -Name 'RdaDirectRun' -Scope Global -ValueOnly -ErrorAction SilentlyContinue)) { 'run the same ResourceInventory.ps1 command again' } else { 'run the same command again' }
 Functions/Common.Functions.ps1	$NoAccessText = if ($ForResourceGroup) { 'Check the resource group name, or grant the identity Reader on the resource group or its subscription, then {0}.' -f $ReRun } else { 'Grant the identity Reader on these subscriptions, then {0}.' -f $ReRun }
 Functions/Common.Functions.ps1	$ReRun = if ($Resume -and $Stopping) { 'run -Resume again' } else { 're-run' }
 Functions/Common.Functions.ps1	$With = if ($StateKept) { ('-Fresh ' + $Switches).Trim() } else { $Switches.Trim() }

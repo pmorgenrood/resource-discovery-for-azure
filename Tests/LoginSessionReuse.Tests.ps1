@@ -713,6 +713,31 @@ Describe 'Data-plane reconnect with -UseManagedIdentity' {
         }
     }
 
+    It 'reconnects the <What> with a time limit, since no person takes part' -ForEach @(
+        @{ What = 'managed identity'; Sp = $false }
+        @{ What = 'service principal'; Sp = $true }
+    ) {
+        if ($Sp)
+        {
+            $UseManagedIdentity = [switch]$false
+            $Appid = [guid]::NewGuid().ToString()
+            $Secret = ConvertTo-SecureString -String 'not-a-real-secret' -AsPlainText -Force
+            $null = $UseManagedIdentity, $Appid, $Secret
+        }
+        # The functions on the call stack of each reconnect. A function defined
+        # as Global:<name> can show with that prefix.
+        $script:ConnectStacks = [System.Collections.Generic.List[string]]::new()
+        Mock -CommandName Connect-AzAccount -MockWith {
+            $script:ConnectStacks.Add((@(Get-PSCallStack | ForEach-Object { [string]$_.FunctionName }) -join ','))
+            $script:Connected = $true
+        }
+
+        Test-DataPlaneAuthReady -Phase 'Metrics' | Should -BeTrue
+
+        $script:ConnectStacks.Count | Should -Be 1
+        $script:ConnectStacks[0] | Should -Match '(^|,)(Global:)?Invoke-RdaBoundedCommand(,|$)' -Because ('the reconnect goes through Invoke-RdaBoundedCommand; the call stack: ' + $script:ConnectStacks[0])
+    }
+
     It 'skips the phase with an error, and does not try again for the next phase, when the identity gives no token' {
         $script:IdentityGivesToken = $false
 
@@ -828,6 +853,62 @@ Describe 'Data-plane reconnect for a user' {
         Test-DataPlaneAuthReady -Phase 'Consumption' | Should -BeFalse
 
         Should -Invoke -CommandName Connect-AzAccount -Times 1 -Exactly
+    }
+
+    It 'makes no reconnect, and lets the phase go on, when the token check gets no answer in time' {
+        $script:Connected = $true
+        Mock -CommandName Get-AzAccessToken -MockWith { $Timeout = [System.TimeoutException]::new('Get-AzAccessToken did not answer within 120 s'); $Timeout.Data['RdaBoundedTimeout'] = $true; throw $Timeout }
+        Mock -CommandName Wait-RdaNetworkRecovery -MockWith { $true }
+
+        Test-DataPlaneAuthReady -Phase 'Metrics' | Should -BeTrue
+
+        Should -Invoke -CommandName Connect-AzAccount -Times 0 -Exactly -Because 'a sign-in would wait on the same sign-in address with no time limit'
+        @($script:LogLines | Where-Object { $_ -match '^Warning: Metrics: the token check got no answer in time; no reconnect is made' }).Count | Should -Be 1
+    }
+
+    It 'makes no reconnect and no tenant switch when the first token check gets no answer, though the run''s tenant would answer' {
+        $script:Connected = $true
+        $script:SilentTenant = $script:TenantB
+        # The check of the current context gets no answer; one for the run's tenant would give a token.
+        Mock -CommandName Get-AzAccessToken -MockWith {
+            if ($TenantId) { return [pscustomobject]@{ Token = 'token' } }
+            $Timeout = [System.TimeoutException]::new('Get-AzAccessToken did not answer within 120 s'); $Timeout.Data['RdaBoundedTimeout'] = $true; throw $Timeout
+        }
+        Mock -CommandName Wait-RdaNetworkRecovery -MockWith { $true }
+
+        Test-DataPlaneAuthReady -Phase 'Metrics' | Should -BeTrue
+
+        Should -Invoke -CommandName Connect-AzAccount -Times 0 -Exactly
+        Should -Invoke -CommandName Set-AzContext -Times 0 -Exactly -Because 'the first check that got no answer ends the step'
+        Should -Invoke -CommandName Get-AzAccessToken -Times 0 -Exactly -ParameterFilter { $PesterBoundParameters.ContainsKey('TenantId') } -Because 'no check for the run''s tenant follows'
+        @($script:LogLines | Where-Object { $_ -match '^Warning: Metrics: the token check got no answer in time; no reconnect is made' }).Count | Should -Be 1
+    }
+
+    It 'makes no reconnect when the first token check is refused and the check for the run''s tenant gets no answer' {
+        $script:Connected = $true
+        Mock -CommandName Get-AzAccessToken -MockWith {
+            if ($TenantId) { $Timeout = [System.TimeoutException]::new('Get-AzAccessToken did not answer within 120 s'); $Timeout.Data['RdaBoundedTimeout'] = $true; throw $Timeout }
+            throw 'User interaction is required.'
+        }
+        Mock -CommandName Wait-RdaNetworkRecovery -MockWith { $true }
+
+        Test-DataPlaneAuthReady -Phase 'Metrics' | Should -BeTrue
+
+        Should -Invoke -CommandName Connect-AzAccount -Times 0 -Exactly -Because 'a sign-in would wait on the same sign-in address with no time limit'
+        @($script:LogLines | Where-Object { $_ -match '^Warning: Metrics: the token check got no answer in time; no reconnect is made' }).Count | Should -Be 1
+    }
+
+    It 'skips the phase with an error under -RunAllSubs when the token check gets no answer' {
+        $RunAllSubs = [switch]$true
+        $null = $RunAllSubs
+        $script:Connected = $true
+        Mock -CommandName Get-AzAccessToken -MockWith { $Timeout = [System.TimeoutException]::new('Get-AzAccessToken did not answer within 120 s'); $Timeout.Data['RdaBoundedTimeout'] = $true; throw $Timeout }
+        Mock -CommandName Wait-RdaNetworkRecovery -MockWith { $true }
+
+        Test-DataPlaneAuthReady -Phase 'Consumption' | Should -BeFalse
+
+        Should -Invoke -CommandName Connect-AzAccount -Times 0 -Exactly
+        @($script:LogLines | Where-Object { $_ -match '^Error: Consumption: the token check got no answer in time; running under -RunAllSubs \(Run-AllSubscriptions\.ps1\), which signs in once before it collects, so no reconnect is made and Consumption data is not collected for this subscription\.$' }).Count | Should -Be 1
     }
 
     It 'skips the phase without a sign-in in a session with no console' {
