@@ -4647,7 +4647,13 @@ if ($NotAttemptedSubscriptions.Count -gt 0)
         Write-Host ('  ' + (Get-WrapperRunCommand -TenantID $TenantID -Mode '-Resume' -Settings $RetryCommandSettings)) -ForegroundColor Yellow
     }
 }
-$NetworkStopKept = @($NetworkStopKept | Where-Object { $null -ne $_ } | Sort-Object -Property Id -Unique -Culture 'en-US')
+# Sorted with en-US rules. In .NET globalization-invariant mode (some slim
+# containers) no culture can be made by name and such a sort throws; there the
+# host's own culture is the invariant one, so the sort is given no -Culture.
+# https://learn.microsoft.com/en-us/dotnet/core/runtime-config/globalization#invariant-mode
+$NetworkStopSort = @{ Culture = 'en-US' }
+try { $null = [System.Globalization.CultureInfo]::GetCultureInfo('en-US') } catch { $NetworkStopSort = @{} }
+$NetworkStopKept = @($NetworkStopKept | Where-Object { $null -ne $_ } | Sort-Object -Property Id -Unique @NetworkStopSort)
 if ($NetworkStopKept.Count -gt 0)
 {
     Write-Host ("Stopped By Network:      {0} ({1}) - Azure could not be reached for 10 minutes while they were collected; their reports are kept but incomplete; they stay on the retry list and no failed run is counted for them" -f [string]($NetworkStopKept.Count), [string](@($NetworkStopKept | ForEach-Object { $_.Name }) -join ', ')) -ForegroundColor Yellow

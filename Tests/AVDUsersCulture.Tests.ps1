@@ -14,7 +14,8 @@ BeforeAll {
     # The stand-ins and the run's inputs, put before each case's own lines in the child script.
     $script:Prelude = @'
 param([string]$Culture, [string]$Root)
-[System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo($Culture)
+# Invariant: the invariant culture, the only one in .NET globalization-invariant mode.
+[System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo($(if ($Culture -eq 'Invariant') { '' } else { $Culture }))
 $ErrorActionPreference = 'Stop'
 function Write-Log { param([string]$Message, [string]$Severity, [switch]$NoConsole, [switch]$ToDebugLog) [Console]::Out.WriteLine('LOG:' + $Message) }
 function Get-AzContext { param() $null }
@@ -44,12 +45,20 @@ $Rg = "/subscriptions/$SubId/resourcegroups/rg-vdi"
 
 '@
 
-    # Runs the lines in a new pwsh under the culture; returns its output lines.
-    function Invoke-InCultureChild([string]$Culture, [string]$Lines)
+    # Runs the lines in a new pwsh under the culture; returns its output lines. -InvariantMode starts that pwsh in
+    # .NET globalization-invariant mode (DOTNET_SYSTEM_GLOBALIZATION_INVARIANT, as some slim containers set it).
+    # https://learn.microsoft.com/en-us/dotnet/core/runtime-config/globalization#invariant-mode
+    function Invoke-InCultureChild([string]$Culture, [string]$Lines, [switch]$InvariantMode)
     {
         $File = Join-Path $TestDrive ([guid]::NewGuid().ToString('N') + '.ps1')
         Set-Content -LiteralPath $File -Value ([string]$script:Prelude + [string]$Lines) -Encoding utf8
-        $Out = @(& $script:Pwsh -NoProfile -NonInteractive -File $File -Culture $Culture -Root $script:Root 2>&1 | ForEach-Object { [string]$_ })
+        $Saved = $env:DOTNET_SYSTEM_GLOBALIZATION_INVARIANT
+        try
+        {
+            if ($InvariantMode) { $env:DOTNET_SYSTEM_GLOBALIZATION_INVARIANT = '1' }
+            $Out = @(& $script:Pwsh -NoProfile -NonInteractive -File $File -Culture $Culture -Root $script:Root 2>&1 | ForEach-Object { [string]$_ })
+        }
+        finally { $env:DOTNET_SYSTEM_GLOBALIZATION_INVARIANT = $Saved }
         $LASTEXITCODE | Should -Be 0 -Because ([string[]]$Out -join "`n")
         , $Out
     }
@@ -113,5 +122,17 @@ Describe 'AVD user counts collector under tr-TR' {
         param($Culture)
         $Out = Invoke-InCultureChild $Culture (Get-AvdLine -PoolId $script:PoolA -SettingsAnswer 'UNAUTHORIZED')
         ([string[]](Get-Logged $Out) -join "`n").Contains('host pool pool-a not read: NoAccess', [System.StringComparison]::Ordinal) | Should -BeTrue
+    }
+
+    It 'AVD: reads the host pool and writes its rows in order on a host in .NET globalization-invariant mode' {
+        # In that mode only the invariant culture exists: a sort that names a culture ('iv', 'en-US') throws.
+        $Mode = "try { [Console]::Out.WriteLine('MODE:' + [System.Globalization.CultureInfo]::GetCultureInfo('en-US').Name) } catch { [Console]::Out.WriteLine('MODE:invariant') }`n"
+        $Out = Invoke-InCultureChild 'Invariant' ($Mode + (Get-AvdLine -PoolId $script:PoolA -VmNames @('avd-2', 'avd-1'))) -InvariantMode
+        @($Out | Where-Object { $_ -ceq 'MODE:invariant' }).Count | Should -Be 1 -Because 'the child runs in globalization-invariant mode'
+        @(Get-Logged $Out | Where-Object { $_.Contains('not read', [System.StringComparison]::Ordinal) }).Count | Should -Be 0
+        $Rows = @(Get-Written $Out)
+        @($Rows | Where-Object { $_.Level -eq 'HostPool' }).Count | Should -Be 1
+        $Ids = [string[]]@($Rows | Where-Object { $_.Level -eq 'SessionHost' } | ForEach-Object { ([string]$_.HostId).Substring(([string]$_.HostId).LastIndexOf([char]'/') + 1) })
+        $Ids | Should -Be @('avd-1', 'avd-2')
     }
 }
