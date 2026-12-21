@@ -707,6 +707,7 @@ captured.
 | cpu_percent, memory_percent | SQL, MariaDB, MySQL(+Flexible), PostgreSQL(+Flexible) | 30-min / 1-hr |
 | cpu_used, dtu_used | SQL DB | 30-min |
 | physical_data_read_percent, log_write_percent | SQL DB | 1-hr |
+| dwu_used (with dwu_limit, cpu_percent and physical_data_read_percent; no DTU, storage or log IO metric, which a data warehouse does not have) | SQL DB of the DataWarehouse tier (dedicated SQL pool) | 1-hr |
 | FunctionExecutionCount/Units | Functions | daily |
 | AlwaysReadyFunctionExecutionCount/Units, OnDemandFunctionExecutionCount/Units, AlwaysReadyUnits | Functions on a Flex Consumption plan | daily |
 

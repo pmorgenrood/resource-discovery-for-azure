@@ -336,6 +336,33 @@ Describe 'Metrics.ps1 Azure Monitor requests per resource' {
         $DtuDaily.Count | Should -Be 1
         @($DtuDaily[0].MetricName | Sort-Object) | Should -Be @('dtu_limit', 'storage', 'storage_percent')
     }
+
+    It 'asks a data warehouse (known by <Case>) for its DWU metrics, not for the DTU, storage and log IO ones' -ForEach @(
+        @{ Case = 'its kind'; Kind = 'v12.0,user,datawarehouse,gen2'; Tier = '' }
+        @{ Case = 'its SKU tier'; Kind = 'v12.0,user'; Tier = 'DataWarehouse' }
+    ) {
+        $Dw = New-TestResource -Type 'microsoft.sql/servers/databases' -Provider 'Microsoft.Sql/servers/sql-test/databases' -Name 'db-dw' -Kind $Kind
+        if ($Tier) { $Dw | Add-Member -NotePropertyName sku -NotePropertyValue ([pscustomobject]@{ name = 'DW100c'; tier = $Tier }) }
+        $Run = Invoke-MetricsRun -Resources @($Dw) -RunName ('sql-dw-' + ($Case -replace '\W', ''))
+
+        $Asked = @($Run.Calls | ForEach-Object { @($_.MetricName) } | Sort-Object)
+        $Asked | Should -Be @('cpu_percent', 'dwu_limit', 'dwu_used', 'physical_data_read_percent')
+        @($Run.Records | ForEach-Object { $_.Metric } | Sort-Object) | Should -Be $Asked
+        @($Run.Records | Where-Object { $_.MetricError }).Count | Should -Be 0
+        # dwu_limit as dtu_limit: the last day, one point a day.
+        $Limit = @($Run.Calls | Where-Object { @($_.MetricName) -contains 'dwu_limit' })
+        $Limit.Count | Should -Be 1
+        $Limit[0].TimeGrain | Should -Be '1.00:00:00'
+        $Limit[0].AggregationType | Should -Be 'Maximum'
+    }
+
+    It 'keeps the DTU metrics of a database of another tier' {
+        $Db = New-TestResource -Type 'microsoft.sql/servers/databases' -Provider 'Microsoft.Sql/servers/sql-test/databases' -Name 'db-standard' -Kind 'v12.0,user'
+        $Db | Add-Member -NotePropertyName sku -NotePropertyValue ([pscustomobject]@{ name = 'Standard'; tier = 'Standard' })
+        $Run = Invoke-MetricsRun -Resources @($Db) -RunName 'sql-standard'
+
+        @($Run.Records | ForEach-Object { $_.Metric } | Sort-Object) | Should -Be @('allocated_data_storage', 'cpu_percent', 'dtu_limit', 'dtu_used', 'log_write_percent', 'physical_data_read_percent', 'storage', 'storage_percent')
+    }
 }
 
 Describe 'Metrics.ps1 metric grouping key' {
