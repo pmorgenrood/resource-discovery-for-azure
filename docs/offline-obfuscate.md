@@ -106,7 +106,9 @@ holds plain copies of the report, so delete it.
   consolidated zip's `RunSummary.log` and `MainSummary.html` by the wrapper's own functions, from the
   counts the plain files hold. They show no run time a plain report does not hold, and an obfuscated
   run's network id query time is not there. A run time in minutes on a report page is written in this machine's
-  decimal mark, which can differ from the collecting machine's (`1.44` or `1,44`). A failure's message in the diagnostics log is never kept, by a run or by this script
+  decimal mark, which can differ from the collecting machine's (`1.44` or `1,44`). A report that
+  `Merge-RecoveryData` rebuilt has a page with no run time and the title `Azure Resource Inventory`,
+  and holds no diagnostics log; its masked page has no run time and that title too. A failure's message in the diagnostics log is never kept, by a run or by this script
   (it can name a resource the report does not hold, or carry a credential); the log keeps the collector, the subscription token, the count and
   closed-list facts of the error object only: its .NET exception type (only from an exact list of common types), an HTTP status number, an Azure error code on a fixed list
   (`$Global:RdaDiagnosticErrorCodes`) and, for a consumption pull, the page and record count where it stopped. A plain log written before

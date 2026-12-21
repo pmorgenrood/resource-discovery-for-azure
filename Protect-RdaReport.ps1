@@ -710,10 +710,15 @@ try
         # Setup's seconds part (0-59); the total's whole seconds, rounded (0-60).
         $PageSetup = & $ReadPageTime 'Setup and resource discovery' '[1-5]?[0-9]'
         $PageTotal = & $ReadPageTime 'Total collection (all phases)' '[1-5]?[0-9]|60'
-        # A run writes the setup time on every page.
-        if ($null -eq $PageSetup -or @([regex]::Matches($PageText, '<b>Setup and resource discovery:</b>|<b>Total collection \(all phases\):</b>')).Count -ne $(if ($null -ne $PageTotal) { 2 } else { 1 })) { Stop-RdaOfflineMask ("{0}: the report page's run times are not as a run writes them. Nothing was written." -f $ReportZip.Name) }
+        # A run writes the setup time on every page, under the title 'Azure Resource Inventory - <report name>'.
+        # Merge-RecoveryData (Functions/RecoveryMerge.Functions.ps1) writes its page with neither time and
+        # under Summary.ps1's own title: that page is masked as it is, with neither time and that title.
+        $PageTitle = 'Azure Resource Inventory - {0}' -f $ReportName
+        $Times = @([regex]::Matches($PageText, '<b>Setup and resource discovery:</b>|<b>Total collection \(all phases\):</b>')).Count
+        if ($null -eq $PageSetup -and $null -eq $PageTotal -and $Times -eq 0 -and $PageText.Contains('<h1>Azure Resource Inventory</h1>')) { $PageTitle = 'Azure Resource Inventory' }
+        elseif ($null -eq $PageSetup -or $Times -ne $(if ($null -ne $PageTotal) { 2 } else { 1 })) { Stop-RdaOfflineMask ("{0}: the report page's run times are not as a run writes them. Nothing was written." -f $ReportZip.Name) }
         $PageLabel = if ($PageText -match '<b>Subscription:</b> (\d+ subscriptions \(consolidated\))') { $Matches[1] } else { $null }
-        $null = & (Join-Path $PSScriptRoot 'Extension/Summary.ps1') -JsonFile $InvOut -HtmlFile $HtmlOut -Title ('Azure Resource Inventory - {0}' -f $ReportName) -SubscriptionName $PageLabel -TenantId $null -Version $ReportVersion -ExtractionRunTime $PageSetup -ReportingRunTime $PageTotal -PhaseTimings $PhaseTimings -PlatOS $PagePlat -ConsumptionFile $CsvOut -CollectorFailures @(@($FailedCollectors | ForEach-Object { [pscustomobject]@{ Module = $_ } }) + @($PartialCollectors | ForEach-Object { [pscustomobject]@{ Module = $_; Incomplete = $true } })) *> $null
+        $null = & (Join-Path $PSScriptRoot 'Extension/Summary.ps1') -JsonFile $InvOut -HtmlFile $HtmlOut -Title $PageTitle -SubscriptionName $PageLabel -TenantId $null -Version $ReportVersion -ExtractionRunTime $PageSetup -ReportingRunTime $PageTotal -PhaseTimings $PhaseTimings -PlatOS $PagePlat -ConsumptionFile $CsvOut -CollectorFailures @(@($FailedCollectors | ForEach-Object { [pscustomobject]@{ Module = $_ } }) + @($PartialCollectors | ForEach-Object { [pscustomobject]@{ Module = $_; Incomplete = $true } })) *> $null
         if (-not (Test-Path -LiteralPath $HtmlOut)) { Stop-RdaOfflineMask ("{0}: the report page could not be written. Nothing was written." -f $ReportZip.Name) }
 
         # --- The report zip, with the files a run puts in it, in its order ------
