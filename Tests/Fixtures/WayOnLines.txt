@@ -152,6 +152,8 @@ Invoke-RdaBeforeAfter.ps1	Write-Note 'Then run this script again.'
 Invoke-RdaBeforeAfter.ps1	Write-Note 'This script never gives or changes roles. Then run this script again.'
 Invoke-RdaBeforeAfter.ps1	Write-Note 'This script never gives or changes roles. Then run this script again.'
 Invoke-RdaBeforeAfter.ps1	Write-Ok 'Every check passed. Run the same command without -PreflightOnly to do the two runs.'
+New-RdaSupportBundle.ps1	if ($null -eq $Find) { Stop-RdaSupportBundle 'find(1) was not found; it is needed to tell named pipes apart, which would make this script wait. Install findutils and run again.' }
+New-RdaSupportBundle.ps1	if (-not $Current.Rel) { Stop-RdaSupportBundle ("the inventory folder was changed to lead elsewhere while it was read; nothing was written. Run again: {0}" -f $Root) }
 ResourceInventory.ps1	$Access = 'Check that the signed-in identity has at least Reader on a subscription of the tenant, and that -TenantID names the right tenant, then re-run.'
 ResourceInventory.ps1	$MiAdvice = 'Check that this machine has a managed identity with access to the tenant (and pass -TenantID for a specific tenant), then re-run.'
 ResourceInventory.ps1	$SpAdvice = 'Check the -Appid, -Secret and -TenantID values and that the Service Principal can sign in to the tenant, then re-run.'

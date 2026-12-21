@@ -18,6 +18,9 @@
 #     tenant. A snapshot from another machine or with a name in another form
 #     is kept and named, with the command that removes it.
 #   - The consolidated zip and the -PackageZip bundle never hold a snapshot.
+#     Nor do the report zips inside the consolidated zip or the support
+#     bundle (New-RdaSupportBundle.ps1), by name or by text, when a killed
+#     run has left copies in the inventory folder.
 #   - When a snapshot cannot be written, the run stops with exit 1, names
 #     -ParallelStreams 1 as the way to run without stream workers, and leaves
 #     no snapshot.
@@ -394,6 +397,32 @@ exit 1
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $Archive = [System.IO.Compression.ZipFile]::OpenRead($Zip)
         try { @($Archive.Entries | ForEach-Object { $_.FullName }) } finally { $Archive.Dispose() }
+    }
+
+    # Every entry of a zip, and of each zip inside it, as { Name; Text }: the
+    # name with the names of the zips it is in, and the bytes read as UTF-8.
+    function script:Get-ZipEntryText
+    {
+        param([System.IO.Stream]$Stream, [string]$Prefix = '')
+        Add-Type -AssemblyName System.IO.Compression
+        $Archive = [System.IO.Compression.ZipArchive]::new($Stream, [System.IO.Compression.ZipArchiveMode]::Read, $true)
+        try
+        {
+            foreach ($Entry in @($Archive.Entries))
+            {
+                $Bytes = [System.IO.MemoryStream]::new()
+                $From = $Entry.Open()
+                try { $From.CopyTo($Bytes) } finally { $From.Dispose() }
+                [pscustomobject]@{ Name = $Prefix + $Entry.FullName; Text = [System.Text.Encoding]::UTF8.GetString($Bytes.ToArray()) }
+                if ($Entry.FullName.EndsWith('.zip', [System.StringComparison]::OrdinalIgnoreCase))
+                {
+                    $Bytes.Position = 0
+                    script:Get-ZipEntryText -Stream $Bytes -Prefix ($Prefix + $Entry.FullName + '!/')
+                }
+                $Bytes.Dispose()
+            }
+        }
+        finally { $Archive.Dispose() }
     }
 
     # Ends every process the test started, with its workers. -Hold kills them
@@ -1031,6 +1060,53 @@ Start-Sleep -Seconds 600
             }
             Remove-Item -LiteralPath $Default, $InRoot -Force
             Get-ChildItem -LiteralPath $script:Root -Directory -Filter '*_MainSummary' | Remove-Item -Recurse -Force
+        }
+    }
+
+    It 'keeps the copies a killed run left out of the result zip and the support bundle, by name and by text' {
+        # Copies a killed run can leave, each with a made-up refresh token: one
+        # of a process still running (the run keeps it), one in a name form
+        # that does not say its owner (kept and named), and one in an earlier
+        # run's report folder.
+        $Sleeper = script:Start-Sleeper
+        $Token = 'FAKE-REFRESH-TOKEN-' + [guid]::NewGuid().ToString('N')
+        $Earlier = Join-Path $script:Root 'ResourcesReport20261201080000000abcd'
+        New-Item -ItemType Directory -Path $Earlier -Force | Out-Null
+        $Copies = @(
+            (Join-Path $script:Root (script:Get-OwnedSnapshotName -ProcessId $Sleeper.Process.Id -StartUtc $Sleeper.StartUtc)),
+            (Join-Path $script:Root ('.rda-stream-azcontext-{0}.json' -f [guid]::NewGuid().ToString())),
+            (Join-Path $Earlier (script:Get-OwnedSnapshotName -ProcessId $Sleeper.Process.Id -StartUtc $Sleeper.StartUtc)))
+        foreach ($Copy in $Copies) { Set-Content -LiteralPath $Copy -Value ('{"Contexts":{"left":{"TokenCache":{"CacheData":"' + $Token + '"}}}}') }
+
+        $Result = script:Invoke-Wrapper -Streams 2
+        $Result.ExitCode | Should -Be 0 -Because ($Result.Text -join ' | ')
+        foreach ($Copy in $Copies) { Test-Path -LiteralPath $Copy | Should -BeTrue -Because 'the run cannot tell that these copies are not in use' }
+
+        # The result zip, with the report zips inside it.
+        $Outer = @(Get-ChildItem -LiteralPath $script:Root -File -Filter 'AllSubscriptions_ResourcesReport_*.zip')
+        $Outer.Count | Should -Be 1
+        $Read = [System.IO.File]::OpenRead($Outer[0].FullName)
+        try { $Entries = @(script:Get-ZipEntryText -Stream $Read) } finally { $Read.Dispose() }
+        @($Entries | Where-Object { $_.Name -like '*.zip!/*' }).Count | Should -BeGreaterThan 0 -Because 'the report zips inside are read too'
+        @($Entries | Where-Object { $_.Name -like '*azcontext*' }).Name | Should -BeNullOrEmpty
+        @($Entries | Where-Object { $_.Text.Contains($Token) -or $_.Text.Contains('"CacheData"') }).Name | Should -BeNullOrEmpty -Because 'no entry holds a token cache'
+
+        # The support bundle of the same folder.
+        $global:LASTEXITCODE = -1
+        $Output = @(& (Join-Path $script:RepoRoot 'New-RdaSupportBundle.ps1') -InventoryRoot $script:Root -OutputPath (Join-Path $script:CaseHome 'support') 6>$null)
+        $global:LASTEXITCODE | Should -Be 0
+        $Bundle = [string]$Output[-1]
+        $Read = [System.IO.File]::OpenRead($Bundle)
+        try { $Entries = @(script:Get-ZipEntryText -Stream $Read) } finally { $Read.Dispose() }
+        @($Entries | Where-Object { $_.Name -like 'logs/*' }).Count | Should -BeGreaterThan 0 -Because 'the run''s logs are in the bundle'
+        @($Entries | Where-Object { $_.Name -like '*azcontext*' }).Name | Should -BeNullOrEmpty
+        @($Entries | Where-Object { $_.Text.Contains($Token) -or $_.Text.Contains('"CacheData"') }).Name | Should -BeNullOrEmpty -Because 'no entry holds a token cache'
+        $Rows = @(($Entries | Where-Object { $_.Name -eq 'manifest.csv' }).Text | ConvertFrom-Csv | Where-Object { $_.Path -like '*azcontext*' })
+        $Rows.Count | Should -Be $Copies.Count
+        foreach ($Row in $Rows)
+        {
+            $Row.Action | Should -Be 'not read (may hold a sign-in)' -Because $Row.Path
+            $Row.Sha256 | Should -BeNullOrEmpty -Because 'the file is never opened'
         }
     }
 }
