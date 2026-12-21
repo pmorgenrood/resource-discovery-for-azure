@@ -17,9 +17,10 @@
 # answer of the call before it: the run prints "Subscriptions to process: 0"
 # and "All subscriptions processed!" and ends with exit code 0.
 # These tests prove that the error reaches the caller as a throw in every form,
-# that nothing of an earlier call comes back, that a call that fails adds
-# nothing to the lists (so a call made again after a network wait hands back
-# only what its last try wrote), that an error the cmdlet only writes (the
+# that nothing of an earlier call comes back, that a call that fails keeps in
+# the lists what it wrote before it failed and not the error it throws
+# (Invoke-RdaBoundedAzCall takes a failed try's entries out before it makes the
+# call again after a network wait), that an error the cmdlet only writes (the
 # common Azure failures) and a good call keep their answers,
 # and what the callers do with the throw: the token check reads no token, the
 # tenant's subscription list names the cause, and Run-AllSubscriptions.ps1,
@@ -173,7 +174,7 @@ namespace RDA_NAMESPACE
         [pscustomobject]@{ Value = $Value; Thrown = $Thrown; Warnings = @($Warnings); Errors = @($Errors) }
     }
 
-    # One bounded call of Get-AzAccessToken in the given form, as the scenario now says, in the same pool as the calls before it.
+    # One bounded call of Get-AzAccessToken in the given form, as the scenario says, in the same pool as the calls before it.
     function script:Invoke-Call
     {
         param([string]$Form = 'none')
@@ -235,17 +236,17 @@ Describe 'Invoke-RdaBoundedCommand when the cmdlet ends with an error that ends 
         $Run.Value | Should -BeNullOrEmpty
     }
 
-    It 'adds nothing to the lists when the call fails: <Mode>, form <Form>' -ForEach @(
-        @{ Mode = 'writehard'; Form = 'both'; Message = 'probe-hard-error' }
-        @{ Mode = 'warnhard'; Form = 'both'; Message = 'probe-hard-error' }
-        @{ Mode = 'warnhard'; Form = 'Warnings'; Message = 'probe-hard-error' }
-        @{ Mode = 'hard'; Form = 'Errors'; Message = 'probe-hard-error' }
-        @{ Mode = 'warnwrite'; Form = 'Warnings'; Message = 'probe-written-error' }
+    It 'keeps in the lists what the call wrote before it failed, and not the error it throws: <Mode>, form <Form>' -ForEach @(
+        @{ Mode = 'writehard'; Form = 'both'; Message = 'probe-hard-error'; Warned = @(); Listed = @('probe-written-error') }
+        @{ Mode = 'warnhard'; Form = 'both'; Message = 'probe-hard-error'; Warned = @('probe-warning'); Listed = @() }
+        @{ Mode = 'warnhard'; Form = 'Warnings'; Message = 'probe-hard-error'; Warned = @('probe-warning'); Listed = @() }
+        @{ Mode = 'hard'; Form = 'Errors'; Message = 'probe-hard-error'; Warned = @(); Listed = @() }
+        @{ Mode = 'warnwrite'; Form = 'Warnings'; Message = 'probe-written-error'; Warned = @('probe-warning'); Listed = @() }
     ) {
         $Run = Invoke-Probe -Form $Form -Mode $Mode
         $Run.Thrown.Exception.Message | Should -BeExactly $Message
-        $Run.Warnings | Should -HaveCount 0
-        $Run.Errors | Should -HaveCount 0
+        @($Run.Warnings | ForEach-Object { [string]$_.Message }) | Should -Be $Warned
+        @($Run.Errors | ForEach-Object { [string]$_.Exception.Message }) | Should -Be $Listed
     }
 
     # That the token is the one of this call and not of an earlier call is held by the next test, which gives each call its own serial.

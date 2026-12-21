@@ -247,6 +247,24 @@ Describe 'Invoke-RdaBoundedAzCall waits for the network a bounded number of time
         Should -Invoke Wait-RdaNetworkRecovery -Times 1 -Exactly
         Should -Invoke Invoke-RdaBoundedCommand -Times 2 -Exactly
     }
+
+    It 'counts the repeat after its own time limit as one of the 5 waits: try 1 runs out of time, tries 2 to 6 fail for network loss (6 calls, 5 waits)' {
+        $script:Calls = 0
+        Mock Invoke-RdaBoundedCommand {
+            $script:Calls++
+            if ($script:Calls -eq 1)
+            {
+                $Timeout = [System.TimeoutException]::new('Get-AzSubscription did not answer within 2 s')
+                $Timeout.Data['RdaBoundedTimeout'] = $true
+                $Timeout.Data['RdaBoundedTimeoutSeconds'] = 2
+                throw $Timeout
+            }
+            throw [System.Net.Http.HttpRequestException]::new('stand-in: connection lost', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::ConnectionReset))
+        }
+        ({ Invoke-RdaBoundedAzCall -CommandName 'Get-AzSubscription' -Activity 'the subscription list' } | Should -Throw -PassThru).Exception.Message | Should -MatchExactly 'connection lost'
+        Should -Invoke Invoke-RdaBoundedCommand -Times 6 -Exactly
+        Should -Invoke Wait-RdaNetworkRecovery -Times 5 -Exactly
+    }
 }
 
 Describe 'The wrapper''s tenant lookup once the network wait gave up' {

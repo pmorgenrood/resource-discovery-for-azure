@@ -30,18 +30,20 @@ BeforeAll {
 
     # This file holds the phrases as test data, outside comments, so it is read too.
     $script:TestFiles = @(
-        'AbandonedCallsAcrossRuns', 'BoundedAzCalls', 'BoundedContextSwitch', 'CommandLaunchedRun', 'DirectRunNetworkStop',
-        'MetricsNetworkRecovery', 'MetricsStuckRequests', 'NetworkAdviceDirectRun', 'NetworkCommentWording', 'NetworkHelperContracts',
-        'NetworkOlderRuntime', 'NetworkResilience', 'NetworkStopPartialReport', 'NetworkStrictMode', 'NetworkTlsFailure',
-        'NetworkWaitSchedule', 'PreCollectionNetwork', 'RetryAfterBudget', 'VmSizeStatuslessRetry', 'VmSizeSubscriptionKey',
-        'VmSizesReportLabels', 'WrapperEndStuckCall', 'WrapperProcessHarness', 'WrapperRunStartReset', 'WriteAheadScope'
+        'AbandonedCallsAcrossRuns', 'BoundedAzCallForms', 'BoundedAzCalls', 'BoundedCommandForms', 'BoundedCommandProcess',
+        'BoundedContextSwitch', 'BoundedHardError', 'CommandLaunchedRun', 'CommonFunctionsLoad', 'DirectRunNetworkStop',
+        'MetricsNetworkRecovery', 'MetricsStuckRequests', 'NetworkAdviceDirectRun', 'NetworkCommentWording', 'NetworkFailureReading',
+        'NetworkHelperContracts', 'NetworkOlderRuntime', 'NetworkResilience', 'NetworkStopPartialReport', 'NetworkStrictMode',
+        'NetworkTlsFailure', 'NetworkWaitInputs', 'NetworkWaitSchedule', 'PreCollectionNetwork', 'RetryAfterBudget',
+        'VmSizeStatuslessRetry', 'VmSizeSubscriptionKey', 'VmSizesReportLabels', 'WrapperEndStuckCall', 'WrapperProcessHarness',
+        'WrapperRunStartReset', 'WriteAheadScope'
     ) | ForEach-Object { 'Tests/' + $_ + '.Tests.ps1' }
     $script:TestFiles += 'Tests/Helpers/WrapperProcessHarness.ps1'
 
     $script:Functions = @(
         'Exit-RdaProcess', 'Get-BatchRetryWait', 'Get-ConsumptionErrorStatusCode', 'Get-MetricsIncompleteHeading',
         'Get-NetworkStopIncompleteReason', 'Get-RdaAbandonedCallQueue', 'Get-RdaBoundedCallPool', 'Get-RdaBoundedCallState',
-        'Get-RdaCallTimeoutSeconds', 'Get-RdaCommandLineKind', 'Get-RdaExceptionChain', 'Get-RdaMetricRetryPlan', 'Get-RdaMetricsToken',
+        'Get-RdaCallTimeoutSeconds', 'Get-RdaCommandLineKind', 'Get-RdaElapsedSeconds', 'Get-RdaExceptionChain', 'Get-RdaMetricRetryPlan', 'Get-RdaMetricsToken',
         'Get-RdaRetryAfterSeconds', 'Get-RdaStuckCallCount', 'Get-RdaUpFrontNetworkStopLine', 'Get-RdaVmSizeSkus',
         'Invoke-ConsumptionCallWithRetry', 'Invoke-RdaBoundedAzCall', 'Invoke-RdaBoundedCommand', 'Reset-RdaNetworkState',
         'Restore-FailedAttemptCount', 'Switch-RdaProcessTenant', 'Test-RdaAzureEndpoint', 'Test-RdaBoundedTimeout',

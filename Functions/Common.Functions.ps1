@@ -2868,11 +2868,41 @@ function Invoke-RdaInsightsProviderPreflight
 # runs at all. The helpers below give a call a time limit, tell a network
 # failure from an Azure answer, and wait for Azure to answer again before the
 # same call is made once more, without using up any of its attempts.
+#
+# Every function here is Global:, as Write-Log above is. A function made in a
+# scope lives only in that scope and the scopes it starts; Global: keeps it for
+# every later caller in the runspace, the collectors run with '&' among them,
+# whatever scope loaded this file. Another runspace sees none of them.
+#
+# What these helpers do not do, in short, so that a caller can plan for it (the
+# comment above each helper says the rest):
+# - A call given up at its time limit is told to stop and left running. A cmdlet
+#   that does not react to the request goes on until it returns, and it keeps the
+#   PowerShell process open until then. Only Exit-RdaProcess, which a top-level
+#   run calls once every result is saved, ends the process.
+# - The limit counts from the moment the call is handed over, so it also counts
+#   the wait for a free runspace (16 per module). It does not count the load of
+#   a pool's first runspace, which comes before that moment: the first call of a
+#   module opens its pool, and until that load ends every other time-limited call
+#   of the process waits, with no limit running. It can count the load of a later
+#   runspace: when callers come at once, the pool makes runspaces 2 to 16 after
+#   the calls are handed over.
+# - There is no cap for a whole run: each call may wait up to 5 times.
+# - Only a cmdlet gets the time limit. Every other command (a function, a script
+#   file, a program such as az) runs in the caller's runspace with no limit. With
+#   RDA_BOUNDED_CALLS=0 every call runs there, with no limit.
+# - A variable that the caller made with the option AllScope is one variable in
+#   every scope, so an assignment in one of these functions to a variable of
+#   that name writes the caller's; and a function called with the dot operator
+#   runs in the caller's scope. Neither is supported, and neither is checked: no
+#   caller in this tool does either.
 # =============================================================================
 
 # The seconds one call of each kind may take before it is given up. Each is
-# well above the slowest healthy call seen in run logs (a consumption page took
-# about 3 s, a Resource Graph page well under a minute).
+# chosen well above a healthy call (a consumption page takes a few seconds, a
+# Resource Graph page well under a minute). They are fixed numbers: no setting
+# changes them, and a call slower than its limit is given up where it would
+# otherwise have been waited for.
 function Global:Get-RdaCallTimeoutSeconds
 {
     param([Parameter(Mandatory = $true)][ValidateSet('Graph', 'Consumption', 'Collector', 'Probe')][string]$Kind)
@@ -3079,7 +3109,27 @@ function Global:Get-RdaVmSizeSkus
 
 # The runspace pool a bounded call of $Command runs in, one per module, with the
 # Az.Accounts and command module this session has loaded (not the newest ones
-# installed: a second version of an Az assembly cannot load into this process).
+# installed: a second version of an Az assembly cannot load into this process,
+# since PowerShell loads assemblies into one context:
+# https://learn.microsoft.com/en-us/powershell/scripting/dev-cross-plat/resolving-dependency-conflicts).
+# A module is imported by its manifest when the folder of the loaded module holds
+# '<name>.psd1' whose ModuleVersion is the version the session loaded; a module
+# with a script root file that is imported by that file alone has no manifest and
+# reads as version 0.0, so a module that checks the version of Az.Accounts would
+# fail to load. A manifest that cannot be read, or names no version, or another
+# version, is not used: the module is imported by the file it was loaded from.
+# A module whose import throws in the pool's runspace fails the opening of the
+# pool (any failure to open is read so): the pool is then made with no module, and
+# one line says so, with the module's name and the type of the error (no part of
+# its message). A module whose import only writes an error leaves the pool open
+# without that module, and no line says so: the version check of the Az modules
+# does that (a Write-Error with -ErrorAction Stop: New-MinimumVersionEntry in
+# https://github.com/Azure/azure-powershell/blob/main/tools/UpdateModules.psm1).
+# In both cases its cmdlet still answers there, by its command
+# object. The pool that failed to open is disposed. When the pool with no module
+# does not open either, it is disposed too, the call fails, no pool is kept, and
+# the next call tries again and writes the line again. That failure is thrown
+# under the preference Stop (see the comment above Invoke-RdaBoundedCommand).
 # The pools are kept in the AppDomain (Get-RdaBoundedCallState), so every runspace
 # of this process, the ones of ForEach-Object -Parallel included, uses the same
 # pool; a RunspacePool runs many PowerShell instances at once.
@@ -3103,13 +3153,37 @@ function Global:Get-RdaBoundedCallPool
         if (-not $State.Pools.ContainsKey($Key))
         {
             $Session = [initialsessionstate]::CreateDefault2()
-            # Each path once, in order, compared as Ordinal text (Select-Object -Unique
-            # compares with the culture).
+            # Each path once, in order, compared as Ordinal text.
             $SeenPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-            $ModulePaths = @(@(Get-Module -Name 'Az.Accounts') + @($Command.Module) | Where-Object { $null -ne $_ -and $_.Path } | ForEach-Object { [string]$_.Path } | Where-Object { $SeenPaths.Add($_) })
+            $ModulePaths = @(@(Get-Module -Name 'Az.Accounts') + @($Command.Module) | Where-Object { $null -ne $_ -and $_.Path } | ForEach-Object {
+                    $Loaded = $_
+                    $Manifest = if ($Loaded.ModuleBase) { Join-Path ([string]$Loaded.ModuleBase) ([string]$Loaded.Name + '.psd1') } else { '' }
+                    $ManifestVersion = $null
+                    if ($Manifest -and (Test-Path -LiteralPath $Manifest -PathType Leaf))
+                    {
+                        try { $ManifestVersion = [version][string](Import-PowerShellDataFile -LiteralPath $Manifest -ErrorAction Stop).ModuleVersion } catch { $ManifestVersion = $null }
+                    }
+                    if ($null -ne $ManifestVersion -and $ManifestVersion -eq $Loaded.Version) { $Manifest } else { [string]$Loaded.Path }
+                } | Where-Object { $SeenPaths.Add($_) })
             if ($ModulePaths.Count -gt 0) { $Session.ImportPSModule([string[]]$ModulePaths) }
             $Pool = [runspacefactory]::CreateRunspacePool(1, 16, $Session, $Host)
-            $Pool.Open()
+            try { $Pool.Open() }
+            catch
+            {
+                # An import that throws fails the opening. The pool is then made with no
+                # module, said once a pool: a cmdlet still answers there, by its command
+                # object. The line names the type of the error only: a message can hold a path.
+                Write-Log -Message ('The modules of {0} did not load in the runspaces that run its time-limited calls ({1}); those calls run there without them.' -f $Key, $_.Exception.GetBaseException().GetType().Name) -Severity 'Warning'
+                try { $Pool.Dispose() } catch { $null = $_ }
+                $Pool = [runspacefactory]::CreateRunspacePool(1, 16, [initialsessionstate]::CreateDefault2(), $Host)
+                try { $Pool.Open() }
+                catch
+                {
+                    try { $Pool.Dispose() } catch { $null = $_ }
+                    $ErrorActionPreference = 'Stop'
+                    throw
+                }
+            }
             $State.Pools[$Key] = $Pool
         }
         return $State.Pools[$Key]
@@ -3123,6 +3197,11 @@ function Global:Get-RdaBoundedCallPool
 # The pools of this process and how many bounded calls were given up since they
 # were made: one hashtable { Pools; Abandoned }, kept in the AppDomain, made once
 # under a lock that every runspace of the process shares (an interned string).
+# The lock is a string on purpose: each runspace has its own variables, and an
+# interned string is an object all of them can name before the hashtable
+# exists. Other code of the process that locks the interned string of the same
+# text would hold it too; inside the lock only the read and the write of the
+# AppDomain's value run.
 # Change it only while holding a lock on it (System.Threading.Monitor).
 function Global:Get-RdaBoundedCallState
 {
@@ -3146,69 +3225,269 @@ function Global:Get-RdaBoundedCallState
     }
 }
 
-# Runs one cmdlet with a time limit. It returns what the cmdlet returns and
+# Runs one cmdlet with a time limit. It returns what the cmdlet returns, object by
+# object as the cmdlet wrote them: in every form the caller's variable holds what
+# a direct call would give it (a collection written as one object comes back as
+# that one object, and a null that the cmdlet wrote comes back as a null). It
 # throws what it throws (as with -ErrorAction Stop), or throws a
 # TimeoutException when it has not answered after $TimeoutSeconds. A call that
-# runs out of time is told to stop and left behind: Stop-Job, Remove-Job -Force
-# and PowerShell.Stop() wait for the stuck call to return, which on a dead
-# connection is never, so they would hang the caller in its place.
+# runs out of time is told to stop and left behind: PowerShell.Stop() stops a
+# command synchronously, so it waits for the stuck call to return, which on a
+# dead connection may be never, and would hang the caller in its place. The told-to-stop
+# call goes on unless its cmdlet reacts to the request, and until it returns it
+# keeps this PowerShell process open: nothing here ends the process, so a caller
+# that can leave a call behind must end it itself.
+# Each throw that leaves this helper or Invoke-RdaBoundedAzCall is made under
+# the preference Stop. This helper throws in that way too when it cannot copy
+# -Parameters (two keys that differ only in case), cannot hand the table to the
+# other runspace (a key that is no string) or cannot start the call there (its
+# pool of runspaces was closed; it stays closed, so every later call of that
+# module fails the same way): the command is not run. A plain throw is skipped
+# when the caller's $ErrorActionPreference is SilentlyContinue or Ignore; one
+# made under Stop is not. Where the call is a statement of the script, or of a
+# function called from such a statement, and neither has a trap: with no try
+# statement around the call the throw ends the caller's script, and in the body
+# of a try with a catch that takes the error it goes to that catch. An
+# -ErrorAction given to the helper itself does not quiet it. The caller's own
+# preference is left as it is. Under SilentlyContinue or Ignore the throw does
+# not end the script, and the caller goes on, in other places, among them:
+# - the body of a try that has no catch for the error (a finally block and no
+#   catch, or only catches typed for another type), and a catch block: the
+#   caller goes on after that try (its finally block, when it has one, runs
+#   first), unless a try further out has a catch that takes the error;
+# - a script, or a function that makes the call, with a trap that does not
+#   break;
+# - a script block that a command runs: a ForEach-Object -Parallel block, a
+#   thread job, a calculated property, a key block of Sort-Object or
+#   Group-Object, a script property. A try around that command does not take the
+#   error there; a try inside the block, around the call, does;
+# - a class method, a script method, a delegate (but a table that cannot be
+#   handed on, or a call that cannot be started, ends the script there), and a
+#   script block run by its Invoke() or InvokeReturnAsIs() method or by
+#   InvokeScript.
+# Under Continue the caller goes on in the same places, but for those of the
+# first item and a class method, and the error is shown (not in a calculated
+# property, in a script property or after a trap that continues); under Stop it
+# goes on only in those three.
+# A call of this helper or of Invoke-RdaBoundedAzCall that fails before the
+# helper's first line is not a throw of the helper: it is an error of the
+# caller's own statement. That is: a parameter of the helper that does not bind
+# (an empty -CommandName, a -Parameters that is not a table, for this helper a
+# -TimeoutSeconds out of its range), a parameter name the helper does not have,
+# or an error that PowerShell raises in the call's own expression (in an
+# argument itself, or inside ( ) or @( ) that holds one expression). Under
+# SilentlyContinue or Ignore, with no try around it, that statement is skipped
+# and no error is shown: the command is not run and the caller goes on. Under
+# those preferences an error in a statement that an argument runs (inside $( ),
+# inside @( ) that holds a command or more than one statement, in a script block
+# or a function that it runs, in an if used as the value) ends only that
+# statement: the call is made with what is left of the value, and the command
+# can run with an empty value, with no error shown. With no try around the call,
+# a command with -ErrorAction Stop in an argument ends the caller's script under
+# every preference. Unless the preference is Stop, an error that a command in an
+# argument only writes is no error for a try: the call is made with what that
+# command wrote. So a caller keeps every call of either helper in the body of a
+# try that has a catch of every error, in the same script block as the call:
+# that try takes the helper's throw in every place named here, under every
+# preference.
+# The caller waits in slices of 0.2 s, so a stop request (Ctrl+C) is read within a
+# slice; the call is then given up as at the limit. The limit is kept to within one
+# slice. It counts from the hand-over, so it includes the wait for a free runspace.
+# It does not include the load of a pool's first runspace, which comes before the
+# hand-over: the first call of a module opens its pool under a lock of the
+# process, and every other time-limited call waits for that lock with no limit
+# running. It can include the load of a later runspace, when callers come at once.
 # The cmdlet runs in another runspace of this process, so it sees the same Azure
 # sign-in; its context is passed in as -DefaultProfile so it also reads the same
-# subscription. A command that is not a cmdlet (a function: a test stand-in or a
-# Pester mock, which exist only in this runspace) runs here, without a limit.
+# subscription. A caller that passes a context of its own passes it under the
+# name DefaultProfile: under an alias of it (AzContext) the parameter is given a
+# second time, and the call fails. A command that is not a cmdlet runs here, in
+# the caller's runspace, without a limit: a function (part of the Az modules'
+# own commands are functions: the manifests of Az.Compute 11.10.0 and
+# Az.Resources 10.2.2 list some; a test stand-in and a Pester mock are too), a
+# script file, and a program such as az (see below).
 # -ChangesProcessContext is for a cmdlet that sets the process's Azure context
 # (Set-AzContext -Scope Process): it is not given -DefaultProfile, since it would
 # then change that copy and not the context this runspace reads. The Az profile
-# is one per process, so the switch made in the other runspace is the one this
-# runspace reads after it (Tests/BoundedContextSwitch.Tests.ps1).
+# is one per process (with -Scope Process a change applies to the current process:
+# https://learn.microsoft.com/en-us/powershell/module/az.accounts/set-azcontext),
+# so the switch made in the other runspace is the one this
+# runspace reads after it. A switch given up at its limit is told to stop but is
+# not stopped (see above) and can still change the context when Azure answers
+# late: a caller that goes on after such a timeout must read the context again
+# and check it before it reads anything that depends on it.
 # -Warnings (a list) receives the warnings the cmdlet wrote, as -WarningVariable
-# would in the caller; they are not shown. -Errors (a list) receives its
+# would in the caller, and sets the call's -WarningAction to SilentlyContinue
+# unless -Parameters holds one. With no -Warnings list a cmdlet's warning is
+# shown only by the host of the caller that opened the pool. For a command that
+# takes the common parameters, the helper reads a common parameter in
+# -Parameters by its full name only: an -ErrorAction there is replaced by the
+# helper's (Stop, or SilentlyContinue with -Errors), a -WarningAction is kept,
+# and a -WarningVariable or -ErrorVariable does not reach the caller. The alias
+# of a common parameter (EA, WA, WV, EV) is passed on to the command beside
+# what the helper gives it: with EA the call fails, and with WA beside a
+# -Warnings list too; with WV or EV beside a list it fails for a function or a
+# script file.
+# -Errors (a list) receives its
 # non-terminating errors, as -ErrorVariable with -ErrorAction SilentlyContinue
-# would: the call goes on past them and returns its output. A terminating error,
-# and the time limit, still throw.
+# would: the call goes on past them and returns its output. When the call fails,
+# only the non-terminating errors written before the failure are listed. When it
+# succeeds, a terminating error that the cmdlet caught itself can also be listed,
+# as an exception object. -Warnings and -Errors each take a List[object]: another
+# kind of collection (an array, an ArrayList) is copied when it is bound, and the
+# caller's own stays empty. A list is not safe to share between streams: each
+# stream passes its own. A terminating error
+# (ThrowTerminatingError, an exception, a parameter that does not bind), and the
+# time limit, still throw, in every form. After a terminating error the lists
+# hold what was written before it, and the error itself is not in -Errors, since
+# it is thrown: what is thrown is the cmdlet's own error record. After the time
+# limit the lists hold nothing of that call: they are filled when a call ends.
+# A call that hands back no answer at all throws, and says so. That is: a
+# function or a script file (a command that runs in the caller's runspace) that
+# leaves by a plain break or continue (outside a loop or switch of its own); and,
+# with a list, a script block that the cmdlet runs and that leaves by break or
+# continue (with a label or without) or by exit. Such a command ends no loop of
+# the caller and is not called again; what it wrote before it left is not handed
+# back, but for the warnings of a function or a script file, which a -Warnings
+# list receives. With no list, a script block that leaves so ends only its own
+# pipeline in the other runspace: nothing is thrown, and the call hands back
+# what the block wrote before it left.
+# Not stopped by the helper, and as from a direct call, for a function or a
+# script file in the caller's runspace: a break or continue that names the label
+# of a loop of the caller (break outer) acts on that loop. A break or continue
+# whose label names no loop ends the running script, quietly: all of it, the
+# script that ran a file too (pwsh -File then ends with exit code 0). What
+# started that script goes on: a session with its next command, a runspace made
+# by code with its next script, the script around a ForEach-Object -Parallel
+# block. exit ends the innermost script file that is running: the file that
+# called the function, when the function comes from another file; a script file
+# sent as the command ends itself, and the call hands back what it wrote. The
+# script that ran that file goes on, with $LASTEXITCODE set; pwsh -File ends
+# with that exit code when the file was its own. When no script file runs, exit
+# ends what the host runs: pwsh ends with that exit code; a runspace made by
+# code, or a ForEach-Object -Parallel block, ends its script, and what started
+# it goes on.
+# After exit in a cmdlet's script block, the host of the pool decides (the pool
+# is made with the $Host of the caller that opens it): pwsh's own host ends pwsh
+# with that exit code once the running script (in a session, the running
+# command) has ended, unless the script ends with an exit of its own; the host
+# of a runspace made by code, or of a ForEach-Object -Parallel block, ends
+# nothing.
+# After a call with a list, the script that ran the cmdlet leaves nothing of its
+# own in that runspace (its variables, the output, the parameters, error
+# records), and that runspace's $Error is cleared. With no list no script runs
+# there: the engine keeps the record of a failed call in that runspace's $Error,
+# as it does in any session.
+# A caller's catch on the cmdlet's own exception type, and $_, are the same in
+# every form. A catch on CmdletInvocationException, the engine's wrapper, takes a
+# terminating error only in the form with no list: with a list the cmdlet's own
+# record is thrown without that wrapper.
+# Only a cmdlet is handed to the other runspace. Every other command runs in the
+# caller's runspace with no limit: a function, which exists only where it was
+# defined; a script file, which reads the scope of its caller; and a program
+# such as az, whose failure is its exit code, which this helper does not read
+# ($LASTEXITCODE is the caller's to read). An alias of a cmdlet is bounded. A
+# caller that sends another command must bound it another way, or accept that it
+# has no limit. A -CommandName that holds a wildcard character is looked up as a
+# pattern: when the first command found for it is a cmdlet, that cmdlet is run,
+# where a direct call of such a name finds no command.
+# The lists are filled only for a command that takes the common parameters: a
+# cmdlet, or a function or script file with [CmdletBinding()] or a [Parameter()]
+# attribute. Any other command lists nothing: what it writes as warnings and
+# errors goes to the caller's own streams.
+# A function of a script and a script file run inside this helper's scope, so
+# they see the helper's variables: one that reads a variable by the name of one
+# of the helper's (its parameters and its own) reads the helper's, and the
+# $PSCmdlet of one with neither is the helper's. A function of a
+# module reads its module's scope and the global one, and sees none of them.
+# A caller's AllScope variable under a name of the helper's, and a call made
+# with the dot operator, are not supported (see the top of this part of the
+# file). Not supported either, and not checked: a caller's function or alias
+# under the name of a command these functions call, and an entry of the
+# caller's $PSDefaultParameterValues for such a command.
+# The other runspace has its own current folder and its own preference variables
+# ($WarningPreference and the like): a caller passes absolute paths, and
+# -WarningAction and the like as parameters. Each runspace of a pool keeps the
+# culture it started with: it does not follow a later caller.
 function Global:Invoke-RdaBoundedCommand
 {
     param(
         [Parameter(Mandatory = $true)][string]$CommandName,
         [hashtable]$Parameters = @{},
-        [Parameter(Mandatory = $true)][double]$TimeoutSeconds,
+        [Parameter(Mandatory = $true)][ValidateRange(0.001, 86400)][double]$TimeoutSeconds,
         [switch]$ChangesProcessContext,
         [System.Collections.Generic.List[object]]$Warnings,
         [System.Collections.Generic.List[object]]$Errors
     )
-    $Command = Get-Command -Name $CommandName -ErrorAction SilentlyContinue | Select-Object -First 1
+    # A null -Parameters is refused, not read as an empty table: the command is not run.
+    if ($null -eq $Parameters) { & { $ErrorActionPreference = 'Stop'; throw [System.InvalidOperationException]::new('The command was not run: -Parameters is null.') } }
+    # The first command found, taken without Select-Object: with module autoloading
+    # off ($PSModuleAutoLoadingPreference = 'None') that command may not be loaded,
+    # and a failed look would leave no command, so the call would run here, inline.
+    $Found = @(Get-Command -Name $CommandName -ErrorAction SilentlyContinue)
+    $Command = if ($Found.Count -gt 0) { $Found[0] } else { $null }
     if ($null -ne $Command -and $Command.CommandType -eq 'Alias') { $Command = $Command.ResolvedCommand }
     # RDA_BOUNDED_CALLS=0 runs every call here, without a limit, in the caller's
     # runspace: a way back if the other runspace misbehaves on some host.
-    if ($env:RDA_BOUNDED_CALLS -eq '0') { $TimeoutSeconds = 0 }
-    if ($null -eq $Command -or $Command.CommandType -ne 'Cmdlet' -or $TimeoutSeconds -le 0)
+    $Inline = $env:RDA_BOUNDED_CALLS -eq '0'
+    if ($null -eq $Command -or $Command.CommandType -ne 'Cmdlet' -or $Inline)
     {
-        $InlineParameters = @{} + $Parameters
+        # A table that cannot be copied is thrown under Stop: the command is not run.
+        try { $InlineParameters = @{} + $Parameters } catch { $ErrorActionPreference = 'Stop'; throw }
         if ($null -ne $Command -and $Command.Parameters -and $Command.Parameters.ContainsKey('ErrorAction')) { $InlineParameters['ErrorAction'] = 'Stop' }
         if (($null -ne $Warnings -or $null -ne $Errors) -and $null -ne $Command -and $Command.Parameters -and $Command.Parameters.ContainsKey('WarningVariable'))
         {
             $InlineParameters['WarningVariable'] = 'RdaInlineWarnings'
             $InlineParameters['ErrorVariable'] = 'RdaInlineErrors'
-            if (-not $InlineParameters.ContainsKey('WarningAction')) { $InlineParameters['WarningAction'] = 'SilentlyContinue' }
+            if ($null -ne $Warnings -and -not $InlineParameters.ContainsKey('WarningAction')) { $InlineParameters['WarningAction'] = 'SilentlyContinue' }
             if ($null -ne $Errors) { $InlineParameters['ErrorAction'] = 'SilentlyContinue' }
-            $RdaInlineWarnings = $null
-            $RdaInlineErrors = $null
-            $InlineOutput = & $CommandName @InlineParameters
-            if ($null -ne $Warnings) { foreach ($W in @($RdaInlineWarnings)) { if ($null -ne $W) { $Warnings.Add($W) } } }
-            if ($null -ne $Errors) { foreach ($E in @($RdaInlineErrors)) { if ($null -ne $E) { $Errors.Add($E) } } }
-            return $InlineOutput
         }
-        return (& $CommandName @InlineParameters)
+        $RdaInlineWarnings = $null
+        $RdaInlineErrors = $null
+        $InlineOutput = $null
+        $InlineFailure = $null
+        # Taken with the array operator around the call: each object the command wrote
+        # is one entry, so a collection written as one object comes back as that object.
+        # The call runs in a loop of one pass. A plain break or continue that the command does
+        # not take in a loop or switch of its own looks up the call stack for one, and
+        # finds this loop, not a loop of the caller or of Invoke-RdaBoundedAzCall: the
+        # call then has no answer, and that is thrown. It is a do loop, which sets no
+        # automatic variable: a command that reads $foreach, $switch, $_, $PSItem,
+        # $input or $args reads what it reads in a direct call. The helper's own named
+        # variables are not its caller's (see above). The message holds no text of
+        # the caller (no command name): Test-RdaNetworkFailure reads messages.
+        $InlineAnswered = $false
+        do
+        {
+            try { $InlineOutput = @(& $CommandName @InlineParameters) }
+            catch { $InlineFailure = $_ }
+            $InlineAnswered = $true
+        } while ($false)
+        if ($null -ne $Warnings) { foreach ($W in @($RdaInlineWarnings)) { if ($null -ne $W) { $Warnings.Add($W) } } }
+        if (-not $InlineAnswered) { & { $ErrorActionPreference = 'Stop'; throw [System.InvalidOperationException]::new('The command was run, but no answer came back from it.') } }
+        if ($null -ne $Errors)
+        {
+            foreach ($E in @($RdaInlineErrors))
+            {
+                # A terminating error is thrown below, not listed. The engine lists it as an
+                # exception object, not as an error record (a non-terminating error is a record).
+                if ($null -eq $E -or ($null -ne $InlineFailure -and ($E -isnot [System.Management.Automation.ErrorRecord] -or [object]::ReferenceEquals($E, $InlineFailure) -or [object]::ReferenceEquals($E.Exception, $InlineFailure.Exception)))) { continue }
+                $Errors.Add($E)
+            }
+        }
+        if ($null -ne $InlineFailure) { & { $ErrorActionPreference = 'Stop'; throw $InlineFailure } }
+        return $InlineOutput
     }
 
-    $CallParameters = @{} + $Parameters
+    # A table that cannot be copied, or handed to the shell below, is thrown under Stop: the command is not run.
+    try { $CallParameters = @{} + $Parameters } catch { $ErrorActionPreference = 'Stop'; throw }
     $CallParameters['ErrorAction'] = if ($null -ne $Errors) { 'SilentlyContinue' } else { 'Stop' }
     if (-not $ChangesProcessContext -and $Command.Parameters.ContainsKey('DefaultProfile') -and -not $CallParameters.ContainsKey('DefaultProfile'))
     {
         # Fails closed: without this session's context the other runspace could read
         # another subscription (its own saved default) and file its data under this one.
         $Context = try { Get-AzContext -ErrorAction Stop } catch { $null }
-        if ($null -eq $Context) { throw [System.InvalidOperationException]::new(('{0} was not run: no Azure context to pass to it.' -f $Command.Name)) }
+        if ($null -eq $Context) { & { $ErrorActionPreference = 'Stop'; throw [System.InvalidOperationException]::new(('{0} was not run: no Azure context to pass to it.' -f $Command.Name)) } }
         $CallParameters['DefaultProfile'] = $Context
     }
 
@@ -3218,72 +3497,171 @@ function Global:Invoke-RdaBoundedCommand
     if ($Packed)
     {
         # The warnings and errors are read with -WarningVariable and -ErrorVariable in
-        # that runspace and handed back with the output; the cmdlet is named with its
-        # module, which the pool imports.
-        if (-not $CallParameters.ContainsKey('WarningAction')) { $CallParameters['WarningAction'] = 'SilentlyContinue' }
+        # that runspace and handed back with the output.
+        if ($null -ne $Warnings -and -not $CallParameters.ContainsKey('WarningAction')) { $CallParameters['WarningAction'] = 'SilentlyContinue' }
         foreach ($Key in @('WarningVariable', 'ErrorVariable')) { $null = $CallParameters.Remove($Key) }
-        $Qualified = if ($Command.ModuleName) { '{0}\{1}' -f $Command.ModuleName, $Command.Name } else { $Command.Name }
-        # An error that ends the cmdlet's statement does not end this script, and this
-        # runspace keeps its variables for its next call: the error is caught and handed
-        # back with the result (to be thrown below), and $RdaFailure starts empty.
-        $null = $Shell.AddScript('param($RdaCommand, $RdaParameters) $RdaWarnings = $null; $RdaErrors = $null; $RdaFailure = $null; try { $RdaOutput = & $RdaCommand @RdaParameters -WarningVariable RdaWarnings -ErrorVariable RdaErrors } catch { $RdaFailure = $_ }; [pscustomobject]@{ RdaBoundedOutput = @(@($RdaOutput) | Where-Object { $null -ne $_ }); RdaBoundedWarnings = @($RdaWarnings); RdaBoundedErrors = @($RdaErrors); RdaBoundedFailure = $RdaFailure }').AddArgument($Qualified).AddArgument($CallParameters)
+        # The cmdlet is given as its command object, as in the form with no list: a
+        # module that does not load in the pool still answers by its object. A
+        # failure is caught in the script (a terminating error of a cmdlet ends only
+        # its own statement) and is handed back with the lists. The output is taken
+        # with the array operator around the call: each object the cmdlet wrote is one
+        # entry, as it wrote it. An error of the script itself after the call is
+        # caught by the last try and handed back as the failure, so it is thrown to
+        # the caller: without that try the script would go on, or end with no object.
+        # When the cmdlet had failed as well, its own failure is the one handed back,
+        # as the form with no list throws it. The script throws nothing itself (the
+        # engine would keep that record), runs in a scope of its own and clears the
+        # runspace's error list at its end, so nothing of the call (its output, its
+        # parameters, the two lists, an error record) stays in the pool's runspace.
+        # Its four variables are set to null first all the same: a variable of one of
+        # those names in the runspace's top scope would else be read.
+        $null = $Shell.AddScript('param($RdaCommand, $RdaParameters) $RdaWarnings = $null; $RdaErrors = $null; $RdaOutput = $null; $RdaFailure = $null; try { try { $RdaOutput = @(& $RdaCommand @RdaParameters -WarningVariable RdaWarnings -ErrorVariable RdaErrors) } catch { $RdaFailure = $_ }; try { [pscustomobject]@{ RdaBoundedOutput = $RdaOutput; RdaBoundedWarnings = @($RdaWarnings); RdaBoundedErrors = @($RdaErrors); RdaBoundedFailure = $RdaFailure } } catch { if ($null -eq $RdaFailure) { $RdaFailure = $_ }; [pscustomobject]@{ RdaBoundedOutput = $null; RdaBoundedWarnings = $null; RdaBoundedErrors = $null; RdaBoundedFailure = $RdaFailure } } } finally { $Error.Clear() }', $true).AddArgument($Command).AddArgument($CallParameters)
     }
     else
     {
-        $null = $Shell.AddCommand($Command).AddParameters($CallParameters)
+        try { $null = $Shell.AddCommand($Command).AddParameters($CallParameters) } catch { $ErrorActionPreference = 'Stop'; throw }
     }
-    $Handle = $Shell.BeginInvoke()
-    if (-not $Handle.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($TimeoutSeconds)))
+    # A call that cannot be started is thrown under Stop: the caller gets the error of the start.
+    try { $Handle = $Shell.BeginInvoke() } catch { $ErrorActionPreference = 'Stop'; throw }
+    # Waits in slices, so that a stop request is read at the end of a slice and the
+    # call is then given up like one that ran out of time. A call not ended when this
+    # function leaves is given up in the finally block, whatever made it leave.
+    $Clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $Ended = $false
+    try
     {
-        $null = $Shell.BeginStop($null, $null)
-        $State = Get-RdaBoundedCallState
-        [System.Threading.Monitor]::Enter($State)
-        try { $State.Abandoned++ } finally { [System.Threading.Monitor]::Exit($State) }
-        (Get-RdaAbandonedCallQueue -Kind Runspace).Enqueue($Shell)
-        $Timeout = [System.TimeoutException]::new(('{0} did not answer within {1} s' -f $Command.Name, $TimeoutSeconds))
-        # Marked as this helper's own limit: a slow answer is not proof the network was down
-        # (Test-RdaBoundedTimeout), so callers repeat such a call only once without counting it.
+        while (-not $Ended -and $Clock.Elapsed.TotalSeconds -lt $TimeoutSeconds)
+        {
+            $Slice = [math]::Min(0.2, $TimeoutSeconds - $Clock.Elapsed.TotalSeconds)
+            $Ended = $Handle.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds([math]::Max($Slice, 0.001)))
+        }
+        # One look after the last slice: a call that has ended is an answer, also when
+        # the caller was held past the limit before it could wait for a slice.
+        if (-not $Ended) { $Ended = $Handle.IsCompleted }
+    }
+    finally
+    {
+        if (-not $Ended)
+        {
+            $null = $Shell.BeginStop($null, $null)
+            $State = Get-RdaBoundedCallState
+            [System.Threading.Monitor]::Enter($State)
+            try { $State.Abandoned++ } finally { [System.Threading.Monitor]::Exit($State) }
+            (Get-RdaAbandonedCallQueue -Kind Runspace).Enqueue($Shell)
+        }
+    }
+    if (-not $Ended)
+    {
+        $Timeout = [System.TimeoutException]::new(('{0} did not answer within {1} s' -f $Command.Name, $TimeoutSeconds.ToString([cultureinfo]::InvariantCulture)))
+        # Marked as this helper's own limit (Test-RdaBoundedTimeout reads the mark): a slow
+        # answer is not proof the network was down, so Invoke-RdaBoundedAzCall repeats such
+        # a call only once, and counts that repeat as one of its 5 waits.
         $Timeout.Data['RdaBoundedTimeout'] = $true
         $Timeout.Data['RdaBoundedTimeoutSeconds'] = $TimeoutSeconds
-        throw $Timeout
+        & { $ErrorActionPreference = 'Stop'; throw $Timeout }
     }
+    $Failure = $null
+    $Output = $null
     try
     {
         $Output = $Shell.EndInvoke($Handle)
-        if (-not $Packed) { return $Output }
-        $Result = @($Output)[0]
-        # A call that failed throws its error, as with no list, and adds nothing to the lists.
-        if ($null -ne $Result.RdaBoundedFailure) { throw $Result.RdaBoundedFailure }
-        if ($null -ne $Warnings) { foreach ($W in @($Result.RdaBoundedWarnings)) { if ($null -ne $W) { $Warnings.Add($W) } } }
-        if ($null -ne $Errors) { foreach ($E in @($Result.RdaBoundedErrors)) { if ($null -ne $E) { $Errors.Add($E) } } }
-        return $Result.RdaBoundedOutput
+        if ($Packed)
+        {
+            # The script hands back one object. None comes back when a script block that the
+            # command runs leaves by break or continue, which ends the script with no error:
+            # that is thrown, never handed on as a null answer.
+            if ($Output.Count -eq 0) { throw [System.InvalidOperationException]::new('The command was run, but no answer came back from it.') }
+            $Result = @($Output)[0]
+            $Failure = $Result.RdaBoundedFailure
+            if ($null -ne $Warnings) { foreach ($W in @($Result.RdaBoundedWarnings)) { if ($null -ne $W) { $Warnings.Add($W) } } }
+            if ($null -ne $Errors)
+            {
+                foreach ($E in @($Result.RdaBoundedErrors))
+                {
+                    # A terminating error is thrown below, not listed. The engine lists it as an
+                    # exception object, not as an error record (a non-terminating error is a record).
+                    if ($null -eq $E -or ($null -ne $Failure -and ($E -isnot [System.Management.Automation.ErrorRecord] -or [object]::ReferenceEquals($E, $Failure) -or [object]::ReferenceEquals($E.Exception, $Failure.Exception)))) { continue }
+                    $Errors.Add($E)
+                }
+            }
+            $Output = $Result.RdaBoundedOutput
+        }
     }
     catch
     {
-        # EndInvoke wraps the cmdlet's own error; the caller reads that one.
+        # EndInvoke wraps the cmdlet's own error; the caller reads that one, with its
+        # error record when it has one.
         $Failure = $_.Exception
         for ($Depth = 0; $Depth -lt 4; $Depth++)
         {
             if ($Failure -is [System.Management.Automation.MethodInvocationException] -and $null -ne $Failure.InnerException) { $Failure = $Failure.InnerException; continue }
-            if ($Failure -is [System.Management.Automation.ActionPreferenceStopException] -and $null -ne $Failure.ErrorRecord -and -not [object]::ReferenceEquals($Failure.ErrorRecord.Exception, $Failure)) { $Failure = $Failure.ErrorRecord.Exception; continue }
+            if ($Failure -is [System.Management.Automation.ActionPreferenceStopException] -and $null -ne $Failure.ErrorRecord -and -not [object]::ReferenceEquals($Failure.ErrorRecord.Exception, $Failure)) { $Failure = $Failure.ErrorRecord }
             break
         }
-        throw $Failure
     }
     finally
     {
         $Shell.Dispose()
     }
+    if ($null -ne $Failure) { & { $ErrorActionPreference = 'Stop'; throw $Failure } }
+    return $Output
 }
 
-# One Az cmdlet call with the time limit of a Resource Graph page
-# (Invoke-RdaBoundedCommand) and the network wait, for the calls of the sign-in,
-# the subscription list and the up-front steps that have no retry loop of their
-# own: a network failure waits for Azure (Wait-RdaNetworkRecovery, -Activity
-# names the call) and makes the same call again, at most 5 times; a call that
-# only ran out of its time limit is repeated so once. Returns what the cmdlet
-# returns and throws what it throws (as with -ErrorAction Stop), so a caller
-# that goes on after an error catches it.
+# One Az cmdlet call with a time limit (Invoke-RdaBoundedCommand, by default the
+# Resource Graph limit) and the network wait, for a call that has no retry loop of
+# its own. A network failure waits for Azure (Wait-RdaNetworkRecovery; -Activity
+# names the call) and makes the same call again, at most 5 times for one call; a
+# call that only ran out of its time limit is repeated once. There is no cap for
+# a whole run. The check that Azure answers asks the Azure Resource Manager root
+# of the signed-in cloud, not the host the failed call asked, so a call to another
+# host can wait and fail while the root answers.
+# Returns what the cmdlet returns and throws what it throws (as with
+# -ErrorAction Stop). A caller keeps every call in the body of a try that has a
+# catch of every error, in the same script block as the call. With no try
+# statement around the call the throw ends the caller's script, also under the
+# preference SilentlyContinue or Ignore, where the call is a statement of the
+# script, or of a function called from such a statement, and neither has a
+# trap; for every other place, see the comment above Invoke-RdaBoundedCommand. A
+# caller that passes a list must catch a throw too: the list holds what was
+# written before the
+# failure, and the failure is thrown, not listed. What is thrown is the error
+# record the call threw. When the call is made again after a wait, what the
+# failed try wrote is taken out of the lists first: they hold what the caller
+# gave and what the last try wrote. A function of a script, or a script file,
+# sent through it also sees this helper's variables; once a try has thrown, it
+# reads $_ as empty in every later try, since this helper's own catch has run.
+# A try whose failure was only listed changes nothing: the next try reads the $_
+# it read before. A function of a module sees none of this.
+# An Az cmdlet catches the exception of its work and writes it as a non-terminating
+# error (the base class of the cmdlets does that, AzurePSCmdlet.ProcessRecord:
+# https://github.com/Azure/azure-powershell-common/blob/main/src/Common/AzurePSCmdlet.cs).
+# With -Errors the call then returns, with that error in the list. So with
+# -Errors a try that leaves a network failure in the list (read by
+# Test-RdaNetworkFailure) is a failed try as well: its output and what it wrote
+# are dropped, the wait is made, and the call is made again, up to the same 5
+# waits. After the last try the first such error is thrown (the form with no
+# list throws it too, when it is the first error the cmdlet writes; another
+# error written before it is thrown at once there, with no wait), and no record
+# of it is left in the list, also when the engine listed it more than once; the
+# other errors of that try stay in the list, and so does an exception object
+# that the engine listed beside such a record. A cmdlet that writes a network
+# failure and then throws another error is read the same way: the network
+# failure decides. Without -Errors (no list, or -Warnings only) the helper
+# cannot read a written error. A network failure that a command writes and does
+# not throw is then not waited for: a function that writes it with -ErrorAction
+# Continue and goes on, or a block that a cmdlet runs: with no -Errors list that
+# error is not thrown or listed. A command that takes no common parameters lists
+# nothing (see above Invoke-RdaBoundedCommand), so its written failure is not
+# waited for with -Errors either, under the preference Continue.
+# The cost of never handing back a half answer: with -Errors a try that lists a
+# network failure does not hand back its output, also when the rest of the answer
+# was whole, and also when the command caught the failure itself and went past it
+# (the engine lists it; seen by run for an advanced function, and for a block that
+# ForEach-Object or Invoke-Command runs; a compiled cmdlet that catches a failure in
+# its own code lists nothing and is not hit). Such a call takes up to six tries and
+# five waits (a wait that ends well takes at least 15 s, the time of its first
+# check), and then throws. A failure of one item that never heals, while Azure
+# Resource Manager's root answers, ends every such call that way, in every run.
 function Global:Invoke-RdaBoundedAzCall
 {
     param(
@@ -3297,24 +3675,46 @@ function Global:Invoke-RdaBoundedAzCall
     )
     $NetworkWaits = 0
     $TimeoutWaits = 0
+    $WarningsGiven = if ($null -ne $Warnings) { $Warnings.Count } else { 0 }
+    $ErrorsGiven = if ($null -ne $Errors) { $Errors.Count } else { 0 }
     while ($true)
     {
-        try
+        $Failure = $null
+        $Output = @()
+        try { $Output = @(Invoke-RdaBoundedCommand -CommandName $CommandName -Parameters $Parameters -TimeoutSeconds $TimeoutSeconds -ChangesProcessContext:$ChangesProcessContext -Warnings $Warnings -Errors $Errors) }
+        catch { $Failure = $_ }
+        # A network failure that the cmdlet wrote as an error (see above): the first one this try added.
+        $Listed = $null
+        if ($null -ne $Errors)
         {
-            return (Invoke-RdaBoundedCommand -CommandName $CommandName -Parameters $Parameters -TimeoutSeconds $TimeoutSeconds -ChangesProcessContext:$ChangesProcessContext -Warnings $Warnings -Errors $Errors)
-        }
-        catch
-        {
-            $Failure = $_.Exception
-            $OwnTimeout = Test-RdaBoundedTimeout -Exception $Failure
-            if ($NetworkWaits -lt 5 -and -not ($OwnTimeout -and $TimeoutWaits -ge 1) -and (Test-RdaNetworkFailure -Exception $Failure) -and (Wait-RdaNetworkRecovery -Activity $Activity -Exception $Failure))
+            for ($I = $ErrorsGiven; $I -lt $Errors.Count; $I++)
             {
-                $NetworkWaits++
-                if ($OwnTimeout) { $TimeoutWaits++ }
-                continue
+                if ($Errors[$I] -is [System.Management.Automation.ErrorRecord] -and (Test-RdaNetworkFailure -Exception $Errors[$I])) { $Listed = $Errors[$I]; break }
             }
-            throw $Failure
         }
+        if ($null -eq $Failure -and $null -eq $Listed) { return $Output }
+        $Cause = if ($null -ne $Listed) { $Listed } else { $Failure }
+        $OwnTimeout = Test-RdaBoundedTimeout -Exception $Cause
+        if ($NetworkWaits -lt 5 -and -not ($OwnTimeout -and $TimeoutWaits -ge 1) -and (Test-RdaNetworkFailure -Exception $Cause) -and (Wait-RdaNetworkRecovery -Activity $Activity -Exception $Cause))
+        {
+            $NetworkWaits++
+            if ($OwnTimeout) { $TimeoutWaits++ }
+            if ($null -ne $Warnings -and $Warnings.Count -gt $WarningsGiven) { $Warnings.RemoveRange($WarningsGiven, $Warnings.Count - $WarningsGiven) }
+            if ($null -ne $Errors -and $Errors.Count -gt $ErrorsGiven) { $Errors.RemoveRange($ErrorsGiven, $Errors.Count - $ErrorsGiven) }
+            continue
+        }
+        if ($null -ne $Listed)
+        {
+            # Thrown, not listed: every record of that failure which this try listed is taken
+            # out (the engine can list one caught failure more than once). What the caller
+            # gave stays.
+            for ($I = $Errors.Count - 1; $I -ge $ErrorsGiven; $I--)
+            {
+                if ($Errors[$I] -is [System.Management.Automation.ErrorRecord] -and [object]::ReferenceEquals($Errors[$I].Exception, $Listed.Exception)) { $Errors.RemoveAt($I) }
+            }
+            & { $ErrorActionPreference = 'Stop'; throw $Listed }
+        }
+        & { $ErrorActionPreference = 'Stop'; throw $Failure }
     }
 }
 
@@ -3331,21 +3731,37 @@ function Global:Switch-RdaProcessTenant
 
 # The calls of this process given up while still running, kept in the
 # AppDomain so the runspaces of ForEach-Object -Parallel and thread jobs add to
-# the same lists. 'Runspace' holds the PowerShell instances Invoke-RdaBoundedCommand
-# left; 'ThreadJob' holds the metrics requests left, which keep their
-# Start-ThreadJob slot until they return. Only those still running count
-# (Get-RdaStuckCallCount): one that returns later frees its slot again.
+# the same lists. 'Runspace' holds the PowerShell instances
+# Invoke-RdaBoundedCommand left; 'ThreadJob' holds the metrics requests left,
+# which keep their Start-ThreadJob slot until they return. A call that returns
+# later ends by itself (its State is then Completed, Failed or Stopped), and
+# only those still running count (Get-RdaStuckCallCount); nothing removes it
+# from its list, which grows by one for each call given up (the count of 8 that
+# replaces the pools counts those too, even after they returned). Each list is
+# made once, under a lock that every runspace of the process shares (an
+# interned string, for the reason given above Get-RdaBoundedCallState), so two
+# first calls given up at once do not make a list each.
 function Global:Get-RdaAbandonedCallQueue
 {
     param([ValidateSet('Runspace', 'ThreadJob')][string]$Kind = 'Runspace')
-    $Key = 'Rda.Abandoned.' + $Kind
+    $Key = [string]::Intern('Rda.Abandoned.' + $Kind)
     $Queue = [AppDomain]::CurrentDomain.GetData($Key)
-    if ($null -eq $Queue)
+    if ($null -ne $Queue) { return , $Queue }
+    [System.Threading.Monitor]::Enter($Key)
+    try
     {
-        $Queue = [System.Collections.Concurrent.ConcurrentQueue[object]]::new()
-        [AppDomain]::CurrentDomain.SetData($Key, $Queue)
+        $Queue = [AppDomain]::CurrentDomain.GetData($Key)
+        if ($null -eq $Queue)
+        {
+            $Queue = [System.Collections.Concurrent.ConcurrentQueue[object]]::new()
+            [AppDomain]::CurrentDomain.SetData($Key, $Queue)
+        }
+        return , $Queue
     }
-    return , $Queue
+    finally
+    {
+        [System.Threading.Monitor]::Exit($Key)
+    }
 }
 
 # How many left calls of $Kind are still running (a thread job's State, or a
@@ -3561,19 +3977,28 @@ function Global:Reset-RdaNetworkState
     }
 }
 
-# True once Wait-RdaNetworkRecovery has given up in this process
-# ($Global:RdaNetworkDown). Read with Get-Variable, so a caller under
-# Set-StrictMode that never ran Reset-RdaNetworkState reads $false.
+# True once Wait-RdaNetworkRecovery has given up in this runspace
+# ($Global:RdaNetworkDown, a global of the runspace that set it: another
+# runspace of the process, as a ForEach-Object -Parallel block, reads its own
+# unless its caller hands the mark over, as Invoke-SubscriptionCheckInOrder
+# does). Read with Get-Variable, so a caller under Set-StrictMode that never ran
+# Reset-RdaNetworkState reads $false.
 function Global:Test-RdaNetworkDown
 {
     [bool](Get-Variable -Name 'RdaNetworkDown' -Scope Global -ValueOnly -ErrorAction SilentlyContinue)
 }
 
 # Every exception in $Exception's chain: inner exceptions, each inner exception
-# of an AggregateException, and an ErrorRecord's exception (at most 20).
+# of an AggregateException, and an ErrorRecord's exception (at most 20). Given an
+# error record (what a catch block holds in $_), the chain is that of the
+# exception it holds.
+# Extension/Metrics.ps1 copies this function and Test-RdaNetworkFailure by their
+# text into its ForEach-Object -Parallel runspaces, so neither calls any other
+# function of this file.
 function Global:Get-RdaExceptionChain
 {
     param([object]$Exception)
+    if ($Exception -is [System.Management.Automation.ErrorRecord]) { $Exception = $Exception.Exception }
     $Chain = [System.Collections.Generic.List[object]]::new()
     $Pending = [System.Collections.Generic.Queue[object]]::new()
     $Pending.Enqueue($Exception)
@@ -3589,7 +4014,8 @@ function Global:Get-RdaExceptionChain
     return , $Chain
 }
 
-# True when $Exception is (or wraps) the time limit of Invoke-RdaBoundedCommand.
+# True when $Exception is (or wraps) the time limit of Invoke-RdaBoundedCommand,
+# also when it is given as the error record a catch block holds.
 function Global:Test-RdaBoundedTimeout
 {
     param([object]$Exception)
@@ -3614,19 +4040,36 @@ function Global:Test-RdaBoundedTimeout
 # that error with the timeout inside it
 # (https://github.com/AzureAD/microsoft-authentication-library-for-dotnet/blob/main/src/client/Microsoft.Identity.Client/Http/HttpManager.cs).
 # Read from the exception types and their
-# codes, which are the same on every OS; the message, which is not (macOS:
-# "nodename nor servname provided", Linux: "Name or service not known",
-# Windows: "No such host is known"), is read only when no exception in the
-# chain carries a code.
+# codes, which are the same on every OS; the message, which is not (Linux:
+# "Name or service not known", Windows: "No such host is known"), is read only
+# when no exception in the
+# chain carries a code, and only as the English words listed below: on another
+# language a failure with no code reads as an ordinary error.
+# An HTTP status is read from StatusCode, Response.StatusCode, and an int Status
+# from 100 to 599 (Azure.RequestFailedException.Status: "Gets the HTTP status code of
+# the response. Returns 0 if response was not received",
+# https://learn.microsoft.com/en-us/dotnet/api/azure.requestfailedexception.status);
+# a TimeoutException or a TaskCanceledException anywhere in the chain counts as a
+# lost network, whatever raised it: the HTTP client cancels a request that got no
+# answer in time with a TaskCanceledException, and the sign-in library's timeout
+# carries one (above). So a local timeout or a cancelled task of another origin
+# reads as a lost network too.
+# Given an error record (what a catch block holds in $_), it reads the exception
+# the record holds; given anything that is no exception, it returns false.
+# It calls Get-RdaExceptionChain only (see the comment above that function).
 function Global:Test-RdaNetworkFailure
 {
     param([object]$Exception)
+    if ($Exception -is [System.Management.Automation.ErrorRecord]) { $Exception = $Exception.Exception }
+    if ($Exception -isnot [System.Exception]) { return $false }
     $Chain = Get-RdaExceptionChain -Exception $Exception
     foreach ($Ex in $Chain)
     {
         $Props = $Ex.PSObject.Properties
         $Statuses = @()
         if ($null -ne $Props['StatusCode']) { $Statuses += , $Ex.StatusCode }
+        # An int only: WebException.Status, for one, is an enum with another meaning.
+        if ($null -ne $Props['Status'] -and $Ex.Status -is [int] -and $Ex.Status -ge 100 -and $Ex.Status -le 599) { $Statuses += , $Ex.Status }
         if ($null -ne $Props['Response'] -and $null -ne $Ex.Response -and $null -ne $Ex.Response.PSObject.Properties['StatusCode']) { $Statuses += , $Ex.Response.StatusCode }
         foreach ($Status in $Statuses)
         {
@@ -3655,13 +4098,14 @@ function Global:Test-RdaNetworkFailure
             # Decided after the whole chain is read (below).
             if ([string]$Ex.HttpRequestError -eq 'SecureConnectionError') { $TlsFailed = $true }
         }
+        # A timeout or a cancelled task of any origin (see above).
         if ($Ex -is [System.TimeoutException] -or $Ex -is [System.Threading.Tasks.TaskCanceledException]) { return $true }
     }
     # A TLS handshake that failed. SecureConnectionError says only that the
     # handshake failed, not why. SslStream reports a certificate, trust or protocol
     # failure as an AuthenticationException, which waiting cannot cure. A handshake
     # cut off by a lost link carries an I/O error (IOException) or a socket error
-    # (found above), and only that waits for the network. With neither, it fails
+    # (found above), and only that reads as a network failure. With neither, it fails
     # as any other error.
     if ($TlsFailed)
     {
@@ -3678,6 +4122,9 @@ function Global:Test-RdaNetworkFailure
         # assembly), with no inner error. Read from the type and the source, not
         # from the message, which can be translated. .NET 8 throws HttpIOException,
         # with the code ResponseEnded (above).
+        # A message can hold text that a caller chose (a command name or a path that is
+        # not found, an argument that an error quotes, a function's own text): such text
+        # that holds one of these phrases reads as a network failure too.
         if ($Ex.GetType() -eq [System.IO.IOException] -and [string]$Ex.Source -eq 'System.Net.Http' -and $null -eq $Ex.InnerException) { return $true }
         if ([regex]::IsMatch([string]$Ex.Message, 'nodename nor servname|name or service not known|no such host is known|remote name could not be resolved|temporary failure in name resolution|network is unreachable|no route to host|connection (was )?reset|connection refused', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant')) { return $true }
     }
@@ -3685,16 +4132,17 @@ function Global:Test-RdaNetworkFailure
 }
 
 # Asks Azure Resource Manager for its root page, without signing in, through
-# .NET only (no OS tool), so it works the same on Windows, Linux and macOS.
+# .NET only (no OS tool).
 # Returns Ok, Status and, on failure, which step failed (the rule for Ok is in
-# the body). With no -Uri it asks the Resource Manager of the signed-in cloud (Azure China and
-# Azure Government have their own), and management.azure.com when there is none.
+# the body). With no -Uri it asks the Resource Manager of the signed-in cloud,
+# and management.azure.com when there is none.
 function Global:Test-RdaAzureEndpoint
 {
     param(
         [string]$Uri,
-        [double]$TimeoutSeconds = (Get-RdaCallTimeoutSeconds -Kind Probe),
-        # Tests: talk to a local listener even where HTTP_PROXY is set.
+        [ValidateRange(0.001, 86400)][double]$TimeoutSeconds = (Get-RdaCallTimeoutSeconds -Kind Probe),
+        # For tests only: talk to a local listener even where HTTP_PROXY is set. A run
+        # never passes it.
         [switch]$NoProxy
     )
     if ([string]::IsNullOrEmpty($Uri))
@@ -3719,8 +4167,10 @@ function Global:Test-RdaAzureEndpoint
         $FromArm = $Response.Headers.Contains('x-ms-request-id') -or $Response.Headers.Contains('x-ms-routing-request-id')
         # Without those headers (a cloud or proxy that does not send or keep them),
         # the body is read: Azure Resource Manager answers a failed request with its
-        # error response, a JSON object whose "error" holds a "code" string. A proxy,
-        # gateway or captive portal page is not that.
+        # error response, a JSON object whose "error" holds a "code" string (seen on
+        # 2026-12-15 at management.azure.com: HTTP 400 with both headers and the code
+        # MissingApiVersionParameter). A proxy, gateway or captive portal page is not
+        # that.
         if (-not $FromArm)
         {
             $Body = try { $Response.Content.ReadAsStringAsync().GetAwaiter().GetResult() } catch { '' }
@@ -3746,7 +4196,7 @@ function Global:Test-RdaAzureEndpoint
         $Step = 'HTTPS failed'
         foreach ($Ex in (Get-RdaExceptionChain -Exception $_.Exception))
         {
-            if ($Ex -is [System.Threading.Tasks.TaskCanceledException] -or $Ex -is [System.TimeoutException]) { $Step = ('no answer within {0} s' -f $TimeoutSeconds); break }
+            if ($Ex -is [System.Threading.Tasks.TaskCanceledException] -or $Ex -is [System.TimeoutException]) { $Step = ('no answer within {0} s' -f $TimeoutSeconds.ToString([cultureinfo]::InvariantCulture)); break }
             if ($null -ne $Ex.PSObject.Properties['HttpRequestError'])
             {
                 $Code = [string]$Ex.HttpRequestError
@@ -3764,14 +4214,42 @@ function Global:Test-RdaAzureEndpoint
     }
 }
 
+# The seconds a stopwatch has run. The wait reads its clock through this function
+# only so that a test can set the time and need not run for real seconds.
+function Global:Get-RdaElapsedSeconds
+{
+    param([Parameter(Mandatory = $true)][System.Diagnostics.Stopwatch]$Clock)
+    return $Clock.Elapsed.TotalSeconds
+}
+
 # After a network failure: checks Azure on a growing schedule (15, 30, 60,
-# then every 120 s) for at most $BudgetSeconds (10 minutes), so an outage of a
-# few minutes costs a pause and not a failed subscription. True when Azure
+# then every 120 s), so an outage of a few minutes costs a pause and not a failed
+# subscription. No check of the schedule starts at or after $BudgetSeconds
+# (600 s): the last one is due at 585 s, and the wait gives up when it fails,
+# at 585 s when it fails at once and by 600 s when it takes its limit. True when Azure
 # answers again: the caller makes the same call once more, counting no attempt.
 # False when it does not: $Global:RdaNetworkDown is set, so every later call in
-# this process stops waiting at once and the run (a stream, or the sequential
-# loop of Run-AllSubscriptions.ps1) stops after the current subscription, which
-# is not counted toward its retry limit, leaving the rest for -Resume.
+# this runspace returns false at once, without waiting, and a caller reads
+# Test-RdaNetworkDown to stop starting new work: the run (a stream, or the
+# sequential loop of Run-AllSubscriptions.ps1) stops after the current
+# subscription, which is not counted toward its retry limit, leaving the rest
+# for -Resume.
+# The wait never gives up without having asked Azure after its last pause. When
+# its clock has passed the deadline during a pause (the machine slept, which the
+# clock counts on Windows, or the process was held: the clock counts that on every
+# system), or the first check is due at or after the deadline, it makes one last
+# check, which lasts up to the check's own limit (15 s): a try that fails before
+# that, as a name lookup does at once while a link is not back yet, is made again
+# after a pause of 3 s, while at least 1 s of the limit is left after the pause.
+# Tries that fail at once are made at 0, 3, 6, 9 and 12 s, and the wait ends right
+# after the last, at 12 s. So the wait takes at most $BudgetSeconds plus one
+# check's limit, 615 s by default, not counting time the machine slept or the
+# process was held. A try whose limit was cut can run past it, when a name lookup
+# takes longer than that limit (Microsoft: "A Domain Name System (DNS) query may
+# take up to 15 seconds to return or time out", HttpClient.Timeout): then the wait
+# takes longer than 615 s, by up to that lookup. A stop request (Ctrl+C) ends the
+# wait with no further check: at once during a pause, and when the running check
+# returns during a check.
 # shortcut: each stream waits and checks on its own, so one outage logs once per
 # stream; upgrade to a shared pause file in the inventory folder if one report
 # per run is needed.
@@ -3780,7 +4258,7 @@ function Global:Wait-RdaNetworkRecovery
     param(
         [string]$Activity = 'an Azure call',
         [int[]]$ScheduleSeconds = @(15, 30, 60, 120),
-        [int]$BudgetSeconds = 600,
+        [ValidateRange(1, 86400)][int]$BudgetSeconds = 600,
         # The failure that started the wait. When it is this tool's own time limit
         # (Test-RdaBoundedTimeout), the first line says so: a call that did not answer
         # in time does not prove Azure could not be reached.
@@ -3809,34 +4287,76 @@ function Global:Wait-RdaNetworkRecovery
     # far: with the default schedule 15 s, 45 s, 105 s, then every 120 s up to
     # 585 s, all before the 600 s deadline. A slow failed check does not move the
     # ones after it: the sleep before a check is only what is left until its time.
-    # No check starts at or after the deadline, and a check's own time limit ends
-    # at the deadline. The clock read here is the wall clock, or the sum of the
-    # sleeps asked for when that is later (a test mocks Start-Sleep, so its clock
-    # does not move).
+    # No check of the schedule starts at or after the deadline, and its time limit
+    # ends at the deadline; the last check after the loop is the exception. The clock
+    # read here is the wall clock, or the sum of the sleeps asked for when that is
+    # later (a test mocks Start-Sleep, so its clock does not move).
     $At = 0
+    # True once Azure has been asked after the last pause.
+    $Asked = $false
+    # The time the wait has taken, as minutes and seconds. The minutes are not cut
+    # at 59: the clock can jump by hours while the machine sleeps.
+    $Taken = {
+        $Span = [timespan]::FromSeconds((Get-RdaElapsedSeconds -Clock $Clock))
+        '{0}:{1}' -f ([long][math]::Floor($Span.TotalMinutes)).ToString('00', [cultureinfo]::InvariantCulture), $Span.Seconds.ToString('00', [cultureinfo]::InvariantCulture)
+    }
     for ($Check = 1; $true; $Check++)
     {
         $At += $ScheduleSeconds[[math]::Min($Check, $ScheduleSeconds.Count) - 1]
         if ($At -ge $BudgetSeconds) { break }
         # Whole seconds, so the sleeps are the schedule's own numbers when nothing
         # else took time; a check starts at most 1 s after its time.
-        $Now = [math]::Max([math]::Floor($Clock.Elapsed.TotalSeconds), $Planned)
+        $Now = [math]::Max([math]::Floor((Get-RdaElapsedSeconds -Clock $Clock)), $Planned)
         $Wait = $At - $Now
         Write-Log -Message ('[network] health check {0} at {1} s' -f $Check, $At) -Severity 'Info'
         if ($Wait -gt 0)
         {
             Start-Sleep -Seconds $Wait
             $Planned = $Now + $Wait
+            $Asked = $false
         }
-        $Left = $BudgetSeconds - [math]::Max($Clock.Elapsed.TotalSeconds, $Planned)
-        if ($Left -le 0) { break }
-        $Probe = Test-RdaAzureEndpoint -TimeoutSeconds ([math]::Min((Get-RdaCallTimeoutSeconds -Kind Probe), $Left))
+        $Left = $BudgetSeconds - [math]::Max((Get-RdaElapsedSeconds -Clock $Clock), $Planned)
+        # Under 0.001 s is no time for a check: the check takes no smaller limit.
+        if ($Left -lt 0.001) { break }
+        $Probe = Test-RdaAzureEndpoint -TimeoutSeconds ([math]::Min([double](Get-RdaCallTimeoutSeconds -Kind Probe), [double]$Left))
+        $Asked = $true
         if ($Probe.Ok)
         {
-            Write-Log -Message ('[network] Azure answered again (HTTP {0}) after {1}; repeating the same call' -f $Probe.Status, $Clock.Elapsed.ToString('mm\:ss', [cultureinfo]::InvariantCulture)) -Severity 'Info'
+            Write-Log -Message ('[network] Azure answered again (HTTP {0}) after {1}; repeating the same call' -f $Probe.Status, (& $Taken)) -Severity 'Info'
             return $true
         }
         Write-Log -Message ('[network] health check {0}: {1}' -f $Check, $Probe.Failure) -Severity 'Warning'
+    }
+    if (-not $Asked)
+    {
+        # No check since the last pause (the clock passed the deadline during it), or
+        # none at all (the first one is due at or after the deadline): one last check
+        # before giving up. It lasts up to the check's own limit. A try that fails
+        # before that is made again after a pause of 3 s, with what is left of the
+        # limit, rounded down to a tenth of a second (the sum is in floating point,
+        # so the figure can be a tenth under the one by hand, as 3.1 for 15 - 11.8,
+        # and never over it), while at least 1 s of it is left after the pause. Each
+        # try uses up what it took and each pause its 3 s, so the tries end also on a
+        # clock that does not move, and a try that hangs is the last. No pause comes
+        # after the last try. The wait gives up only right after a failed try.
+        $Limit = [double](Get-RdaCallTimeoutSeconds -Kind Probe)
+        $Used = 0.0
+        Write-Log -Message ('[network] the time for the wait is over; one last check before giving up (health check {0})' -f $Check) -Severity 'Info'
+        for ($Try = 1; $true; $Try++)
+        {
+            $Began = Get-RdaElapsedSeconds -Clock $Clock
+            $Probe = Test-RdaAzureEndpoint -TimeoutSeconds ([math]::Floor(($Limit - $Used) * 10) / 10)
+            if ($Probe.Ok)
+            {
+                Write-Log -Message ('[network] Azure answered again (HTTP {0}) after {1}; repeating the same call' -f $Probe.Status, (& $Taken)) -Severity 'Info'
+                return $true
+            }
+            Write-Log -Message ('[network] health check {0}, try {1}: {2}' -f $Check, $Try, $Probe.Failure) -Severity 'Warning'
+            $Used += (Get-RdaElapsedSeconds -Clock $Clock) - $Began
+            if ($Limit - $Used - 3 -lt 1) { break }
+            Start-Sleep -Seconds 3
+            $Used += 3
+        }
     }
     $Global:RdaNetworkDown = $true
     # A wrapper or stream run names no switch: the command to go on depends on
@@ -3845,6 +4365,6 @@ function Global:Wait-RdaNetworkRecovery
     # ResourceInventory.ps1 has no -Resume, so a direct run is told to run its own
     # command again.
     $Advice = if ([bool](Get-Variable -Name 'RdaDirectRun' -Scope Global -ValueOnly -ErrorAction SilentlyContinue)) { 'Once Azure can be reached, run the same ResourceInventory.ps1 command again.' } else { 'Once Azure can be reached, run the command this run prints at its end to go on.' }
-    Write-Log -Message ('[network] Azure could not be reached for {0}; stopping safely. {1}' -f $Clock.Elapsed.ToString('mm\:ss', [cultureinfo]::InvariantCulture), $Advice) -Severity 'Error'
+    Write-Log -Message ('[network] Azure could not be reached for {0}; stopping safely. {1}' -f (& $Taken), $Advice) -Severity 'Error'
     return $false
 }
