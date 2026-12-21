@@ -3602,35 +3602,43 @@ function Global:Invoke-RdaBoundedCommand
     {
         try { $null = $Shell.AddCommand($Command).AddParameters($CallParameters) } catch { $ErrorActionPreference = 'Stop'; throw }
     }
-    # A call that cannot be started is thrown under Stop: the caller gets the error of the start.
-    try { $Handle = $Shell.BeginInvoke() } catch { $ErrorActionPreference = 'Stop'; throw }
+    # The call is started in the body of the try that gives it up: a call that has
+    # started and not ended when this function leaves is given up in the finally
+    # block, whatever made it leave, also in the instant after the start. A call
+    # that cannot be started does not run and is not given up: the catch throws its
+    # error under Stop, so the caller gets the error of the start.
     # Waits in slices, so that a stop request is read at the end of a slice and the
-    # call is then given up like one that ran out of time. A call not ended when this
-    # function leaves is given up in the finally block, whatever made it leave.
-    $Clock = [System.Diagnostics.Stopwatch]::StartNew()
+    # call is then given up like one that ran out of time.
+    $Handle = $null
     $Ended = $false
     try
     {
-        while (-not $Ended -and $Clock.Elapsed.TotalSeconds -lt $TimeoutSeconds)
+        try
         {
-            $Slice = [math]::Min(0.2, $TimeoutSeconds - $Clock.Elapsed.TotalSeconds)
-            $Ended = $Handle.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds([math]::Max($Slice, 0.001)))
+            $Handle = $Shell.BeginInvoke()
+            $Clock = [System.Diagnostics.Stopwatch]::StartNew()
+            while (-not $Ended -and $Clock.Elapsed.TotalSeconds -lt $TimeoutSeconds)
+            {
+                $Slice = [math]::Min(0.2, $TimeoutSeconds - $Clock.Elapsed.TotalSeconds)
+                $Ended = $Handle.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds([math]::Max($Slice, 0.001)))
+            }
+            # One look after the last slice: a call that has ended is an answer, also when
+            # the caller was held past the limit before it could wait for a slice.
+            if (-not $Ended) { $Ended = $Handle.IsCompleted }
         }
-        # One look after the last slice: a call that has ended is an answer, also when
-        # the caller was held past the limit before it could wait for a slice.
-        if (-not $Ended) { $Ended = $Handle.IsCompleted }
-    }
-    finally
-    {
-        if (-not $Ended)
+        finally
         {
-            $null = $Shell.BeginStop($null, $null)
-            $State = Get-RdaBoundedCallState
-            [System.Threading.Monitor]::Enter($State)
-            try { $State.Abandoned++ } finally { [System.Threading.Monitor]::Exit($State) }
-            (Get-RdaAbandonedCallQueue -Kind Runspace).Enqueue($Shell)
+            if (-not $Ended -and $null -ne $Handle)
+            {
+                $null = $Shell.BeginStop($null, $null)
+                $State = Get-RdaBoundedCallState
+                [System.Threading.Monitor]::Enter($State)
+                try { $State.Abandoned++ } finally { [System.Threading.Monitor]::Exit($State) }
+                (Get-RdaAbandonedCallQueue -Kind Runspace).Enqueue($Shell)
+            }
         }
     }
+    catch { $ErrorActionPreference = 'Stop'; throw }
     if (-not $Ended)
     {
         $Timeout = [System.TimeoutException]::new(('{0} did not answer within {1} s' -f $Command.Name, $TimeoutSeconds.ToString([cultureinfo]::InvariantCulture)))

@@ -19,7 +19,9 @@
 # They also prove the same for a function (which runs in the caller's runspace),
 # that an alias of a cmdlet is bounded and a function is not, that a stop request
 # is read within a slice of the wait and puts the call on the list of calls given
-# up, that the limit is kept to within a slice, that a call that has ended is an
+# up, that a call whose caller is ended at the line after its start, where the
+# wait has not begun, is put on that list too, and not left running with no one
+# to end it, that the limit is kept to within a slice, that a call that has ended is an
 # answer also when the caller was held past the limit, that the lists are empty
 # after the time limit, that the list of calls given up is made under a lock, and
 # facts of the pool (16 runspaces), of the chain of an exception and of the time
@@ -1271,14 +1273,67 @@ Describe 'Invoke-RdaBoundedCommand: a stop request during the wait' {
     }
 }
 
+Describe 'Invoke-RdaBoundedCommand: a caller ended in the instant after the start of the call' {
+
+    It 'puts the call on the list of calls given up when its caller is ended at the line after the start' {
+        $script:Gate.Reset()
+        $script:Entered.Reset()
+        $Queue = Get-RdaAbandonedCallQueue -Kind Runspace
+        $QueueBefore = $Queue.Count
+        # The count goes back to 0 when a call finds it at 8 (the pools are replaced), so it starts at 0 here.
+        $State = Get-RdaBoundedCallState
+        [System.Threading.Monitor]::Enter($State)
+        try { $State.Abandoned = 0 } finally { [System.Threading.Monitor]::Exit($State) }
+        $Common = Join-Path (Split-Path $PSScriptRoot -Parent) 'Functions/Common.Functions.ps1'
+        # The line that starts the call, and the first line after it that starts the clock of the wait.
+        $Lines = @(Get-Content -LiteralPath $Common)
+        $Start = @(0..($Lines.Count - 1) | Where-Object { $Lines[$_].Contains('$Handle = $Shell.BeginInvoke()') })
+        $Start | Should -HaveCount 1
+        $Next = @(($Start[0] + 1)..($Lines.Count - 1) | Where-Object { $Lines[$_].Trim() -ceq '$Clock = [System.Diagnostics.Stopwatch]::StartNew()' })[0]
+        $Next | Should -Not -BeNullOrEmpty
+        # Only comment lines may stand between the two.
+        $Between = if ($Next -gt $Start[0] + 1) { @($Lines[($Start[0] + 1)..($Next - 1)]) } else { @() }
+        @($Between | Where-Object { $_.Trim() -and -not $_.Trim().StartsWith('#') }) | Should -HaveCount 0
+        $Ps = [powershell]::Create()
+        try
+        {
+            # The caller runs in a runspace of its own, with the same compiled cmdlet. A line
+            # breakpoint at the line after the start stops it there, and the handler of the
+            # debugger's stop answers Stop, as a user who quits the debugger there does: the
+            # script ends there, by an exception that no catch takes (TerminateException).
+            $Script = 'param($C, $Dll, $Line) . $C; Import-Module $Dll; [runspace]::DefaultRunspace.Debugger.add_DebuggerStop({ param($Sender, $Stop) $Stop.ResumeAction = [System.Management.Automation.DebuggerResumeAction]::Stop }); $null = Set-PSBreakpoint -Script $C -Line $Line; Invoke-RdaBoundedCommand -CommandName "Get-RdaTestProbe" -Parameters @{ Mode = "Block"; HoldMs = 8000 } -TimeoutSeconds 60; "went on"'
+            $null = $Ps.AddScript($Script).AddArgument($Common).AddArgument($script:Dll).AddArgument($Next + 1)
+            $Running = $Ps.BeginInvoke()
+            # The caller ends at once; the call it started does not (it blocks until the gate opens).
+            $Running.AsyncWaitHandle.WaitOne(20000) | Should -BeTrue
+            $Said = try { @($Ps.EndInvoke($Running) | ForEach-Object { [string]$_ }) } catch { @() }
+            $Said | Should -Not -Contain 'went on' -Because 'the caller is ended at the breakpoint'
+            $script:Entered.Wait(10000) | Should -BeTrue -Because 'the call was started'
+            $Queue.Count | Should -Be ($QueueBefore + 1)
+            (Get-RdaBoundedCallState).Abandoned | Should -Be 1
+        }
+        finally
+        {
+            $script:Gate.Set()
+            $Ps.Dispose()
+        }
+        # The call left on the list ends by itself once its cmdlet returns.
+        $Deadline = [datetime]::UtcNow.AddSeconds(20)
+        $Last = @($Queue.ToArray())[-1]
+        while ([string]$Last.InvocationStateInfo.State -notin 'Completed', 'Failed', 'Stopped' -and [datetime]::UtcNow -lt $Deadline) { Start-Sleep -Milliseconds 100 }
+        [string]$Last.InvocationStateInfo.State | Should -BeIn @('Completed', 'Failed', 'Stopped')
+    }
+}
+
 Describe 'Invoke-RdaBoundedCommand: a caller held past the limit before it could wait' {
 
     It 'takes a call that has ended as its answer, and does not give it up' {
         $Common = Join-Path (Split-Path $PSScriptRoot -Parent) 'Functions/Common.Functions.ps1'
-        # The helper's first line after the hand-over. A line breakpoint there holds the
-        # caller for 0.6 s, as a busy host would, with a limit of 0.3 s: the limit has
-        # passed before the first slice, and the call (which answers at once) has ended.
-        $Line = @(Select-String -LiteralPath $Common -SimpleMatch -CaseSensitive '    $Ended = $false')
+        # The test of the helper's wait loop, after the call has started and the clock with
+        # it. A line breakpoint there holds the caller for 0.6 s, as a busy host would, with
+        # a limit of 0.3 s: the limit has passed before the first slice, and the call
+        # (which answers at once) has ended.
+        $Line = @(Select-String -LiteralPath $Common -SimpleMatch -CaseSensitive 'while (-not $Ended -and $Clock.Elapsed.TotalSeconds -lt $TimeoutSeconds)')
         $Line | Should -HaveCount 1
         # The list of calls given up, not the count: the count goes back to 0 when the pools are replaced.
         $Queue = Get-RdaAbandonedCallQueue -Kind Runspace
