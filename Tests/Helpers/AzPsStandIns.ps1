@@ -10,8 +10,13 @@
 #     called with arguments in the shape the old CLI stand-ins read
 #     (graph query -q <query> --subscriptions <id>... --skip <n> --first <n>) and
 #     returns the answer as JSON text ({"data":[...]}); it sets
-#     $global:LASTEXITCODE to a non-zero value, and returns the error text, to
-#     fail the request.
+#     $global:LASTEXITCODE to a non-zero value, and returns or writes
+#     (Write-Error) the error text, to fail the request. A failed request is
+#     answered as Invoke-AzRestMethod answers an error status: an object with
+#     the StatusCode and the error body as Content. ResponsePayloadTooLarge in
+#     the text gives HTTP 400 in Resource Graph's shape (code BadRequest, the
+#     detail code ResponsePayloadTooLarge, the text as its message); any other
+#     text gives HTTP 500, code StandInFailure, the text as its message.
 #   - Get-AzContext, Get-AzAccessToken and Invoke-AzRestMethod (optional): kept;
 #     this file wraps them.
 #   - $Global:StandInSubs: the subscriptions Get-AzSubscription lists (or, when
@@ -110,13 +115,23 @@ function global:Invoke-AzRestMethod
         $Top = if ($Request.options -and $Request.options.'$top') { [int]$Request.options.'$top' } else { 1000 }
         $Parts = @('graph', 'query', '-q', [string]$Request.query, '--subscriptions') + @($Request.subscriptions | ForEach-Object { [string]$_ }) + @('--skip', [string]$Skip, '--first', [string]$Top)
         $global:LASTEXITCODE = 0
-        $Text = [string](Invoke-StandInGraph @Parts)
+        # The error stream as well: a stand-in that writes its error with
+        # Write-Error has its text there, and the failed answer carries that
+        # text.
+        $Said = @(Invoke-StandInGraph @Parts 2>&1)
+        $Text = [string]@($Said | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] })
         if ($global:LASTEXITCODE -ne 0)
         {
             $global:LASTEXITCODE = 0
-            $Code = if ($Text -match 'ResponsePayloadTooLarge') { 'ResponsePayloadTooLarge' } else { 'StandInFailure' }
-            $Status = if ($Code -eq 'ResponsePayloadTooLarge') { 400 } else { 500 }
-            return [pscustomobject]@{ StatusCode = $Status; Content = (@{ error = @{ code = $Code; message = $Text } } | ConvertTo-Json -Compress -Depth 4) }
+            $Message = (@(@($Said | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } | ForEach-Object { $_.Exception.Message }) + @($Text)) | Where-Object { $_ }) -join ' '
+            # Resource Graph answers a page over its size limit with HTTP 400,
+            # code BadRequest and the detail code ResponsePayloadTooLarge.
+            if ($Message -match 'ResponsePayloadTooLarge')
+            {
+                $Body = @{ error = @{ code = 'BadRequest'; message = 'Please provide below info when asking for support.'; details = @(@{ code = 'ResponsePayloadTooLarge'; message = $Message }) } }
+                return [pscustomobject]@{ StatusCode = 400; Content = ($Body | ConvertTo-Json -Compress -Depth 5) }
+            }
+            return [pscustomobject]@{ StatusCode = 500; Content = (@{ error = @{ code = 'StandInFailure'; message = $Message } } | ConvertTo-Json -Compress -Depth 4) }
         }
         # A full page may have a next one: hand out the next offset as the token.
         # The text is not parsed with ConvertFrom-Json, which cannot read an
