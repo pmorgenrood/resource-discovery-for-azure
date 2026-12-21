@@ -108,8 +108,8 @@ returned and these five are empty.
 | `ResourceId` | `InstanceData.Microsoft.Resources.resourceUri` | ARM resource URI the usage is attributed to. Under `-Obfuscate`, identifying segments are masked but the ARM path *structure* is preserved (see below). |
 | `ResourceLocation` | `InstanceData.Microsoft.Resources.location` | Location of the resource. |
 | `ConsumptionMeter` | `InstanceData.Microsoft.Resources.additionalInfo.ConsumptionMeter` | Meter identifier from the resource's additional info (may be empty). |
-| `ReservationId` | `additionalInfo.ReservationId` | Reservation the usage was applied to, if any. Masked to `obfuscated` under `-Obfuscate`. |
-| `ReservationOrderId` | `additionalInfo.ReservationOrderId` | Reservation order, if any. Masked to `obfuscated` under `-Obfuscate`. |
+| `ReservationId` | `additionalInfo.ReservationId` | Reservation the usage was applied to, if any. Under `-Obfuscate` it holds its own token, one per reservation, which Reveal gives back with `-Fields FreeText`. |
+| `ReservationOrderId` | `additionalInfo.ReservationOrderId` | Reservation order, if any. Masked like `ReservationId`. |
 
 ## What is NOT included
 
@@ -144,7 +144,11 @@ the inventory obfuscation dictionary:
   Consumption tokens are therefore internally consistent but do **not** equal the
   inventory tokens for the same resource — categorisation relies on the path
   structure, not an ID-to-inventory join.
-- `ReservationId` and `ReservationOrderId` are flattened to `obfuscated`.
+- `ReservationId` and `ReservationOrderId` each hold the run's free-text token of
+  the value (`FreeTextMap` in the dictionary), so within one subscription's run
+  the rows of one reservation share one token. Each subscription of a
+  `Run-AllSubscriptions.ps1` run makes its own dictionary, so in the consolidated
+  report a reservation that several subscriptions use has one token for each.
 
 ## Per-subscription health and failure-point reporting
 

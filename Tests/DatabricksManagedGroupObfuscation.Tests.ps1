@@ -5,9 +5,10 @@
 # token its managed group has in the masked ids of the resources in it (the
 # workspace's worker VMs and disks, in the inventory and in the consumption
 # file), so the workers still link to their workspace. A plain run keeps the
-# group's real name.
+# group's real name. A Synapse workspace's ManagedResourceGroup is masked the
+# same way.
 #
-# The collector (Services/Analytics/Databricks.ps1) runs as is. The masking of
+# The collectors (Services/Analytics/Databricks.ps1, Synapse.ps1) run as they are. The masking of
 # each collector's rows (Protect-RdaCollectorRow, which a run and
 # Protect-RdaReport.ps1 both use) is taken from ResourceInventory.ps1 with the
 # PowerShell AST. Generic names and the documentation placeholder
@@ -22,6 +23,7 @@ param()
 BeforeAll {
     $Root = Split-Path $PSScriptRoot -Parent
     $script:Collector = Join-Path $Root 'Services/Analytics/Databricks.ps1'
+    $script:SynapseCollector = Join-Path $Root 'Services/Analytics/Synapse.ps1'
     $Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'ResourceInventory.ps1'), [ref]$null, [ref]$null)
     foreach ($Name in @('Get-ObfuscationPrefix', 'New-ObfuscatedNameToken', 'Get-ObfuscationSubscriptionIndex', 'Test-RdaTenantScopeIdMaskable', 'Get-ObfuscatedResourceId', 'New-ObfuscatedRowIdWithoutId'))
     {
@@ -138,10 +140,90 @@ Describe 'Databricks ManagedResourceGroup under -Obfuscate' {
         $Row.ManagedResourceGroup | Should -BeNullOrEmpty
     }
 
-    It 'leaves another collector''s ManagedResourceGroup as that collector wrote it (Synapse)' {
-        $Id = "/subscriptions/$script:Sub/resourcegroups/rg-analytics/providers/microsoft.synapse/workspaces/syn-a"
-        $Row = @(Invoke-RowMasking -Result @(@{ ID = $Id; Name = 'syn-a'; Subscription = $script:SubName; ResourceGroup = 'rg-analytics'; ManagedResourceGroup = 'obfuscated' }))[0]
+    It 'is ''obfuscated'', never the real name, on a workspace of a type with no managed group rule' {
+        $Id = "/subscriptions/$script:Sub/resourcegroups/rg-analytics/providers/microsoft.machinelearningservices/workspaces/ml-a"
+        $Row = @(Invoke-RowMasking -Result @(@{ ID = $Id; Name = 'ml-a'; Subscription = $script:SubName; ResourceGroup = 'rg-analytics'; ManagedResourceGroup = 'mrg-ml-a' }))[0]
         $Row.ManagedResourceGroup | Should -BeExactly 'obfuscated'
+    }
+}
+
+Describe 'Synapse ManagedResourceGroup under -Obfuscate' {
+    BeforeAll {
+        $script:Syn = "/subscriptions/$script:Sub/resourceGroups/rg-analytics/providers/Microsoft.Synapse/workspaces/syn-a"
+        # A resource in the workspace's managed group.
+        $script:SynInGroup = "/subscriptions/$script:Sub/resourcegroups/synapseworkspace-managedrg-x1/providers/microsoft.network/privateendpoints/pe-1"
+        function Get-FakeSynapse
+        {
+            param($ManagedGroup = 'synapseworkspace-managedrg-x1')
+            [pscustomobject]@{
+                id             = $script:Syn
+                NAME           = 'syn-a'
+                TYPE           = 'microsoft.synapse/workspaces'
+                subscriptionId = $script:Sub
+                RESOURCEGROUP  = 'rg-analytics'
+                LOCATION       = 'westeurope'
+                PROPERTIES     = [pscustomobject]@{ managedResourceGroupName = $ManagedGroup; managedVirtualNetwork = 'default'; extraProperties = [pscustomobject]@{ WorkspaceType = 'Normal' } }
+            }
+        }
+        function Get-MaskedSynapseRow
+        {
+            param($Workspace = (Get-FakeSynapse))
+            $Global:ResourceIdDictionary[$script:Syn] = Get-ObfuscatedResourceId -ResourceId $script:Syn
+            $Rows = @(& $script:SynapseCollector -Sub $Global:Subscriptions -Resources @($Workspace) -Task 'Processing' -ResourceIdDictionary $Global:ResourceIdDictionary)
+            @(Invoke-RowMasking -Result $Rows)[0]
+        }
+    }
+
+    BeforeEach { Initialize-ObfuscationState }
+
+    It 'holds the group token of a resource in the managed group, and records it for Reveal' {
+        $InGroup = Get-ObfuscatedResourceId -ResourceId $script:SynInGroup
+        $Row = Get-MaskedSynapseRow
+        $Row.ManagedResourceGroup | Should -BeExactly ($InGroup -split '/')[4]
+        $Row.ManagedResourceGroup | Should -Not -Match '(?i)synapseworkspace|managedrg|x1'
+        $Keys = @($Global:ResourceResourceGroupDictionary.Keys | Where-Object { $Global:ResourceResourceGroupDictionary[$_] -ceq $Row.ManagedResourceGroup })
+        @($Keys | ForEach-Object { Get-RgNameFromResourceId $_ } | Sort-Object -Unique) | Should -Be @('synapseworkspace-managedrg-x1')
+    }
+
+    It 'stays empty for a workspace with no managed group' {
+        $Row = Get-MaskedSynapseRow -Workspace (Get-FakeSynapse -ManagedGroup $null)
+        $Row.ManagedResourceGroup | Should -BeNullOrEmpty
+    }
+
+    It 'is the managed group''s real name in a plain run' {
+        $Rows = @(& $script:SynapseCollector -Sub @([pscustomobject]@{ id = $script:Sub; name = $script:SubName }) -Resources @(Get-FakeSynapse) -Task 'Processing' -ResourceIdDictionary $null)
+        $Rows[0].ManagedResourceGroup | Should -BeExactly 'synapseworkspace-managedrg-x1'
+    }
+
+    It 'has no offline field rule, so a finished plain report masked offline gets the group token too' {
+        @(Get-RdaOfflineFieldRule | Where-Object { $_.Section -eq 'Synapse' -and $_.Field -eq 'ManagedResourceGroup' }).Count | Should -Be 0
+        $InGroup = Get-ObfuscatedResourceId -ResourceId $script:SynInGroup
+        $Global:ResourceIdDictionary[$script:Syn] = Get-ObfuscatedResourceId -ResourceId $script:Syn
+        $Plain = @(& $script:SynapseCollector -Sub $Global:Subscriptions -Resources @(Get-FakeSynapse) -Task 'Processing' -ResourceIdDictionary $null)
+        $Row = @(Invoke-RowMasking -Result $Plain)[0]
+        $Row.ManagedResourceGroup | Should -BeExactly ($InGroup -split '/')[4]
+    }
+
+    It 'keeps the plain managed group name on the offline leak check''s list (not exempt)' {
+        $Exempt = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        $Rows = @{ Synapse = @(@{ ID = $script:Syn; Name = 'syn-a'; ManagedResourceGroup = 'synapseworkspace-managedrg-x1'; WorkspaceType = 'Normal' }) }
+        Add-RdaExemptValue -Rows $Rows -Metrics @() -Rules @(Get-RdaOfflineFieldRule) -Exempt $Exempt
+        $Exempt.Contains('synapseworkspace-managedrg-x1') | Should -BeFalse
+    }
+
+    It 'puts the plain managed group name on the offline leak scan''s list of real values' {
+        # The statement of Protect-RdaReport.ps1 that lists each workspace's plain managed
+        # group for the scan of the masked files, run on a plain report's rows.
+        $Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path (Split-Path $PSScriptRoot -Parent) 'Protect-RdaReport.ps1'), [ref]$null, [ref]$null)
+        $Stmt = @($Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.ForEachStatementAst] -and $N.Variable.VariablePath.UserPath -eq 'WsSection' }, $true))
+        $Stmt.Count | Should -Be 1
+        $Lifted = [scriptblock]::Create('param($Rows, $ExtraReal) ' + $Stmt[0].Extent.Text)
+        $ExtraReal = [System.Collections.Generic.List[string]]::new()
+        & $Lifted @{
+            Synapse    = @(@{ ManagedResourceGroup = 'synapseworkspace-managedrg-x1' }, @{ ManagedResourceGroup = '' }, @{ ManagedResourceGroup = 'obfuscated' })
+            Databricks = @(@{ ManagedResourceGroup = 'databricks-rg-ws-a-x1' })
+        } $ExtraReal
+        @($ExtraReal | Sort-Object) | Should -Be @('databricks-rg-ws-a-x1', 'synapseworkspace-managedrg-x1')
     }
 }
 

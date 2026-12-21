@@ -344,8 +344,6 @@ the masked report has them:
 | `ExpressRoute` | `Provider` | `obfuscated` |
 | `ARO` | `Clusters` | `obfuscated` |
 | `Databricks` | `StorageAccount` | `obfuscated` |
-| `Synapse` | `ManagedResourceGroup` | `obfuscated` |
-| Consumption CSV | `ReservationId`, `ReservationOrderId` | `obfuscated` |
 | `DataExplorerCluster` | `StateReason` | empty |
 | HTML report | tenant id | not shown |
 

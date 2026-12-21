@@ -558,14 +558,15 @@ function Protect-RdaCollectorRow
     {
         $OrigID = $resourceItem.ID
 
-        # A Databricks workspace names its managed group as a value: it
-        # takes the group's token from the ids (recorded for Reveal),
-        # so it equals the group of the workspace's worker VMs and disks
-        # in the inventory and in the consumption file. A row whose id
-        # is no workspace id gets 'obfuscated', never the real name.
+        # A Databricks or Synapse workspace names its managed group as a
+        # value (in the workspace's subscription): it takes the group's
+        # token from the ids (recorded for Reveal), so it equals the group
+        # of the resources in it (a Databricks workspace's worker VMs and
+        # disks) in the inventory and in the consumption file. A row whose
+        # id is no such workspace id gets 'obfuscated', never the real name.
         if ($resourceItem.ContainsKey('ManagedResourceGroup') -and -not [string]::IsNullOrEmpty([string]$resourceItem.ManagedResourceGroup))
         {
-            if ([string]$OrigID -match '(?i)^/subscriptions/([^/]+)/resourcegroups/[^/]+/providers/microsoft\.databricks/workspaces/[^/]+$') { $resourceItem.ManagedResourceGroup = (Get-ObfuscatedResourceId -ResourceId ('/subscriptions/{0}/resourceGroups/{1}' -f $Matches[1], $resourceItem.ManagedResourceGroup)).Split('/')[4] }
+            if ([string]$OrigID -match '(?i)^/subscriptions/([^/]+)/resourcegroups/[^/]+/providers/microsoft\.(databricks|synapse)/workspaces/[^/]+$') { $resourceItem.ManagedResourceGroup = (Get-ObfuscatedResourceId -ResourceId ('/subscriptions/{0}/resourceGroups/{1}' -f $Matches[1], $resourceItem.ManagedResourceGroup)).Split('/')[4] }
             else { $resourceItem.ManagedResourceGroup = 'obfuscated' }
         }
 
@@ -636,7 +637,7 @@ function Protect-RdaCollectorRow
 # The masking of one consumption row of a -Obfuscate run: the row's ResourceId and
 # the ResourceUri in its InstanceData object become the masked id (the inventory's
 # when it has the id, else built from the run's tokens and added to the
-# dictionary), and a reservation id or order id is written as 'obfuscated'. Only
+# dictionary), and a reservation id or order id gets its free-text token. Only
 # those cells change; the additionalInfo fields are left as they are. Run by the
 # consumption loop on each row, and by Protect-RdaReport.ps1 on the rows of a
 # finished plain report, so both mask a row the same way.
@@ -666,13 +667,14 @@ function Protect-RdaUsageRow
     $Row.ResourceId = $ObfuscatedUri
     $InstanceObject.'Microsoft.Resources'.resourceUri = $ObfuscatedUri
 
-    if (![string]::IsNullOrEmpty($Row.ReservationId))
+    # A reservation and its order get the run's free-text token of the value, so one
+    # reservation keeps one token on every row and Reveal (FreeText) gives it back.
+    # With no free-text dictionary (Protect-FreeTextValue would give the value back)
+    # the cell is 'obfuscated', never the real value.
+    foreach ($Column in 'ReservationId', 'ReservationOrderId')
     {
-        $Row.ReservationId = 'obfuscated'
-    }
-    if (![string]::IsNullOrEmpty($Row.ReservationOrderId))
-    {
-        $Row.ReservationOrderId = 'obfuscated'
+        if ([string]::IsNullOrEmpty([string]$Row.$Column)) { continue }
+        $Row.$Column = if ($null -eq $Global:FreeTextDictionary) { 'obfuscated' } else { Protect-FreeTextValue ([string]$Row.$Column) }
     }
 }
 
