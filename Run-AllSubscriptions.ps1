@@ -4870,7 +4870,8 @@ Write-Host "=========================================" -ForegroundColor Green
 
 # The exit code, worked out here so RunSummary.log below and the end of the
 # console say the same thing ($AuthSkipped and $CollectorsFailed are worked
-# out above the output verification).
+# out above the output verification); a zip the fold below loses takes the log
+# with it, and the console's lines are then worked out again after the fold.
 $SubscriptionsFailed = @($FailedSubscriptions | Where-Object { $null -ne $_ }).Count -gt 0
 # An unreadable stream summary also gives 2 (its subscriptions are not
 # confirmed), but it is named as such, not as a failed subscription.
@@ -5091,15 +5092,17 @@ if ($null -ne $OuterZipFile)
         Write-Host ("Reporting Data File: {0}" -f $OuterZipFile) -ForegroundColor Green
         Write-Host ("Consolidated Report:     {0}" -f $OuterZipFile) -ForegroundColor Green
     }
-    # The exit lines above were worked out for RunSummary.log in this zip. A zip the check found lost, or kept
-    # under its private name, is not the run's, and the run keeps its state (see the clear below): the line of
-    # a failed save said what the zip holds, so for the last lines it names the FAILED banner while the state
-    # file is there, and with no file there it names no zip. It is the first reason of the list (see above).
-    if ($null -ne $BundleBuildError -and $ResumeStateSaveFailed)
+    # The exit code and its lines above were worked out for RunSummary.log in this zip. A zip the check found
+    # lost, or kept under its private name, is not the run's: the run ends with exit 2 (below) and keeps its
+    # state (see the clear below), so the last lines are worked out again, as for a zip that could not be
+    # built. The line of a failed save said what the zip holds: it names the FAILED banner while the state file
+    # is there, and with no file there it names no zip. It is the first reason of the list (see above).
+    if ($null -ne $BundleBuildError)
     {
-        $SaveLine = 'Exit code 2: {0}.' -f $ExitTwoReasons[0]
-        $ExitTwoReasons[0] = if (Test-Path -LiteralPath $ResumeStateFile -PathType Leaf) { 'the resume state could not be saved (see the FAILED banner above)' } else { $ExitTwoReasons[0] -replace '; .*\z' }
-        $ExitCodeLines = @($ExitCodeLines | ForEach-Object { if ($_ -ceq $SaveLine) { 'Exit code 2: {0}.' -f $ExitTwoReasons[0] } else { $_ } })
+        if ($ResumeStateSaveFailed) { $ExitTwoReasons[0] = if (Test-Path -LiteralPath $ResumeStateFile -PathType Leaf) { 'the resume state could not be saved (see the FAILED banner above)' } else { $ExitTwoReasons[0] -replace '; .*\z' } }
+        $ExitTwoReasons += 'no consolidated zip was made (see the FAILED banner above)'
+        $WrapperExitCode = 2
+        $ExitCodeLines = @(Get-WrapperExitCodeSummary -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -SubscriptionsFailed $SubscriptionsFailed -UnreadableStreams $UnreadableStreamSummaries -ReportMade $false -OtherReasons $ExitTwoReasons -ConsumptionFailed $ConsumptionIncomplete -MetricsIncomplete $MetricsIncompleteRun -MetricsEntries $Global:MetricsFailedSubs -NetworkStopped ($NetworkStopKept.Count -gt 0))
     }
 }
 
@@ -5347,8 +5350,8 @@ if ($StreamStateNotMoved.Count -gt 0)
 
 # The last lines: what the exit code means, and for 2 whether a consolidated
 # zip was made and which 3-5 condition it hides (worked out above the bundle
-# fold, the same lines as in RunSummary.log; when the fold lost the zip, the
-# line of a failed save of the resume state is worked out again after it).
+# fold, the same lines as in RunSummary.log, and worked out again after it
+# when the fold lost the zip).
 Write-Host ""
 foreach ($ExitLine in $ExitCodeLines)
 {
