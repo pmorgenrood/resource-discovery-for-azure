@@ -3062,3 +3062,270 @@ Describe 'Protect-RdaReport.ps1 writes the rows whose usage is not counted as a 
         }
     }
 }
+
+# A run names its folder and every file after its -ReportName, ResourcesReport when it is not given
+# (ResourceInventory.ps1: the folder <Name><stamp> at :933, <Name>_<stamp>.zip and .html and
+# Inventory_/Metrics_/Consumption_<Name>_<stamp>.* at :2040-2045, the page title at :3038, the dictionary
+# at :3281). A -Obfuscate run keeps the name as written; the mask of a plain report of that name keeps it so.
+Describe 'Protect-RdaReport.ps1 masks a report made with -ReportName as a run of that name masks it' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot 'Helpers/SyntheticReportZip.ps1')
+        # The name the README tells a customer to give.
+        $script:Name = 'CompanyName'
+        $script:PlainNamed = New-RdaSyntheticReportZip -RepoRoot $script:RepoRoot -TestsRoot $PSScriptRoot -Plain -ReportName $script:Name
+        $script:LiveNamed = New-RdaSyntheticReportZip -RepoRoot $script:RepoRoot -TestsRoot $PSScriptRoot -ReportName $script:Name
+        $script:Work = Join-Path ([IO.Path]::GetTempPath()) ('RdaProtectName_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory -Path $script:Work | Out-Null
+        # <Name>_<stamp>.zip: the run's stamp.
+        $script:StampOf = { param([string]$Zip, [string]$Name) (Split-Path -Leaf $Zip) -replace ('^' + [regex]::Escape($Name) + '_(.+)\.zip$'), '$1' }
+        $script:Stamp = & $script:StampOf $script:PlainNamed.ZipPath $script:Name
+        # The plain report of the same run as a run of another name writes it: each file named after that name
+        # (and, given -NewSub, with its subscription named so in every file).
+        $script:Renamed = {
+            param([string]$NewName, [string]$NewSub)
+            $Copy = Join-Path $script:Work ([guid]::NewGuid().ToString('N') + '.zip')
+            Copy-Item -LiteralPath $script:PlainNamed.ZipPath -Destination $Copy
+            $Archive = [System.IO.Compression.ZipFile]::Open($Copy, 'Update')
+            try
+            {
+                foreach ($Entry in @($Archive.Entries))
+                {
+                    $R = [IO.StreamReader]::new($Entry.Open()); $Text = $R.ReadToEnd(); $R.Dispose()
+                    if ($NewSub) { $Text = $Text.Replace('Demo Subscription', $NewSub) }
+                    $NewEntry = $Entry.FullName.Replace(($script:Name + '_' + $script:Stamp), ($NewName + '_' + $script:Stamp))
+                    $Entry.Delete()
+                    $E = $Archive.CreateEntry($NewEntry); $W = [IO.StreamWriter]::new($E.Open()); $W.Write($Text); $W.Dispose()
+                }
+            }
+            finally { $Archive.Dispose() }
+            $Copy
+        }
+        # The masked report of a plain zip: the run, and the folder, report zip and dictionary of the name.
+        $script:MaskNamed = {
+            param([string]$Zip, [string]$Name)
+            $Out = Join-Path $script:Work ([guid]::NewGuid().ToString('N'))
+            $Run = script:Invoke-Protect -Path $Zip -Out $Out
+            $Folder = Join-Path $Out ($Name + $script:Stamp)
+            [pscustomobject]@{ Run = $Run; Out = $Out; Folder = $Folder; Zip = (Join-Path $Folder ('{0}_{1}.zip' -f $Name, $script:Stamp)); Dict = (Join-Path $Folder ('ObfuscationDictionary_{0}_{1}.json' -f $Name, $script:Stamp)) }
+        }
+        $script:Masked = & $script:MaskNamed $script:PlainNamed.ZipPath $script:Name
+    }
+    AfterAll {
+        Remove-RdaTestReportZip $script:PlainNamed
+        Remove-RdaTestReportZip $script:LiveNamed
+        if ($script:Work) { Remove-Item -LiteralPath $script:Work -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
+    It 'keeps the report name in the folder, the report zip, its files, the dictionary and the page title, as the live -Obfuscate run of that name does' {
+        $script:PlainNamed.Exit | Should -Be 0 -Because $script:PlainNamed.Console
+        $script:LiveNamed.Exit | Should -Be 0 -Because $script:LiveNamed.Console
+        $script:Masked.Run.ExitCode | Should -Be 0 -Because ($script:Masked.Run.Text -join ' | ')
+        # The live run's own layout.
+        $LiveStamp = & $script:StampOf $script:LiveNamed.ZipPath $script:Name
+        (Split-Path -Leaf $script:LiveNamed.ZipPath) | Should -BeExactly ('{0}_{1}.zip' -f $script:Name, $LiveStamp)
+        # (A run given no -OutputDirectory keeps them in its folder <Name><stamp>, ResourceInventory.ps1:933; this one was given one.)
+        (Split-Path -Leaf $script:LiveNamed.DictionaryPath) | Should -BeExactly ('ObfuscationDictionary_{0}_{1}.json' -f $script:Name, $LiveStamp)
+        # The mask's: the same, at the plain run's stamp.
+        @(Get-ChildItem -LiteralPath $script:Masked.Out -Force | ForEach-Object { $_.Name }) | Should -Be @($script:Name + $script:Stamp)
+        Test-Path -LiteralPath $script:Masked.Zip -PathType Leaf | Should -BeTrue
+        Test-Path -LiteralPath $script:Masked.Dict -PathType Leaf | Should -BeTrue
+        $Members = script:Read-Zip $script:Masked.Zip
+        $LiveMembers = script:Read-Zip $script:LiveNamed.ZipPath
+        @($Members.Keys | Sort-Object) | Should -Be @($LiveMembers.Keys | ForEach-Object { $_.Replace($LiveStamp, $script:Stamp) } | Sort-Object)
+        @($Members.Keys) | Should -Be @((script:Read-Zip $script:PlainNamed.ZipPath).Keys)
+        # The page's heading and title name the report as the live page does.
+        $Page = $Members[('{0}_{1}.html' -f $script:Name, $script:Stamp)]
+        $LivePage = $LiveMembers[('{0}_{1}.html' -f $script:Name, $LiveStamp)]
+        $Heading = '<h1>Azure Resource Inventory - {0}</h1>' -f $script:Name
+        $LivePage.Contains($Heading) | Should -BeTrue -Because 'the live page is headed with the report name'
+        $Page.Contains($Heading) | Should -BeTrue -Because 'the masked page is headed as the live page'
+        $LivePage | Should -Match ('<title>Azure Resource Inventory - {0} - ' -f [regex]::Escape($script:Name))
+        $Page | Should -Match ('<title>Azure Resource Inventory - {0} - ' -f [regex]::Escape($script:Name))
+        @($script:Masked.Run.Text | Where-Object { $_ -like 'Masked report (safe to share): *' }) | Should -Be @('Masked report (safe to share): ' + $script:Masked.Zip)
+    }
+
+    It 'writes what the live -Obfuscate run of that name writes, value for value through each side''s own dictionary' {
+        $Offline = script:Get-UnmaskedReport $script:Masked.Zip $script:Masked.Dict
+        $Live = script:Get-UnmaskedReport $script:LiveNamed.ZipPath $script:LiveNamed.DictionaryPath
+        @($Offline.Keys | Sort-Object) | Should -Be @($Live.Keys | Sort-Object)
+        # As on the synthetic estate of the default name: offline writes 'obfuscated' for the Front Door policy.
+        script:Compare-Unmasked $Live $Offline -SkipField 'Frontdoor.WebApplicationFirewall' | Should -BeNullOrEmpty
+    }
+
+    It 'is mapped back, under its report name, by the command the mask prints, Reveal.ps1 -InventoryRoot on the output folder' {
+        $Printed = @($script:Masked.Run.Text | Where-Object { $_ -like 'To map it back: *' })
+        $Printed | Should -Be @("To map it back: ./Reveal.ps1 -InventoryRoot '{0}'" -f $script:Masked.Out)
+        $Inner = '{0}_{1}.zip' -f $script:Name, $script:Stamp
+        $PlainReport = script:Get-UnmaskedReportFromPlain $script:PlainNamed.ZipPath
+        # Every field, into a zip beside the output folder.
+        $AllZip = Join-Path $script:Work 'revealed-all.zip'
+        $Text = & $script:Pwsh -NoProfile -NonInteractive -File (Join-Path $script:RepoRoot 'Reveal.ps1') -InventoryRoot $script:Masked.Out -All -OutputZip $AllZip -StagingDirectory (Join-Path $script:Work 'revealed-all-staging') 2>&1 | ForEach-Object { [string]$_ }
+        $LASTEXITCODE | Should -Be 0 -Because ($Text -join ' | ')
+        $Ex = Join-Path $script:Work 'revealed-all'
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($AllZip, $Ex)
+        @(Get-ChildItem -LiteralPath $Ex -Force | ForEach-Object { $_.Name }) | Should -Be @($Inner)
+        $Back = script:Get-UnmaskedReportFromPlain (Join-Path $Ex $Inner)
+        # The fields a rule masks hold another form in the plain run (as on the synthetic estate of the default name).
+        $RuleFields = @(Get-RdaOfflineFieldRule | ForEach-Object { '{0}.{1}' -f $_.Section, $_.Field })
+        script:Compare-Unmasked $PlainReport $Back -SkipField $RuleFields | Should -BeNullOrEmpty
+        # The command as printed, run where it is printed to be run (the folder of Reveal.ps1).
+        $Command = "Set-Location -LiteralPath '{0}'; {1}; exit `$LASTEXITCODE" -f $script:RepoRoot, ($Printed[0] -replace '^To map it back: ', '')
+        $Text = & $script:Pwsh -NoProfile -NonInteractive -Command $Command 2>&1 | ForEach-Object { [string]$_ }
+        $LASTEXITCODE | Should -Be 0 -Because ($Text -join ' | ')
+        $Outer = @(Get-ChildItem -LiteralPath $script:Masked.Out -Filter 'AllSubscriptions_Revealed_*.zip' -File)
+        $Outer.Count | Should -Be 1 -Because ($Text -join ' | ')
+        $Ex2 = Join-Path $script:Work 'revealed-printed'
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($Outer[0].FullName, $Ex2)
+        @(Get-ChildItem -LiteralPath $Ex2 -Force | ForEach-Object { $_.Name }) | Should -Be @($Inner)
+        # Its default fields: the subscription and group names come back, a resource name stays masked.
+        $Inv = (script:Get-UnmaskedReportFromPlain (Join-Path $Ex2 $Inner))['Inventory']
+        $Vm = @($Inv['VirtualMachines'] | Where-Object { $_['ResourceGroup'] -eq 'rg-demo' })
+        $Vm.Count | Should -BeGreaterThan 0
+        $Vm[0]['Subscription'] | Should -BeExactly 'Demo Subscription'
+        $Vm[0]['Name'] | Should -Match (Get-RdaTokenPattern)
+    }
+
+    It 'masks a report made with -ReportName ''<NewName>'' under that name, as written, and Reveal maps it back' -ForEach @(
+        @{ NewName = 'Contoso (EU)' }
+        @{ NewName = 'Acme_Corp-2' }
+        @{ NewName = 'ResourcesReport_Old' }
+        @{ NewName = 'Société Générale' }
+    ) {
+        $M = & $script:MaskNamed (& $script:Renamed $NewName) $NewName
+        $M.Run.ExitCode | Should -Be 0 -Because ($M.Run.Text -join ' | ')
+        @(Get-ChildItem -LiteralPath $M.Out -Force | ForEach-Object { $_.Name }) | Should -Be @($NewName + $script:Stamp)
+        Test-Path -LiteralPath $M.Dict -PathType Leaf | Should -BeTrue
+        $Members = script:Read-Zip $M.Zip
+        @($Members.Keys) | Should -Be @((script:Read-Zip $script:PlainNamed.ZipPath).Keys | ForEach-Object { $_.Replace(($script:Name + '_'), ($NewName + '_')) })
+        $Members[('{0}_{1}.html' -f $NewName, $script:Stamp)].Contains(('<h1>Azure Resource Inventory - {0}</h1>' -f (ConvertTo-HtmlSafe $NewName))) | Should -BeTrue
+        $AllZip = Join-Path $M.Out 'revealed.zip'
+        $Text = & $script:Pwsh -NoProfile -NonInteractive -File (Join-Path $script:RepoRoot 'Reveal.ps1') -InventoryRoot $M.Out -All -OutputZip $AllZip -StagingDirectory (Join-Path $M.Out 'staging') 2>&1 | ForEach-Object { [string]$_ }
+        $LASTEXITCODE | Should -Be 0 -Because ($Text -join ' | ')
+        $Ex = Join-Path $M.Out 'revealed'
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($AllZip, $Ex)
+        @(Get-ChildItem -LiteralPath $Ex -Force | ForEach-Object { $_.Name }) | Should -Be @('{0}_{1}.zip' -f $NewName, $script:Stamp)
+    }
+
+    # The leak scan reads file names too (Test-RdaMaskedOutputLeak), and the page names the report: a name that
+    # holds a real value the scan looks for is refused. The message names the report as the run names it, so
+    # it holds the name it was given, and no other real value.
+    It 'refuses a report made with a -ReportName that holds <Case> of the report, exit 1, leaving no output folder' -ForEach @(
+        @{ Case = 'a resource group name'; NewName = 'rg-demo' }
+        @{ Case = 'a resource name'; NewName = 'vm-demo' }
+        @{ Case = 'a resource name and a word of its own'; NewName = 'Acme vm-demo' }
+        @{ Case = 'the subscription id'; NewName = '12345678-1234-1234-1234-123456789012' }
+    ) {
+        $M = & $script:MaskNamed (& $script:Renamed $NewName) $NewName
+        $M.Run.ExitCode | Should -Be 1 -Because ($M.Run.Text -join ' | ')
+        $Said = $M.Run.Text -join "`n"
+        $Said | Should -Match 'A real name or id is still in'
+        Test-Path -LiteralPath $M.Out | Should -BeFalse
+        $Said.Replace($NewName, '<name>') | Should -Not -Match 'rg-demo|vm-demo|Demo Subscription|12345678-1234' -Because 'the message names no real value but the report name it was given'
+    }
+
+    # A subscription name is not a value the leak scan looks for (it is free text), so a report name that holds
+    # one is refused on its own, before anything is written, with a message that names neither.
+    It 'refuses a report made with a -ReportName that holds a subscription name of the report (<Case>), exit 1, leaving no output folder' -ForEach @(
+        @{ Case = 'the name as it is'; NewName = 'Demo Subscription'; NewSub = '' }
+        @{ Case = 'the name in another case, with words of its own'; NewName = 'Acme DEMO SUBSCRIPTION Group'; NewSub = '' }
+        @{ Case = 'the name across its edge with the stamp, as the folder <name><stamp> shows it'; NewName = 'Acme'; NewSub = 'Acme{0}' }
+        @{ Case = 'the name across its edge with Inventory_, as the inventory file name shows it'; NewName = 'Acme'; NewSub = 'Inventory_Acme' }
+        @{ Case = 'resourcesreport, the name a run gives when -ReportName is not given only case for case'; NewName = 'resourcesreport'; NewSub = 'SourcesReport' }
+    ) {
+        # {0}: the first four figures of the stamp (the year the run was made).
+        $Given = $NewSub.Replace('{0}', $script:Stamp.Substring(0, 4))
+        $Sub = if ($Given) { $Given } else { 'Demo Subscription' }
+        $M = & $script:MaskNamed (& $script:Renamed $NewName $Given) $NewName
+        $M.Run.ExitCode | Should -Be 1 -Because ($M.Run.Text -join ' | ')
+        $Said = $M.Run.Text -join "`n"
+        $Said | Should -Match ([regex]::Escape('The report name holds a subscription name of the report, a value of the customer''s'))
+        $Said | Should -Not -Match 'A real name or id is still in'
+        Test-Path -LiteralPath $M.Out | Should -BeFalse
+        $Said.Replace($NewName, '<name>') | Should -Not -Match ('rg-demo|vm-demo|12345678-1234|' + [regex]::Escape($Sub)) -Because 'the message names no real value but the report name it was given'
+    }
+
+    It 'takes a report made with a -ReportName that holds no subscription name of the report (<Case>), under that name' -ForEach @(
+        @{ Case = 'a word of the subscription name only'; NewName = 'Subscription Team'; NewSub = '' }
+        @{ Case = 'a subscription named as text every report''s file names hold'; NewName = 'CompanyName'; NewSub = 'Inventory' }
+        @{ Case = 'ResourcesReport, the name a run gives when -ReportName is not given, with a subscription name it holds'; NewName = 'ResourcesReport'; NewSub = 'SourcesReport' }
+    ) {
+        $M = & $script:MaskNamed (& $script:Renamed $NewName $NewSub) $NewName
+        $M.Run.ExitCode | Should -Be 0 -Because ($M.Run.Text -join ' | ')
+        @(Get-ChildItem -LiteralPath $M.Out -Force | ForEach-Object { $_.Name }) | Should -Be @($NewName + $script:Stamp)
+        Test-Path -LiteralPath $M.Zip -PathType Leaf | Should -BeTrue
+        Test-Path -LiteralPath $M.Dict -PathType Leaf | Should -BeTrue
+    }
+
+    It 'Test-RdaReportNameHolds finds a value <Case> (<Holds>)' -ForEach @(
+        @{ Case = 'that is the name'; Name = 'Acme'; Value = 'Acme'; Holds = $true }
+        @{ Case = 'that is the name in another case'; Name = 'Acme'; Value = 'aCME'; Holds = $true }
+        @{ Case = 'that is a part of the name'; Name = 'Acme Corp'; Value = 'Corp'; Holds = $true }
+        @{ Case = 'across the stamp, as the folder <name><stamp>'; Name = 'Acme'; Value = 'Acme2026'; Holds = $true }
+        @{ Case = 'across the stamp, as <name>_<stamp>'; Name = 'Acme'; Value = 'e_20261121'; Holds = $true }
+        @{ Case = 'across Inventory_'; Name = 'Acme'; Value = 'Inventory_A'; Holds = $true }
+        @{ Case = 'across Metrics_'; Name = 'Acme'; Value = 'Metrics_Acme'; Holds = $true }
+        @{ Case = 'across Consumption_'; Name = 'Acme'; Value = 'Consumption_A'; Holds = $true }
+        @{ Case = 'across Diagnostics_'; Name = 'Acme'; Value = 'Diagnostics_Acme'; Holds = $true }
+        @{ Case = 'across ObfuscationDictionary_'; Name = 'Acme'; Value = 'ObfuscationDictionary_Acme'; Holds = $true }
+        @{ Case = 'across the page title before the name'; Name = 'Acme'; Value = 'Inventory - Acme'; Holds = $true }
+        @{ Case = 'across the page title after the name'; Name = 'Acme'; Value = 'Acme - '; Holds = $true }
+        @{ Case = 'that is empty'; Name = 'Acme'; Value = ''; Holds = $false }
+        @{ Case = 'of white space only'; Name = 'Acme Corp'; Value = ' '; Holds = $false }
+        @{ Case = 'of the text before the name only'; Name = 'Acme'; Value = 'Inventory_'; Holds = $false }
+        @{ Case = 'of the stamp only'; Name = 'Acme'; Value = '_20261121'; Holds = $false }
+        @{ Case = 'of the page title only'; Name = 'Acme'; Value = 'Azure Resource Inventory - '; Holds = $false }
+        @{ Case = 'longer than the name, not across its edge'; Name = 'Acme'; Value = 'Acme Corp'; Holds = $false }
+        @{ Case = 'of the name and a mark no name made of it puts beside it'; Name = 'Acme'; Value = 'Acme-'; Holds = $false }
+    ) {
+        Test-RdaReportNameHolds -ReportName $Name -Stamp '20261121125000' -Value $Value | Should -Be $Holds
+    }
+
+    It 'refuses a report zip whose inventory file names <Case>, as not named as a run names one' -ForEach @(
+        @{ Case = 'no report name'; Entry = 'Inventory_{0}.json' }
+        @{ Case = 'an empty report name'; Entry = 'Inventory__{0}.json' }
+        @{ Case = 'a report name holding a /'; Entry = 'Inventory_Acme/Corp_{0}.json' }
+        @{ Case = 'a report name holding a \'; Entry = 'Inventory_Acme\Corp_{0}.json' }
+        @{ Case = 'a report name holding a :'; Entry = 'Inventory_Acme:Corp_{0}.json' }
+        @{ Case = 'a report name holding a tab'; Entry = "Inventory_Acme`tCorp_{0}.json" }
+        @{ Case = 'a report name holding a delete character'; Entry = "Inventory_Acme$([char]0x7F)Corp_{0}.json" }
+        @{ Case = 'a report name holding a *'; Entry = 'Inventory_Acme*Corp_{0}.json' }
+        @{ Case = 'a report name holding a ?'; Entry = 'Inventory_Acme?Corp_{0}.json' }
+        @{ Case = 'a report name holding a double quote'; Entry = 'Inventory_Acme"Corp_{0}.json' }
+        @{ Case = 'a report name holding a less-than sign'; Entry = 'Inventory_Acme<Corp_{0}.json' }
+        @{ Case = 'a report name holding a greater-than sign'; Entry = 'Inventory_Acme>Corp_{0}.json' }
+        @{ Case = 'a report name holding a |'; Entry = 'Inventory_Acme|Corp_{0}.json' }
+        @{ Case = 'a stamp a run does not write'; Entry = 'Inventory_CompanyName_2026-12-22.json' }
+    ) {
+        $Copy = Join-Path $script:Work ([guid]::NewGuid().ToString('N') + '.zip')
+        Copy-Item -LiteralPath $script:PlainNamed.ZipPath -Destination $Copy
+        $Archive = [System.IO.Compression.ZipFile]::Open($Copy, 'Update')
+        try
+        {
+            $Inv = @($Archive.Entries | Where-Object { $_.Name -like 'Inventory_*' })[0]
+            $R = [IO.StreamReader]::new($Inv.Open()); $Text = $R.ReadToEnd(); $R.Dispose()
+            $Inv.Delete()
+            $E = $Archive.CreateEntry(($Entry -f $script:Stamp)); $W = [IO.StreamWriter]::new($E.Open()); $W.Write($Text); $W.Dispose()
+        }
+        finally { $Archive.Dispose() }
+        $Out = Join-Path $script:Work ([guid]::NewGuid().ToString('N'))
+        $Run = script:Invoke-Protect -Path $Copy -Out $Out
+        $Run.ExitCode | Should -Be 1 -Because ($Run.Text -join ' | ')
+        ($Run.Text -join "`n") | Should -Match 'The report''s inventory file is not named as a run names one'
+        Test-Path -LiteralPath $Out | Should -BeFalse
+    }
+
+    It 'refuses a folder whose report zip is not named ResourcesReport_<stamp>.zip, as the wrapper names each (<Case>)' -ForEach @(
+        @{ Case = 'another name after ResourcesReport_'; NewName = 'ResourcesReport_Old'; Says = 'A report zip is not named as a run names one (ResourcesReport_<stamp>.zip)' }
+        @{ Case = 'a name of its own'; NewName = 'CompanyName'; Says = 'No ResourcesReport_*.zip report was found in -Path' }
+    ) {
+        $Folder = Join-Path $script:Work ([guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $Folder | Out-Null
+        $Zip = if ($NewName -ceq $script:Name) { $script:PlainNamed.ZipPath } else { & $script:Renamed $NewName }
+        Copy-Item -LiteralPath $Zip -Destination (Join-Path $Folder ('{0}_{1}.zip' -f $NewName, $script:Stamp))
+        $Out = Join-Path $script:Work ([guid]::NewGuid().ToString('N'))
+        $Run = script:Invoke-Protect -Path $Folder -Out $Out
+        $Run.ExitCode | Should -Be 1 -Because ($Run.Text -join ' | ')
+        ($Run.Text -join "`n") | Should -Match ([regex]::Escape($Says))
+        Test-Path -LiteralPath $Out | Should -BeFalse
+    }
+}
