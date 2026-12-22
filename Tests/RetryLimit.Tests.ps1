@@ -207,10 +207,13 @@ Export-ModuleMember -Function Get-AzMetric
     # The exit code, as the wrapper computes it at the end.
     # The sign-in and collector flags are worked out above the output check, and
     # the causes of exit 2 ($ExitTwoReasons) just before the code (#66).
+    # The statements from the sign-in flag to the collector flag are lifted
+    # whole, so one the wrapper puts between them (the sign-in advice) comes along.
     $AuthAt = script:Find-TopIndex -What 'the sign-in flag' -Match { param($s) $s.Extent.Text -eq '$AuthSkipped = $AuthSkippedPhases.Count -gt 0' }
+    $CollectorsAt = script:Find-TopIndex -After $AuthAt -What 'the collector flag' -Match { param($s) $s.Extent.Text.StartsWith('$CollectorsFailed = ') }
     $ExitFrom = script:Find-TopIndex -After $TimeAt -What 'the start of the exit-code computation' -Match { param($s) $s.Extent.Text.StartsWith('$SubscriptionsFailed = ') }
     $ExitAt = script:Find-TopIndex -After $ExitFrom -What 'the exit-code computation' -Match { param($s) $s.Extent.Text.StartsWith('$WrapperExitCode = Get-WrapperExitCode') }
-    $ExitText = (script:Join-Top -From $AuthAt -To ($AuthAt + 1)) + "`n" + (script:Join-Top -From $ExitFrom -To $ExitAt)
+    $ExitText = (script:Join-Top -From $AuthAt -To $CollectorsAt) + "`n" + (script:Join-Top -From $ExitFrom -To $ExitAt)
     # The FAILED (consumption) lines at the end of the run, where the wrapper has them.
     $ConsumptionBanner = @($Top | Where-Object { $_.Extent.Text.StartsWith('Write-ConsumptionFailedBanner ') })
     $ConsumptionBannerText = if ($ConsumptionBanner.Count -eq 1) { $ConsumptionBanner[0].Extent.Text } else { '' }
