@@ -1056,6 +1056,10 @@ Function RunInventorySetup()
             # and would wait on the same lost network. The run stops as at an up-front
             # check, ending its own process (Exit-RdaProcess), since the given-up call
             # can still wait.
+            # A service principal or managed identity sign-in needs no person, so it
+            # runs with its time limit and the network wait (Invoke-RdaUnattendedSignIn).
+            # A person's sign-in (a browser, the Windows sign-in window or a device
+            # code) has no time limit (docs/network-resilience.md, Limits).
             function Invoke-AzPsSignIn([hashtable]$SignInArgs, [string]$What, [string]$Advice)
             {
                 if (Test-RdaNetworkDown)
@@ -1063,8 +1067,51 @@ Function RunInventorySetup()
                     Write-Log -Message (Get-RdaUpFrontNetworkStopLine) -Severity 'Error'
                     Exit-RdaProcess -Code 1 -OwnsProcess ([bool]$DirectRunOwnsProcess)
                 }
-                try { Connect-AzAccount @SignInArgs -ErrorAction Stop | Out-Null }
-                catch { Stop-SignIn -Message ("Az PowerShell: {0} failed: {1}" -f $What, $_.Exception.Message) -Advice $Advice }
+                try
+                {
+                    if ($SignInArgs.ContainsKey('ServicePrincipal') -or $SignInArgs.ContainsKey('Identity')) { Invoke-RdaUnattendedSignIn -Parameters $SignInArgs -Activity ('the ' + $What) }
+                    else { Connect-AzAccount @SignInArgs -ErrorAction Stop | Out-Null }
+                }
+                catch
+                {
+                    if (Test-RdaNetworkDown)
+                    {
+                        Write-Log -Message (Get-RdaUpFrontNetworkStopLine) -Severity 'Error'
+                        Exit-RdaProcess -Code 1 -OwnsProcess ([bool]$DirectRunOwnsProcess)
+                    }
+                    Stop-SignIn -Message ("Az PowerShell: {0} failed: {1}" -f $What, $_.Exception.Message) -Advice $Advice
+                }
+            }
+
+            # The silent token check of a direct run (Get-AzPsTokenProbe): $true when it
+            # gives a token. A check that got no answer stops the run with exit 1
+            # instead of starting a sign-in that would wait on the same sign-in address
+            # (Get-RdaSignInUnansweredLine); one the network wait gave up on stops as
+            # at an up-front check. -PersonMaySignIn, for a check before a user's
+            # sign-in: in a session with a console a person is there, sees a sign-in
+            # that waits and can stop it, so a check that got no answer (while the
+            # network wait found Azure answering) gives $false and the sign-in goes
+            # on. -AfterSignIn: the check after the run's one sign-in.
+            function Test-AzPsTokenOrStop([string]$Tenant, [switch]$PersonMaySignIn, [switch]$AfterSignIn)
+            {
+                $Probe = Get-AzPsTokenProbe -Tenant $Tenant
+                if ($Probe.Kind -eq 'Ok') { return $true }
+                if (Test-RdaNetworkDown)
+                {
+                    Write-Log -Message (Get-RdaUpFrontNetworkStopLine) -Severity 'Error'
+                    Exit-RdaProcess -Code 1 -OwnsProcess ([bool]$DirectRunOwnsProcess)
+                }
+                if ($Probe.Kind -eq 'Unanswered' -and $PersonMaySignIn -and (Test-RdaInteractiveSession))
+                {
+                    Write-Log -Message ("Az PowerShell: the token check for tenant {0} got no answer in time; signing in, since this session has a console: if the sign-in waits too, stop it (Ctrl+C) and check that this machine reaches the Microsoft Entra sign-in address ({1})." -f $Tenant, (Get-RdaSignInAddress)) -Severity 'Warning'
+                    return $false
+                }
+                if ($Probe.Kind -eq 'Unanswered')
+                {
+                    Write-Log -Message (Get-RdaSignInUnansweredLine -Tenant $Tenant -AfterSignIn:$AfterSignIn) -Severity 'Error'
+                    Exit-RdaProcess -Code 1 -OwnsProcess ([bool]$DirectRunOwnsProcess)
+                }
+                return $false
             }
 
             function Invoke-AzPsUserSignIn([string]$Tenant)
@@ -1189,7 +1236,7 @@ Function RunInventorySetup()
                 # run without -Appid does not reuse the service principal.
                 Invoke-AzPsSignIn -SignInArgs @{ ServicePrincipal = $true; Credential = $Credential; Tenant = $TenantID; Scope = 'Process' } -What 'service principal sign-in' -Advice $SpAdvice
                 Confirm-AzPsAccount -Type 'ServicePrincipal' -Id $Appid -What 'service principal sign-in' -Advice $SpAdvice
-                if (!(Test-AzPsTokenSilent -Tenant $TenantID)) { Stop-UnusableSignIn -Tenant $TenantID -Advice $SpAdvice }
+                if (!(Test-AzPsTokenOrStop -Tenant $TenantID -AfterSignIn)) { Stop-UnusableSignIn -Tenant $TenantID -Advice $SpAdvice }
 
                 Set-RdaRunSubscriptions -Tenant (Confirm-AzPsContextTenant -Tenant $TenantID -Advice $SpAdvice)
                 return
@@ -1207,14 +1254,13 @@ Function RunInventorySetup()
 
                 $TargetTenant = if ($TenantID) { $TenantID } else { Get-AzPsSignedInTenant }
                 if (!$TargetTenant) { Stop-UnusableSignIn -Tenant '(managed identity)' -Advice $MiAdvice }
-                if (!(Test-AzPsTokenSilent -Tenant $TargetTenant)) { Stop-UnusableSignIn -Tenant $TargetTenant -Advice $MiAdvice }
+                if (!(Test-AzPsTokenOrStop -Tenant $TargetTenant -AfterSignIn)) { Stop-UnusableSignIn -Tenant $TargetTenant -Advice $MiAdvice }
 
                 Set-RdaRunSubscriptions -Tenant (Confirm-AzPsContextTenant -Tenant $TargetTenant -Advice $MiAdvice)
                 return
             }
 
             $PsTenant = Get-AzPsSignedInTenant
-            $PsTokenOk = if ($PsTenant) { Test-AzPsTokenSilent -Tenant $PsTenant } else { $false }
 
             # Without -TenantID the target is the tenant of the cached sign-in,
             # usable or not: one that cannot acquire a token is signed in to
@@ -1222,6 +1268,9 @@ Function RunInventorySetup()
             $TargetTenant = $null
             if ($TenantID) { $TargetTenant = $TenantID }
             elseif ($PsTenant) { $TargetTenant = $PsTenant }
+            # Only the tenant the run collects is checked: a cached sign-in on
+            # another tenant is checked for -TenantID below, never for its own.
+            $PsTokenOk = if ($PsTenant -and $PsTenant -eq $TargetTenant) { Test-AzPsTokenOrStop -Tenant $PsTenant -PersonMaySignIn } else { $false }
 
             if (!$TargetTenant)
             {
@@ -1236,8 +1285,12 @@ Function RunInventorySetup()
                 $DebugPreference = "SilentlyContinue"
                 if ($DeviceLogin.IsPresent) { Write-Log -Message ('Calling Login, using device login.') -Severity 'Info' }
                 # With no console, Invoke-AzPsUserSignIn stops instead of
-                # opening a browser, so the line is only for a console.
-                elseif (Test-RdaInteractiveSession) { Write-Log -Message ('Calling Login, the browser will open and prompt you to login.') -Severity 'Info' }
+                # opening a browser, so the line is only for a console. From Az
+                # 12.0.0 the sign-in on Windows is the Windows sign-in window (Web
+                # Account Manager) unless that is turned off (Update-AzConfig
+                # -EnableLoginByWam $false), on Linux and macOS the browser
+                # (https://learn.microsoft.com/en-us/powershell/azure/authenticate-interactive).
+                elseif (Test-RdaInteractiveSession) { Write-Log -Message ('Calling Login: a sign-in window opens (on Windows the Windows sign-in window, or the browser when Web Account Manager is turned off; elsewhere the browser); sign in there.') -Severity 'Info' }
 
                 try { Invoke-AzPsUserSignIn }
                 finally { $DebugPreference = $SavedDebugPreference }
@@ -1306,7 +1359,7 @@ Function RunInventorySetup()
                 }
 
                 $Advice = Get-UserSignInAdvice -Tenant $TargetTenant
-                if (!(Test-AzPsTokenSilent -Tenant $TargetTenant)) { Stop-UnusableSignIn -Tenant $TargetTenant -Advice $Advice }
+                if (!(Test-AzPsTokenOrStop -Tenant $TargetTenant -AfterSignIn)) { Stop-UnusableSignIn -Tenant $TargetTenant -Advice $Advice }
                 $TargetTenant = Confirm-AzPsContextTenant -Tenant $TargetTenant -Advice $Advice
 
                 Write-Log -Message ("Extracting from Tenant $TargetTenant") -Severity 'Info'
@@ -1322,7 +1375,7 @@ Function RunInventorySetup()
                 Write-Log -Message ("Az PowerShell: reusing existing sign-in for tenant {0}" -f $TargetTenant) -Severity 'Success'
                 $Reused = $true
             }
-            elseif ($PsTenant -and $PsTenant -ne $TargetTenant -and (Test-AzPsTokenSilent -Tenant $TargetTenant))
+            elseif ($PsTenant -and $PsTenant -ne $TargetTenant -and (Test-AzPsTokenOrStop -Tenant $TargetTenant -PersonMaySignIn))
             {
                 # The cached account reaches the target tenant without a
                 # prompt: switch this process to it instead of signing in.
@@ -1339,7 +1392,7 @@ Function RunInventorySetup()
 
                 Invoke-AzPsUserSignIn -Tenant $TargetTenant
 
-                if (!(Test-AzPsTokenSilent -Tenant $TargetTenant))
+                if (!(Test-AzPsTokenOrStop -Tenant $TargetTenant -AfterSignIn))
                 {
                     Stop-UnusableSignIn -Tenant $TargetTenant -Advice (Get-UserSignInAdvice -Tenant $TargetTenant)
                 }
@@ -2100,16 +2153,40 @@ function ExecuteInventoryProcessing()
 
     function Test-DataPlaneAuthReady([string]$Phase)
     {
-        $TokenOk = {
+        # 'Ok' (a token), 'Unanswered' (no answer within the time limit, or the
+        # network did not carry the check, after the waits of the bounded call) or
+        # 'Refused' (no context, an error, or no token).
+        $TokenCheck = {
             $Ctx = $null
-            try { $Ctx = Get-AzContext -ErrorAction Stop } catch { return $false }
-            if ($null -eq $Ctx -or $null -eq $Ctx.Account) { return $false }
+            try { $Ctx = Get-AzContext -ErrorAction Stop } catch { return 'Refused' }
+            if ($null -eq $Ctx -or $null -eq $Ctx.Account) { return 'Refused' }
             try
             {
                 $Tok = Invoke-RdaBoundedAzCall -CommandName 'Get-AzAccessToken' -Parameters @{ WarningAction = 'SilentlyContinue' } -Activity 'a token check'
-                return ($null -ne $Tok -and -not [string]::IsNullOrWhiteSpace($Tok.Token))
+                if ($null -ne $Tok -and -not [string]::IsNullOrWhiteSpace($Tok.Token)) { return 'Ok' }
+                return 'Refused'
             }
-            catch { return $false }
+            catch
+            {
+                if ((Test-RdaBoundedTimeout -Exception $_.Exception) -or (Test-RdaNetworkFailure -Exception $_.Exception)) { return 'Unanswered' }
+                return 'Refused'
+            }
+        }
+        $TokenOk = { (& $TokenCheck) -eq 'Ok' }
+        # A token check that got no answer while Azure itself still answered: no
+        # reconnect is made, since a sign-in asks the same sign-in address and has no
+        # time limit. In a direct run: true, as for the network stop below, so the
+        # phase goes on, and its own calls have their time limits and the network
+        # wait. Under -RunAllSubs: false, so the phase is skipped, as for any token
+        # check that gives no token there (the wrapper signs in, never this script).
+        $StopForNoAnswer = {
+            if ($RunAllSubs.IsPresent)
+            {
+                Write-Log -Message ("{0}: the token check got no answer in time; running under -RunAllSubs (Run-AllSubscriptions.ps1), which signs in once before it collects, so no reconnect is made and {0} data is not collected for this subscription." -f [string]($Phase)) -Severity 'Error'
+                return $false
+            }
+            Write-Log -Message ("{0}: the token check got no answer in time; no reconnect is made, since a sign-in would wait on the same sign-in address with no time limit." -f [string]($Phase)) -Severity 'Warning'
+            return $true
         }
 
         # Once the network wait has given up (Test-RdaNetworkDown, before the token
@@ -2117,12 +2194,14 @@ function ExecuteInventoryProcessing()
         # Connect-AzAccount has no time limit and would wait on the same lost network.
         # True, so the phase goes on to its own network stop, which sends nothing and
         # records its data as not collected because Azure could not be reached.
-        if (-not (Test-RdaNetworkDown) -and (& $TokenOk)) { return $true }
+        $FirstCheck = if (Test-RdaNetworkDown) { $null } else { & $TokenCheck }
+        if ($FirstCheck -eq 'Ok') { return $true }
         if (Test-RdaNetworkDown)
         {
             Write-Log -Message ("{0}: Azure could not be reached for the whole network wait earlier in this run; no token check or reconnect is made." -f [string]($Phase)) -Severity 'Warning'
             return $true
         }
+        if ($FirstCheck -eq 'Unanswered') { return (& $StopForNoAnswer) }
 
         Write-Log -Message ("{0}: no usable Azure context/token detected; attempting one reconnect before collecting {0} data." -f $Phase) -Severity 'Warning'
 
@@ -2135,33 +2214,41 @@ function ExecuteInventoryProcessing()
             return $false
         }
         $RunTenant = if ($TenantID) { $TenantID } else { $script:RdaRunTenant }
+        # The kind of the silent token check for the run's tenant, read below.
+        $RunTenantKind = $null
 
         try
         {
+            # A service principal or managed identity reconnect needs no person: it
+            # runs with its time limit and the network wait, as the first sign-in
+            # does (Invoke-RdaUnattendedSignIn).
             if ($Appid -and $Secret -and $TenantID)
             {
                 $script:RdaReconnectTried = $true
                 Write-Log -Message ("{0}: reconnecting via Service Principal." -f $Phase) -Severity 'Info'
                 $Credential = New-Object System.Management.Automation.PSCredential($Appid, $Secret)
-                Connect-AzAccount -ServicePrincipal -Credential $Credential -Tenant $TenantID -Scope Process -ErrorAction Stop | Out-Null
+                Invoke-RdaUnattendedSignIn -Parameters @{ ServicePrincipal = $true; Credential = $Credential; Tenant = $TenantID; Scope = 'Process' } -Activity 'the service principal reconnect'
             }
             elseif ($UseManagedIdentity.IsPresent)
             {
                 # Never a user sign-in for a managed identity run.
                 $script:RdaReconnectTried = $true
                 Write-Log -Message ("{0}: reconnecting with the managed identity." -f $Phase) -Severity 'Info'
-                if ($TenantID) { Connect-AzAccount -Identity -Tenant $TenantID -Scope Process -ErrorAction Stop | Out-Null }
-                else { Connect-AzAccount -Identity -Scope Process -ErrorAction Stop | Out-Null }
+                $MiArgs = @{ Identity = $true; Scope = 'Process' }
+                if ($TenantID) { $MiArgs['Tenant'] = $TenantID }
+                Invoke-RdaUnattendedSignIn -Parameters $MiArgs -Activity 'the managed identity reconnect'
                 if (& $TokenOk) { return $true }
                 Write-Log -Message ("{0}: the managed identity reconnect did not give a usable token. Check that this machine has a managed identity with access to the tenant, then re-run." -f $Phase) -Severity 'Error'
                 return $false
             }
             elseif ($RunAllSubs.IsPresent)
             {
-                Write-Log -Message ("{0}: running under -RunAllSubs without Service Principal credentials - cannot prompt for interactive login in this context. Authenticate before the run (e.g. Connect-AzAccount) or supply -appid/-secret/-tenant." -f $Phase) -Severity 'Error'
+                # Under Run-AllSubscriptions.ps1 the advice names only what that
+                # command takes: it has no service principal options.
+                Write-Log -Message ("{0}: running under -RunAllSubs (Run-AllSubscriptions.ps1), which signs in once before it collects, so no sign-in is made here. Sign in again (Connect-AzAccount{1}), then re-run." -f $Phase, $(if ($RunTenant) { " -Tenant $RunTenant" })) -Severity 'Error'
                 return $false
             }
-            elseif ($RunTenant -and (Test-AzPsTokenSilent -Tenant $RunTenant))
+            elseif ($RunTenant -and ($RunTenantKind = (Get-AzPsTokenProbe -Tenant $RunTenant).Kind) -eq 'Ok')
             {
                 # The sign-in still reaches the run's tenant without a prompt:
                 # point this process back at it.
@@ -2169,6 +2256,7 @@ function ExecuteInventoryProcessing()
                 Write-Log -Message ("{0}: switching this process back to tenant {1} with the same sign-in." -f $Phase, $RunTenant) -Severity 'Info'
                 $null = Invoke-RdaBoundedAzCall -CommandName 'Set-AzContext' -Parameters @{ Tenant = $RunTenant; Scope = 'Process' } -ChangesProcessContext -Activity 'a switch to the tenant'
             }
+            elseif ($RunTenantKind -eq 'Unanswered') { return (& $StopForNoAnswer) }
             elseif ($script:RdaUserSignInMade)
             {
                 Write-Log -Message ("{0}: reconnecting would prompt a second time in this run; not prompting again. Re-authenticate (Connect-AzAccount{1}), then re-run." -f $Phase, $(if ($RunTenant) { " -Tenant $RunTenant" })) -Severity 'Error'
@@ -2176,7 +2264,7 @@ function ExecuteInventoryProcessing()
             }
             elseif (-not (Test-RdaInteractiveSession))
             {
-                Write-Log -Message ("{0}: no usable Azure context and no interactive console to prompt for login (non-interactive session). Authenticate before the run (Connect-AzAccount) or supply -appid/-secret/-tenant, then re-run." -f $Phase) -Severity 'Error'
+                Write-Log -Message ("{0}: no usable Azure context and no interactive console to prompt for login (non-interactive session). Authenticate before the run (Connect-AzAccount) or supply -Appid/-Secret/-TenantID, then re-run." -f $Phase) -Severity 'Error'
                 return $false
             }
             else
@@ -2190,12 +2278,19 @@ function ExecuteInventoryProcessing()
                     Write-Log -Message ("{0}: reconnecting via device login." -f $Phase) -Severity 'Info'
                     $SignInArgs.UseDeviceAuthentication = $true
                 }
-                else { Write-Log -Message ("{0}: reconnecting via interactive browser login." -f $Phase) -Severity 'Info' }
+                else { Write-Log -Message ("{0}: reconnecting: a sign-in window opens (on Windows the Windows sign-in window, or the browser when Web Account Manager is turned off; elsewhere the browser); sign in there." -f $Phase) -Severity 'Info' }
                 Connect-AzAccount @SignInArgs -ErrorAction Stop | Out-Null
             }
         }
         catch
         {
+            # The network wait gave up during the reconnect: as above, the phase goes
+            # on to its own network stop.
+            if (Test-RdaNetworkDown)
+            {
+                Write-Log -Message ("{0}: Azure could not be reached for the whole network wait during the reconnect; no other reconnect is made." -f [string]($Phase)) -Severity 'Warning'
+                return $true
+            }
             Write-Log -Message ("{0}: reconnect attempt failed: {1}" -f $Phase, $_.Exception.Message) -Severity 'Error'
             return $false
         }
@@ -2220,7 +2315,9 @@ function ExecuteInventoryProcessing()
         {
             if (-not (Test-DataPlaneAuthReady -Phase 'Metrics'))
             {
-                Write-Log -Message ('Metrics: SKIPPED - could not establish a usable Azure context/token after one reconnect attempt. Metrics were requested (no -SkipMetrics) but cannot be collected. Re-authenticate (Connect-AzAccount) or pass -appid/-secret/-tenant, then re-run. The rest of the inventory will continue.') -Severity 'Error'
+                # Under -RunAllSubs only what Run-AllSubscriptions.ps1 takes: no
+                # service principal options.
+                Write-Log -Message ('Metrics: SKIPPED - could not establish a usable Azure context/token after one reconnect attempt. Metrics were requested (no -SkipMetrics) but cannot be collected. Re-authenticate (Connect-AzAccount){0}, then re-run. The rest of the inventory will continue.' -f $(if ($RunAllSubs.IsPresent) { '' } else { ' or pass -Appid/-Secret/-TenantID' })) -Severity 'Error'
 
                 $Global:AzMetrics = New-Object PSObject
                 $Global:AzMetrics | Add-Member -MemberType NoteProperty -Name Metrics -Value NotSet
@@ -2566,7 +2663,8 @@ function ExecuteInventoryProcessing()
 
         if (-not (Test-DataPlaneAuthReady -Phase 'Consumption'))
         {
-            Write-Log -Message ('Consumption: SKIPPED - could not establish a usable Azure context/token after one reconnect attempt. Consumption was requested (no -SkipConsumption) but cannot be collected. Re-authenticate (Connect-AzAccount) or pass -appid/-secret/-tenant, then re-run. The rest of the inventory will continue.') -Severity 'Error'
+            # Under -RunAllSubs only what Run-AllSubscriptions.ps1 takes, as for metrics.
+            Write-Log -Message ('Consumption: SKIPPED - could not establish a usable Azure context/token after one reconnect attempt. Consumption was requested (no -SkipConsumption) but cannot be collected. Re-authenticate (Connect-AzAccount){0}, then re-run. The rest of the inventory will continue.' -f $(if ($RunAllSubs.IsPresent) { '' } else { ' or pass -Appid/-Secret/-TenantID' })) -Severity 'Error'
 
             if ($null -eq $Global:ConsumptionRecordCount) { $Global:ConsumptionRecordCount = 0 }
             if ($null -eq $Global:ConsumptionFailedSubs) { $Global:ConsumptionFailedSubs = @() }

@@ -510,6 +510,21 @@ $NotAttemptedSubscriptions = @()
 # collector failure) and names them under Stopped By Network.
 $NetworkStopKept = @()
 $NetworkStopReason = 'not collected: Azure could not be reached for 10 minutes, so the run stopped; to go on, run the command this run prints at its end'
+# The subscriptions not collected because the sign-in ran out and could not be
+# renewed without a person (Get-RdaSignInLoss), { Id; Name; Reason }: in a
+# sequential run every one after the one whose collection met it, and a
+# stream's NotAttempted rows with that reason. Nothing is counted for them, and
+# -Resume collects them once the operator signed in again. $SignInLost is set
+# once a sequential run has met it. The one whose collection met it is failed,
+# with its own error and that reason on the retry list (Get-RdaSignInLostReason).
+# $SignInLossKind is why (Get-RdaSignInLostKind), from this run or a stream, for
+# the advice at the end; $SignInCheck bounds the token checks of the run's failed
+# subscriptions (New-RdaSignInCheckState).
+$SignInStopSubscriptions = @()
+$SignInLost = $false
+$SignInLossKind = $null
+$SignInCheck = New-RdaSignInCheckState
+$SignInLostReason = Get-RdaSignInLostReason
 # The checked Failed rows of the stream summaries ({ Id; Name; Reason }), for
 # the resume state when a stream could not write its own.
 $StreamSummaryFailed = @()
@@ -930,7 +945,7 @@ if ($PreflightOnly)
                 Write-Host (Get-RdaUpFrontNetworkStopLine) -ForegroundColor Red
                 & $PreflightFailed 'Azure could not be reached for the sign-in'
             }
-            Write-Host "ERROR: Authentication failed. $_" -ForegroundColor Red
+            Write-Host (Get-RdaWrapperSignInErrorLine -Message $_.Exception.Message) -ForegroundColor Red
             & $PreflightFailed 'the sign-in'
         }
         Write-Host ('  Sign-in to tenant {0}: ok.' -f $TenantID) -ForegroundColor Green
@@ -1315,7 +1330,7 @@ catch
     # The network wait gave up during the token check (Test-RdaNetworkDown): the
     # run stops as at an up-front check, with no sign-in made.
     if (Test-RdaNetworkDown) { Write-Host (Get-RdaUpFrontNetworkStopLine) -ForegroundColor Red }
-    else { Write-Host "ERROR: Authentication failed. $_" -ForegroundColor Red }
+    else { Write-Host (Get-RdaWrapperSignInErrorLine -Message $_.Exception.Message) -ForegroundColor Red }
     Exit-Wrapper -Code 1
 }
 
@@ -2516,6 +2531,15 @@ if ($ParallelStreams -le 1)
             continue
         }
 
+        # The sign-in ran out and cannot be renewed without a person (the catch
+        # below): the rest is not started, since each would fail the same way.
+        # Nothing is counted for them; -Resume collects them.
+        if ($SignInLost)
+        {
+            $SignInStopSubscriptions += [pscustomobject]@{ Id = $Sub.Id; Name = $Sub.Name; Reason = $SignInLostReason }
+            continue
+        }
+
         # Write-ahead count (fail-safe rule): one more failed run is saved and
         # read back before the sub is collected (Save-WriteAheadAttempt); only a
         # good result takes it away (Remove-FailedAttempt below) and a failure
@@ -2754,6 +2778,24 @@ if ($ParallelStreams -le 1)
             try { $DiagLines | Out-File -LiteralPath $DiagFile -Append -Encoding utf8 }
             catch { Write-Verbose ("DiagFile write failed at {0}: {1}" -f $DiagFile, $_.Exception.Message) }
 
+            # A sign-in that ran out and cannot be renewed without a person: a
+            # token check made here is refused for that (Get-RdaSignInLoss, which
+            # $SignInCheck keeps to a bounded cost). The run collects no more
+            # subscriptions (the top of the loop) and says so once; this sub keeps
+            # its own error on the retry list, with the sign-in's reason added.
+            # Unset while the check runs, so a Ctrl+C in it is still a Ctrl+C (the finally).
+            $FailureReason = $ErrRecord.Exception.Message
+            $SubscriptionHandled = $false
+            $Loss = Get-RdaSignInLoss -Tenant $TenantID -State $SignInCheck
+            $SubscriptionHandled = $true
+            if ($null -ne $Loss)
+            {
+                $SignInLost = $true
+                $SignInLossKind = $Loss.Kind
+                $FailureReason = Get-RdaSignInLostReason -Failure $FailureReason
+                Write-Host (Get-RdaSignInLostLine -Tenant $TenantID -Kind $Loss.Kind -DeviceLogin ([bool]$DeviceLogin)) -ForegroundColor Red
+            }
+
             # The write-ahead step already took any earlier completion of this
             # sub out, so a later -Resume collects it again. Stopped by the
             # network: named as not collected below instead.
@@ -2769,7 +2811,7 @@ if ($ParallelStreams -le 1)
             # The write-ahead step counted this failed run; only the reason is set.
             $FailedAttempts = Set-FailedAttemptReason -Existing $FailedAttempts `
                 -Id $Sub.Id -Name $Sub.Name `
-                -Reason $ErrRecord.Exception.Message
+                -Reason $FailureReason
             Save-CompletedSubscriptionIds -Path $ResumeStateFile -Tenant $ResumeScope -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports
         }
         finally
@@ -2999,6 +3041,20 @@ else
                 }
                 try { $DiagLines | Out-File -LiteralPath $DiagFile -Append -Encoding utf8 }
                 catch { Write-Verbose ("DiagFile write failed at {0}: {1}" -f $DiagFile, $_.Exception.Message) }
+                # As in the sequential branch: a sign-in that ran out is said once
+                # and adds its reason to the sub's own error; a Ctrl+C during the
+                # check is still a Ctrl+C.
+                $FailureReason = $ErrRecord.Exception.Message
+                $SubscriptionHandled = $false
+                $Loss = Get-RdaSignInLoss -Tenant $TenantID -State $SignInCheck
+                $SubscriptionHandled = $true
+                if ($null -ne $Loss)
+                {
+                    $SignInLost = $true
+                    $SignInLossKind = $Loss.Kind
+                    $FailureReason = Get-RdaSignInLostReason -Failure $FailureReason
+                    Write-Host (Get-RdaSignInLostLine -Tenant $TenantID -Kind $Loss.Kind -DeviceLogin ([bool]$DeviceLogin)) -ForegroundColor Red
+                }
                 # Same as the sequential branch: the write-ahead step already took
                 # any earlier completion out, and a network stop is named below.
                 if (-not $Global:RdaNetworkDown)
@@ -3011,7 +3067,7 @@ else
                 # single-sub-collapses-to-inline corner case.
                 $FailedAttempts = Set-FailedAttemptReason -Existing $FailedAttempts `
                     -Id $Sub.Id -Name $Sub.Name `
-                    -Reason $ErrRecord.Exception.Message
+                    -Reason $FailureReason
                 Save-CompletedSubscriptionIds -Path $ResumeStateFile -Tenant $ResumeScope -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports
             }
             finally
@@ -3387,6 +3443,9 @@ else
                     $StreamSummaryCompletedIds += @($Read.ResourceCounts | ForEach-Object { [string]$_.Id })
                     foreach ($f in @($Read.Failed))
                     {
+                        # The one whose collection met a lost sign-in names why (SignIn), so the
+                        # end of the run says what to do also when it was the stream's last.
+                        if ($null -ne $f.PSObject.Properties['SignIn'] -and -not [string]::IsNullOrWhiteSpace([string]$f.SignIn)) { $SignInLossKind = [string]$f.SignIn }
                         $FailedSubscriptions += ("{0} (stream-{1}: {2})" -f $f.Name, $S.StreamId, $f.Reason)
                         $FailedSubscriptionDetail += [pscustomobject]@{ Name = $f.Name; Id = $f.Id }
                         $StreamSummaryFailed += $f
@@ -3424,6 +3483,14 @@ else
                         if ($n.Network -eq $true)
                         {
                             $NotAttemptedSubscriptions += [pscustomobject]@{ Id = [string]$n.Id; Name = [string]$n.Name; Reason = [string]$n.Reason }
+                            continue
+                        }
+                        # Not started because the stream's sign-in ran out (its reason is
+                        # the fixed one): named under Sign-In Ran Out, as in a
+                        # sequential run, and -Resume collects it.
+                        if ([string]$n.Reason -ceq $SignInLostReason)
+                        {
+                            $SignInStopSubscriptions += [pscustomobject]@{ Id = [string]$n.Id; Name = [string]$n.Name; Reason = [string]$n.Reason; SignIn = $(if ($null -ne $n.PSObject.Properties['SignIn']) { [string]$n.SignIn } else { '' }) }
                             continue
                         }
                         $FailedSubscriptions += ("{0} (stream-{1}: {2})" -f $n.Name, $S.StreamId, $n.Reason)
@@ -3962,6 +4029,10 @@ $ConsumptionAuthSkipped = @(
 ) | Where-Object { $_.Id -eq '(auth)' }
 if ($ConsumptionAuthSkipped.Count -gt 0) { $AuthSkippedPhases += 'Consumption' }
 $AuthSkipped = $AuthSkippedPhases.Count -gt 0
+# How the lines of a phase skipped for the sign-in (Metrics Auth Failures and
+# FAILED (auth)) say to sign in again: a run with -DeviceLogin signs in with a
+# device code, so they name that sign-in and not the switch.
+$SignInAgainHow = if ($DeviceLogin) { 'Connect-AzAccount -Tenant {0} -UseDeviceAuthentication' -f $TenantID } else { 'Connect-AzAccount -Tenant {0}, or pass -DeviceLogin to sign in with a device code' -f $TenantID }
 $CollectorsFailed = @($Global:CollectorFailures).Count -gt 0
 
 # Whether a run that continues this one is safe (Get-ContinueUnsafe, one call
@@ -4744,8 +4815,8 @@ if ($MetricsFailures.Count -gt 0)
     {
         Write-Host ("  Reason: {0}" -f $FirstMsg) -ForegroundColor Yellow
     }
-    if ($ContinueUnsafe) { Write-Host '  Re-authenticate (Connect-AzAccount) or pass -appid/-secret/-tenant, then start a new run with -Fresh.' -ForegroundColor Yellow }
-    else { Write-Host "  Re-authenticate (Connect-AzAccount) or pass -appid/-secret/-tenant, then re-run." -ForegroundColor Yellow }
+    if ($ContinueUnsafe) { Write-Host ("  Sign in again ({0}), then start a new run with -Fresh." -f $SignInAgainHow) -ForegroundColor Yellow }
+    else { Write-Host ("  Sign in again ({0}), then run the same command without -Fresh or -ResumeFailedOnly, with -Resume." -f $SignInAgainHow) -ForegroundColor Yellow }
     Write-Host "  Note: the metrics sheet in the output report will be empty for these subscriptions." -ForegroundColor Yellow
     Write-Host ""
 }
@@ -4920,6 +4991,27 @@ if ($NotAttemptedSubscriptions.Count -gt 0)
         Write-Host ('  ' + (Get-WrapperRunCommand -TenantID $TenantID -Mode '-Resume' -Settings $RetryCommandSettings)) -ForegroundColor Yellow
     }
 }
+$SignInStopSubscriptions = @($SignInStopSubscriptions | Where-Object { $null -ne $_ } | Sort-Object -Property Id -Unique -Culture 'en-US')
+if ($SignInStopSubscriptions.Count -gt 0 -and $null -eq $SignInLossKind) { $SignInLossKind = $SignInStopSubscriptions | ForEach-Object { if ($null -ne $_.PSObject.Properties['SignIn']) { [string]$_.SignIn } } | Where-Object { $_ } | Select-Object -First 1 }
+if ($SignInStopSubscriptions.Count -gt 0 -or $null -ne $SignInLossKind)
+{
+    # Also when the one whose collection met it was the last (of the run or of a
+    # stream's slice): it is on the retry list, and the sign-in must be fixed first.
+    if ($SignInStopSubscriptions.Count -gt 0) { Write-Host ("Sign-In Ran Out:         {0} ({1}) - the sign-in to Azure ran out and could not be renewed without you, so the run stopped before it collected them; no failed run is counted for them" -f [string]($SignInStopSubscriptions.Count), [string](@($SignInStopSubscriptions | ForEach-Object { $_.Name }) -join ', ')) -ForegroundColor Yellow }
+    else { Write-Host 'Sign-In Ran Out:         the sign-in to Azure ran out and could not be renewed without you while the last subscription was collected; it is on the retry list' -ForegroundColor Yellow }
+    $SignInFix = Get-RdaSignInLostAdvice -Kind $SignInLossKind -Tenant $TenantID -DeviceLogin ([bool]$DeviceLogin)
+    # As every other line here that names a way on: only the new run when a run that continues this one is not safe.
+    if ($ContinueUnsafe)
+    {
+        Write-Host ("{0}, then start a new run to collect what is left ({1}):" -f $SignInFix, (Get-FreshOnlyReason)) -ForegroundColor Yellow
+        Write-Host ('  ' + $FreshCommand) -ForegroundColor Yellow
+    }
+    else
+    {
+        Write-Host ("{0}, then run the same command without -Fresh or -ResumeFailedOnly, with -Resume, to collect what is left:" -f $SignInFix) -ForegroundColor Yellow
+        Write-Host ('  ' + (Get-WrapperRunCommand -TenantID $TenantID -Mode '-Resume' -Settings $RetryCommandSettings)) -ForegroundColor Yellow
+    }
+}
 $NetworkStopKept = @($NetworkStopKept | Where-Object { $null -ne $_ } | Sort-Object -Property Id -Unique -Culture 'en-US')
 if ($NetworkStopKept.Count -gt 0)
 {
@@ -4991,7 +5083,7 @@ $SubscriptionsFailed = @($FailedSubscriptions | Where-Object { $null -ne $_ }).C
 # The other causes of 2 (a missing report, as for the verification gap).
 $ExitTwoReasons = @()
 # Whether this run clears the resume state when it ends (the test of the clear below).
-$ClearStateDue = { $FailedSubscriptions.Count -eq 0 -and $RetryOwedCount -eq 0 -and $NotCollected.Count -eq 0 -and $ZipOwedIds.Count -eq 0 -and $null -eq $BundleBuildError -and -not ($MissingReportCount -gt 0) -and $UnreadableStreamSummaries.Count -eq 0 -and $LeftStreamFiles.Count -eq 0 -and -not $RunEndUnreadable -and $NotAttemptedSubscriptions.Count -eq 0 -and (Test-Path -LiteralPath $ResumeStateFile -PathType Leaf) }
+$ClearStateDue = { $FailedSubscriptions.Count -eq 0 -and $RetryOwedCount -eq 0 -and $NotCollected.Count -eq 0 -and $ZipOwedIds.Count -eq 0 -and $null -eq $BundleBuildError -and -not ($MissingReportCount -gt 0) -and $UnreadableStreamSummaries.Count -eq 0 -and $LeftStreamFiles.Count -eq 0 -and -not $RunEndUnreadable -and $NotAttemptedSubscriptions.Count -eq 0 -and $SignInStopSubscriptions.Count -eq 0 -and (Test-Path -LiteralPath $ResumeStateFile -PathType Leaf) }
 # Read here, before RunSummary.log goes into the zip: a save of the resume state that failed in this run, with no
 # later save that worked, gives 2, with or without a state file, so the log in the zip, the last lines and the
 # exit code agree. While the file is there and the run keeps it, the FAILED banner below says what to do. No
@@ -5020,6 +5112,7 @@ if ($null -ne $BundleBuildError -or $InventoryFolderGone) { $ExitTwoReasons += '
 # or incomplete metrics give 3 (5 with a collector failure).
 if ($MissingReportCount -gt 0) { $ExitTwoReasons += 'a report of this run is missing from the consolidated zip (see FAILED (report missing) below)' }
 if ($NotAttemptedSubscriptions.Count -gt 0) { $ExitTwoReasons += 'a subscription was not collected because Azure could not be reached (see Not Collected)' }
+if ($SignInStopSubscriptions.Count -gt 0) { $ExitTwoReasons += 'a subscription was not collected because the sign-in to Azure ran out (see Sign-In Ran Out)' }
 if ($ZipOwedIds.Count -gt 0) { $ExitTwoReasons += 'the reports of subscriptions completed earlier in the run are not in this -ResumeFailedOnly zip (see Not finished above)' }
 # A -ResumeFailedOnly run that retried its list and leaves a subscription not
 # collected (named under Not Collected above; the state is kept for it) is not
@@ -5096,7 +5189,7 @@ if ($null -ne $OuterZipFile -and (Test-Path -LiteralPath $OuterZipFile))
             -Streams $ParallelStreams -StreamsSource $StreamsSrc `
             -Concurrency $ConcurrencyLimit -ConcurrencySource $ConcurrencySrc `
             -CommandSettings $RetryCommandSettings `
-            -WorkLeft:(($FailedSubscriptions.Count -gt 0) -or ($NotAttemptedSubscriptions.Count -gt 0) -or ($RetryOwedCount -gt 0) -or ($NotCollected.Count -gt 0) -or ($ZipOwedIds.Count -gt 0) -or ($MissingReportCount -gt 0)) `
+            -WorkLeft:(($FailedSubscriptions.Count -gt 0) -or ($NotAttemptedSubscriptions.Count -gt 0) -or ($SignInStopSubscriptions.Count -gt 0) -or ($RetryOwedCount -gt 0) -or ($NotCollected.Count -gt 0) -or ($ZipOwedIds.Count -gt 0) -or ($MissingReportCount -gt 0)) `
             -NotListedOnly:((@($RetryNotListed).Count -gt 0) -and (@($RetryNotListed).Count -eq $RetryOwedCount) -and ($FailedSubscriptions.Count -eq 0) -and ($NotAttemptedSubscriptions.Count -eq 0) -and ($NotCollected.Count -eq 0) -and ($ZipOwedIds.Count -eq 0) -and ($MissingReportCount -eq 0)) `
             -ExitCodeLines $ExitCodeLines `
             -FreshOnly:$ContinueUnsafe `
@@ -5389,8 +5482,8 @@ if ($AuthSkippedPhases.Count -gt 0)
     Write-Host ("Could not collect: {0}" -f ($AuthSkippedPhases -join ' and ')) -ForegroundColor Red
     Write-Host "Reason: no usable Azure context/token (even after one reconnect attempt)." -ForegroundColor Red
     Write-Host "These were requested (no matching -Skip switch) but returned no data." -ForegroundColor Red
-    if ($ContinueUnsafe) { Write-Host 'Fix: run Connect-AzAccount (or pass -appid/-secret/-tenant), then start a new run with -Fresh.' -ForegroundColor Red }
-    else { Write-Host "Fix: run Connect-AzAccount (or pass -appid/-secret/-tenant), then re-run." -ForegroundColor Red }
+    if ($ContinueUnsafe) { Write-Host ("Fix: sign in again ({0}), then start a new run with -Fresh." -f $SignInAgainHow) -ForegroundColor Red }
+    else { Write-Host ("Fix: sign in again ({0}), then run the same command without -Fresh or -ResumeFailedOnly, with -Resume." -f $SignInAgainHow) -ForegroundColor Red }
     Write-Host "The rest of the inventory completed and the report was still produced." -ForegroundColor Yellow
     Write-Host "=========================================================" -ForegroundColor Red
 }

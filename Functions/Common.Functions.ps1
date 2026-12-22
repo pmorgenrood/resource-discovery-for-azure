@@ -2520,7 +2520,23 @@ function Get-AzPsSignedInTenant
     }
 }
 
-# Probe whether Az PowerShell can silently acquire a token for $TenantID.
+# What a silent token check for tenant $Tenant (the context's tenant when
+# $Tenant is empty) found. The check is Get-AzAccessToken, which needs no
+# person and has no time limit of its own
+# (https://learn.microsoft.com/en-us/powershell/module/az.accounts/get-azaccesstoken),
+# run with a time limit and the network wait (Invoke-RdaBoundedAzCall). With
+# -NoNetworkWait it is one try with the same time limit and no network wait
+# (Invoke-RdaBoundedCommand): the check a failed subscription makes
+# (Get-RdaSignInLoss), which must not cost minutes per subscription. Kind:
+#  'Ok'         a token came back, with no warning but the known harmless ones;
+#  'Unanswered' no answer came: the check ran out of its time limit, or the
+#               network did not carry it, after the waits of the bounded call
+#               when it makes them (Test-RdaBoundedTimeout, Test-RdaNetworkFailure);
+#  'Refused'    any other failure: an error, a warning, or no token.
+# Text is the error or the warnings, for the caller to read. Failure is the
+# exception of a check that threw ($null otherwise), for its error fields.
+# ExpiresOn is when the token that came back expires, when the token says
+# ($null otherwise).
 # Get-AzAccessToken in this configuration emits a non-terminating warning
 # instead of throwing on token-acquisition failure, so we capture warnings
 # explicitly and treat any warning as a failure signal in addition to
@@ -2528,34 +2544,306 @@ function Get-AzPsSignedInTenant
 # deprecation banner as a failure - that warning fires on every successful
 # call now that the SecureString-output cmdlet is the recommended path,
 # and ignoring it lets users on the new module version skip re-auth.
-function Test-AzPsTokenSilent
+function Get-AzPsTokenProbe
 {
-    param([Parameter(Mandatory = $true)][string]$Tenant)
-    $Warnings = @()
+    param([string]$Tenant, [switch]$NoNetworkWait)
+    $Warnings = [System.Collections.Generic.List[object]]::new()
+    $Parameters = @{}
+    if (-not [string]::IsNullOrWhiteSpace($Tenant)) { $Parameters['TenantId'] = $Tenant }
     try
     {
-        $Warnings = [System.Collections.Generic.List[object]]::new()
-        $Token = Invoke-RdaBoundedAzCall -CommandName 'Get-AzAccessToken' -Parameters @{ TenantId = $Tenant } -Warnings $Warnings -Activity 'a token check'
-        if ($null -eq $Token -or [string]::IsNullOrWhiteSpace($Token.Token)) { return $false }
-        # Filter out known-benign warnings before deciding the call failed.
-        # Az.Accounts >= 4.x emits a deprecation banner about the plain-string
-        # output every time the cmdlet returns successfully; treating that as
-        # failure forces users to re-authenticate every run.
-        $RealWarnings = @($Warnings | Where-Object {
-                $Msg = $_.Message
-                -not (
-                    $Msg -match 'Get-AzAccessToken\s*:?\s*Upcoming breaking changes' -or
-                    $Msg -match 'AsSecureString' -or
-                    $Msg -match 'plain string token output is deprecated'
-                )
-            })
-        if ($RealWarnings.Count -gt 0) { return $false }
-        return $true
+        $Token = if ($NoNetworkWait) { Invoke-RdaBoundedCommand -CommandName 'Get-AzAccessToken' -Parameters $Parameters -TimeoutSeconds (Get-RdaCallTimeoutSeconds -Kind Graph) -Warnings $Warnings }
+        else { Invoke-RdaBoundedAzCall -CommandName 'Get-AzAccessToken' -Parameters $Parameters -Warnings $Warnings -Activity 'a token check' }
     }
     catch
     {
-        return $false
+        $Failure = $_.Exception
+        $Kind = if ((Test-RdaBoundedTimeout -Exception $Failure) -or (Test-RdaNetworkFailure -Exception $Failure)) { 'Unanswered' } else { 'Refused' }
+        return [pscustomobject]@{ Kind = $Kind; Text = [string]$Failure.Message; Failure = $Failure; ExpiresOn = $null }
     }
+    # Filter out known-benign warnings before deciding the call failed.
+    # Az.Accounts >= 4.x emits a deprecation banner about the plain-string
+    # output every time the cmdlet returns successfully; treating that as
+    # failure forces users to re-authenticate every run.
+    $RealWarnings = @($Warnings | Where-Object {
+            $Msg = $_.Message
+            -not (
+                $Msg -match 'Get-AzAccessToken\s*:?\s*Upcoming breaking changes' -or
+                $Msg -match 'AsSecureString' -or
+                $Msg -match 'plain string token output is deprecated'
+            )
+        })
+    $WarningText = [string](@($RealWarnings | ForEach-Object { [string]$_.Message }) -join ' ')
+    if ($RealWarnings.Count -gt 0) { return [pscustomobject]@{ Kind = 'Refused'; Text = $WarningText; Failure = $null; ExpiresOn = $null } }
+    if ($null -eq $Token -or [string]::IsNullOrWhiteSpace($Token.Token)) { return [pscustomobject]@{ Kind = 'Refused'; Text = 'no token came back'; Failure = $null; ExpiresOn = $null } }
+    $ExpiresOn = $null
+    if ($null -ne $Token.PSObject.Properties['ExpiresOn'] -and $null -ne $Token.ExpiresOn)
+    {
+        try { $ExpiresOn = [System.DateTimeOffset]$Token.ExpiresOn } catch { $ExpiresOn = $null }
+    }
+    return [pscustomobject]@{ Kind = 'Ok'; Text = ''; Failure = $null; ExpiresOn = $ExpiresOn }
+}
+
+# Probe whether Az PowerShell can silently acquire a token for $TenantID
+# (Get-AzPsTokenProbe gives a token).
+function Test-AzPsTokenSilent
+{
+    param([Parameter(Mandatory = $true)][string]$Tenant)
+    return ((Get-AzPsTokenProbe -Tenant $Tenant).Kind -eq 'Ok')
+}
+
+# The host of the Microsoft Entra sign-in address of the context's cloud: its
+# ActiveDirectoryAuthority, login.microsoftonline.com in the public cloud and
+# another host in Azure China or Azure Government
+# (https://learn.microsoft.com/en-us/powershell/module/az.accounts/get-azenvironment).
+# Get-AzContext reads this process's context and asks no service. With no
+# context that names one, the public cloud's, said as such.
+function Get-RdaSignInAddress
+{
+    $Context = try { Get-AzContext -ErrorAction Stop } catch { $null }
+    $Authority = $null
+    if ($null -ne $Context -and $null -ne $Context.PSObject.Properties['Environment'] -and $null -ne $Context.Environment -and $null -ne $Context.Environment.PSObject.Properties['ActiveDirectoryAuthority'])
+    {
+        $Authority = [string]$Context.Environment.ActiveDirectoryAuthority
+    }
+    $Uri = $null
+    if (-not [string]::IsNullOrWhiteSpace($Authority) -and [System.Uri]::TryCreate($Authority, [System.UriKind]::Absolute, [ref]$Uri)) { return $Uri.Host }
+    return 'login.microsoftonline.com in the public cloud'
+}
+
+# The stop line for a silent token check that got no answer (Get-AzPsTokenProbe
+# Kind 'Unanswered') while the network wait still found Azure: no sign-in is
+# started, since a sign-in asks the same sign-in address for its token and
+# Connect-AzAccount has no time limit
+# (https://learn.microsoft.com/en-us/powershell/module/az.accounts/connect-azaccount).
+# -AfterSignIn: the check after the run's one sign-in, which starts no second one.
+# A direct run names its own command ($Global:RdaDirectRun).
+function Get-RdaSignInUnansweredLine
+{
+    param([string]$Tenant, [switch]$AfterSignIn)
+    $Again = if ([bool](Get-Variable -Name 'RdaDirectRun' -Scope Global -ValueOnly -ErrorAction SilentlyContinue)) { 'run the same ResourceInventory.ps1 command again' } else { 'run the same command again' }
+    $What = if ($AfterSignIn) { 'after the sign-in got no answer in time, so the sign-in cannot be checked and no second sign-in is started' } else { 'got no answer in time, so no sign-in is started (it would wait on the same sign-in address with no time limit)' }
+    return ("Az PowerShell: the token check for tenant {0} {1}; stopping. Check that this machine reaches the Microsoft Entra sign-in address ({2}) through its proxy and firewall, then {3}." -f [string]($Tenant), $What, (Get-RdaSignInAddress), $Again)
+}
+
+# The time limit of a sign-in that needs no person (Connect-AzAccount
+# -ServicePrincipal or -Identity), and of its reconnect: 600 s, the length of the
+# whole network wait (Wait-RdaNetworkRecovery). Such a sign-in asks for a token
+# and lists the subscriptions the identity sees to fill its contexts (25 of them by
+# default: -MaxContextPopulation,
+# https://learn.microsoft.com/en-us/powershell/module/az.accounts/connect-azaccount),
+# a few calls that each take seconds while the service answers. A slow one (a
+# principal that sees very many subscriptions, a slow managed identity endpoint)
+# stays far under the limit; one still running after 10 minutes waits on an answer
+# that is not coming. The bounded call tries it at most twice
+# (Invoke-RdaBoundedAzCall), so a sign-in that never answers stops the run after
+# about 20 minutes (docs/network-resilience.md).
+function Get-RdaUnattendedSignInSeconds
+{
+    return 600
+}
+
+# A sign-in or reconnect that needs no person ($Parameters for Connect-AzAccount
+# with ServicePrincipal or Identity), with its time limit
+# (Get-RdaUnattendedSignInSeconds) and the network wait. It sets this process's
+# context, so it is not handed this runspace's context (-ChangesProcessContext).
+# Throws what the sign-in throws, and the time limit.
+function Invoke-RdaUnattendedSignIn
+{
+    param([Parameter(Mandatory = $true)][hashtable]$Parameters, [string]$Activity = 'the sign-in')
+    $null = Invoke-RdaBoundedAzCall -CommandName 'Connect-AzAccount' -Parameters $Parameters -ChangesProcessContext -Activity $Activity -TimeoutSeconds (Get-RdaUnattendedSignInSeconds)
+}
+
+# A sign-in that runs out during a long run of Run-AllSubscriptions.ps1 (its
+# refresh token expired or revoked, a sign-in frequency rule, MFA asked again, a
+# client secret expired or removed): every later subscription would fail the same
+# way, so the run collects no more of them (Get-RdaSignInLoss). Each of them gets
+# one fixed reason, so the run can tell this stop from a failure of the
+# subscription itself. The one whose collection met it keeps its own error
+# (-Failure) with the same words added.
+function Get-RdaSignInLostReason
+{
+    param([string]$Failure)
+    $Tail = 'the sign-in to Azure ran out and cannot be renewed without you, so no more subscriptions were started; sign in again, then run the command this run prints at its end'
+    if ([string]::IsNullOrWhiteSpace($Failure)) { return ('not collected: ' + $Tail) }
+    return ('{0} (when it failed, {1})' -f $Failure.Trim(), $Tail)
+}
+
+# $true when $Text reads as a sign-in that only a person can renew, for a
+# refused token check whose exceptions name no error field (a check that failed
+# as a warning, or with a message only; Get-RdaSignInLostKind reads the fields
+# first): the OAuth error names (interaction_required, invalid_grant, and
+# invalid_client for a client secret that expired or was removed), the sign-in
+# library's exception for a person to act (MsalUiRequiredException:
+# https://learn.microsoft.com/en-us/entra/msal/dotnet/advanced/exceptions/msal-error-handling),
+# Az PowerShell's words "User interaction is required" and "credentials have not
+# been set up or have expired" (the second is the text Az puts before a failed
+# token request, whatever its cause, and it asks for Connect-AzAccount), and, as
+# hints, the Microsoft Entra codes of an expired or revoked sign-in, MFA asked
+# again, a sign-in frequency rule, an expired or wrong client secret, a disabled
+# account, an expired password, a void session or a Conditional Access block
+# (AADSTS50076, 50078, 50079, 50133, 50173, 70043, 700082, 7000222, 7000215, 50057,
+# 50055, 50132, 53003:
+# https://learn.microsoft.com/en-us/entra/identity-platform/reference-error-codes).
+# That page says codes and texts can change and the `error` field is the one to
+# react to, which is why the fields are read first.
+function Test-RdaSignInLostText
+{
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $false }
+    return ($Text -match 'interaction_required|interaction (is )?required|invalid_grant|invalid_client|MsalUiRequiredException|credentials have not been set up or have expired|AADSTS(50076|50078|50079|50133|50173|70043|700082|7000222|7000215|50057|50055|50132|53003)\b')
+}
+
+# Why the sign-in of this process cannot give a token without a person, read from
+# a token check that was refused (Get-AzPsTokenProbe Kind 'Refused'), or $null
+# when the refusal is not that. Microsoft Entra says to react to the OAuth `error`
+# field of its answer and never to its text
+# (https://learn.microsoft.com/en-us/entra/identity-platform/reference-error-codes),
+# and the sign-in library keeps that field as ErrorCode, "the code you can rely on
+# for exception handling"
+# (https://learn.microsoft.com/en-us/dotnet/api/microsoft.identity.client.msalserviceexception).
+# So the exceptions of the check are read first: it is a sign-in to renew when one
+# of them is the library's MsalUiRequiredException, or names interaction_required,
+# invalid_grant or invalid_client (Entra: "the client credentials aren't valid"),
+# in ErrorCode or in the "error" of the answer's JSON (ResponseBody). An answer
+# with HTTP 429 or a 5xx status is Entra busy, never a sign-in to renew. Only when
+# no exception names such a field is the text read (Test-RdaSignInLostText). The
+# Entra codes, in the text or in "error_codes", then only pick the advice:
+#  'NewSecret'       invalid_client, AADSTS7000222 or 7000215: a new client secret;
+#  'AccountDisabled' AADSTS50057: an administrator enables the account;
+#  'PasswordExpired' AADSTS50055: a new password;
+#  'AccessPolicy'    AADSTS53003: a Conditional Access policy blocks it;
+#  'SignInAgain'     any other (an expired or revoked sign-in, MFA, AADSTS50132).
+function Get-RdaSignInLostKind
+{
+    param([Parameter(Mandatory = $true)][object]$Probe)
+    if ([string]$Probe.Kind -ne 'Refused') { return $null }
+    $Chain = if ($null -ne $Probe.Failure) { @(Get-RdaExceptionChain -Exception $Probe.Failure) } else { @() }
+    $Fields = [System.Collections.Generic.List[string]]::new()
+    $Codes = [System.Collections.Generic.List[string]]::new()
+    $UiRequired = $false
+    $Texts = [System.Collections.Generic.List[string]]::new()
+    $Texts.Add([string]$Probe.Text)
+    foreach ($Ex in $Chain)
+    {
+        $Props = $Ex.PSObject.Properties
+        $Texts.Add([string]$Ex.Message)
+        if ($null -ne $Props['StatusCode'] -and $null -ne $Ex.StatusCode)
+        {
+            $Status = 0
+            try { $Status = [int]$Ex.StatusCode } catch { $Status = 0 }
+            if ($Status -eq 429 -or $Status -ge 500) { return $null }
+        }
+        if ($Ex.GetType().Name -eq 'MsalUiRequiredException') { $UiRequired = $true }
+        if ($null -ne $Props['ErrorCode'] -and $Ex.ErrorCode -is [string] -and -not [string]::IsNullOrWhiteSpace($Ex.ErrorCode)) { $Fields.Add($Ex.ErrorCode.Trim().ToLowerInvariant()) }
+        if ($null -ne $Props['ResponseBody'] -and $Ex.ResponseBody -is [string] -and -not [string]::IsNullOrWhiteSpace($Ex.ResponseBody))
+        {
+            $Body = try { $Ex.ResponseBody | ConvertFrom-Json -ErrorAction Stop } catch { $null }
+            if ($null -ne $Body -and $null -ne $Body.PSObject.Properties['error'] -and $Body.error -is [string] -and -not [string]::IsNullOrWhiteSpace($Body.error)) { $Fields.Add($Body.error.Trim().ToLowerInvariant()) }
+            if ($null -ne $Body -and $null -ne $Body.PSObject.Properties['error_codes']) { foreach ($Code in @($Body.error_codes)) { if ($null -ne $Code) { $Codes.Add([string]$Code) } } }
+        }
+    }
+    if ($UiRequired -or $Fields.Count -gt 0)
+    {
+        if (-not $UiRequired -and @($Fields | Where-Object { @('interaction_required', 'invalid_grant', 'invalid_client') -contains $_ }).Count -eq 0) { return $null }
+    }
+    elseif (-not (Test-RdaSignInLostText -Text ($Texts -join ' '))) { return $null }
+    foreach ($Match in [regex]::Matches(($Texts -join ' '), 'AADSTS([0-9]+)')) { $Codes.Add($Match.Groups[1].Value) }
+    if ($Fields -contains 'invalid_client' -or $Codes -contains '7000222' -or $Codes -contains '7000215') { return 'NewSecret' }
+    if ($Fields.Count -eq 0 -and -not $UiRequired -and ($Texts -join ' ') -match 'invalid_client') { return 'NewSecret' }
+    if ($Codes -contains '50057') { return 'AccountDisabled' }
+    if ($Codes -contains '50055') { return 'PasswordExpired' }
+    if ($Codes -contains '53003') { return 'AccessPolicy' }
+    return 'SignInAgain'
+}
+
+# What a failed subscription's token checks know, for one run or one stream
+# (Get-RdaSignInLoss): OkUntil, until when a check would read the token the
+# last one gave; Unanswered, set once a check got no answer.
+function New-RdaSignInCheckState
+{
+    return [pscustomobject]@{ OkUntil = $null; Unanswered = $false; Checks = 0 }
+}
+
+# The loss of the sign-in of this process for $Tenant, { Kind } (Kind as
+# Get-RdaSignInLostKind), when a token check made at this point is refused for a
+# sign-in only a person can renew; $null otherwise. Never while the network wait
+# has given up (Test-RdaNetworkDown): that stop is the network's. A check that got
+# no answer is no lost sign-in either.
+# What it costs a failed subscription is bounded by $State
+# (New-RdaSignInCheckState), kept for the run:
+#  - one try with the time limit and no network wait (Get-AzPsTokenProbe
+#    -NoNetworkWait): at most 120 s, and a network failure is left to the
+#    subscription's own calls, which wait for the network;
+#  - once a check got no answer, no later failure in the run makes one, so a
+#    sign-in address that does not answer costs that one wait;
+#  - after a check that gave a token, no failure makes one until 10 minutes before
+#    that token expires: until then a check reads that token from the sign-in
+#    library's cache and gives it again, without asking Microsoft Entra
+#    (https://learn.microsoft.com/en-us/entra/msal/dotnet/acquiring-tokens/acquire-token-silently),
+#    so it could not tell anything new; a sign-in that runs out shows when that
+#    token is renewed. Ordinary failures (no role, not found) cost no check then.
+function Get-RdaSignInLoss
+{
+    param([Parameter(Mandatory = $true)][string]$Tenant, [object]$State)
+    if (Test-RdaNetworkDown) { return $null }
+    if ($null -ne $State)
+    {
+        if ($State.Unanswered) { return $null }
+        if ($null -ne $State.OkUntil -and [System.DateTimeOffset]::UtcNow -lt $State.OkUntil) { return $null }
+    }
+    $Probe = Get-AzPsTokenProbe -Tenant $Tenant -NoNetworkWait
+    if ($null -ne $State)
+    {
+        $State.Checks++
+        $State.OkUntil = $null
+        if ($Probe.Kind -eq 'Unanswered') { $State.Unanswered = $true }
+        if ($Probe.Kind -eq 'Ok' -and $null -ne $Probe.ExpiresOn) { $State.OkUntil = ([System.DateTimeOffset]$Probe.ExpiresOn).AddMinutes(-10) }
+    }
+    $Kind = Get-RdaSignInLostKind -Probe $Probe
+    if ($null -eq $Kind) { return $null }
+    return [pscustomobject]@{ Kind = $Kind }
+}
+
+# What to do about a sign-in lost for $Kind (Get-RdaSignInLostKind), one clause
+# that names the command: with -DeviceLogin the sign-in command with a device code.
+function Get-RdaSignInLostAdvice
+{
+    param([string]$Kind, [Parameter(Mandatory = $true)][string]$Tenant, [bool]$DeviceLogin)
+    $SignIn = if ($DeviceLogin) { "Connect-AzAccount -Tenant $Tenant -UseDeviceAuthentication" } else { "Connect-AzAccount -Tenant $Tenant" }
+    switch ($Kind)
+    {
+        'NewSecret' { return ("The service principal's client secret was refused (it expired or was removed): create a new secret for the app and sign in with it (Connect-AzAccount -ServicePrincipal -Tenant {0})" -f $Tenant) }
+        'AccountDisabled' { return ("The account is disabled: an administrator enables it, or sign in with another account ({0})" -f $SignIn) }
+        'PasswordExpired' { return ("The account's password has expired: change it, then sign in again ({0})" -f $SignIn) }
+        'AccessPolicy' { return ("A Conditional Access policy blocks the sign-in: an administrator allows it for this account and machine, then sign in again ({0})" -f $SignIn) }
+        default { return ("Sign in again ({0})" -f $SignIn) }
+    }
+}
+
+# The one line a run prints when its sign-in ran out (Get-RdaSignInLoss); a
+# stream (-Stream) says that stream stops. It names the run that continues this
+# one with -Resume, which continues it at any age: a run without -Resume starts
+# a new run once this one started more than -ResumeMaxAgeDays ago. Whether a run
+# that continues this one is safe is known only at its end (Get-ContinueUnsafe),
+# so the line says to start the new run the end names when it names one.
+function Get-RdaSignInLostLine
+{
+    param([Parameter(Mandatory = $true)][string]$Tenant, [string]$Kind = 'SignInAgain', [bool]$DeviceLogin, [switch]$Stream)
+    $Who = if ($Stream) { 'this stream collects no more subscriptions' } else { 'this run collects no more subscriptions' }
+    return ("ERROR: The sign-in to Azure for tenant {0} ran out and cannot be renewed without you, so {1}; what it collected is kept. {2}, then run the same command without -Fresh or -ResumeFailedOnly, with -Resume, unless the end of this run says to start a new run." -f $Tenant, $Who, (Get-RdaSignInLostAdvice -Kind $Kind -Tenant $Tenant -DeviceLogin $DeviceLogin))
+}
+
+# The line the wrapper prints when its sign-in gate (Connect-RdaWrapperSession)
+# throws: the gate's own lines start with "Az PowerShell" and say what failed and
+# what to do, so they get only "ERROR: "; any other error is named an
+# authentication failure.
+function Get-RdaWrapperSignInErrorLine
+{
+    param([string]$Message)
+    $Text = ([string]$Message).Trim()
+    if ($Text.StartsWith('Az PowerShell', [System.StringComparison]::Ordinal)) { return ('ERROR: ' + $Text) }
+    return ('ERROR: Authentication failed. ' + $Text)
 }
 
 # The sign-in gate of Run-AllSubscriptions.ps1, before it starts
@@ -2572,18 +2860,24 @@ function Test-AzPsTokenSilent
 # The token check waits for the network (Invoke-RdaBoundedAzCall). When that
 # wait has given up (Test-RdaNetworkDown), no sign-in is started: Connect-AzAccount
 # has no time limit and would wait on the same lost network. It throws the
-# up-front network stop line (Get-RdaUpFrontNetworkStopLine) instead.
+# up-front network stop line (Get-RdaUpFrontNetworkStopLine) instead. A token
+# check that got no answer while Azure itself still answered (Kind 'Unanswered')
+# starts no sign-in either, before or after the one sign-in: it throws the
+# no-answer stop line (Get-RdaSignInUnansweredLine). The sign-in itself, where a
+# person signs in, has no time limit (docs/network-resilience.md, Limits).
 function Connect-RdaWrapperSession
 {
     param([Parameter(Mandatory = $true)][string]$TenantID, [switch]$DeviceLogin)
 
     $PsTenant = Get-AzPsSignedInTenant
-    if ($PsTenant -eq $TenantID -and (Test-AzPsTokenSilent -Tenant $TenantID))
+    $Probe = if ($PsTenant -eq $TenantID) { Get-AzPsTokenProbe -Tenant $TenantID } else { $null }
+    if ($null -ne $Probe -and $Probe.Kind -eq 'Ok')
     {
         Write-Host ("Existing session detected for tenant {0} (token probe ok); skipping interactive login." -f $TenantID) -ForegroundColor Green
         return
     }
     if (Test-RdaNetworkDown) { throw (Get-RdaUpFrontNetworkStopLine) }
+    if ($null -ne $Probe -and $Probe.Kind -eq 'Unanswered') { throw (Get-RdaSignInUnansweredLine -Tenant $TenantID) }
 
     if ($null -eq $PsTenant)
     {
@@ -2604,13 +2898,30 @@ function Connect-RdaWrapperSession
     {
         throw ("Az PowerShell: no usable sign-in for tenant {0}, and this session has no console to sign in from (non-interactive); stopping instead of opening a browser. Run 'Connect-AzAccount -Tenant {0}' before the run, or pass -DeviceLogin." -f $TenantID)
     }
-    if ($DeviceLogin) { Connect-AzAccount -Tenant $TenantID -UseDeviceAuthentication -ErrorAction Stop | Out-Null }
-    else { Connect-AzAccount -Tenant $TenantID -ErrorAction Stop | Out-Null }
-
-    if (-not (Test-AzPsTokenSilent -Tenant $TenantID))
+    # A sign-in that fails (cancelled, MFA not completed, a Conditional Access
+    # rule) is not tried again; the error says what to do next. One the network
+    # did not carry (Test-RdaNetworkFailure) says to check the network instead.
+    try
     {
-        throw ("Az PowerShell sign-in to tenant {0} did not give a usable token; stopping instead of prompting again. Run 'Connect-AzAccount -Tenant {0}' yourself, complete any MFA or Conditional Access prompt, then re-run (or pass -DeviceLogin)." -f $TenantID)
+        if ($DeviceLogin) { Connect-AzAccount -Tenant $TenantID -UseDeviceAuthentication -ErrorAction Stop | Out-Null }
+        else { Connect-AzAccount -Tenant $TenantID -ErrorAction Stop | Out-Null }
     }
+    catch
+    {
+        $Why = ([string]$_.Exception.Message).Trim()
+        if (-not $Why.EndsWith('.')) { $Why += '.' }
+        if (Test-RdaNetworkFailure -Exception $_.Exception)
+        {
+            throw ("Az PowerShell: the sign-in to tenant {0} did not reach Microsoft Entra: {1} Check that this machine reaches the Microsoft Entra sign-in address ({2}) through its proxy and firewall, then run the same command again." -f $TenantID, $Why, (Get-RdaSignInAddress))
+        }
+        throw ("Az PowerShell: sign-in to tenant {0} failed: {1} Sign in yourself with 'Connect-AzAccount -Tenant {0}' (complete any MFA or Conditional Access prompt), or pass -DeviceLogin to sign in with a device code, then run the same command again." -f $TenantID, $Why)
+    }
+
+    $After = Get-AzPsTokenProbe -Tenant $TenantID
+    if ($After.Kind -eq 'Ok') { return }
+    if (Test-RdaNetworkDown) { throw (Get-RdaUpFrontNetworkStopLine) }
+    if ($After.Kind -eq 'Unanswered') { throw (Get-RdaSignInUnansweredLine -Tenant $TenantID -AfterSignIn) }
+    throw ("Az PowerShell sign-in to tenant {0} did not give a usable token; stopping instead of prompting again. Run 'Connect-AzAccount -Tenant {0}' yourself, complete any MFA or Conditional Access prompt, then re-run (or pass -DeviceLogin)." -f $TenantID)
 }
 
 # The per-subscription count line, shared by the wrapper, the stream worker and

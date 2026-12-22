@@ -143,11 +143,84 @@ Describe 'Connect-RdaWrapperSession' {
         Should -Invoke Write-Host -Times 0 -Exactly -ParameterFilter { ([string]$Object).Contains('re-authenticating', [System.StringComparison]::Ordinal) }
     }
 
+    It 'starts no sign-in, and throws the no-answer stop line, when the token check got no answer in time while Azure answered' {
+        $script:Sim.Tenant = $script:Tenant
+        # The token check runs out of its time limit twice (the bounded call repeats it
+        # once), and each network wait finds Azure answering.
+        Mock Get-AzAccessToken { $Timeout = [System.TimeoutException]::new('Get-AzAccessToken did not answer within 120 s'); $Timeout.Data['RdaBoundedTimeout'] = $true; throw $Timeout }
+        Mock Wait-RdaNetworkRecovery { $true }
+
+        $Message = ({ Connect-RdaWrapperSession -TenantID $script:Tenant } | Should -Throw -PassThru).Exception.Message
+
+        $Message | Should -BeLike ('Az PowerShell: the token check for tenant {0} got no answer in time, so no sign-in is started*' -f $script:Tenant)
+        $Message | Should -Match 'login\.microsoftonline\.com' -Because 'it names the address to check'
+        $Message | Should -Match 'then run the same command again\.$'
+        Should -Invoke Connect-AzAccount -Times 0 -Exactly -Because 'a sign-in would wait on the same address with no time limit'
+        Should -Invoke Get-AzAccessToken -Times 2 -Exactly
+    }
+
+    It 'throws the no-answer stop line, and prompts no second time, when the token check after the sign-in got no answer' {
+        Mock Connect-AzAccount { $script:Sim.Tenant = $Tenant; $script:Sim.Answer = $false }
+        $script:Sim.Answer = $true
+        Mock Get-AzAccessToken {
+            if ($script:Sim.Answer) { throw 'User interaction is required.' }
+            $Timeout = [System.TimeoutException]::new('Get-AzAccessToken did not answer within 120 s'); $Timeout.Data['RdaBoundedTimeout'] = $true; throw $Timeout
+        }
+        Mock Wait-RdaNetworkRecovery { $true }
+
+        $Message = ({ Connect-RdaWrapperSession -TenantID $script:Tenant } | Should -Throw -PassThru).Exception.Message
+        $Message | Should -BeLike ('Az PowerShell: the token check for tenant {0} after the sign-in got no answer in time, so the sign-in cannot be checked and no second sign-in is started; stopping.*' -f $script:Tenant)
+        Should -Invoke Connect-AzAccount -Times 1 -Exactly
+    }
+
+    It 'names the sign-in address of the context''s cloud in the no-answer stop line' {
+        $script:Sim.Tenant = $script:Tenant
+        Mock Get-AzContext { [pscustomobject]@{ Account = [pscustomobject]@{ Id = 'user' }; Tenant = [pscustomobject]@{ Id = $script:Sim.Tenant }; Environment = [pscustomobject]@{ Name = 'AzureUSGovernment'; ActiveDirectoryAuthority = 'https://login.microsoftonline.us/' } } }
+        Mock Get-AzAccessToken { $Timeout = [System.TimeoutException]::new('Get-AzAccessToken did not answer within 120 s'); $Timeout.Data['RdaBoundedTimeout'] = $true; throw $Timeout }
+        Mock Wait-RdaNetworkRecovery { $true }
+
+        $Message = ({ Connect-RdaWrapperSession -TenantID $script:Tenant } | Should -Throw -PassThru).Exception.Message
+
+        $Message | Should -Match ([regex]::Escape('Check that this machine reaches the Microsoft Entra sign-in address (login.microsoftonline.us) through its proxy and firewall')) -Because $Message
+        $Message | Should -Not -Match 'login\.microsoftonline\.com'
+    }
+
     It 'throws after one attempt when the sign-in itself fails' {
         $script:Sim.SignInFails = $true
 
         { Connect-RdaWrapperSession -TenantID $script:Tenant } | Should -Throw
         Should -Invoke Connect-AzAccount -Times 1 -Exactly
+    }
+
+    It 'names the next step when the sign-in itself fails: the error, how to sign in, and to run the same command again' {
+        $script:Sim.SignInFails = $true
+
+        $Message = ({ Connect-RdaWrapperSession -TenantID $script:Tenant } | Should -Throw -PassThru).Exception.Message
+
+        $Message | Should -BeLike ('Az PowerShell: sign-in to tenant {0} failed: sign-in was cancelled. Sign in yourself *' -f $script:Tenant)
+        $Message | Should -Match ("Sign in yourself with 'Connect-AzAccount -Tenant {0}'" -f [regex]::Escape($script:Tenant))
+        $Message | Should -Match '-DeviceLogin'
+        $Message | Should -Match 'then run the same command again\.$'
+    }
+
+    It 'says to check the network, not to sign in again, when the network did not carry the sign-in' {
+        Mock Connect-AzAccount { throw [System.Net.Http.HttpRequestException]::new('No such host is known. (login.microsoftonline.com:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound)) }
+
+        $Message = ({ Connect-RdaWrapperSession -TenantID $script:Tenant } | Should -Throw -PassThru).Exception.Message
+
+        $Message | Should -BeExactly ('Az PowerShell: the sign-in to tenant {0} did not reach Microsoft Entra: No such host is known. (login.microsoftonline.com:443). Check that this machine reaches the Microsoft Entra sign-in address (login.microsoftonline.com in the public cloud) through its proxy and firewall, then run the same command again.' -f $script:Tenant)
+        Should -Invoke Connect-AzAccount -Times 1 -Exactly
+    }
+}
+
+Describe 'Get-RdaWrapperSignInErrorLine' {
+
+    It 'gives a line of the sign-in gate, which says what failed and what to do, only the ERROR prefix' {
+        Get-RdaWrapperSignInErrorLine -Message 'Az PowerShell: sign-in to tenant T failed: cancelled. Sign in yourself.' | Should -BeExactly 'ERROR: Az PowerShell: sign-in to tenant T failed: cancelled. Sign in yourself.'
+    }
+
+    It 'names any other error an authentication failure' {
+        Get-RdaWrapperSignInErrorLine -Message 'stand-in: something else ' | Should -BeExactly 'ERROR: Authentication failed. stand-in: something else'
     }
 }
 
@@ -223,7 +296,8 @@ function Invoke-AzRestMethod { [CmdletBinding()] param($Method, $Path, $Payload,
         $Logged = @(if (Test-Path -LiteralPath $Calls) { Get-Content -LiteralPath $Calls })
 
         $Logged | Should -Contain 'Connect-AzAccount' -Because 'the gate made its one sign-in'
-        $Console | Should -Match 'ERROR: Authentication failed\. .*stand-in: sign-in was cancelled' -Because $Console
+        $Console | Should -Match ('ERROR: Az PowerShell: sign-in to tenant {0} failed: stand-in: sign-in was cancelled\.' -f [regex]::Escape($script:Tenant)) -Because $Console
+        $Console | Should -Not -Match 'Authentication failed\. Az PowerShell' -Because 'the gate''s own line has one prefix'
         $Logged | Should -Not -Contain 'Get-AzSubscription' -Because 'no subscription is listed after the gate stops'
         $Logged | Should -Not -Contain 'Invoke-AzRestMethod' -Because $Console
         $Logged | Should -Not -Contain 'Set-AzContext' -Because $Console

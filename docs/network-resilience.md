@@ -60,9 +60,10 @@ Windows, Linux and macOS. The message text is read only when the error carries n
 
 ## Time limits on Azure calls
 
-Every Azure call the run makes, except signing in with `Connect-AzAccount`, has a
-time limit, so a call on a dead connection cannot hang the run. A call that runs
-out of time is given up and the run goes on.
+Every Azure call the run makes, except a person's sign-in with
+`Connect-AzAccount` (see [Limits](#limits)), has a time limit, so a call on a
+dead connection cannot hang the run. A call that runs out of time is given up
+and the run goes on.
 
 | Call | Time limit | Network waits for one call |
 |---|---|---|
@@ -71,6 +72,7 @@ out of time is given up and the run goes on.
 | Switch to a subscription before its usage is read | 120 s | up to 5 |
 | Up-front role and usage checks | 120 s | up to 5 |
 | Sign-in token checks, tenant lookup, tenant switches, subscription lists | 120 s | up to 5 |
+| Service principal and managed identity sign-in of a direct run, and their reconnect | 600 s | up to 5 |
 | Microsoft Fabric capacity calls | 120 s | up to 5 for the subscription's Fabric step |
 | AVD user count calls (diagnostic settings, workspaces, Logs query) | 120 s | up to 5 for the subscription's AVD user count step |
 | VM size list for one region | 300 s | 1 |
@@ -78,6 +80,15 @@ out of time is given up and the run goes on.
 | Azure Monitor batch metric request (`-UseBatchMetrics`, one attempt) | 120 s | 1 |
 | Azure Monitor data plane token (`-UseBatchMetrics`) | 120 s | none |
 | Resource Graph count for the `Metrics:` line before collecting (one query for each 1,000 subscriptions, one attempt each; the line is left out when one fails) | 120 s | none |
+
+A service principal or managed identity sign-in has the length of the whole
+network wait as its limit. Besides its token it lists the subscriptions the
+identity sees, to fill its contexts (25 by default, `-MaxContextPopulation` of
+[Connect-AzAccount](https://learn.microsoft.com/en-us/powershell/module/az.accounts/connect-azaccount)),
+so a principal that sees very many subscriptions, or a slow managed identity
+endpoint, can take minutes and still sign in. One that has not answered after 10
+minutes is tried once more, so a sign-in that never answers stops a direct run
+after about 20 minutes.
 
 A metric request that runs out of its time limit is sent once more, within its
 own retries, and a second time limit ends it; it does not start the network
@@ -175,6 +186,36 @@ Azure could not be reached for the whole network wait during the up-front checks
 It gives no access or usage verdict for the check the network ended, counts no
 failed run, and leaves the resume state as it was on disk. A `-PreflightOnly`
 run stops the same way. A direct run names `the same ResourceInventory.ps1 command` instead.
+
+A sign-in token check can also get no answer within its time limit while the
+wait finds Azure Resource Manager answering, for example when a proxy or
+firewall lets Azure Resource Manager through but not the Microsoft Entra sign-in
+address. The run then starts no sign-in, since a sign-in asks that same address
+and has no time limit, and stops with exit 1:
+
+```text
+Az PowerShell: the token check for tenant <tenant> got no answer in time, so no sign-in is started (it would wait on the same sign-in address with no time limit); stopping. Check that this machine reaches the Microsoft Entra sign-in address (login.microsoftonline.com) through its proxy and firewall, then run the same command again.
+```
+
+The address is the one of the context's cloud: `login.microsoftonline.com` in
+the public cloud, `login.microsoftonline.us` in Azure Government and
+`login.chinacloudapi.cn` in Azure China (`ActiveDirectoryAuthority` of
+[Get-AzEnvironment](https://learn.microsoft.com/en-us/powershell/module/az.accounts/get-azenvironment)).
+When the check after the run's one sign-in gets no answer, the line says `after
+the sign-in got no answer in time, so the sign-in cannot be checked and no second
+sign-in is started`.
+`Run-AllSubscriptions.ps1` prints the line after `ERROR: `.
+
+A direct run in a session with a console does not stop at the check before a
+user's sign-in: a person is there, so it warns and signs in, and the person can
+stop a sign-in that waits too (Ctrl+C). Only the tenant the run collects is
+checked: with `-TenantID`, a cached sign-in on another tenant is not.
+
+Before the metrics or consumption phase of a direct run, such a token check
+makes no reconnect: the phase goes on, and its own calls have their time limits
+and the network wait. Under `Run-AllSubscriptions.ps1` (`-RunAllSubs`), which
+signs in once before it collects, the phase is skipped for that subscription with
+an error, as for any token check there that gives no token.
 
 ### While `Run-AllSubscriptions.ps1` collects
 
@@ -402,9 +443,19 @@ pwsh -NoProfile -File ./Run-AllSubscriptions.ps1 -TenantID "12345678-1234-1234-1
 
 - The wait is per process. Parallel streams do not pause together (see
   [Parallel streams](#parallel-streams)).
-- Signing in (`Connect-AzAccount`, a service principal or managed identity
-  sign-in included) has no time limit and no network wait. Once the network is
-  marked down, the run starts no sign-in.
+- A person's sign-in (`Connect-AzAccount` in a browser, in the Windows sign-in
+  window, or with a device code under `-DeviceLogin`) has no time limit and no
+  network wait: the run waits until you finish it, or until you stop the run
+  with Ctrl+C. `Connect-AzAccount` has no time limit to set
+  ([Connect-AzAccount](https://learn.microsoft.com/en-us/powershell/module/az.accounts/connect-azaccount)).
+  A device code can be used for 15 minutes by default, then Microsoft Entra
+  ends that sign-in
+  ([device authorization grant](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-device-code)).
+  Once the network is marked down the run starts no sign-in, nor after a token
+  check that got no answer in time, but for a direct run in a session with a
+  console (see [During the checks before collection](#during-the-checks-before-collection)).
+  A service principal or managed identity sign-in needs no person and has the
+  time limit in the table above.
 - Progress inside a subscription is not saved (see
   [What is kept, and what is collected again](#what-is-kept-and-what-is-collected-again)).
 - The health check proves only that Azure Resource Manager answers over HTTPS.
