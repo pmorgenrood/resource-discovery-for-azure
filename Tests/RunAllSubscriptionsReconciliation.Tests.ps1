@@ -665,7 +665,7 @@ Describe 'Resolve-StreamSummary (the one reader of a stream summary)' {
         $Items.Count | Should -Be 0
     }
 
-    It 'gives back the checked RunReports and FailedStep, the only copies the wrapper reads' {
+    It 'gives back the checked RunReports and FailedStep, and the wrapper reads RunReports from them only' {
         $Json = '{"StreamId":"0","Status":"ok","ResourceCounts":[' + $script:GoodRow + '],"RunReports":[{"Id":"sub-a","Name":"Sub A","Zip":"ResourcesReport_a/ResourcesReport_a.zip","Obfuscated":true}]}'
         $Read = Read-Case -Json $Json
         $Read.Accepted | Should -BeTrue -Because $Read.Reason
@@ -677,11 +677,13 @@ Describe 'Resolve-StreamSummary (the one reader of a stream summary)' {
         $Started = Read-Case -Json '{"StreamId":"0","Status":"failed-to-start","FailedStep":"autosave","Failed":[{"Id":"sub-a","Name":"Sub A","Reason":"r"}]}'
         $Started.Accepted | Should -BeTrue -Because $Started.Reason
         $Started.FailedStep | Should -Be 'autosave'
-        # The wrapper reads the two fields from the checked values only.
+        # The wrapper reads RunReports from the checked values only, and no
+        # FailedStep: whichever step stopped a stream, the stream reached none of
+        # its subscriptions, so none of them is counted.
         $Wrapper = Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'Run-AllSubscriptions.ps1') -Raw
         $Wrapper | Should -Not -Match ([regex]::Escape('$StreamSummary.FailedStep'))
         $Wrapper | Should -Not -Match ([regex]::Escape('$StreamSummary.RunReports'))
-        $Wrapper | Should -Match ([regex]::Escape('$Read.FailedStep'))
+        $Wrapper | Should -Not -Match ([regex]::Escape('.FailedStep'))
         $Wrapper | Should -Match ([regex]::Escape('$Read.RunReports'))
     }
 

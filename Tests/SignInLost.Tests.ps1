@@ -16,10 +16,13 @@
 # subscription fails (Get-RdaSignInLoss): when the check is refused for a
 # sign-in only a person can renew, it collects no more subscriptions (in a
 # parallel run: that stream), prints one line that says what fixes that cause,
-# keeps what it collected, names the rest under Sign-In Ran Out, and keeps the
-# real error of the subscription whose collection met it on the retry list,
-# with the sign-in's reason added (Get-RdaSignInLostReason). The run exits 2 and
-# says why. After the operator fixes the sign-in, -Resume collects the rest.
+# keeps what it collected, and names the subscription whose collection met it
+# and the rest under Sign-In Ran Out. The sign-in stopped them, not the
+# subscriptions themselves, so no failed run is counted for any of them: one
+# already on the retry list keeps its entry and its count, with its own error and
+# the sign-in's reason (Get-RdaSignInLostReason), and one that was not on it is
+# not put there. The run exits 2 and says why, and keeps the resume state. After
+# the operator fixes the sign-in, -Resume collects the rest.
 #
 # The check costs a failed subscription little: one try with its time limit and
 # no network wait, none after a check that got no answer, and none while the
@@ -332,8 +335,8 @@ Describe 'What the run says about a lost sign-in' {
 Describe 'Resolve-StreamSummary and why a stream''s sign-in ran out' {
 
     It 'keeps SignIn <Case>' -ForEach @(
-        @{ Case = 'on the failed row of the subscription whose collection met it'; List = 'Failed'; Field = ',"SignIn":"NewSecret"'; Expect = 'NewSecret' }
-        @{ Case = 'on a row the stream did not start'; List = 'NotAttempted'; Field = ',"SignIn":"AccessPolicy"'; Expect = 'AccessPolicy' }
+        @{ Case = 'on a failed row'; List = 'Failed'; Field = ',"SignIn":"NewSecret"'; Expect = 'NewSecret' }
+        @{ Case = 'on a not-attempted row (the one whose collection met it, or one the stream did not start)'; List = 'NotAttempted'; Field = ',"SignIn":"AccessPolicy"'; Expect = 'AccessPolicy' }
         @{ Case = 'as empty when a failed row has none (an older stream summary)'; List = 'Failed'; Field = ''; Expect = '' }
         @{ Case = 'as empty when it is not text'; List = 'NotAttempted'; Field = ',"SignIn":7'; Expect = '' }
     ) {
@@ -342,6 +345,39 @@ Describe 'Resolve-StreamSummary and why a stream''s sign-in ran out' {
         $Read = Resolve-StreamSummary -Summary ($Json | ConvertFrom-Json) -RunId $RunId -StreamId '0' -ExpectedIds @('sub-a')
         $Read.Accepted | Should -BeTrue -Because $Read.Reason
         @($Read.$List)[0].SignIn | Should -BeExactly $Expect
+    }
+}
+
+Describe 'The retry list after the sign-in ran out while a subscription was collected (Restore-FailedAttemptCount -DropNew)' {
+
+    # The write-ahead step counted one more failed run, and the failure set the
+    # reason (Set-FailedAttemptReason); the sign-in stopped that run, not the
+    # subscription, so the count goes back to what it was at the run's start.
+    It 'takes off an entry the list did not have at the run''s start' {
+        $Before = @([pscustomobject]@{ Id = 'other'; Name = 'Other'; Reason = 'r'; Attempts = 2; LastFailedAt = 'x' })
+        $After = Add-FailedAttempt -Existing $Before -Id 'met' -Name 'Met' -Reason 'its collection started and no result was saved'
+        $After = Set-FailedAttemptReason -Existing $After -Id 'met' -Name 'Met' -Reason (Get-RdaSignInLostReason -Failure 'boom')
+        $List = @(Restore-FailedAttemptCount -Existing $After -Before $Before -Id 'met' -DropNew)
+        @($List | ForEach-Object { $_.Id }) | Should -Be @('other')
+        $List[0].Attempts | Should -Be 2
+    }
+
+    It 'keeps an entry the list had at the run''s start, with its count as it was and the reason of this run' {
+        $Before = @([pscustomobject]@{ Id = 'met'; Name = 'Met'; Reason = 'earlier'; Attempts = 2; LastFailedAt = 'x' })
+        $After = Add-FailedAttempt -Existing $Before -Id 'met' -Name 'Met' -Reason 'its collection started and no result was saved'
+        $After = Set-FailedAttemptReason -Existing $After -Id 'met' -Name 'Met' -Reason (Get-RdaSignInLostReason -Failure 'boom')
+        @($After)[0].Attempts | Should -Be 3 -Because 'the write-ahead step counted this run'
+        $List = @(Restore-FailedAttemptCount -Existing $After -Before $Before -Id 'met' -DropNew)
+        $List | Should -HaveCount 1
+        $List[0].Attempts | Should -Be 2
+        $List[0].Reason | Should -BeExactly (Get-RdaSignInLostReason -Failure 'boom')
+    }
+
+    It 'without -DropNew keeps a new entry at 0, as a network stop does' {
+        $After = Add-FailedAttempt -Existing @() -Id 'met' -Name 'Met' -Reason 'r'
+        $List = @(Restore-FailedAttemptCount -Existing $After -Before @() -Id 'met')
+        $List | Should -HaveCount 1
+        $List[0].Attempts | Should -Be 0
     }
 }
 
@@ -485,17 +521,22 @@ function Get-AzAccessToken
         $Stop = @($First.Text | Where-Object { $_.Contains(('ERROR: The sign-in to Azure for tenant {0} ran out and cannot be renewed without you, so this run collects no more subscriptions' -f $script:Tenant), [System.StringComparison]::Ordinal) })
         $Stop | Should -HaveCount 1 -Because $First.Why
         $Stop[0] | Should -BeLike ('*Sign in again (Connect-AzAccount -Tenant {0}), then run the same command without -Fresh or -ResumeFailedOnly, with -Resume, unless the end of this run says to start a new run.' -f $script:Tenant) -Because $First.Why
-        @($First.Text | Where-Object { $_ -like 'Sign-In Ran Out:*1 (Sub 3)*' }) | Should -HaveCount 1 -Because $First.Why
+        # The one that met it and the one after it, in the order of their ids.
+        $Named = @($Subs[1], $Subs[2] | Sort-Object -Property Id -Culture 'en-US' | ForEach-Object { $_.Name }) -join ', '
+        @($First.Text | Where-Object { $_ -eq ('Sign-In Ran Out:         2 ({0}) - the sign-in to Azure ran out and could not be renewed without you, so the run did not collect them; no failed run is counted for them' -f $Named) }) | Should -HaveCount 1 -Because $First.Why
+        @($First.Text | Where-Object { $_ -like 'Subscriptions Failed:*' }) | Should -HaveCount 0 -Because ("the sign-in stopped Sub 2, not Sub 2 itself:`n" + $First.Why)
         $At = [array]::FindIndex($First.Text, [Predicate[string]] { param($L) $L -like ('Sign in again (Connect-AzAccount -Tenant {0}), then run the same command without -Fresh or -ResumeFailedOnly, with -Resume, to collect what is left:' -f $script:Tenant) })
         $At | Should -BeGreaterOrEqual 0 -Because $First.Why
         $First.Text[$At + 1] | Should -Match '\./Run-AllSubscriptions\.ps1 -TenantID .* -Resume' -Because $First.Why
         $First.ExitCode | Should -Be 2 -Because $First.Why
         @($First.Text | Where-Object { $_.Contains($script:ExitTwoLine, [System.StringComparison]::Ordinal) }) | Should -HaveCount 1 -Because ("the exit code's reason names the stop:`n" + $First.Why)
-        # The retry list holds the one that met it, with its own error and the
-        # sign-in's reason; nothing for the one not started.
+        # The state is kept, with the completed one; no failed run is counted
+        # for the one that met it (it was on no retry list, so it is not put
+        # there) nor for the one not started.
         $State = Get-ResumeStateText -CaseHome $CaseHome
-        $State | Should -Match ([regex]::Escape('Resource Graph query failed: request failed: Your Azure credentials have not been set up or have expired'))
-        $State | Should -Match ([regex]::Escape('(when it failed, the sign-in to Azure ran out and cannot be renewed without you, so no more subscriptions were started; sign in again, then run the command this run prints at its end)'))
+        $State | Should -Match ([regex]::Escape($Ids[0])) -Because 'the state is kept and holds the completed subscription'
+        $State | Should -Not -Match ([regex]::Escape('Resource Graph query failed')) -Because 'the sign-in stopped the one that met it, not the subscription itself'
+        $State | Should -Not -Match ([regex]::Escape($Ids[1])) -Because 'no failed run is counted for the one whose collection met the lost sign-in'
         $State | Should -Not -Match ([regex]::Escape($Ids[2])) -Because 'nothing is counted for a subscription the run did not start'
 
         # The operator signs in again; the same command with -Resume carries on.
@@ -536,11 +577,20 @@ function Get-AzAccessToken
 
         $Run.Called | Should -Be @($Ids[0], $Ids[1]) -Because $Run.Why
         @($Run.Text | Where-Object { $_.Contains(('so this run collects no more subscriptions; what it collected is kept. The account is disabled: an administrator enables it, or sign in with another account (Connect-AzAccount -Tenant {0})' -f $script:Tenant), [System.StringComparison]::Ordinal) }) | Should -HaveCount 1 -Because $Run.Why
-        @($Run.Text | Where-Object { $_ -eq 'Sign-In Ran Out:         the sign-in to Azure ran out and could not be renewed without you while the last subscription was collected; it is on the retry list' }) | Should -HaveCount 1 -Because $Run.Why
+        @($Run.Text | Where-Object { $_ -eq 'Sign-In Ran Out:         1 (Sub 2) - the sign-in to Azure ran out and could not be renewed without you, so the run did not collect them; no failed run is counted for them' }) | Should -HaveCount 1 -Because $Run.Why
         $At = [array]::FindIndex($Run.Text, [Predicate[string]] { param($L) $L -like ('The account is disabled: an administrator enables it, or sign in with another account (Connect-AzAccount -Tenant {0}), then run the same command without -Fresh or -ResumeFailedOnly, with -Resume, to collect what is left:' -f $script:Tenant) })
         $At | Should -BeGreaterOrEqual 0 -Because $Run.Why
         $Run.Text[$At + 1] | Should -Match '\./Run-AllSubscriptions\.ps1 -TenantID .* -Resume' -Because $Run.Why
         $Run.ExitCode | Should -Be 2 -Because $Run.Why
+        # The state is kept with the completed one, and the one that met the
+        # lost sign-in is on no list: a run with -Resume collects it.
+        $State = Get-ResumeStateText -CaseHome $CaseHome
+        $State | Should -Match ([regex]::Escape($Ids[0])) -Because ('the state is kept while a subscription is not collected:' + "`n" + $Run.Why)
+        $State | Should -Not -Match ([regex]::Escape($Ids[1])) -Because 'no failed run is counted for the one whose collection met the lost sign-in'
+        Remove-Item -LiteralPath (Join-Path $CaseHome 'signin-lost') -Force
+        $Next = Invoke-Step -CaseHome $CaseHome -Subs $Subs -ExtraArguments @('-Resume')
+        $Next.Called | Should -Be @($Ids[1]) -Because ("the run with -Resume collects only the one the sign-in stopped:`n" + $Next.Why)
+        $Next.ExitCode | Should -Be 0 -Because $Next.Why
     }
 
     It 'stops each parallel stream whose sign-in ran out after the subscription that met it, and exits 2' {
@@ -553,12 +603,16 @@ function Get-AzAccessToken
         $Run = Invoke-Step -CaseHome $CaseHome -Subs $Subs -LostIds $Ids -Streams 2
 
         $Run.Called | Should -HaveCount 2 -Because ("each of the two streams tries one subscription only:`n" + $Run.Why)
-        $NotStarted = @($Subs | Where-Object { $Run.Called -notcontains $_.Id } | ForEach-Object { $_.Name })
-        $Line = @($Run.Text | Where-Object { $_ -like 'Sign-In Ran Out:*2 (*' })
-        $Line | Should -HaveCount 1 -Because $Run.Why
-        foreach ($Name in $NotStarted) { $Line[0] | Should -BeLike ('*{0}*' -f $Name) }
+        # The two whose collection met it and the two not started, in the order of their ids.
+        $Named = @($Subs | Sort-Object -Property Id -Culture 'en-US' | ForEach-Object { $_.Name }) -join ', '
+        @($Run.Text | Where-Object { $_ -eq ('Sign-In Ran Out:         4 ({0}) - the sign-in to Azure ran out and could not be renewed without you, so the run did not collect them; no failed run is counted for them' -f $Named) }) | Should -HaveCount 1 -Because $Run.Why
+        @($Run.Text | Where-Object { $_ -like 'Subscriptions Failed:*' }) | Should -HaveCount 0 -Because ("the sign-in stopped them, not the subscriptions themselves:`n" + $Run.Why)
         $Run.ExitCode | Should -Be 2 -Because $Run.Why
         @($Run.Text | Where-Object { $_.Contains($script:ExitTwoLine, [System.StringComparison]::Ordinal) }) | Should -HaveCount 1 -Because $Run.Why
+        # No failed run is counted for any of them, and the state is kept.
+        $State = Get-ResumeStateText -CaseHome $CaseHome
+        $State | Should -Not -BeNullOrEmpty -Because ("the state is kept while a subscription is not collected:`n" + $Run.Why)
+        foreach ($Id in $Ids) { $State | Should -Not -Match ([regex]::Escape($Id)) -Because ('no failed run is counted for {0}' -f $Id) }
     }
 
     It 'says at the end what fixes the sign-in when each stream''s last subscription met it, for the cause the streams name' {
@@ -571,7 +625,8 @@ function Get-AzAccessToken
         $Run = Invoke-Step -CaseHome $CaseHome -Subs $Subs -LostIds $Ids -LostText 'AADSTS7000222: The provided client secret keys for app are expired.' -Streams 2
 
         $Run.Called | Should -HaveCount 2 -Because $Run.Why
-        @($Run.Text | Where-Object { $_ -eq 'Sign-In Ran Out:         the sign-in to Azure ran out and could not be renewed without you while the last subscription was collected; it is on the retry list' }) | Should -HaveCount 1 -Because $Run.Why
+        $Named = @($Subs | Sort-Object -Property Id -Culture 'en-US' | ForEach-Object { $_.Name }) -join ', '
+        @($Run.Text | Where-Object { $_ -eq ('Sign-In Ran Out:         2 ({0}) - the sign-in to Azure ran out and could not be renewed without you, so the run did not collect them; no failed run is counted for them' -f $Named) }) | Should -HaveCount 1 -Because $Run.Why
         @($Run.Text | Where-Object { $_ -like ("The service principal's client secret was refused (it expired or was removed): create a new secret for the app and sign in with it (Connect-AzAccount -ServicePrincipal -Tenant {0}), then run the same command without -Fresh or -ResumeFailedOnly, with -Resume, to collect what is left:" -f $script:Tenant) }) | Should -HaveCount 1 -Because $Run.Why
         $Run.ExitCode | Should -Be 2 -Because $Run.Why
     }

@@ -1437,6 +1437,7 @@ function ConvertFrom-RdaRunSummaryText
         'Metrics incomplete subscriptions (detail):'                                                                     = 'Health Metrics incomplete subs'
         'VM sizes incomplete subscriptions (detail):'                                                                    = 'Health VM sizes incomplete subs'
         'Consumption failed subscriptions (detail):'                                                                     = 'Health Consumption failed subs'
+        'Metrics turned off subscriptions (detail; -SkipMetrics part way through the run, so their reports have no metrics; the others keep theirs):' = 'Health Metrics turned off subs'
         'Not Listed (detail):'                                                                                           = 'Not Listed'
     }
     # The heads an earlier build wrote for the same lists (case for case), read as the heads above, so the
@@ -1782,6 +1783,8 @@ function ConvertFrom-RdaRunSummaryText
     $A.MetricsFailedSubs += @(for ($i = 0; $i -lt [int]$Counts['Health VM sizes incomplete subs']; $i++) { [pscustomobject]@{ Name = 'entry'; Id = "s-$i"; Complete = $false; Source = 'VmSizes' } })
     # A sign-in skip is an '(auth)' row, one per subscription (Get-ConsumptionFailureView).
     $A.ConsumptionFailedSubs = @(& $Count $Counts['Health Consumption failed subs'] $Plain) + @(& $Count $Counts['Health Consumption sign-in skipped'] { param($i) [pscustomobject]@{ Name = 'entry'; Id = '(auth)'; SubscriptionId = ('auth-{0}' -f $i) } })
+    # Written only when above 0 (a log without it has none), as the VM sizes count.
+    $A.MetricsOffSubs = @(& $Count $Counts['Health Metrics turned off subs'] $Plain)
     # The sections whose every line the read-back holds (parameters, host, counts, health) are
     # written again as the plain run writes them and must read the same, line for line: so a
     # line twice, out of order, or with a word or count the writer does not write is refused.

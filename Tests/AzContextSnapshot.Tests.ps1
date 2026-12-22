@@ -1007,7 +1007,7 @@ Start-Sleep -Seconds 600
         # own process with no snapshot: it collects both and clears the entries.
         $Next = script:Invoke-Wrapper -Streams 2 -Autosave 'stuck' -Resume
         $Next.ExitCode | Should -Be 0 -Because ($Next.Text -join ' | ')
-        @($Next.Text | Where-Object { $_ -like 'Parallelism: -ParallelStreams 1 (the last run''s stream could not load its Az context snapshot for 2 subscription(s) on the retry list, so one stream instead of the 2 passed; this covers all of this run''s subscriptions, also when -ParallelStreams was passed, because one stream needs no snapshot)*' }).Count | Should -Be 1 -Because ($Next.Text -join ' | ')
+        @($Next.Text | Where-Object { $_ -like 'Parallelism: -ParallelStreams 1 (the last run''s stream could not load the Az.Accounts module or its Az context snapshot for 2 subscription(s) on the retry list, so one stream instead of the 2 passed; this covers all of this run''s subscriptions, also when -ParallelStreams was passed, because one stream needs neither)*' }).Count | Should -Be 1 -Because ($Next.Text -join ' | ')
         @($Next.Text | Where-Object { $_ -like '*FATAL*' }).Count | Should -Be 0
         @(Get-ChildItem -LiteralPath $script:CaseHome -File -Filter 'collected-*.json').Count | Should -Be 2
         Test-Path -LiteralPath $State | Should -BeFalse -Because 'every subscription is collected, so the resume state is cleared'

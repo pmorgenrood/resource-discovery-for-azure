@@ -823,6 +823,26 @@ Describe 'ConvertFrom-RdaRunSummaryText detail lists' {
         }
     }
 
+    It 'reads the subscriptions a run turned the metrics off for as a count, writes them masked as that count, and refuses their list cut short' {
+        $Off = @([pscustomobject]@{ Name = 'Sub C'; Id = $script:Guid }, [pscustomobject]@{ Name = 'Sub D'; Id = '22345678-1234-1234-1234-123456789012' })
+        $Lines = script:Get-RoundTrip @(Get-RunSummaryLogContent @script:RsArgs -MetricsOffSubs $Off)
+        $Lines | Should -Contain '  Metrics turned off subs       : 2'
+        $Head = [array]::IndexOf($Lines, 'Metrics turned off subscriptions (detail; -SkipMetrics part way through the run, so their reports have no metrics; the others keep theirs):')
+        @($Lines[($Head + 1)..($Head + 2)]) | Should -Be @("  - Sub C ($script:Guid)", '  - Sub D (22345678-1234-1234-1234-123456789012)')
+        $S = ConvertFrom-RdaRunSummaryText -Lines $Lines
+        @($S.Arguments.MetricsOffSubs).Count | Should -Be 2
+        $RsArgs = $S.Arguments
+        $Masked = @(Get-RunSummaryLogContent @RsArgs -Obfuscated)
+        $Masked | Should -Contain '  Metrics turned off subs       : 2'
+        ($Masked -join "`n") | Should -Not -Match 'Sub C|Sub D|12345678-1234|Metrics turned off subscriptions'
+        { ConvertFrom-RdaRunSummaryText -Lines $Lines[0..($Lines.Count - 2)] } | Should -Throw '*detail list*'
+        # A run with none writes no such line, and its log reads back with none.
+        $None = ConvertFrom-RdaRunSummaryText -Lines (script:Get-RoundTrip @(Get-RunSummaryLogContent @script:RsArgs))
+        @($None.Arguments.MetricsOffSubs) | Should -BeNullOrEmpty
+        $NoneArgs = $None.Arguments
+        @(Get-RunSummaryLogContent @NoneArgs -Obfuscated | Where-Object { $_ -like '*Metrics turned off*' }) | Should -BeNullOrEmpty
+    }
+
     It 'says the legacy log format by what it is in its comments, not by the builds that wrote it' {
         $Tokens = $null
         $null = [System.Management.Automation.Language.Parser]::ParseFile($PSCommandPath, [ref]$Tokens, [ref]$null)
@@ -1023,6 +1043,30 @@ Describe 'ConvertFrom-RdaMainSummaryMark' {
             $Html = { param($C, $M, [switch]$Obf) $Out = Join-Path $Dir ([guid]::NewGuid().ToString('N') + '.html'); New-RdaAllSubHtmlSummary -RunOutputDirectory $Dir -HtmlFile $Out -ReportFolders $Folders -ConsumptionFailedSubs $C -MetricsFailedSubs $M -Obfuscated:$Obf *> $null; (Get-Content -LiteralPath $Out -Raw) -replace '<b>Generated:</b>[^<]*', '' }
             $Marks = ConvertFrom-RdaMainSummaryMark -Html (& $Html $Consumption $Metrics)
             (& $Html $Marks.ConsumptionFailedSubs $Marks.MetricsFailedSubs -Obf) | Should -Be (& $Html $Consumption $Metrics -Obf)
+        }
+        finally { Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
+    It 'shows the subscriptions a run turned the metrics off for by name, and by count only under -Obfuscated; the mark reader takes the page' {
+        $Dir = Join-Path ([IO.Path]::GetTempPath()) ('RdaMain_' + [guid]::NewGuid().ToString('N'))
+        try
+        {
+            $Folders = foreach ($S in '20261113080000000aaaa', '20261113080000000bbbb')
+            {
+                $F = Join-Path $Dir ('ResourcesReport' + $S); New-Item -ItemType Directory -Path $F -Force | Out-Null
+                '{"VirtualMachines":[],"Version":"3.2.3"}' | Set-Content -LiteralPath (Join-Path $F "Inventory_ResourcesReport_$S.json")
+                '<html></html>' | Set-Content -LiteralPath (Join-Path $F "ResourcesReport_$S.html")
+                'ResourcesReport' + $S
+            }
+            $Off = @([pscustomobject]@{ Name = 'Sub <C>'; Id = 'id-c' }, [pscustomobject]@{ Name = 'Sub D'; Id = 'id-d' })
+            $Html = { param($O, [switch]$Obf) $Out = Join-Path $Dir ([guid]::NewGuid().ToString('N') + '.html'); New-RdaAllSubHtmlSummary -RunOutputDirectory $Dir -HtmlFile $Out -ReportFolders $Folders -MetricsOffSubs $O -Obfuscated:$Obf *> $null; Get-Content -LiteralPath $Out -Raw }
+            $Plain = & $Html $Off
+            $Plain | Should -BeLike '*<div class="banner warn"><b>Metrics turned off: 2 subscription(s).</b> -SkipMetrics turned the metrics off part way through the run, so the reports of these subscriptions have no metrics; the others keep theirs: Sub &lt;C&gt;, Sub D</div>*'
+            $Masked = & $Html $Off -Obf
+            $Masked | Should -BeLike '*<div class="banner warn"><b>Metrics turned off: 2 subscription(s).</b> -SkipMetrics turned the metrics off part way through the run, so the reports of those subscriptions have no metrics; the others keep theirs.</div>*'
+            $Masked | Should -Not -BeLike '*Sub D*'
+            (& $Html @()) | Should -Not -BeLike '*Metrics turned off*'
+            { ConvertFrom-RdaMainSummaryMark -Html $Plain } | Should -Not -Throw
         }
         finally { Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue }
     }

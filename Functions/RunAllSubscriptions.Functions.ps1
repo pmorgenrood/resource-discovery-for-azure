@@ -1239,10 +1239,11 @@ function Add-FailedAttempt
         [string]$Id,
         [string]$Name,
         [string]$Reason,
-        # The subscription was not attempted (its stream did not load its Az
-        # context snapshot): keep it on the retry list with its count of failed
-        # runs unchanged, 0 when it had no entry, and mark the entry so the end
-        # of the run can say it was not counted.
+        # The subscription was not attempted (its stream did not start: it did
+        # not load the Az.Accounts module or its Az context snapshot): keep it on
+        # the retry list with its count of failed runs unchanged, 0 when it had
+        # no entry, and mark the entry so the end of the run can say it was not
+        # counted and the next run uses one stream.
         [switch]$NotCounted
     )
     $List = @($Existing | Where-Object { $_ })
@@ -1372,17 +1373,17 @@ function Get-ContinueUnsafe
 }
 
 # Name the retry-list entries whose last run was not counted toward the retry
-# limit (Add-FailedAttempt -NotCounted): their stream did not load its Az
-# context snapshot. Prints nothing when there are none. -FreshOnly: a run that
-# continues this one is not safe (Get-ContinueUnsafe), so the way named is a
-# new run.
+# limit (Add-FailedAttempt -NotCounted): their stream did not start, as it did
+# not load the Az.Accounts module or its Az context snapshot. Prints nothing
+# when there are none. -FreshOnly: a run that continues this one is not safe
+# (Get-ContinueUnsafe), so the way named is a new run.
 function Write-NotCountedRetrySummary
 {
     param([object]$FailedAttempts, [switch]$FreshOnly)
     $List = @(@($FailedAttempts) | Where-Object { $null -ne $_ -and $null -ne $_.PSObject.Properties['NotCounted'] -and $_.NotCounted -eq $true })
     if ($List.Count -eq 0) { return }
-    $Next = if ($FreshOnly) { 'A new run with -Fresh (below) collects them again.' } else { 'The next run that continues this one collects them with one stream, which needs no Az context snapshot.' }
-    Write-Host ("Not counted toward the retry limit: {0} ({1}) - the last run for these did not start their stream (it did not load its Az context snapshot), so that run is not counted as a failed run; each keeps its count. {2}" -f $List.Count, (@($List | ForEach-Object { $_.Name }) -join ', '), $Next) -ForegroundColor Yellow
+    $Next = if ($FreshOnly) { 'A new run with -Fresh (below) collects them again.' } else { 'The next run that continues this one collects them with one stream, which needs neither: it collects in the process that signed in.' }
+    Write-Host ("Not counted toward the retry limit: {0} ({1}) - the last run for these did not start their stream (it did not load the Az.Accounts module or its Az context snapshot), so that run is not counted as a failed run; each keeps its count. {2}" -f $List.Count, (@($List | ForEach-Object { $_.Name }) -join ', '), $Next) -ForegroundColor Yellow
 }
 
 # Remove a sub's FailedAttempts entry once it has succeeded on a retry, so
@@ -1405,14 +1406,19 @@ function Remove-FailedAttempt
 # Used when Azure could not be reached for the whole network wait while the sub
 # was collected: the network stopped that run, not the sub, so it does not
 # count toward the retry limit. The entry and its reason stay, so a
-# -ResumeFailedOnly run collects it again.
+# -ResumeFailedOnly run collects it again. -DropNew, for a sign-in that ran out
+# while the sub was collected (Get-RdaSignInLoss): an entry $Before did not have
+# is taken off, so the sub is left as the subscriptions the run did not start
+# after it: not completed, not on the retry list, and a run with -Resume
+# collects it.
 function Restore-FailedAttemptCount
 {
     # [object]: same single-element collapse as Add-FailedAttempt.
-    param([object]$Existing, [object]$Before, [string]$Id)
+    param([object]$Existing, [object]$Before, [string]$Id, [switch]$DropNew)
     $Prior = @($Before | Where-Object { $_ -and [string]$_.Id -eq $Id }) | Select-Object -First 1
     $Count = if ($null -ne $Prior) { Get-FailedAttemptCount -Entry $Prior } else { 0 }
     $List = @($Existing | Where-Object { $_ })
+    if ($DropNew -and $null -eq $Prior) { return @($List | Where-Object { [string]$_.Id -ne $Id }) }
     foreach ($Entry in @($List | Where-Object { [string]$_.Id -eq $Id })) { $Entry.Attempts = $Count }
     return $List
 }
@@ -1777,10 +1783,28 @@ function New-ResumeRunInfo
     }
 }
 
-# The names of the keys New-ResumeRunInfo writes.
+# The names of the keys of a run's record: the four New-ResumeRunInfo writes,
+# and MetricsOffSince, which New-ResumeRunRecord adds for a run that continues
+# an unfinished run and turns its metrics off (Get-RunMetricsOff).
 function Get-ResumeRunInfoKeys
 {
-    return @('RunStartedAt', 'RunSettings', 'ConsumptionWindowStart', 'ConsumptionWindowEnd')
+    return @('RunStartedAt', 'RunSettings', 'ConsumptionWindowStart', 'ConsumptionWindowEnd', 'MetricsOffSince')
+}
+
+# When a run turned the metrics of the run it continued off (-SkipMetrics), from
+# the MetricsOffSince key of the run's record ($Values, as Read-ResumeRunInfo
+# keeps them, or the Info of New-ResumeRunRecord), or $null when the record has
+# none: the run collected with the settings it started with. Returns { At; Text }:
+# At the UTC time, or $null when the value is not a date (still metrics off, so a
+# later run cannot turn them on again); Text as the lines show it.
+function Get-RunMetricsOff
+{
+    param($Values)
+    if ($Values -isnot [System.Collections.IDictionary] -or -not $Values.Contains('MetricsOffSince')) { return $null }
+    $Value = $Values['MetricsOffSince']
+    if ($null -eq $Value -or ($Value -is [string] -and [string]::IsNullOrWhiteSpace($Value))) { return $null }
+    $When = ConvertFrom-ResumeRunStartTime -Value $Value
+    return [pscustomobject]@{ At = $When; Text = $(if ($null -ne $When) { Format-RunStartTime -Time $When } else { 'a time that cannot be read' }) }
 }
 
 # The run start time, settings and cost window keys the resume state file for
@@ -1808,8 +1832,9 @@ function Get-ResumeStateRunInfoValues
 # removes the file. Legacy: it records neither a start time nor settings (it
 # was written before runs recorded them). StartedAt (UTC) or StartedAtProblem;
 # Settings (by Get-RunDataSettingNames) or SettingsProblem; Window (as
-# Get-ConsumptionWindow returns it) or WindowProblem. Values: the four keys as
-# stored. Present: a file is at the path, whether or not it can be read.
+# Get-ConsumptionWindow returns it) or WindowProblem. Values: the keys of
+# Get-ResumeRunInfoKeys the file holds, as stored. Present: a file is at the
+# path, whether or not it can be read.
 # StreamOnly is set by the caller when there is no such file but per-stream
 # state files of an interrupted parallel run are there.
 # Reads nothing else from the file.
@@ -2005,7 +2030,8 @@ function Read-StreamRunInfo
 #   a new run: a new id, this run's start time, settings and window;
 #   a run that continues a file that records them: its id and record as
 #     stored, with $Window as its cost window (the recorded one when it can be
-#     used, which the caller passes);
+#     used, which the caller passes), and MetricsOffSince when this run turns
+#     the metrics off;
 #   a run that continues a file from an earlier version, only per-stream files
 #     or a file that is not the right shape (moved aside): the stored id, if
 #     any, with this run's start time, settings and window.
@@ -2026,6 +2052,11 @@ function New-ResumeRunRecord
     foreach ($Key in @($StoredRun.Values.Keys)) { $Info[$Key] = $StoredRun.Values[$Key] }
     $Info['ConsumptionWindowStart'] = $Own['ConsumptionWindowStart']
     $Info['ConsumptionWindowEnd'] = $Own['ConsumptionWindowEnd']
+    # A run that turns the metrics off (Resolve-RunStart: MetricsOff) records
+    # when, and the settings stay as the run started: every later run then reads
+    # the unfinished run's -SkipMetrics as on (Resolve-RunStart), and the end of
+    # the run lists the subscriptions without metrics.
+    if ($null -ne $Start.PSObject.Properties['MetricsOff'] -and $Start.MetricsOff -and $null -eq (Get-RunMetricsOff -Values $Info)) { $Info['MetricsOffSince'] = $StartedAt.ToUniversalTime().ToString('o', [cultureinfo]::InvariantCulture) }
     return [pscustomobject]@{ RunId = [string]$StoredRunId; Info = $Info; NewRun = $false }
 }
 
@@ -2199,7 +2230,7 @@ function Get-RunStartView
 # Decide how a run starts, from what the resume state file holds (-Info, from
 # Read-ResumeRunInfo), the switches given and this run's settings (-Settings,
 # from Get-RunDataSettings). Prints nothing; returns { Mode; Reason; ExitCode;
-# Lines; Differences }. Mode is Continue (continue the unfinished run, as
+# Lines; Differences; MetricsOff }. Mode is Continue (continue the unfinished run, as
 # -Resume does), New (start a new run) or Stop (end with ExitCode before it
 # signs in, collects anything or writes the resume state; the transcript and
 # the run lock are written before, as by every run). Lines are { Text; Colour }
@@ -2218,7 +2249,12 @@ function Get-RunStartView
 #     its start time cannot be read, or it is more than a day in the future.
 #     Without -Resume or -ResumeFailedOnly: New. With one: the settings, and a
 #     warning naming its start date once they match.
-#   The settings cannot be read, or differ from this run's: Stop.
+#   The settings cannot be read, or differ from this run's: Stop. The one
+#     change a continuing run may make is to turn the metrics off
+#     (-SkipMetrics): Continue with MetricsOff set, and New-ResumeRunRecord
+#     records when (MetricsOffSince). From then on the unfinished run's
+#     -SkipMetrics reads as on, so a later run that turns the metrics on again
+#     stops here as for any other change.
 #   Otherwise: Continue.
 function Resolve-RunStart
 {
@@ -2237,9 +2273,11 @@ function Resolve-RunStart
     $Differences = [System.Collections.Generic.List[object]]::new()
     $Explicit = $Resume -or $ResumeFailedOnly
     $Switch = if ($ResumeFailedOnly) { '-ResumeFailedOnly' } else { '-Resume' }
+    # Set where this run continues and turns the metrics off (the settings below).
+    $MetricsOff = $false
     $Decide = {
         param([string]$Mode, [string]$Reason, [int]$Code = 0)
-        [pscustomobject]@{ Mode = $Mode; Reason = $Reason; ExitCode = $Code; Lines = $Lines.ToArray(); Differences = $Differences.ToArray() }
+        [pscustomobject]@{ Mode = $Mode; Reason = $Reason; ExitCode = $Code; Lines = $Lines.ToArray(); Differences = $Differences.ToArray(); MetricsOff = $MetricsOff }
     }
     $Say = {
         param([string]$Text, [string]$Colour = 'Cyan')
@@ -2373,12 +2411,33 @@ function Resolve-RunStart
         & $Say ('  Next: {0} to start a new run that collects every subscription again.' -f $FreshHow) 'Yellow'
         return (& $Decide 'Stop' 'settings-unreadable' 1)
     }
+    # The settings the unfinished run collects with: those it recorded at its
+    # start, with -SkipMetrics on once a run that continued it turned the
+    # metrics off (Get-RunMetricsOff), whatever it recorded at its start.
+    $OffBefore = Get-RunMetricsOff -Values $Info.Values
+    $Stored = [ordered]@{}
+    foreach ($Name in @(Get-RunDataSettingNames)) { $Stored[$Name] = [bool]$Info.Settings[$Name] }
+    if ($null -ne $OffBefore) { $Stored['SkipMetrics'] = $true }
     foreach ($Name in @(Get-RunDataSettingNames))
     {
-        if ([bool]$Info.Settings[$Name] -ne [bool]$Settings[$Name])
+        if ($Stored[$Name] -ne [bool]$Settings[$Name])
         {
-            $Differences.Add([pscustomobject]@{ Name = $Name; Stored = [bool]$Info.Settings[$Name]; Given = [bool]$Settings[$Name] })
+            $Differences.Add([pscustomobject]@{ Name = $Name; Stored = $Stored[$Name]; Given = [bool]$Settings[$Name] })
         }
+    }
+    # -SkipMetrics alone, given to a run that collects metrics: the run
+    # continues without them. The subscriptions it collects have no metrics;
+    # those collected earlier keep theirs, and the end of the run lists the ones
+    # without.
+    if ($Differences.Count -eq 1 -and $Differences[0].Name -eq 'SkipMetrics' -and $Differences[0].Given)
+    {
+        $Differences.Clear()
+        $MetricsOff = $true
+        $Which = if ($Started) { ' started {0}' -f $Started } else { '' }
+        # Metrics on every subscription take a new run without -SkipMetrics;
+        # -Fresh does not take -Resume or -ResumeFailedOnly (the first rule above).
+        $MetricsFreshHow = if ($ResumeFailedOnly) { 'run the same command without -ResumeFailedOnly, -Resume or -SkipMetrics, with -Fresh,' } else { 'run the same command without -Resume or -SkipMetrics, with -Fresh,' }
+        & $Say ('Metrics off: the unfinished run{0} collected metrics, and this run continues it with -SkipMetrics, so the subscriptions it collects have none; those collected earlier in the run keep theirs. The end of this run, its RunSummary.log and its MainSummary.html list the subscriptions without metrics. To go on after this run, run the same command without -Fresh or -ResumeFailedOnly, with -Resume, and keep -SkipMetrics (the commands this run prints carry it); for metrics on every subscription, {1} to start a new run that collects every subscription again.' -f $Which, $MetricsFreshHow) 'Yellow'
     }
     if ($Differences.Count -gt 0)
     {
@@ -2387,9 +2446,15 @@ function Resolve-RunStart
         foreach ($Difference in $Differences)
         {
             $OnOff = { param([bool]$Value) if ($Value) { 'on' } else { 'off' } }
+            # Metrics a run turned off part way: a run that continues cannot turn them on again.
+            if ($Difference.Name -eq 'SkipMetrics' -and $null -ne $OffBefore -and -not [bool]$Info.Settings['SkipMetrics'])
+            {
+                & $Say ('  -SkipMetrics: on in the unfinished run since {0}, when a run that continued it turned the metrics off; off in this run. A run that continues it cannot turn them on again.' -f $OffBefore.Text) 'Red'
+                continue
+            }
             & $Say ('  -{0}: {1} in the unfinished run, {2} in this run.' -f $Difference.Name, (& $OnOff $Difference.Stored), (& $OnOff $Difference.Given)) 'Red'
         }
-        & $Say ('  Next: run the same command with the unfinished run''s settings ({0}) to continue it, or {1} to start a new run that collects every subscription again.' -f (Format-RunDataSettings -Settings $Info.Settings), $FreshHow) 'Yellow'
+        & $Say ('  Next: run the same command with the unfinished run''s settings ({0}) to continue it, or {1} to start a new run that collects every subscription again.' -f (Format-RunDataSettings -Settings $Stored), $FreshHow) 'Yellow'
         if (@($Differences | Where-Object { $_.Name -eq 'Obfuscate' -and -not $_.Stored -and $_.Given }).Count -gt 0)
         {
             & $Say '  To share a plain report masked without collecting again, mask it offline: ./Protect-RdaReport.ps1 -Path <AllSubscriptions_ResourcesReport_*.zip of the plain run, once it has finished> (docs/offline-obfuscate.md).' 'Yellow'
@@ -3205,12 +3270,14 @@ function Remove-NoRoleRetryAttempts
 # The subscriptions the up-front role check skipped for a cause that can pass
 # on a later run: the check could not finish (Unknown), or the two answers
 # disagree while a role change takes effect (Disagree). Each one is put on the
-# retry list as a failed run (Add-FailedAttempt, so the run count goes up) and
-# taken off the completed list, so the resume state is kept and -Resume and
-# -ResumeFailedOnly check it again, as for any failed subscription: it stays on
-# the list, with its run count and reason, until a later run collects it. A
-# subscription skipped for a missing role is not added: it needs Reader first. Pure; the caller persists. Returns
-# { FailedAttempts; CompletedIds; Added }.
+# retry list with its reason and its count of failed runs as it was (0 for a
+# new entry), and taken off the completed list, so the resume state is kept and
+# -Resume and -ResumeFailedOnly check it again, as for any failed subscription:
+# it stays on the list, with its run count and reason, until a later run
+# collects it. The failed run is counted only once the run starts collecting
+# (Add-RoleCheckRunCount), so a start that stops while it sets up counts none. A
+# subscription skipped for a missing role is not added: it needs Reader first.
+# Pure; the caller persists. Returns { FailedAttempts; CompletedIds; Added }.
 function Add-RoleCheckRetryAttempts
 {
     param([object]$FailedAttempts, [object]$CompletedIds, $Decision)
@@ -3218,7 +3285,7 @@ function Add-RoleCheckRetryAttempts
     $List = @($FailedAttempts | Where-Object { $_ })
     foreach ($Skip in $Added)
     {
-        $List = @(Add-FailedAttempt -Existing $List -Id ([string]$Skip.Id) -Name ([string]$Skip.Name) -Reason ('skipped by the up-front role check: {0}' -f $Skip.Reason))
+        $List = @(Set-FailedAttemptReason -Existing $List -Id ([string]$Skip.Id) -Name ([string]$Skip.Name) -Reason ('skipped by the up-front role check: {0}' -f $Skip.Reason) -AtLeast 0)
     }
     $AddedIds = @($Added | ForEach-Object { [string]$_.Id })
     return [pscustomobject]@{
@@ -3226,6 +3293,40 @@ function Add-RoleCheckRetryAttempts
         CompletedIds   = @(@($CompletedIds) | Where-Object { $_ -and $AddedIds -notcontains [string]$_ })
         Added          = $Added
     }
+}
+
+# One more failed run for each subscription the up-front role check put on the
+# retry list this run ($Added, from Add-RoleCheckRetryAttempts), counted when
+# the run starts collecting: the caller does it with the run's record
+# (Write-StartOfRunId), after every setup stop. A start that stops while it sets
+# up (a setup stop, an up-front check that stops the run, Ctrl+C) collected
+# nothing, so it counts nothing; a subscription whose check fails on every run
+# that collects still reaches the retry limit. An entry the list does not hold
+# is skipped. Pure; the caller persists.
+function Add-RoleCheckRunCount
+{
+    param([object]$FailedAttempts, [object]$Added)
+    $List = @($FailedAttempts | Where-Object { $_ })
+    foreach ($Skip in @(@($Added) | Where-Object { $null -ne $_ }))
+    {
+        $Entry = @($List | Where-Object { [string]$_.Id -eq [string]$Skip.Id }) | Select-Object -First 1
+        if ($null -eq $Entry) { continue }
+        $List = @(Add-FailedAttempt -Existing $List -Id ([string]$Entry.Id) -Name ([string]$Entry.Name) -Reason ([string]$Entry.Reason))
+    }
+    return $List
+}
+
+# The start of collecting, the same in each of the three ways the run collects:
+# the role check's failed runs are counted (Add-RoleCheckRunCount), the run's
+# record is written (Write-StartOfRunId), and the counted list is saved when the
+# check put any subscription on the retry list. Returns the retry list.
+function Start-RunCollection
+{
+    param([string]$Path, [string]$Tenant, [object]$Record, [string[]]$Ids = @(), [object]$FailedAttempts, [object]$Reports, [object]$RoleCheckAdded)
+    $List = @(Add-RoleCheckRunCount -FailedAttempts $FailedAttempts -Added $RoleCheckAdded)
+    Write-StartOfRunId -Path $Path -Tenant $Tenant -Record $Record -Ids $Ids -FailedAttempts $List -Reports $Reports
+    if (@(@($RoleCheckAdded) | Where-Object { $null -ne $_ }).Count -gt 0) { Save-CompletedSubscriptionIds -Path $Path -Tenant $Tenant -Ids $Ids -FailedAttempts $List -Reports $Reports }
+    return $List
 }
 
 # Write the retry list and the completed ids into the resume state file and
@@ -3375,8 +3476,10 @@ function Write-NotCollectedSummary
 
 # The number of failed runs a retry-list entry records (its Attempts): one more
 # for each run that failed the subscription, removed when it completes. 0 is a
-# subscription on the retry list that no run has failed: its stream did not load
-# its Az context snapshot (Add-FailedAttempt -NotCounted). An entry without a
+# subscription on the retry list that no run has failed: its stream did not
+# start (Add-FailedAttempt -NotCounted), its role check was put on the list by a
+# start that stopped while it set up (Add-RoleCheckRetryAttempts), its stream
+# ended without reaching it, or its earlier report could not be carried. An entry without a
 # whole number of at least 0 there (written by hand, or damaged) counts as one
 # failed run, so it is retried as before instead of stopping the run.
 function Get-FailedAttemptCount
@@ -3621,9 +3724,12 @@ function Write-MissingReportBanner
 # The resume-state record for one completed subscription's report zip:
 # { Id, Name, Zip, Obfuscated }, where Zip is the path relative to the inventory
 # root (so the state still resolves if the root is mounted elsewhere later) and
-# Obfuscated is the -Obfuscate setting the report was written with. Returns $null
-# when there is no zip on disk at $ZipPath or it is not under the inventory root;
-# such a subscription is then reported by a later -Resume run instead of carried.
+# Obfuscated is the -Obfuscate setting the report was written with. A report
+# collected with -SkipMetrics also has NoMetrics = $true, so a run that carries
+# it names it among the subscriptions without metrics (Get-MetricsOffSubscriptions).
+# Returns $null when there is no zip on disk at $ZipPath or it is not under the
+# inventory root; such a subscription is then reported by a later -Resume run
+# instead of carried.
 function New-CompletedReportRecord
 {
     param(
@@ -3631,7 +3737,8 @@ function New-CompletedReportRecord
         [string]$Id,
         [string]$Name,
         [string]$ZipPath,
-        [bool]$Obfuscated
+        [bool]$Obfuscated,
+        [bool]$NoMetrics
     )
     if ([string]::IsNullOrWhiteSpace($InventoryRoot) -or [string]::IsNullOrWhiteSpace($Id) -or [string]::IsNullOrWhiteSpace($ZipPath)) { return $null }
     if (-not (Test-Path -LiteralPath $ZipPath -PathType Leaf)) { return $null }
@@ -3644,12 +3751,41 @@ function New-CompletedReportRecord
         return $null
     }
     if ([System.IO.Path]::IsPathRooted($Rel) -or (@($Rel -split '[\\/]') -contains '..')) { return $null }
-    return [pscustomobject]@{
+    $Record = [pscustomobject]@{
         Id         = $Id
         Name       = $Name
         Zip        = $Rel
         Obfuscated = $Obfuscated
     }
+    if ($NoMetrics) { $Record | Add-Member -NotePropertyName 'NoMetrics' -NotePropertyValue $true }
+    return $Record
+}
+
+# The subscriptions whose report in this run's consolidated zip has no metrics,
+# for a run whose record says a run turned the metrics off part way
+# (Get-RunMetricsOff): each one this run collected, when it ran with -SkipMetrics
+# ($Collected: { Id; Name }), and each report it carries ($Carried: { Id; Name })
+# whose resume-state record ($Reports, New-CompletedReportRecord) has NoMetrics.
+# Returns { Name; Id }, sorted by name, then id, each id once.
+function Get-MetricsOffSubscriptions
+{
+    param([object]$Collected = @(), [object]$Carried = @(), [object]$Reports = @(), [bool]$SkipMetrics)
+    $ById = Get-LatestCompletedReports -Reports $Reports
+    $Rows = @(
+        if ($SkipMetrics) { @($Collected | Where-Object { $null -ne $_ }) }
+        foreach ($One in @($Carried | Where-Object { $null -ne $_ }))
+        {
+            $Record = $ById[[string]$One.Id]
+            if ($null -ne $Record -and $null -ne $Record.PSObject.Properties['NoMetrics'] -and $Record.NoMetrics -eq $true) { $One }
+        }
+    )
+    $Seen = @{}
+    return @(foreach ($Row in @($Rows | Sort-Object -Property @{ Expression = { [string]$_.Name } }, @{ Expression = { [string]$_.Id } }))
+        {
+            if ($Seen.ContainsKey([string]$Row.Id)) { continue }
+            $Seen[[string]$Row.Id] = $true
+            [pscustomobject]@{ Name = [string]$Row.Name; Id = [string]$Row.Id }
+        })
 }
 
 # Index report records by subscription id, the last record for an id winning.
@@ -5866,9 +6002,8 @@ function Write-StreamState
 #                          empty, Count a whole number of 0 or more, Zip
 #                          empty or a path
 #   Failed                 absent, or a list of rows: Id text, Name text or
-#                          empty, Reason text, and SignIn absent or text (why
-#                          the sign-in ran out, on the row of the subscription
-#                          whose collection met it: Get-RdaSignInLostKind)
+#                          empty, Reason text, and SignIn absent or text (as
+#                          on NotAttempted; the worker writes it there)
 #   ConsumptionRecords     absent, or a whole number of 0 or more
 #   ConsumptionFailedSubs, MetricsFailedSubs, CollectorFailures
 #                          absent, or lists of rows: Id text; Name, Message
@@ -5887,8 +6022,10 @@ function Write-StreamState
 #                          because it could not save their write-ahead
 #                          count first, because Azure could not be
 #                          reached (Network $true when present), or because
-#                          the sign-in ran out (SignIn as on Failed) (an
-#                          outcome row: nothing is counted)
+#                          the sign-in ran out, the one whose collection met
+#                          it included (SignIn absent or text: why the sign-in
+#                          ran out, Get-RdaSignInLostKind) (an outcome row:
+#                          nothing is counted)
 #   RunReports             absent, or a list of report records
 #                          (New-CompletedReportRecord): Id text, Name text or
 #                          empty, Zip a path relative to the inventory folder
@@ -6679,6 +6816,9 @@ function Get-RunSummaryLogContent
         # Get-RunReportCoverageLines: the subscriptions in the run, the reports in
         # this zip, and each subscription without one with its reason.
         [string[]]$CoverageLines = @(),
+        # The subscriptions whose report in this zip has no metrics because a run
+        # turned the metrics off part way (Get-MetricsOffSubscriptions: { Name; Id }).
+        $MetricsOffSubs = @(),
         [int]$ConsumptionRecordCount = 0,
         # Host size and resolved parallelism (run-environment metadata, not
         # identifiers). Emitted in both modes. Defaults mean "not supplied" and
@@ -6740,6 +6880,7 @@ function Get-RunSummaryLogContent
     $ConsumptionView = Get-ConsumptionFailureView -ConsumptionFailedSubs $ConsumptionFailedSubs
     $Consumption = @($ConsumptionView.Subscriptions)
     $Limited = @(@($RetryLimited) | Where-Object { $null -ne $_ })
+    $MetricsOff = @(@($MetricsOffSubs) | Where-Object { $null -ne $_ })
     $NotListed = @(@($RetryNotListed) | Where-Object { $null -ne $_ })
     $Missing = @(@($MissingReports) | Where-Object { $null -ne $_ })
     $MissingTotal = [math]::Max($MissingReportCount, $Missing.Count)
@@ -6896,6 +7037,9 @@ function Get-RunSummaryLogContent
     if ($SizesIncomplete.Count -gt 0) { $Lines.Add(('  VM sizes incomplete subs      : {0}' -f $SizesIncomplete.Count)) }
     $Lines.Add(('  Consumption failed subs       : {0}' -f $Consumption.Count))
     $Lines.Add(('  Consumption sign-in skipped   : {0} subscription(s)' -f $ConsumptionView.SignInSkipped))
+    # Written only when there is one, as for VM sizes above. Not work left: the
+    # run collected them as it was asked to.
+    if ($MetricsOff.Count -gt 0) { $Lines.Add(('  Metrics turned off subs       : {0}' -f $MetricsOff.Count)) }
 
     # --- Which flag to use ---------------------------------------------------
     # Fail-safe rule: the guide shows whenever work is left, the work-left terms
@@ -7035,6 +7179,12 @@ function Get-RunSummaryLogContent
             $Lines.Add('')
             $Lines.Add('Consumption failed subscriptions (detail):')
             foreach ($ConsumpSub in $Consumption) { $Lines.Add(('  - {0} ({1}): {2}' -f [string]$ConsumpSub.Name, [string]$ConsumpSub.Id, [string]$ConsumpSub.Message)) }
+        }
+        if ($MetricsOff.Count -gt 0)
+        {
+            $Lines.Add('')
+            $Lines.Add('Metrics turned off subscriptions (detail; -SkipMetrics part way through the run, so their reports have no metrics; the others keep theirs):')
+            foreach ($OffSub in $MetricsOff) { $Lines.Add(('  - {0} ({1})' -f [string]$OffSub.Name, [string]$OffSub.Id)) }
         }
         if ($NotListed.Count -gt 0)
         {

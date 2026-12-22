@@ -2659,8 +2659,9 @@ function Invoke-RdaUnattendedSignIn
 # client secret expired or removed): every later subscription would fail the same
 # way, so the run collects no more of them (Get-RdaSignInLoss). Each of them gets
 # one fixed reason, so the run can tell this stop from a failure of the
-# subscription itself. The one whose collection met it keeps its own error
-# (-Failure) with the same words added.
+# subscription itself. The one whose collection met it is not counted either;
+# when it already had a retry-list entry, that entry keeps its count, with its
+# own error (-Failure) and the same words added.
 function Get-RdaSignInLostReason
 {
     param([string]$Failure)

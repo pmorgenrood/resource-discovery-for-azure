@@ -825,6 +825,7 @@ try
                 -FailedSubscriptions $Failed `
                 -ConsumptionFailedSubs $MainConsumption `
                 -MetricsFailedSubs $MainMetrics `
+                -MetricsOffSubs $(if ($HasRunSummary) { @($Summary.Arguments.MetricsOffSubs) } else { @() }) `
                 -CollectorFailures @($PerReportFailures | ForEach-Object { $_.CollectorFailures }) `
                 -TenantId $null -Version $Version -PlatOS $MainPlat -Detailed:$Detailed -Obfuscated *> $null
             (Get-Content -LiteralPath $MainHtml -Raw) -replace 'href="ResourcesReport', 'href="HTML' | Set-Content -LiteralPath (Join-Path $Stage 'MainSummary.html') -Encoding utf8

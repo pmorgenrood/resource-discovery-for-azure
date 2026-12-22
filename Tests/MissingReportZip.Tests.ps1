@@ -360,11 +360,18 @@ Describe 'A subscription whose report zip is missing' -Skip:$IsWindows {
         $R2.Text | Should -Contain 'Exit code 2: a report is missing (verification gap, see Per-subscription output verification failed); no consolidated zip was made.'
         @($R2.State.CompletedSubscriptionIds | Sort-Object) | Should -Be (script:Get-Ids 'B', 'C')
         @($R2.State.FailedAttempts | ForEach-Object { [string]$_.Id }) | Should -Be @($A.Id)
+        # This run did not collect Sub A, so no failed run is counted for it: a
+        # new entry at 0, with no mark of a stream that did not start (that mark
+        # would make the next run use one stream).
+        [int]@($R2.State.FailedAttempts)[0].Attempts | Should -Be 0 -Because ($R2.Text -join "`n")
+        $null -eq @($R2.State.FailedAttempts)[0].PSObject.Properties['NotCounted'] | Should -BeTrue
+        @($R2.Text | Where-Object { $_ -like 'Not counted toward the retry limit:*' }).Count | Should -Be 0 -Because ($R2.Text -join "`n")
 
         $R3 = script:Invoke-Wrapper -Streams $Streams -Resume
         $R3.ExitCode | Should -Be 0 -Because ($R3.Text -join "`n")
         $R3.Zip.Ids | Should -Be (script:Get-Ids 'A', 'B', 'C')
         $R3.Text | Should -Contain 'Resume state cleared (clean run).'
+        @($R3.Text | Where-Object { $_ -like 'Parallelism: -ParallelStreams 1 (the last run*' }).Count | Should -Be 0 -Because ($R3.Text -join "`n")
     }
 
     It '<Case>: a report zip whose time is before the run''s start (a share whose clock runs behind) is found by its record, and the run ends clean with every report' -ForEach @(

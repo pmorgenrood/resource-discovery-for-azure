@@ -927,8 +927,25 @@ Describe 'A failed attempt, or a run that leaves no zip, clears the completed re
 
         $After = @(Get-FailedAttempts -Path $script:State -Tenant 't' | Where-Object { $null -ne $_ })
         [int](@($After | Where-Object Id -eq 'sub-b')[0].Attempts) | Should -Be 2 -Because 'the cause is the stream''s sign-in, not the subscription'
-        [int](@($After | Where-Object Id -eq 'sub-c')[0].Attempts) | Should -Be 1
+        # A new entry starts at 0: the stream reached no subscription. Both are
+        # marked, so the end of the run names them and the next run uses one stream.
+        [int](@($After | Where-Object Id -eq 'sub-c')[0].Attempts) | Should -Be 0 -Because 'the stream stopped without reaching the subscription'
+        @($After | Where-Object Id -eq 'sub-c')[0].NotCounted | Should -BeTrue
+        @($After | Where-Object Id -eq 'sub-b')[0].NotCounted | Should -BeTrue
         @($After | Where-Object Id -eq 'sub-c')[0].Name | Should -Be 'Sub C'
+    }
+
+    It 'a stream that did not start for a step with no name of its own marks its subscriptions as not counted too' {
+        $S = script:Read-State -Path $script:State
+        $Summary = Join-Path $script:Root '.rda-stream-0-summary.json'
+        @{ RunId = 'test-run'; StreamId = '0'; Tenant = 't'; Status = 'failed-to-start'; Reason = 'stand-in'; FailedStep = 'module'; Completed = @(); ResourceCounts = @()
+            Failed = @(@{ Id = 'sub-b'; Name = 'Sub B'; Reason = 'stream did not start: the Az.Accounts module could not be loaded' })
+        } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $Summary -Encoding utf8
+        $Streams = @([pscustomobject]@{ StreamId = 0; SummaryPath = $Summary; FailuresPath = (Join-Path $script:Root 'failures-stream-0.log'); SubCount = 1 })
+        $null = & $script:AggregateBlock $Streams $script:Root 't' $script:State $S.Completed @() $S.Reports 6>$null
+        $After = @(Get-FailedAttempts -Path $script:State -Tenant 't' | Where-Object { $null -ne $_ })
+        [int](@($After | Where-Object Id -eq 'sub-b')[0].Attempts) | Should -Be 0
+        @($After | Where-Object Id -eq 'sub-b')[0].NotCounted | Should -BeTrue
     }
 
     It 'a stream that fails a subscription counts one more failed run on top of the parent''s entry, and the parent passes each slice its entries' {
@@ -985,19 +1002,75 @@ Describe 'A failed attempt, or a run that leaves no zip, clears the completed re
         $After = script:Read-State -Path $script:State
         $After.Completed | Should -BeNullOrEmpty
         $After.Failed | Should -Be @('sub-a')
+        # The stream wrote no file of its own, so which subscription it reached
+        # is not known: one more failed run is counted.
+        [int](@(Get-FailedAttempts -Path $script:State -Tenant 't' | Where-Object { $null -ne $_ -and $_.Id -eq 'sub-a' })[0].Attempts) | Should -Be 1
     }
 
-    It 'a stream that ended without a summary counts one more failed run for a subscription its saved file holds only with the parent''s entry' {
+    It 'a stream that ended without a summary keeps the count of a subscription its saved file of this run holds no write-ahead count for' {
         $S = script:Read-State -Path $script:State
-        # Slice [A, B]; B on the retry list at 2. The stream completed A, saved its
-        # file (with B's entry as the parent gave it), then died during B.
+        # Slice [A, B]; B on the retry list at 2. The stream completed A and saved
+        # its file (with B's entry as the parent gave it), then ended without
+        # reaching B: it saves and reads back one more failed run of B ahead of
+        # collecting B, and its file has none.
         $Prior = @([pscustomobject]@{ Id = 'sub-b'; Name = 'Sub B'; LastFailedAt = '2026-01-01T00:00:00Z'; Reason = 'earlier'; Attempts = 2 })
         [pscustomobject]@{ Tenant = 't'; RunId = 'test-run'; Completed = @('sub-a'); FailedAttempts = $Prior; Reports = @() } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $script:Root '.resume-state-e3b98a4da31a-stream-0.json') -Encoding utf8
         $Streams = @([pscustomobject]@{ StreamId = 0; SummaryPath = (Join-Path $script:Root '.rda-stream-0-summary.json'); FailuresPath = (Join-Path $script:Root 'failures-stream-0.log'); SubCount = 2; Subs = @([pscustomobject]@{ Id = 'sub-a'; Name = 'Sub A' }, [pscustomobject]@{ Id = 'sub-b'; Name = 'Sub B' }) })
         $null = & $script:AggregateBlock $Streams $script:Root 't' $script:State $S.Completed $Prior $S.Reports 6>$null
         $After = @(Get-FailedAttempts -Path $script:State -Tenant 't' | Where-Object { $null -ne $_ })
-        [int](@($After | Where-Object Id -eq 'sub-b')[0].Attempts) | Should -Be 3 -Because 'this run failed it too, whatever its place in the slice'
+        [int](@($After | Where-Object Id -eq 'sub-b')[0].Attempts) | Should -Be 2 -Because 'the stream did not reach it this run'
+        @($After | Where-Object Id -eq 'sub-b')[0].Reason | Should -BeExactly 'its stream ended without a summary (see the stream lines above)'
         @($After | Where-Object Id -eq 'sub-a') | Should -BeNullOrEmpty
+    }
+
+    It 'a stream that ended without a summary puts a subscription its saved file of this run does not hold on the retry list at 0' {
+        $S = script:Read-State -Path $script:State
+        # Slice [A, B]; B on no retry list. The stream completed A and saved its
+        # file, then ended without reaching B.
+        [pscustomobject]@{ Tenant = 't'; RunId = 'test-run'; Completed = @('sub-a'); FailedAttempts = @(); Reports = @() } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $script:Root '.resume-state-e3b98a4da31a-stream-0.json') -Encoding utf8
+        $Streams = @([pscustomobject]@{ StreamId = 0; SummaryPath = (Join-Path $script:Root '.rda-stream-0-summary.json'); FailuresPath = (Join-Path $script:Root 'failures-stream-0.log'); SubCount = 2; Subs = @([pscustomobject]@{ Id = 'sub-a'; Name = 'Sub A' }, [pscustomobject]@{ Id = 'sub-b'; Name = 'Sub B' }) })
+        $null = & $script:AggregateBlock $Streams $script:Root 't' $script:State $S.Completed @() $S.Reports 6>$null
+        $After = @(Get-FailedAttempts -Path $script:State -Tenant 't' | Where-Object { $null -ne $_ })
+        @($After | ForEach-Object Id) | Should -Be @('sub-b') -Because 'it was not collected, so -ResumeFailedOnly retries it'
+        [int]$After[0].Attempts | Should -Be 0
+    }
+
+    It 'a stream that ended without a summary counts one more failed run when its file of this run could not be read' {
+        $S = script:Read-State -Path $script:State
+        $Prior = @([pscustomobject]@{ Id = 'sub-b'; Name = 'Sub B'; LastFailedAt = '2026-01-01T00:00:00Z'; Reason = 'earlier'; Attempts = 2 })
+        Set-Content -LiteralPath (Join-Path $script:Root '.resume-state-e3b98a4da31a-stream-0.json') -Value '{ not json' -NoNewline
+        $Streams = @([pscustomobject]@{ StreamId = 0; SummaryPath = (Join-Path $script:Root '.rda-stream-0-summary.json'); FailuresPath = (Join-Path $script:Root 'failures-stream-0.log'); SubCount = 1; Subs = @([pscustomobject]@{ Id = 'sub-b'; Name = 'Sub B' }) })
+        $null = & $script:AggregateBlock $Streams $script:Root 't' $script:State $S.Completed $Prior $S.Reports 6>$null
+        $After = @(Get-FailedAttempts -Path $script:State -Tenant 't' | Where-Object { $null -ne $_ })
+        [int](@($After | Where-Object Id -eq 'sub-b')[0].Attempts) | Should -Be 3 -Because 'which subscription the stream reached is not known'
+    }
+
+    # A subscription whose collection ends its stream's process on every run:
+    # its stream saved its write-ahead count ahead of collecting it (the file
+    # holds it), or that file is lost. Either way each run counts one failed
+    # run, so the third reaches the retry limit.
+    It 'a subscription that ends its stream on every run reaches the retry limit on the third run, its write-ahead count <Case>' -ForEach @(
+        @{ Case = 'saved'; Saved = $true }
+        @{ Case = 'lost with its file'; Saved = $false }
+    ) {
+        $File = Join-Path $script:Root '.resume-state-e3b98a4da31a-stream-0.json'
+        $Counts = @()
+        foreach ($Turn in 'first', 'second', 'third')
+        {
+            $S = script:Read-State -Path $script:State
+            $Prior = @(Get-FailedAttempts -Path $script:State -Tenant 't' | Where-Object { $null -ne $_ })
+            if ($Saved)
+            {
+                $WriteAhead = @(Add-FailedAttempt -Existing $Prior -Id 'sub-k' -Name 'Sub K' -Reason 'its collection started and no result was saved')
+                [pscustomobject]@{ Tenant = 't'; RunId = 'test-run'; Completed = @(); FailedAttempts = $WriteAhead; Reports = @() } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $File -Encoding utf8
+            }
+            $Streams = @([pscustomobject]@{ StreamId = 0; SummaryPath = (Join-Path $script:Root '.rda-stream-0-summary.json'); FailuresPath = (Join-Path $script:Root 'failures-stream-0.log'); SubCount = 1; Subs = @([pscustomobject]@{ Id = 'sub-k'; Name = 'Sub K' }) })
+            $null = & $script:AggregateBlock $Streams $script:Root 't' $script:State $S.Completed $Prior $S.Reports 6>$null
+            $Entry = @(Get-FailedAttempts -Path $script:State -Tenant 't' | Where-Object { $null -ne $_ -and $_.Id -eq 'sub-k' })[0]
+            $Counts += [int]$Entry.Attempts
+        }
+        $Counts | Should -Be @(1, 2, 3)
+        @(Get-RetryLimitedAttempts -FailedAttempts @(Get-FailedAttempts -Path $script:State -Tenant 't') | ForEach-Object { [string]$_.Id }) | Should -Contain 'sub-k'
     }
 
     It 'a subscription the stream''s summary lists as failed counts one more failed run when its saved file holds only the parent''s entry' {
