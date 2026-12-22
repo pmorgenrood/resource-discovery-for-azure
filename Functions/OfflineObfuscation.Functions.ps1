@@ -1355,7 +1355,8 @@ function ConvertFrom-RdaDiagnosticsText
 # the count of subscriptions a -ResumeFailedOnly run did not collect, the count of retry-list
 # subscriptions whose role check could not finish, the count of those the listing does not
 # show, and the count of subscriptions the role check skipped as not readable in a run that
-# ends 0; the reader matches those by their form): each cause on or off, with no other reason and with
+# ends 0; the reader matches those by their form): each cause on or off (a per-stream state file
+# the merge could not move aside too), with no other reason and with
 # every reason the wrapper gives ($ExitTwoReasons in Run-AllSubscriptions.ps1, read from
 # its code). A reason's line does not depend on the others, so this is every line.
 function Get-RdaExitCodeLineSet
@@ -1371,14 +1372,14 @@ function Get-RdaExitCodeLineSet
     $MetricsKind = [pscustomobject]@{ Name = 'entry'; Id = 'm'; Complete = $false }
     $SizesKind = [pscustomobject]@{ Name = 'entry'; Id = 's'; Complete = $false; Source = 'VmSizes' }
     $EntryKinds = @(, @($MetricsKind)) + @(, @($SizesKind)) + @(, @($MetricsKind, $SizesKind))
-    for ($Bits = 0; $Bits -lt 512; $Bits++)
+    for ($Bits = 0; $Bits -lt 1024; $Bits++)
     {
-        $On = @(for ($Bit = 0; $Bit -lt 9; $Bit++) { ($Bits -band (1 -shl $Bit)) -ne 0 })
+        $On = @(for ($Bit = 0; $Bit -lt 10; $Bit++) { ($Bits -band (1 -shl $Bit)) -ne 0 })
         $Other = if ($On[7]) { $Reasons } else { @() }
         # The metrics cause names its banner by the kinds of entry: metrics, VM sizes or both.
         foreach ($Kinds in $EntryKinds)
         {
-            foreach ($L in @(Get-WrapperExitCodeSummary -AuthSkipped $On[0] -CollectorsFailed $On[1] -SubscriptionsFailed $On[2] -VerificationGap $On[3] -ReportMade $On[4] -ConsumptionFailed $On[5] -MetricsIncomplete $On[6] -OtherReasons $Other -MetricsEntries $Kinds -NetworkStopped $On[8])) { [void]$Set.Add([string]$L) }
+            foreach ($L in @(Get-WrapperExitCodeSummary -AuthSkipped $On[0] -CollectorsFailed $On[1] -SubscriptionsFailed $On[2] -VerificationGap $On[3] -ReportMade $On[4] -ConsumptionFailed $On[5] -MetricsIncomplete $On[6] -OtherReasons $Other -MetricsEntries $Kinds -NetworkStopped $On[8] -StateFileNotMoved $On[9])) { [void]$Set.Add([string]$L) }
         }
     }
     $script:RdaExitCodeLineSet = $Set

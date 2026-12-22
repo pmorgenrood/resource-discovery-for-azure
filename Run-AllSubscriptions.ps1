@@ -4944,8 +4944,8 @@ $MetricsIncompleteRun = @(Get-MetricsIncompleteEntries -Entries $Global:MetricsF
 # (Write-SkippedSubscriptionSummary). They leave the exit code as it is, but the exit code line and the line of
 # the cleared state count them, so such a run does not call itself clean.
 $NotReadableSkippedCount = @(if ($null -ne $AccessDecision) { @($AccessDecision.Inaccessible) | Where-Object { $null -ne $_ } }).Count
-$WrapperExitCode = Get-WrapperExitCode -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -SubscriptionsFailed ($SubscriptionsFailed -or $UnreadableStreamSummaries.Count -gt 0) -ReportsMissing ($ExitTwoReasons.Count -gt 0) -ConsumptionFailed $ConsumptionIncomplete -MetricsIncomplete $MetricsIncompleteRun -NetworkStopped ($NetworkStopKept.Count -gt 0)
-$ExitCodeLines = @(Get-WrapperExitCodeSummary -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -SubscriptionsFailed $SubscriptionsFailed -UnreadableStreams $UnreadableStreamSummaries -ReportMade ($null -ne $OuterZipFile -and (Test-Path -LiteralPath $OuterZipFile)) -OtherReasons $ExitTwoReasons -ConsumptionFailed $ConsumptionIncomplete -MetricsIncomplete $MetricsIncompleteRun -MetricsEntries $Global:MetricsFailedSubs -NotReadableSkipped $NotReadableSkippedCount -NetworkStopped ($NetworkStopKept.Count -gt 0))
+$WrapperExitCode = Get-WrapperExitCode -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -SubscriptionsFailed ($SubscriptionsFailed -or $UnreadableStreamSummaries.Count -gt 0) -ReportsMissing ($ExitTwoReasons.Count -gt 0) -ConsumptionFailed $ConsumptionIncomplete -MetricsIncomplete $MetricsIncompleteRun -NetworkStopped ($NetworkStopKept.Count -gt 0) -StateFileNotMoved ($StreamStateNotMoved.Count -gt 0)
+$ExitCodeLines = @(Get-WrapperExitCodeSummary -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -SubscriptionsFailed $SubscriptionsFailed -UnreadableStreams $UnreadableStreamSummaries -ReportMade ($null -ne $OuterZipFile -and (Test-Path -LiteralPath $OuterZipFile)) -OtherReasons $ExitTwoReasons -StateFileNotMoved ($StreamStateNotMoved.Count -gt 0) -ConsumptionFailed $ConsumptionIncomplete -MetricsIncomplete $MetricsIncompleteRun -MetricsEntries $Global:MetricsFailedSubs -NotReadableSkipped $NotReadableSkippedCount -NetworkStopped ($NetworkStopKept.Count -gt 0))
 
 # --- Fold run-level extras into the consolidated bundle --------------
 # Make the single AllSubscriptions zip the customer receives self-contained.
@@ -5122,7 +5122,7 @@ if ($null -ne $OuterZipFile)
         if ($ResumeStateSaveFailed) { $ExitTwoReasons[0] = if (Test-Path -LiteralPath $ResumeStateFile -PathType Leaf) { 'the resume state could not be saved (see the FAILED banner above)' } else { $ExitTwoReasons[0] -replace '; .*\z' } }
         $ExitTwoReasons += 'no consolidated zip was made (see the FAILED banner above)'
         $WrapperExitCode = 2
-        $ExitCodeLines = @(Get-WrapperExitCodeSummary -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -SubscriptionsFailed $SubscriptionsFailed -UnreadableStreams $UnreadableStreamSummaries -ReportMade $false -OtherReasons $ExitTwoReasons -ConsumptionFailed $ConsumptionIncomplete -MetricsIncomplete $MetricsIncompleteRun -MetricsEntries $Global:MetricsFailedSubs -NotReadableSkipped $NotReadableSkippedCount -NetworkStopped ($NetworkStopKept.Count -gt 0))
+        $ExitCodeLines = @(Get-WrapperExitCodeSummary -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -SubscriptionsFailed $SubscriptionsFailed -UnreadableStreams $UnreadableStreamSummaries -ReportMade $false -OtherReasons $ExitTwoReasons -StateFileNotMoved ($StreamStateNotMoved.Count -gt 0) -ConsumptionFailed $ConsumptionIncomplete -MetricsIncomplete $MetricsIncompleteRun -MetricsEntries $Global:MetricsFailedSubs -NotReadableSkipped $NotReadableSkippedCount -NetworkStopped ($NetworkStopKept.Count -gt 0))
     }
 }
 
@@ -5380,8 +5380,8 @@ if ($StreamStateNotMoved.Count -gt 0)
     Stop-WrongShapeStateNotMoved -Files $StreamStateNotMoved -AfterCollection -NoExit -ResumeFailedOnly:$ResumeFailedOnly -FreshCommand $(if ($ContinueUnsafe) { $FreshCommand } else { '' }) -Reason $(if ($ContinueUnsafe) { Get-FreshOnlyReason } else { '' })
 }
 
-# The last lines: what the exit code means, and for 2 whether a consolidated
-# zip was made and which 3-5 condition it hides (worked out above the bundle
+# The last lines: what the exit code means, for 2 whether a consolidated zip
+# was made, and for 1 and 2 which 3-5 condition it hides (worked out above the bundle
 # fold, the same lines as in RunSummary.log, and worked out again after it
 # when the fold lost the zip).
 Write-Host ""
@@ -5418,7 +5418,8 @@ if ($null -ne $BundleBuildError -or $InventoryFolderGone)
 
 # A per-stream state file the merge could not move aside stops the next run at
 # its start: exit 1, in place of 0 and 3-5, so a caller acts on it. Exit 2
-# keeps its code; the stop above names the file either way.
+# keeps its code; the stop above names the file either way. $WrapperExitCode
+# and the last lines above give the same code (-StateFileNotMoved).
 if ($StreamStateNotMoved.Count -gt 0 -and $WrapperExitCode -ne 2)
 {
     if ($EndThroughExitRdaProcess) { Exit-RdaProcess -Code 1 -OwnsProcess $WrapperEndsProcess }

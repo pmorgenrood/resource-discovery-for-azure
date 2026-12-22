@@ -325,6 +325,35 @@ Describe 'Get-WrapperExitCode' {
         $Text | Should -MatchExactly '\$ExitCodeLines = @\(Get-WrapperExitCodeSummary [^\r\n]*-NetworkStopped \(\$NetworkStopKept\.Count -gt 0\)\)'
     }
 
+    It 'Get-WrapperExitCode and its summary give 1 in place of 0 and 3-5 for a per-stream state file the merge could not move aside, and 2 keeps its code and lines' {
+        Get-WrapperExitCode -AuthSkipped $false -CollectorsFailed $false -StateFileNotMoved $true | Should -Be 1
+        Get-WrapperExitCode -AuthSkipped $true -CollectorsFailed $true -StateFileNotMoved $true | Should -Be 1
+        Get-WrapperExitCode -AuthSkipped $false -CollectorsFailed $false -NetworkStopped $true -StateFileNotMoved $true | Should -Be 1
+        Get-WrapperExitCode -AuthSkipped $false -CollectorsFailed $false -SubscriptionsFailed $true -StateFileNotMoved $true | Should -Be 2
+        Get-WrapperExitCode -AuthSkipped $false -CollectorsFailed $false -ReportsMissing $true -StateFileNotMoved $true | Should -Be 2
+        @(Get-WrapperExitCodeSummary -AuthSkipped $false -CollectorsFailed $false -StateFileNotMoved $true -NotReadableSkipped 2) | Should -Be @(
+            'Exit code 1: a per-stream state file could not be moved aside (see the ERROR above); the rest of the run went as usual.'
+        )
+        @(Get-WrapperExitCodeSummary -AuthSkipped $true -CollectorsFailed $true -StateFileNotMoved $true) | Should -Be @(
+            'Exit code 1: a per-stream state file could not be moved aside (see the ERROR above); the rest of the run went as usual.'
+            'Exit code 1 takes priority over exit code 5, which this run also has: Metrics and/or Consumption were skipped for a sign-in problem and one or more collectors failed.'
+        )
+        foreach ($Case in @(
+                @{ AuthSkipped = $true; CollectorsFailed = $false; SubscriptionsFailed = $true }
+                @{ AuthSkipped = $false; CollectorsFailed = $true; OtherReasons = @('a per-stream resume state file is kept (named above)') }
+                @{ AuthSkipped = $false; CollectorsFailed = $false; VerificationGap = $true; ReportMade = $false }
+            ))
+        {
+            (@(Get-WrapperExitCodeSummary @Case -StateFileNotMoved $true) -join "`n") | Should -BeExactly (@(Get-WrapperExitCodeSummary @Case) -join "`n")
+        }
+    }
+
+    It 'Is 1 when the wrapper names a per-stream state file the merge could not move aside, for the exit code and both times for its lines' {
+        $Text = Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'Run-AllSubscriptions.ps1') -Raw
+        $Text | Should -MatchExactly '\$WrapperExitCode = Get-WrapperExitCode [^\r\n]* -StateFileNotMoved \(\$StreamStateNotMoved\.Count -gt 0\)'
+        ([regex]::Matches($Text, '\$ExitCodeLines = @\(Get-WrapperExitCodeSummary [^\r\n]* -StateFileNotMoved \(\$StreamStateNotMoved\.Count -gt 0\) ')).Count | Should -Be 2
+    }
+
     # That the wrapper passes its failed subscriptions in is tested by running
     # it, in Tests/ExitCodeCarryOver.Tests.ps1: sequential, one subscription
     # with -ParallelStreams, a failed subscription in a stream, and a stream

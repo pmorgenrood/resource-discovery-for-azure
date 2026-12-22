@@ -4116,7 +4116,8 @@ function Join-CarriedReportZips
 # independently, but the exit code itself must not lose information either -
 # same "do not sweep failures under the rug" requirement as everywhere else in
 # this fix). Distinct from the existing codes (1 = hard pre-flight / auth /
-# setup failure, 2 = a subscription's report is missing from the consolidated
+# setup failure, or a per-stream state file the end-of-run merge could not
+# move aside, 2 = a subscription's report is missing from the consolidated
 # zip, 0 = clean).
 #
 # Exit code 2 comes with or without a consolidated zip:
@@ -4133,7 +4134,10 @@ function Join-CarriedReportZips
 #     consolidation, so no zip is made.
 # An old stream summary that cannot be removed is a setup stop before any
 # stream starts: exit 1, not 2.
-# 2 takes precedence over 3-5. What each case prints:
+# A per-stream state file the end-of-run merge could not move aside stops the
+# next run at its start (Stop-WrongShapeStateNotMoved names it): 1 in place of
+# 0 and 3-5; 2 keeps its code.
+# 2 takes precedence over 1 and 3-5, and 1 over 3-5. What each case prints:
 #   - failed subscription or unreadable stream summary: the Summary block
 #     (Subscriptions Failed / Stream Summary Unreadable), the FAILED (auth)
 #     and FAILED (collectors) banners, and the Exit code lines
@@ -4178,9 +4182,14 @@ function Get-WrapperExitCode
         # A subscription failed this run (it is listed under Subscriptions
         # Failed), so its report is missing from the consolidated zip: the same
         # meaning as a missing report, so 2, and the run is never reported as clean.
-        [bool]$SubscriptionsFailed = $false
+        [bool]$SubscriptionsFailed = $false,
+        # A per-stream state file the end-of-run merge could not move aside: the
+        # next run stops at its start while it stays, so 1 in place of 0 and 3-5.
+        # A missing report (2) keeps its code.
+        [bool]$StateFileNotMoved = $false
     )
     if ($ReportsMissing -or $SubscriptionsFailed) { return 2 }
+    if ($StateFileNotMoved) { return 1 }
     $DataIncomplete = $AuthSkipped -or $ConsumptionFailed -or $MetricsIncomplete -or $NetworkStopped
     if ($DataIncomplete -and $CollectorsFailed) { return 5 }
     if ($DataIncomplete) { return 3 }
@@ -4190,8 +4199,8 @@ function Get-WrapperExitCode
 
 # Plain lines that say what the wrapper's exit code means for this run, for the
 # end of the console output and RunSummary.log. The first line names the code
-# and, for 2, whether a consolidated zip was made. When 2 wins over a 3, 4 or 5
-# condition, a second line names that condition, so no signal is lost. Counts
+# and, for 2, whether a consolidated zip was made. When 2 or 1 wins over a 3, 4
+# or 5 condition, a second line names that condition, so no signal is lost. Counts
 # and fixed text only, so the lines are safe in an obfuscated bundle.
 function Get-WrapperExitCodeSummary
 {
@@ -4226,7 +4235,11 @@ function Get-WrapperExitCodeSummary
         # The subscriptions the up-front role check skipped as not readable, as the list at the end of the
         # run counts them (Write-SkippedSubscriptionSummary). They do not change the exit code, but a run
         # that skipped one is not clean: its exit 0 line says how many.
-        [int]$NotReadableSkipped = 0
+        [int]$NotReadableSkipped = 0,
+        # A per-stream state file the end-of-run merge could not move aside: 1 in
+        # place of 0 and 3-5, as Get-WrapperExitCode, and a second line names the
+        # 3-5 condition it hides. A run with exit 2 keeps its lines.
+        [bool]$StateFileNotMoved = $false
     )
     $CollectorText = 'one or more collectors failed'
     # The causes of 3, each with its banner, in the order the banners print.
@@ -4244,7 +4257,7 @@ function Get-WrapperExitCodeSummary
     $AuthBanner = (@($DataCauses | ForEach-Object Banner) -join ' and ')
     $Unreadable = @(@($UnreadableStreams) | Where-Object { $null -ne $_ })
     $Others = @(@($OtherReasons) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-    $Code = Get-WrapperExitCode -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -ConsumptionFailed $ConsumptionFailed -MetricsIncomplete $MetricsIncomplete -NetworkStopped $NetworkStopped -SubscriptionsFailed ($SubscriptionsFailed -or $Unreadable.Count -gt 0 -or $VerificationGap) -ReportsMissing ($Others.Count -gt 0)
+    $Code = Get-WrapperExitCode -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -ConsumptionFailed $ConsumptionFailed -MetricsIncomplete $MetricsIncomplete -NetworkStopped $NetworkStopped -SubscriptionsFailed ($SubscriptionsFailed -or $Unreadable.Count -gt 0 -or $VerificationGap) -ReportsMissing ($Others.Count -gt 0) -StateFileNotMoved $StateFileNotMoved
     $Lines = [System.Collections.Generic.List[string]]::new()
     switch ($Code)
     {
@@ -4253,6 +4266,7 @@ function Get-WrapperExitCodeSummary
             if ($NotReadableSkipped -gt 0) { $Lines.Add(('Exit code 0: completed; {0} subscription(s) skipped as not readable (listed above).' -f $NotReadableSkipped)) }
             else { $Lines.Add('Exit code 0: clean run, no failures of any kind.') }
         }
+        1 { $Lines.Add('Exit code 1: a per-stream state file could not be moved aside (see the ERROR above); the rest of the run went as usual.') }
         2
         {
             if ($VerificationGap)
@@ -4276,11 +4290,11 @@ function Get-WrapperExitCodeSummary
         4 { $Lines.Add(('Exit code 4: {0} (see FAILED (collectors)); the rest of the report was made.' -f $CollectorText)) }
         5 { $Lines.Add(('Exit code 5: {0} and {1} (see {2} and FAILED (collectors)); the rest of the report was made.' -f $AuthText, $CollectorText, $AuthBanner)) }
     }
-    if ($Code -eq 2)
+    if ($Code -eq 2 -or $Code -eq 1)
     {
         $Hidden = Get-WrapperExitCode -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -ConsumptionFailed $ConsumptionFailed -MetricsIncomplete $MetricsIncomplete -NetworkStopped $NetworkStopped
         $HiddenText = switch ($Hidden) { 3 { $AuthText } 4 { $CollectorText } 5 { '{0} and {1}' -f $AuthText, $CollectorText } default { $null } }
-        if ($null -ne $HiddenText) { $Lines.Add(('Exit code 2 takes priority over exit code {0}, which this run also has: {1}.' -f $Hidden, $HiddenText)) }
+        if ($null -ne $HiddenText) { $Lines.Add(('Exit code {0} takes priority over exit code {1}, which this run also has: {2}.' -f $Code, $Hidden, $HiddenText)) }
     }
     return $Lines.ToArray()
 }

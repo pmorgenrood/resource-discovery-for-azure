@@ -1224,6 +1224,28 @@ Describe 'The run summary and the diagnostics log read back write what a -Obfusc
         }
     }
 
+    It 'Get-RunSummaryLogContent: reads back the exit 1 lines of a run whose per-stream state file could not be moved aside' {
+        $Lines = @(
+            'Exit code 1: a per-stream state file could not be moved aside (see the ERROR above); the rest of the run went as usual.'
+            'Exit code 1 takes priority over exit code 3, which this run also has: Metrics and/or Consumption were skipped for a sign-in problem.'
+        )
+        $RunArgs = @{
+            InvocationParameters = [ordered]@{}
+            Version = '3.2.3'; StartTime = [datetime]'2026-11-13 08:00:00'; EndTime = [datetime]'2026-11-13 09:00:00'
+            Visible = 3; Eligible = 3; Processed = 3
+            ExitCodeLines = @(Get-WrapperExitCodeSummary -AuthSkipped $true -CollectorsFailed $false -StateFileNotMoved $true)
+        }
+        @($RunArgs.ExitCodeLines) | Should -Be $Lines
+        $Plain = @(Get-RunSummaryLogContent @RunArgs)
+        $RunArgs.InvocationParameters['Obfuscate'] = [switch]::Present
+        $RunArgs.CommandSettings = Get-RetryCommandSettings -Settings (Get-RunDataSettings -Obfuscate $false -SkipMetrics $false -SkipConsumption $false -IncludeDisabled $false -IncludeNetworkResources $false) -DeviceLogin $false -SubscriptionID ''
+        $Expected = Get-RunSummaryLogContent @RunArgs -Obfuscated
+        $Back = (ConvertFrom-RdaRunSummaryText -Lines $Plain).Arguments
+        @($Back.ExitCodeLines) | Should -Be $Lines
+        $Again = Get-RunSummaryLogContent @Back -Obfuscated
+        @($Again | Where-Object { $_ -notlike 'Generated (UTC)*' }) | Should -Be @($Expected | Where-Object { $_ -notlike 'Generated (UTC)*' })
+    }
+
     It 'Get-RunSummaryLogContent: the plain log read back gives the -Obfuscated log of the same run' {
         $Without = @(
             [pscustomobject]@{ Name = 'Sub L'; Id = '00000000-0000-0000-0000-000000000002'; Kind = 'retry limit reached'; Reason = 'retry limit reached (failed 3 runs in a row; to try it again, start a new run with -Fresh)' }
