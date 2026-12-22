@@ -39,11 +39,13 @@ BeforeAll {
     }
 
     # Child-process harness. Scenario 'ok' reads every page. 'badjson' cuts the
-    # second page off, so it cannot be parsed. (An empty property name no longer
-    # makes a page unreadable: the Az PowerShell path keeps it.) 'toolarge' fails the second page
-    # with ResponsePayloadTooLarge six times and then answers, so the run also ends
-    # when every failed call is retried. The retry backoff and the pause between
-    # pages do not wait, so the suite runs in seconds.
+    # second page off, so it cannot be parsed. 'toolarge' answers a page of more
+    # than 250 rows with ResponsePayloadTooLarge, as Resource Graph answers a
+    # page over its size limit, so the first page is asked for with 1000, 500
+    # and 250 rows and the rest is read 250 rows a page. 'failing' fails the
+    # second page with an error every time. The stand-in logs each page
+    # request with its offset and its page size. The retry backoff and the
+    # pause between pages do not wait, so the suite runs in seconds.
     $script:Harness = Join-Path $script:WorkDir 'run.ps1'
     @'
 param([string]$Tree, [string]$Out, [string]$Scenario, [string]$StateDir, [switch]$RunAllSubs)
@@ -73,17 +75,25 @@ function global:Invoke-StandInGraph
         if ($Joined -match 'summarize count\(\)') { return '{"data":[{"count_":1001}],"count":1}' }
         $Skip = 0
         if ($Joined -match '--skip (\d+)') { $Skip = [int]$Matches[1] }
-        Add-Content -LiteralPath $Global:HCallLog -Value ('skip={0}' -f $Skip)
-        if ($Global:HScenario -eq 'toolarge' -and $Skip -ge 1000 -and @(Get-Content -LiteralPath $Global:HCallLog | Where-Object { $_ -eq 'skip=1000' }).Count -le 6)
+        $First = 1000
+        if ($Joined -match '--first (\d+)') { $First = [int]$Matches[1] }
+        Add-Content -LiteralPath $Global:HCallLog -Value ('skip={0} first={1}' -f $Skip, $First)
+        # The stand-in writes its error with Write-Error; -ErrorAction
+        # Continue writes it to the error stream whatever the error preference.
+        if ($Global:HScenario -eq 'toolarge' -and $First -gt 250)
         {
             $global:LASTEXITCODE = 1
-            # The real az CLI writes this to its stderr whatever the error
-            # preference; -ErrorAction Continue does the same for the stand-in.
             Write-Error 'ERROR: (ResponsePayloadTooLarge) Response payload size is 17000000, and has exceeded the limit of 16777216.' -ErrorAction Continue
             return
         }
+        if ($Global:HScenario -eq 'failing' -and $Skip -ge 1000)
+        {
+            $global:LASTEXITCODE = 1
+            Write-Error 'ERROR: (ServiceUnavailable) The service is unavailable.' -ErrorAction Continue
+            return
+        }
         $Rows = [System.Collections.Generic.List[object]]::new()
-        for ($i = $Skip; $i -lt [math]::Min($Skip + 1000, 1001); $i++) { $Rows.Add((New-StandInPublicIp -Index $i)) }
+        for ($i = $Skip; $i -lt [math]::Min($Skip + $First, 1001); $i++) { $Rows.Add((New-StandInPublicIp -Index $i)) }
         $Text = (@{ data = @($Rows); count = $Rows.Count } | ConvertTo-Json -Depth 8 -Compress)
         # 'badjson': the second page is cut off, so it is not valid JSON.
         if ($Global:HScenario -eq 'badjson' -and $Skip -ge 1000) { return $Text.Substring(0, $Text.Length - 3) }
@@ -95,7 +105,7 @@ function global:Start-Sleep
 {
     param([Parameter(Position = 0)][double]$Seconds, [int]$Milliseconds)
     $Caller = (Get-PSCallStack)[1].Command
-    if ($Caller -in @('Invoke-AzGraphQuerySafe', 'ResourceInventoryLoop', 'ResourceInventoryAvd')) { return }
+    if ($Caller -in @('Invoke-AzGraphPage', 'Invoke-AzGraphQuerySafe', 'ResourceInventoryLoop', 'ResourceInventoryAvd')) { return }
     if ($PSBoundParameters.ContainsKey('Milliseconds')) { Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds $Milliseconds }
     else { Microsoft.PowerShell.Utility\Start-Sleep -Seconds $Seconds }
 }
@@ -181,6 +191,26 @@ exit $Code
             Zip         = @(Get-ChildItem -Path $Out -Filter 'ResourcesReport_*.zip' -File)
         }
     }
+
+    # The public IP rows of the inventory file in a run's zip.
+    function Get-ZipPublicIp
+    {
+        param([System.IO.FileInfo]$ZipFile)
+        $Zip = [System.IO.Compression.ZipFile]::OpenRead($ZipFile.FullName)
+        try
+        {
+            $Entry = @($Zip.Entries | Where-Object { $_.Name -like 'Inventory_*.json' })[0]
+            $Reader = [System.IO.StreamReader]::new($Entry.Open())
+            try { $Inventory = $Reader.ReadToEnd() | ConvertFrom-Json } finally { $Reader.Dispose() }
+        }
+        finally { $Zip.Dispose() }
+        return @($Inventory.PublicIP)
+    }
+
+    # The page requests of a run whose first page is too large for one
+    # answer: the first page at half the size each time down to 250 rows, then
+    # the rest at 250 rows a page.
+    $script:HalvedPages = @('skip=0 first=1000', 'skip=0 first=500', 'skip=0 first=250', 'skip=250 first=250', 'skip=500 first=250', 'skip=750 first=250', 'skip=1000 first=250')
 }
 
 AfterAll {
@@ -196,15 +226,17 @@ Describe 'Direct run: a Resource Graph page that cannot be read' {
         $Run = Invoke-DiscoveryRun -Scenario 'ok'
         $Run.ProcessExit | Should -Be 0 -Because $Run.Console
         $Run.Zip.Count | Should -Be 1
-        $Zip = [System.IO.Compression.ZipFile]::OpenRead($Run.Zip[0].FullName)
-        try
-        {
-            $Entry = @($Zip.Entries | Where-Object { $_.Name -like 'Inventory_*.json' })[0]
-            $Reader = [System.IO.StreamReader]::new($Entry.Open())
-            try { $Inventory = $Reader.ReadToEnd() | ConvertFrom-Json } finally { $Reader.Dispose() }
-        }
-        finally { $Zip.Dispose() }
-        @($Inventory.PublicIP).Count | Should -Be 1001
+        @(Get-ZipPublicIp -ZipFile $Run.Zip[0]).Count | Should -Be 1001
+    }
+
+    It 'halves the page size and writes the report with every resource when a page is too large' {
+        $Run = Invoke-DiscoveryRun -Scenario 'toolarge'
+        $Run.ProcessExit | Should -Be 0 -Because $Run.Console
+        $Run.Pages | Should -Be $script:HalvedPages
+        $Run.Zip.Count | Should -Be 1
+        $Rows = @(Get-ZipPublicIp -ZipFile $Run.Zip[0])
+        $Rows.Count | Should -Be 1001
+        @($Rows | ForEach-Object { $_.name } | Sort-Object -Unique).Count | Should -Be 1001
     }
 
     It 'stops with exit 1 and writes no report when a page cannot be parsed' {
@@ -214,15 +246,15 @@ Describe 'Direct run: a Resource Graph page that cannot be read' {
         $Run.Console | Should -Match 'Resource discovery failed'
         $Run.Html.Count | Should -Be 0
         $Run.Zip.Count | Should -Be 0
-        @($Run.Pages | Where-Object { $_ -eq 'skip=1000' }).Count | Should -Be 1
+        @($Run.Pages | Where-Object { $_ -like 'skip=1000 *' }).Count | Should -Be 1
     }
 
     It 'stops with exit 1 after 4 attempts when a page keeps failing' {
-        $Run = Invoke-DiscoveryRun -Scenario 'toolarge'
+        $Run = Invoke-DiscoveryRun -Scenario 'failing'
         $Run.ProcessExit | Should -Be 1 -Because $Run.Console
-        @($Run.Pages | Where-Object { $_ -eq 'skip=1000' }).Count | Should -Be 4
-        $Run.Console | Should -Match 'after 4 attempt\(s\)'
-        $Run.Console | Should -Match 'ResponsePayloadTooLarge'
+        @($Run.Pages | Where-Object { $_ -like 'skip=1000 *' }).Count | Should -Be 4
+        $Run.Console | Should -Match 'Resource discovery failed'
+        $Run.Console | Should -Match 'HTTP 500 StandInFailure: ERROR: \(ServiceUnavailable\) The service is unavailable\. after 4 attempt\(s\)'
         $Run.Html.Count | Should -Be 0
         $Run.Zip.Count | Should -Be 0
     }
@@ -238,10 +270,19 @@ Describe 'Under -RunAllSubs: the failure reaches the wrapper with its reason' {
     }
 
     It 'passes on a lasting failure after 4 attempts and writes no report' {
-        $Run = Invoke-DiscoveryRun -Scenario 'toolarge' -RunAllSubs
-        $Run.State.Caught | Should -Match 'after 4 attempt\(s\)' -Because $Run.Console
-        @($Run.Pages | Where-Object { $_ -eq 'skip=1000' }).Count | Should -Be 4
+        $Run = Invoke-DiscoveryRun -Scenario 'failing' -RunAllSubs
+        $Run.State.Caught | Should -Match 'HTTP 500 StandInFailure: ERROR: \(ServiceUnavailable\) The service is unavailable\. after 4 attempt\(s\)' -Because $Run.Console
+        @($Run.Pages | Where-Object { $_ -like 'skip=1000 *' }).Count | Should -Be 4
         $Run.Html.Count | Should -Be 0
         $Run.Zip.Count | Should -Be 0
+    }
+
+    It 'returns with no error and writes the report when a page is too large' {
+        $Run = Invoke-DiscoveryRun -Scenario 'toolarge' -RunAllSubs
+        $Run.State.Caught | Should -BeNullOrEmpty -Because $Run.Console
+        $Run.State.ExitCode | Should -Be 0
+        $Run.Pages | Should -Be $script:HalvedPages
+        $Run.Zip.Count | Should -Be 1
+        @(Get-ZipPublicIp -ZipFile $Run.Zip[0]).Count | Should -Be 1001
     }
 }

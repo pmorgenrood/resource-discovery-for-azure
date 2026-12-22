@@ -784,7 +784,39 @@ Describe 'Under -Obfuscate the skipped rows keep their masked ids (id-only query
             $Out = @(& $Pwsh -NoProfile -NonInteractive -File $File 2>&1 | ForEach-Object { [string]$_ })
             $LASTEXITCODE | Should -Be 1
             $Out | Should -Not -Contain 'REACHED-TOKEN-LOOP'
-            @($Out | Where-Object { $_ -like 'LOGGED-ERROR Resource discovery failed*' }).Count | Should -Be 1
+            @($Out | Where-Object { $_ -like 'LOGGED-ERROR Resource discovery failed for subscription 11111111-1111-1111-1111-111111111111, so the inventory would be incomplete.*' }).Count | Should -Be 1
+        }
+        finally { Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
+    It 'a failed id query (<Mode>) without -SubscriptionID ends a direct run with exit 1, and its stop line names Run-AllSubscriptions.ps1' -TestCases @(@{ Mode = 'throw' }, @{ Mode = 'null' }) {
+        # One query reads every subscription of the run, so the stop holds for
+        # all of them; the line names the run that goes on past one that fails.
+        $Dir = Join-Path ([System.IO.Path]::GetTempPath()) ('rda-netskip-exit-' + [guid]::NewGuid().ToString().Substring(0, 8))
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+        try
+        {
+            $Answer = if ($Mode -eq 'throw') { 'throw "Resource Graph query failed: status 429 after 5 tries"' } else { 'return $null' }
+            $Probe = @(
+                '$ErrorActionPreference = ''SilentlyContinue'''
+                ('. ''{0}''' -f (Join-Path $script:RepoRoot 'Functions/ResourceInventory.Functions.ps1'))
+                'function Write-Log { param($Message, $Severity) if ($Severity -eq ''Error'') { Write-Output (''LOGGED-ERROR '' + $Message) } }'
+                ('function Invoke-AzGraphQuerySafe {{ param($Query, $SubscriptionId, [switch]$Lowercase, [switch]$HideRawOutput) if ($Query -match ''project id,name,resourceGroup,subscriptionId'') {{ {0} }}; if ($Query -match ''summarize count'') {{ return [pscustomobject]@{{ data = @([pscustomobject]@{{ count_ = 1 }}) }} }}; return [pscustomobject]@{{ data = @() }} }}' -f $Answer)
+                $script:QueryText
+                $script:LoopText
+                '$Obfuscate = [switch]$true; $IncludeNetworkResources = [switch]$false; $RunAllSubs = [switch]$false; $SubscriptionID = ''''; $ResourceGroup = '''''
+                '$Global:Resources = @(); $Global:Subscriptions = @([pscustomobject]@{ id = ''11111111-1111-1111-1111-111111111111''; name = ''s1'' }, [pscustomobject]@{ id = ''22222222-2222-2222-2222-222222222222''; name = ''s2'' })'
+                'ResourceInventoryLoop'
+                'Write-Output ''REACHED-TOKEN-LOOP'''
+            ) -join "`n"
+            $File = Join-Path $Dir 'probe.ps1'
+            Set-Content -LiteralPath $File -Value $Probe -Encoding utf8
+            $Pwsh = (Get-Process -Id $PID).Path
+            $Out = @(& $Pwsh -NoProfile -NonInteractive -File $File 2>&1 | ForEach-Object { [string]$_ })
+            $LASTEXITCODE | Should -Be 1
+            $Out | Should -Not -Contain 'REACHED-TOKEN-LOOP'
+            @($Out | Where-Object { $_ -like 'LOGGED-ERROR Resource discovery failed, so the inventory would be incomplete. One query reads every subscription of this run, so this stop holds for all of them. No report was written; fix the cause below and re-run, or run Run-AllSubscriptions.ps1, which reads each subscription on its own and goes on past one that fails. *' }).Count | Should -Be 1 -Because ($Out -join "`n")
+            @($Out | Where-Object { $_ -like 'LOGGED-ERROR Resource discovery failed for subscription*' }).Count | Should -Be 0
         }
         finally { Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue }
     }
