@@ -562,7 +562,9 @@ function Get-AzAccessToken
             $Run = Invoke-Step -CaseHome $CaseHome -Subs $Subs -LostIds @($Ids[1])
         }
         finally { $env:DOTNET_SYSTEM_GLOBALIZATION_INVARIANT = $Saved }
-        @($Run.Text | Where-Object { $_ -like 'Sign-In Ran Out:*1 (Sub 3)*' }) | Should -HaveCount 1 -Because $Run.Why
+        # The one that met it and the one after it, in the order of their ids, as in the case above.
+        $Named = @($Subs[1], $Subs[2] | Sort-Object -Property Id -Culture 'en-US' | ForEach-Object { $_.Name }) -join ', '
+        @($Run.Text | Where-Object { $_ -like ('Sign-In Ran Out:*2 ({0})*' -f $Named) }) | Should -HaveCount 1 -Because $Run.Why
         $Run.ExitCode | Should -Be 2 -Because $Run.Why
         # The text of the error .NET gives for a culture it cannot make.
         $Run.Why | Should -Not -Match 'is an invalid culture identifier' -Because 'no sort may fail for want of a culture'
