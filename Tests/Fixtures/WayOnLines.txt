@@ -20,6 +20,7 @@ Functions/Common.Functions.ps1	Disagree = 'The role assignments and Azure disagr
 Functions/Common.Functions.ps1	Unknown  = 'The role check could not finish (the reason above says why); {0}.' -f $ReRun
 Functions/Common.Functions.ps1	Write-Host '  A run without -Resume checks the same subscriptions, so it stops here too.' -ForegroundColor $Colour
 Functions/Common.Functions.ps1	Write-Host '  A run without -Resume checks the same subscriptions.' -ForegroundColor $Colour
+Functions/Common.Functions.ps1	Write-Log -Message ('The modules of {0} did not load in the runspaces that run its time-limited calls ({1}); those calls run there without them.' -f $Key, $_.Exception.GetBaseException().GetType().Name) -Severity 'Warning'
 Functions/Common.Functions.ps1	[string]$ReRun = 're-run',
 Functions/Common.Functions.ps1	[string]$SkipConsumptionLine = '  3. Or re-run with -SkipConsumption to inventory without consumption data.'
 Functions/Common.Functions.ps1	else { Write-Host ('  To include them, fix the access as the start of the run says, then {0}.' -f $ReRun) -ForegroundColor Yellow }

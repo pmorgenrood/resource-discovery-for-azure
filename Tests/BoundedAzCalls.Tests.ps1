@@ -37,6 +37,26 @@ BeforeAll {
     # The kill switch would run the cmdlets inline, and they would then never end.
     $script:SavedBoundedCalls = $env:RDA_BOUNDED_CALLS
     $env:RDA_BOUNDED_CALLS = $null
+    # A global function of one of the four names, left in the session by an earlier test file, is
+    # found ahead of the compiled cmdlet of that name: the call then runs inline, and a stand-in with
+    # no body answers nothing (the role check reads that as 'HTTP 0'). Each is set aside here and
+    # put back in AfterAll.
+    $script:SetAside = [ordered]@{}
+    foreach ($Name in 'Invoke-AzRestMethod', 'Get-AzAccessToken', 'Set-AzContext', 'Get-AzSubscription')
+    {
+        $StandInPath = 'function:global:{0}' -f $Name
+        if (Test-Path -LiteralPath $StandInPath)
+        {
+            # Read and removed by its plain path, which reaches the nearest function of that
+            # name: with a scope word in the path, Get-Item reads nothing, and Remove-Item
+            # removes nothing and reports no error (see Tests/TestStandIns.Tests.ps1). A
+            # function that is still there fails this file here, not in a test that would
+            # then run it inline.
+            $script:SetAside[$Name] = (Get-Item -LiteralPath ('Function:\{0}' -f $Name)).ScriptBlock
+            Remove-Item -LiteralPath ('Function:\{0}' -f $Name)
+            if (Test-Path -LiteralPath $StandInPath) { throw ('The global function {0} could not be set aside.' -f $Name) }
+        }
+    }
     $Namespace = 'RdaTestStuckAz{0}' -f [string]([guid]::NewGuid().ToString('N'))
     $Source = @'
 using System.Management.Automation;
@@ -124,6 +144,7 @@ AfterAll {
     if (-not $IsWindows -and $null -ne $script:ModuleDirectory) { Remove-Item -LiteralPath $script:ModuleDirectory -Recurse -Force -ErrorAction SilentlyContinue }
     $env:RDA_BOUNDED_CALLS = $script:SavedBoundedCalls
     $Global:RdaNetworkDown = $false
+    if ($null -ne $script:SetAside) { foreach ($Name in @($script:SetAside.Keys)) { Set-Item -Path ('function:global:{0}' -f $Name) -Value $script:SetAside[$Name] } }
 }
 
 Describe 'An Azure call outside collection whose cmdlet never answers' {
@@ -155,11 +176,12 @@ Describe 'An Azure call outside collection whose cmdlet never answers' {
         $Run.Value | Should -BeFalse
     }
 
-    It 'a switch of the process to a tenant (Set-AzContext -Tenant) ends within its time limit' {
-        $Run = Measure-StuckCall { Switch-RdaProcessTenant -Tenant 'aaaaaaaa-0000-0000-0000-000000000009' }
+    It 'a switch of the process to a tenant (Set-AzContext -Tenant) ends within its time limit and the time it waits for the switch it gave up, and says that switch still runs' {
+        $Run = Measure-StuckCall { Switch-RdaProcessTenant -Tenant 'aaaaaaaa-0000-0000-0000-000000000009' -SettleSeconds 1 }
         $Run.Seconds | Should -BeLessThan 30
         $Run.Thrown | Should -BeNullOrEmpty
         Should -Invoke Write-Log -Times 1 -ParameterFilter { ([string]$Message) -cmatch '^Could not switch this process to tenant.*did not answer within 2 s' }
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { ([string]$Message).StartsWith('A switch to tenant aaaaaaaa-0000-0000-0000-000000000009 that was given up was still running 1 s later', [System.StringComparison]::Ordinal) }
     }
 
     It 'the subscription list (Get-AzSubscription -TenantId) ends within its time limit, reads as empty and names its failure' {
@@ -246,6 +268,24 @@ Describe 'Invoke-RdaBoundedAzCall waits for the network a bounded number of time
         ({ Invoke-RdaBoundedAzCall -CommandName 'Get-AzSubscription' -Activity 'the subscription list' } | Should -Throw -PassThru).Exception.Message | Should -MatchExactly 'did not answer within 2 s'
         Should -Invoke Wait-RdaNetworkRecovery -Times 1 -Exactly
         Should -Invoke Invoke-RdaBoundedCommand -Times 2 -Exactly
+    }
+
+    It 'counts the repeat after its own time limit as one of the 5 waits: try 1 runs out of time, tries 2 to 6 fail for network loss (6 calls, 5 waits)' {
+        $script:Calls = 0
+        Mock Invoke-RdaBoundedCommand {
+            $script:Calls++
+            if ($script:Calls -eq 1)
+            {
+                $Timeout = [System.TimeoutException]::new('Get-AzSubscription did not answer within 2 s')
+                $Timeout.Data['RdaBoundedTimeout'] = $true
+                $Timeout.Data['RdaBoundedTimeoutSeconds'] = 2
+                throw $Timeout
+            }
+            throw [System.Net.Http.HttpRequestException]::new('stand-in: connection lost', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::ConnectionReset))
+        }
+        ({ Invoke-RdaBoundedAzCall -CommandName 'Get-AzSubscription' -Activity 'the subscription list' } | Should -Throw -PassThru).Exception.Message | Should -MatchExactly 'connection lost'
+        Should -Invoke Invoke-RdaBoundedCommand -Times 6 -Exactly
+        Should -Invoke Wait-RdaNetworkRecovery -Times 5 -Exactly
     }
 }
 

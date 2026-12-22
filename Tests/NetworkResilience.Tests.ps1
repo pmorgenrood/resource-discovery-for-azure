@@ -193,6 +193,10 @@ namespace RDA_NAMESPACE
                 WriteError(new ErrorRecord(new System.IO.InvalidDataException("made-up failure"), "RdaTestFailure", ErrorCategory.InvalidData, null));
                 return;
             }
+            if (Mode == "Warn")
+            {
+                WriteWarning("made-up warning");
+            }
             if (Mode == "Block")
             {
                 Entered.Set();
@@ -302,6 +306,68 @@ namespace RDA_NAMESPACE
                 Should -Throw -ExceptionType ([System.IO.InvalidDataException]) -PassThru
             $Thrown.Exception.Message | Should -BeExactly 'made-up failure'
         }
+
+        It 'hands back the warnings of the cmdlet, and its non-terminating errors without throwing, when asked for them' {
+            function Get-AzContext
+            {
+                @{ Name = 'made-up context' }
+            }
+            $Warnings = [System.Collections.Generic.List[object]]::new()
+            $Errors = [System.Collections.Generic.List[object]]::new()
+            $Answer = Invoke-RdaBoundedCommand -CommandName 'Get-RdaTestBoundedCall' -Parameters @{ Mode = 'Warn' } -TimeoutSeconds 30 -Warnings $Warnings
+            @($Answer).Count | Should -Be 1
+            @($Warnings | ForEach-Object { [string]$_ }) | Should -Be @('made-up warning')
+            { $null = Invoke-RdaBoundedCommand -CommandName 'Get-RdaTestBoundedCall' -Parameters @{ Mode = 'Fail' } -TimeoutSeconds 30 -Errors $Errors } | Should -Not -Throw
+            @($Errors).Count | Should -Be 1
+            [string]$Errors[0].Exception.Message | Should -BeExactly 'made-up failure'
+        }
+
+        It 'does not hand the Azure context to a cmdlet that changes it (-ChangesProcessContext)' {
+            function Get-AzContext
+            {
+                @{ Name = 'made-up context' }
+            }
+            $Answer = Invoke-RdaBoundedCommand -CommandName 'Get-RdaTestBoundedCall' -TimeoutSeconds 30 -ChangesProcessContext
+            $Answer.Context | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'writes its time limit with a dot, whatever the culture of the caller' {
+        $Saved = [cultureinfo]::CurrentCulture
+        try
+        {
+            [cultureinfo]::CurrentCulture = [cultureinfo]::GetCultureInfo('de-DE')
+            (0.5).ToString() | Should -Be '0,5' -Because 'this test needs a culture that writes a comma'
+            $Thrown = try { Invoke-RdaBoundedCommand -CommandName 'Wait-Event' -Parameters @{ SourceIdentifier = 'rda-culture-never-raised'; Timeout = 3 } -TimeoutSeconds 0.5 } catch { $_.Exception }
+        }
+        finally
+        {
+            [cultureinfo]::CurrentCulture = $Saved
+        }
+        $Thrown | Should -BeOfType ([System.TimeoutException])
+        $Thrown.Message | Should -BeExactly 'Wait-Event did not answer within 0.5 s'
+    }
+
+    It 'collects the warnings of a function run here, when asked for them' {
+        function Get-RdaTestWarns { [CmdletBinding()] [OutputType([string])] param() Write-Warning 'made-up warning'; 'answer' }
+        $Warnings = [System.Collections.Generic.List[object]]::new()
+        Invoke-RdaBoundedCommand -CommandName 'Get-RdaTestWarns' -TimeoutSeconds 1 -Warnings $Warnings | Should -Be 'answer'
+        @($Warnings | ForEach-Object { [string]$_ }) | Should -Be @('made-up warning')
+    }
+
+    It 'replaces the pools once 8 given-up calls are counted, and counts from 0 again' {
+        $null = Invoke-RdaBoundedCommand -CommandName 'Get-Random' -Parameters @{ Minimum = 1; Maximum = 2 } -TimeoutSeconds 30
+        $State = Get-RdaBoundedCallState
+        $Old = $State.Pools['Microsoft.PowerShell.Utility']
+        $Old | Should -Not -BeNullOrEmpty
+        $State.Abandoned = 8
+        $null = Invoke-RdaBoundedCommand -CommandName 'Get-Random' -Parameters @{ Minimum = 1; Maximum = 2 } -TimeoutSeconds 30
+        (Get-RdaBoundedCallState).Abandoned | Should -Be 0
+        [object]::ReferenceEquals((Get-RdaBoundedCallState).Pools['Microsoft.PowerShell.Utility'], $Old) | Should -BeFalse
+    }
+
+    It 'refuses a time limit that is not a positive number of seconds' -ForEach @(@{ Seconds = 0 }, @{ Seconds = -5 }) {
+        { Invoke-RdaBoundedCommand -CommandName 'Get-Random' -TimeoutSeconds $Seconds } | Should -Throw -ExceptionType ([System.Management.Automation.ParameterBindingException])
     }
 
     It 'runs the cmdlet here, without a limit, when RDA_BOUNDED_CALLS is 0' {
@@ -318,6 +384,22 @@ namespace RDA_NAMESPACE
         {
             $env:RDA_BOUNDED_CALLS = $Saved
         }
+    }
+}
+
+Describe 'Get-RdaCallTimeoutSeconds' {
+
+    It 'names <Seconds> s for a call of kind <Kind>' -ForEach @(
+        @{ Kind = 'Graph'; Seconds = 120 }
+        @{ Kind = 'Consumption'; Seconds = 180 }
+        @{ Kind = 'Collector'; Seconds = 300 }
+        @{ Kind = 'Probe'; Seconds = 15 }
+    ) {
+        Get-RdaCallTimeoutSeconds -Kind $Kind | Should -Be $Seconds
+    }
+
+    It 'refuses a kind it does not know' {
+        { Get-RdaCallTimeoutSeconds -Kind 'Other' } | Should -Throw -ExceptionType ([System.Management.Automation.ParameterBindingException])
     }
 }
 
@@ -531,6 +613,22 @@ Describe 'Wait-RdaNetworkRecovery' {
         Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { ([string]$Message).EndsWith('; pausing this run. No subscription attempt is counted.', [System.StringComparison]::OrdinalIgnoreCase) }
     }
 
+    It 'says in its first line that the call ran out of this tool''s own time limit, when that started the wait' {
+        Mock Test-RdaAzureEndpoint { [pscustomobject]@{ Ok = $false; Status = $null; Failure = 'DNS failed' } }
+        $Limit = [System.TimeoutException]::new('Get-AzSubscription did not answer within 2 s')
+        $Limit.Data['RdaBoundedTimeout'] = $true
+        $Limit.Data['RdaBoundedTimeoutSeconds'] = 2
+        $null = Wait-RdaNetworkRecovery -Activity 'a test call' -ScheduleSeconds @(30) -BudgetSeconds 60 -Exception $Limit
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { ([string]$Message).Contains('did not answer within 2 s (this tool''s time limit for the call)', [System.StringComparison]::Ordinal) }
+    }
+
+    It 'names the time it waited, as minutes and seconds, when it gives up' {
+        Mock Test-RdaAzureEndpoint { [pscustomobject]@{ Ok = $false; Status = $null; Failure = 'DNS failed' } }
+        Reset-RdaNetworkState
+        Wait-RdaNetworkRecovery -Activity 'a test call' -ScheduleSeconds @(30) -BudgetSeconds 60 | Should -BeFalse
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Error' -and ([string]$Message) -cmatch '^\[network\] Azure could not be reached for \d\d:\d\d; stopping safely\. Once Azure can be reached, run the command this run prints at its end to go on\.$' }
+    }
+
     # A caller (or its profile) may run under strict mode, where reading an
     # undefined variable throws. A fresh top-level run must still reach the
     # network wait, or the current subscription is counted as failed.
@@ -681,6 +779,53 @@ Describe 'Test-RdaAzureEndpoint' {
         $Probe = Test-RdaAzureEndpoint -Uri ('http://127.0.0.1:{0}/' -f [string]($Port)) -TimeoutSeconds 10 -NoProxy
         $Probe.Ok | Should -BeFalse
         $Probe.Failure | Should -MatchExactly 'TCP 443 failed|HTTPS failed'
+    }
+
+    It 'writes its time limit with a dot, whatever the culture of the caller' {
+        $Listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $Listener.Start()
+        $Saved = [cultureinfo]::CurrentCulture
+        try
+        {
+            [cultureinfo]::CurrentCulture = [cultureinfo]::GetCultureInfo('de-DE')
+            $Probe = Test-RdaAzureEndpoint -Uri ('http://127.0.0.1:{0}/' -f [string]($Listener.LocalEndpoint.Port)) -TimeoutSeconds 0.5 -NoProxy
+        }
+        finally
+        {
+            [cultureinfo]::CurrentCulture = $Saved
+            $Listener.Stop()
+        }
+        $Probe.Ok | Should -BeFalse
+        $Probe.Failure | Should -BeExactly 'no answer within 0.5 s'
+    }
+}
+
+Describe 'Reset-RdaNetworkState and Test-RdaNetworkDown' {
+
+    AfterEach {
+        Reset-RdaNetworkState
+    }
+
+    It 'clears the network mark and the stream marker' {
+        $Global:RdaNetworkDown = $true
+        $Global:RdaStreamProcess = $true
+        Test-RdaNetworkDown | Should -BeTrue
+        Reset-RdaNetworkState
+        Test-RdaNetworkDown | Should -BeFalse
+        $Global:RdaStreamProcess | Should -BeFalse
+    }
+
+    It 'reads as not down when nothing has set the mark, under strict mode' {
+        Remove-Variable -Name RdaNetworkDown -Scope Global -ErrorAction SilentlyContinue
+        try
+        {
+            Set-StrictMode -Version Latest
+            Test-RdaNetworkDown | Should -BeFalse
+        }
+        finally
+        {
+            Set-StrictMode -Off
+        }
     }
 }
 

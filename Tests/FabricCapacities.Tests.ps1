@@ -11,13 +11,18 @@ BeforeAll {
     # Get-ConsumptionWindow and ConvertFrom-ConsumptionWindowArgument, as ResourceInventory.ps1 loads them.
     $script:CommonFunctions = Join-Path $PSScriptRoot '../Functions/Common.Functions.ps1'
     . $script:CommonFunctions
+    # Only the stand-ins this file makes are removed in AfterAll, so a later test file in the same session
+    # reads the real command, not an empty stand-in.
+    $script:MadeStandIns = [System.Collections.Generic.List[string]]::new()
     if (-not (Get-Command -Name Invoke-AzRestMethod -ErrorAction SilentlyContinue))
     {
         function global:Invoke-AzRestMethod { param($Uri, $ResourceId, $Path, $Method) }
+        $script:MadeStandIns.Add('Invoke-AzRestMethod')
     }
     if (-not (Get-Command -Name Write-Log -ErrorAction SilentlyContinue))
     {
         function global:Write-Log { param([string]$Message, [string]$Severity, [switch]$NoConsole, [switch]$ToDebugLog) }
+        $script:MadeStandIns.Add('Write-Log')
     }
 
     $script:SubId = '00000000-1111-2222-3333-444444444444'
@@ -203,6 +208,7 @@ function Invoke-AzRestMethod { param(`$Uri, `$ResourceId, `$Path, `$Method) [psc
 
 AfterAll {
     Remove-Variable -Name FabricCapacitiesTest -Scope Global -ErrorAction SilentlyContinue
+    foreach ($Name in $script:MadeStandIns) { Remove-Item -LiteralPath "Function:\$Name" -ErrorAction SilentlyContinue }
 }
 
 Describe 'FabricCapacities collector' {

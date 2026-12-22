@@ -1,11 +1,12 @@
-# The AVD user count tests make stand-ins for Az and tool commands that the host may not have.
+# The AVD user count tests and the Fabric capacity tests make stand-ins for Az and tool commands
+# that the host may not have.
 # The test files run one after another in one session, so a stand-in left behind would hide the
 # real command from a later file (a later context switch test then reads an empty Get-AzContext).
-# This test runs each AVD user count test file that makes such stand-ins in a fresh session and
+# This test runs each of those test files that makes such stand-ins in a fresh session and
 # checks that the commands there are the same before and after.
 # Run with: Invoke-Pester ./Tests/AVDUsersStandIns.Tests.ps1 -Output Detailed
 
-Describe 'The AVD user count tests leave no stand-in command behind' {
+Describe 'The AVD user count and Fabric capacity tests leave no stand-in command behind' {
     It 'Get-AzContext, Invoke-AzRestMethod and Write-Log are the same commands after <TestFile> as before it' -ForEach @(
         # Tests/AVDUsers.Tests.ps1 loads the tool's own functions (Functions/Common.Functions.ps1), which stay in
         # the session as they do after every test file that loads them: there they are loaded first (PreloadCommon),
@@ -16,6 +17,9 @@ Describe 'The AVD user count tests leave no stand-in command behind' {
         # it and must leave it as it was, not put another one of the same length in its place. (Tests/AVDUsers.Tests.ps1
         # loads the tool's own Write-Log, which takes that place by design, so this case is on the other file.)
         @{ TestFile = 'Tests/AVDUsersKql.Tests.ps1'; PreloadCommon = $false; PreloadLog = $true }
+        # An empty Invoke-AzRestMethod left behind hides the real cmdlet, or a compiled one of that name
+        # in a later test file, and answers nothing in its place.
+        @{ TestFile = 'Tests/FabricCapacities.Tests.ps1'; PreloadCommon = $true; PreloadLog = $false }
     ) {
         $Root = Split-Path $PSScriptRoot -Parent
         $Child = @'

@@ -58,6 +58,25 @@ These failures do **not** start the network wait. Each keeps the retries its cal
 The failure is read from the error's type and code, which are the same on
 Windows, Linux and macOS. The message text is read only when the error carries no code.
 
+On PowerShell 7.0 to 7.3 (.NET Core 3.1 to .NET 7) a TLS handshake cut off by a
+lost link carries no code: it is read from the error's types and source, an
+[IOException](https://learn.microsoft.com/en-us/dotnet/api/system.io.ioexception)
+of the TLS layer inside the HTTP client's
+[HttpRequestException](https://learn.microsoft.com/en-us/dotnet/api/system.net.http.httprequestexception),
+with no
+[AuthenticationException](https://learn.microsoft.com/en-us/dotnet/api/system.security.authentication.authenticationexception)
+(a certificate, trust or protocol rule). On those versions an answer on the TLS
+port that is no TLS at all (for example a plain HTTP page of a captive portal)
+has the same form, so it starts the network wait too; on PowerShell 7.4 it is a
+TLS failure, which does not.
+
+Behind a proxy, a refusal by the proxy is an answer of the proxy, not a lost
+network, so it is not waited for: check that PowerShell reaches Azure through the
+proxy before a long run. The HTTP client takes the proxy from the `HTTPS_PROXY`,
+`HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` environment variables, or, when they are
+not set, from the user's proxy settings on Windows and the system's on macOS
+([HttpClient.DefaultProxy](https://learn.microsoft.com/en-us/dotnet/api/system.net.http.httpclient.defaultproxy)).
+
 ## Time limits on Azure calls
 
 Every Azure call the run makes, except a person's sign-in with
@@ -105,6 +124,19 @@ call's own retries.
 A Logs query of the AVD user counts shared by the pools of several
 subscriptions (a direct run) waits only while each of those subscriptions
 has a wait left, and each wait counts for each of them.
+
+A switch to a tenant that runs out of its time limit is left running, and it
+could still land later and move the run to that tenant. So when the switch has
+failed, the run waits up to 120 seconds more for it to end before it checks the
+context, and the log says so when it has not ended by then. Each usage page is
+read only after a check that the context is on its own subscription.
+
+The first time-limited call of each Az module in a process also starts the
+PowerShell runspaces that run those calls, and loads the module there. That start
+has its own time limit, equal to the call's, and the call's own limit counts from
+after it, so a first call can take about twice its limit. A start that has not
+ended within its limit is read as a call that ran out of time. When a module of
+the session does not load there, the log says so once, with the module's name.
 
 ## The ten-minute wait and its health checks
 
@@ -461,6 +493,18 @@ pwsh -NoProfile -File ./Run-AllSubscriptions.ps1 -TenantID "12345678-1234-1234-1
 - The health check proves only that Azure Resource Manager answers over HTTPS.
   It says nothing about access. A call that still fails after Azure answers uses
   its own retries.
+- The health check asks Azure Resource Manager only, not the host whose call
+  failed. Three kinds of call go to other hosts. When only that host cannot be
+  reached, the wait ends at its first check, and then:
+  - the Logs query of the AVD user counts (`api.loganalytics.io`) waits once for
+    that query, then uses its own retries (next point);
+  - a Microsoft Fabric API call (`api.fabric.microsoft.com`) is made again after
+    each wait until the cap of waits in
+    [Time limits on Azure calls](#time-limits-on-azure-calls) is reached; then
+    its capacity's row is `ApiUnavailable` at once (Fabric calls are tried again
+    only after a `429`);
+  - a batch metric request of `-UseMetricsBatch` (`metrics.monitor.azure.com`)
+    is made again until that cap is reached; then it uses its own retries.
 - The Logs query of the AVD user counts goes to another host than Azure Resource
   Manager, a host the health check does not ask. When such a query fails for the
   network again right after a wait that ended with Azure answering, that query
@@ -469,6 +513,9 @@ pwsh -NoProfile -File ./Run-AllSubscriptions.ps1 -TenantID "12345678-1234-1234-1
   query that only ran out of its time limit is not read as such a failure.
 - An outage that comes and goes can start more than one wait for the same call,
   up to the caps in [Time limits on Azure calls](#time-limits-on-azure-calls).
+- Each Azure call except the sign-in (above), and each wait for the network, has
+  a time limit, unless the calls' limits are turned off (below); the run as a
+  whole has none. A run that is slow, and not stuck, takes as long as its work.
 - The time limits can be turned off (below). A call on a dead connection can
   then wait without end.
 
