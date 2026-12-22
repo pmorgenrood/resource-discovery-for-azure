@@ -126,9 +126,9 @@ Describe 'Get-RdaObfuscationTokenPattern accepts each token -Obfuscate writes, a
     }
 
     It 'accepts the resource name token New-ObfuscatedNameToken writes for <Kind>' -ForEach @(
-        @{ Kind = 'a Databricks workspace'; Id = 'rg-demo/providers/microsoft.databricks/workspaces/ws-demo'; Name = 'ws-demo'; Shape = '^prod_databricks_' }
-        @{ Kind = 'a resource in an AKS mc_ group'; Id = 'mc_rg-demo_aks-demo_eastus/providers/microsoft.compute/disks/disk-demo'; Name = 'disk-demo'; Shape = '^prod_aks_' }
-        @{ Kind = 'a scale set'; Id = 'rg-demo/providers/microsoft.compute/virtualmachinescalesets/vmss-demo'; Name = 'vmss-demo'; Shape = '^prod_vmss_' }
+        @{ Kind = 'a Databricks workspace'; Id = 'rg-demo/providers/microsoft.databricks/workspaces/ws-demo'; Name = 'ws-demo'; Shape = '^nonprod_databricks_' }
+        @{ Kind = 'a resource in an AKS mc_ group'; Id = 'mc_rg-demo_aks-demo_eastus/providers/microsoft.compute/disks/disk-demo'; Name = 'disk-demo'; Shape = '^nonprod_aks_' }
+        @{ Kind = 'a scale set'; Id = 'rg-demo/providers/microsoft.compute/virtualmachinescalesets/vmss-demo'; Name = 'vmss-demo'; Shape = '^nonprod_vmss_' }
         @{ Kind = 'a non-production VM'; Id = 'rg-demo/providers/microsoft.compute/virtualmachines/vm-test-demo'; Name = 'vm-test-demo'; Shape = '^nonprod_[0-9a-f]{8}-' }
     ) {
         $Token = New-ObfuscatedNameToken -ResourceId "$script:Base/$Id" -Name $Name

@@ -100,10 +100,15 @@ The **prefix preserves the production / non-production signal** so the report
 is still useful for environment-level analysis without revealing names. A value
 is classified `nonprod_` when its source name matches either:
 
-- the word-boundary set `dev | test | qa | tst | development | non-prod | uat | nonprod`, or
-- a leading/segment hint like `d-`, `t-`, `s-` (regex `(^|-)([dts])-`).
+- one of the words `dev | test | qa | tst | development | non-prod | uat | nonprod | np | stg | staging | sandbox | sbx | demo | perf`
+  as a whole word, in any letter case: a word ends at the start or end of the name or at any
+  character that is not a letter or a digit, so `_` splits words as `-` does
+  (`web_dev_01`, `app-np-02`, `Demo Subscription`), or
+- a leading/segment hint like `d-`, `t-`, `s-`, with `_` in place of either `-`
+  (regex `(^|[-_])([dts])[-_]`).
 
-Otherwise it is `prod_`. The classification is computed independently per class:
+Otherwise it is `prod_`. `dr` is not one of the words, so a disaster recovery copy
+(`dr-site-01`) is `prod_`. The classification is computed independently per class:
 
 - Resource ID / Name prefix is derived from the **resource name**.
 - Subscription token prefix is derived from the **subscription name**.
