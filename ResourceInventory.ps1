@@ -2923,7 +2923,14 @@ function ExecuteInventoryProcessing()
                         $NewUsageDataExport.Add($UsageDataExport[$Item]) | Out-Null
                     }
 
-                    $NewUsageDataExport | Select-Object InstanceData, MeterCategory, MeterId, MeterName, MeterRegion, MeterSubCategory, Quantity, Unit, UsageStartTime, UsageEndTime, ResourceId, ResourceLocation, ConsumptionMeter, ReservationId, ReservationOrderId | Export-Csv -LiteralPath $Global:ConsumptionFileCsv -Encoding utf8 -Append -NoTypeInformation
+                    # No -NoTypeInformation: no #TYPE line is the default from PowerShell 6 on, and
+                    # PowerShell 7.7 warns that the switch is obsolete each time it is used, which
+                    # here is once per page.
+                    # https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/export-csv
+                    # (no #TYPE line by default) and
+                    # https://learn.microsoft.com/en-us/powershell/scripting/whats-new/what-s-new-in-powershell-77
+                    # (7.7 marks -NoTypeInformation as an obsolete no-op on the Csv cmdlets).
+                    $NewUsageDataExport | Select-Object InstanceData, MeterCategory, MeterId, MeterName, MeterRegion, MeterSubCategory, Quantity, Unit, UsageStartTime, UsageEndTime, ResourceId, ResourceLocation, ConsumptionMeter, ReservationId, ReservationOrderId | Export-Csv -LiteralPath $Global:ConsumptionFileCsv -Encoding utf8 -Append
                     # Rows written to the consumption file: a -ResourceGroup run leaves out the
                     # other resource groups' rows, and a page that fails part-way writes none.
                     $ConsumptionRecordsThisSub += $NewUsageDataExport.Count
