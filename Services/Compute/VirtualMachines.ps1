@@ -113,7 +113,21 @@ If ($Task -eq 'Processing')
 
             $PowerState = if ($null -ne $Data.extended.instanceView.powerState.displayStatus) { $Data.extended.instanceView.powerState.displayStatus } else { 'vm unknown' }
 
-            $Tags = if (![string]::IsNullOrEmpty($vm.tags.psobject.properties)) { $vm.tags.psobject.properties | Select-Object Name, Value } else { $null }
+            # Tags sorted by name, case ignored (then by exact case), compared by their characters, so the same tags
+            # give the same Tags field on every run and every host culture: Resource Graph can send them in another
+            # order on another run. A VM with one tag keeps one object, not a list.
+            $Tags = if (![string]::IsNullOrEmpty($vm.tags.psobject.properties))
+            {
+                $TagList = [System.Collections.Generic.List[object]]::new()
+                foreach ($TagProperty in $vm.tags.psobject.properties) { $TagList.Add(($TagProperty | Select-Object Name, Value)) }
+                $TagList.Sort([System.Comparison[object]] {
+                        param($Left, $Right)
+                        $Order = [string]::Compare([string]$Left.Name, [string]$Right.Name, [System.StringComparison]::OrdinalIgnoreCase)
+                        if ($Order -ne 0) { $Order } else { [string]::CompareOrdinal([string]$Left.Name, [string]$Right.Name) }
+                    })
+                foreach ($Tag in $TagList) { $Tag }
+            }
+            else { $null }
 
             $ObfuscatedId = if (![string]::IsNullOrEmpty($Data.virtualMachineScaleSet.id)) { if ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0) { if ($ResourceIdDictionary.ContainsKey($Data.virtualMachineScaleSet.id)) { $ResourceIdDictionary[$Data.virtualMachineScaleSet.id] } else { 'obfuscated' } } else { $Data.virtualMachineScaleSet.id } } else { $null }
 
