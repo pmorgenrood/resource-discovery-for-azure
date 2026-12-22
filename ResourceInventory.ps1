@@ -278,7 +278,8 @@ function Get-ObfuscatedResourceId
         $Masked.Add($Segment)
         if ($i + 1 -ge $Parts.Count) { break }
         $Next = $Parts[$i + 1]
-        if ($i -eq 3 -and $Segment -ieq 'resourcegroups')
+        # An empty group stays empty (the branch below), as the shape check reads it.
+        if ($i -eq 3 -and $Segment -ieq 'resourcegroups' -and $Next -ne '')
         {
             if (-not $Global:ObfuscationResourceGroupTokens.ContainsKey($Next)) { $Global:ObfuscationResourceGroupTokens[$Next] = (Get-ObfuscationPrefix $Next) + [guid]::NewGuid().ToString() }
             $Masked.Add($Global:ObfuscationResourceGroupTokens[$Next])
@@ -1935,7 +1936,7 @@ Function RunInventorySetup()
                 while ($i + 1 -lt $RealParts.Count)
                 {
                     $Next = $RealParts[$i + 1]
-                    if ($i -eq 3 -and $RealParts[1] -ieq 'subscriptions' -and $RealParts[$i] -ieq 'resourcegroups') { $Slots.Add([pscustomobject]@{ Kind = 'rg'; Real = $Next; Token = $MaskedParts[$i + 1] }) }
+                    if ($i -eq 3 -and $RealParts[1] -ieq 'subscriptions' -and $RealParts[$i] -ieq 'resourcegroups' -and $Next -ne '') { $Slots.Add([pscustomobject]@{ Kind = 'rg'; Real = $Next; Token = $MaskedParts[$i + 1] }) }
                     elseif (-not ($RealParts[$i] -ieq 'providers' -or [string]::IsNullOrEmpty($Next) -or $Next -eq '$system')) { $Slots.Add([pscustomobject]@{ Kind = 'name'; Real = ($RealParts[0..($i + 1)] -join '/'); Token = $MaskedParts[$i + 1] }) }
                     $i += 2
                 }
