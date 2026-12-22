@@ -74,7 +74,7 @@ BeforeAll {
     $script:ClearedNotClean = 'Resume state cleared, but not a clean run: a save of the resume state failed in this run (see the WARNING above).'
     # {0}: the resume state file's name; {1}: the per-stream state files' names.
     $script:KeptReadAgain = 'WARNING: The resume state file {0} could not be written or read back with every record of the per-stream state files this run read at startup, so they are kept and a later -Resume reads them again: {1}'
-    $script:KeptNotRead = 'WARNING: The resume state file {0} could not be written or read back with every record of the per-stream state files this run read at startup, so they are kept: {1}. The resume state file does not hold this run''s id, so a later run does not read them and may not see what this run completed or failed. Once the file can be written, start the next run with -Fresh.'
+    $script:KeptNotRead = 'WARNING: The resume state file {0} could not be written or read back with every record of the per-stream state files this run read at startup, so they are kept: {1}. The resume state file does not hold this run''s id. When an earlier run''s resume state file is there, a later run that continues that run does not use them and moves them aside, so it may not see what this run completed or failed. Once the file can be written, start the next run with -Fresh.'
 
     function script:New-CaseHome
     {
@@ -304,21 +304,27 @@ function global:Add-Type
         $R8.ExitLines | Should -Be @($script:CleanLine) -Because $R8.Why
     }
 
-    It 'a run with one stream whose last save fails clears the state, removes the per-stream state file another run wrote while it ran, and ends with exit code 2 without calling itself clean' {
+    It 'a run with one stream whose last save fails clears the state, moves aside the per-stream state file another run wrote while it ran, and ends with exit code 2 without calling itself clean' {
         $CaseHome = script:New-CaseHome
         $Three = @('A', 'B', 'C')
         $Folder = (Get-ResumeStatePath -InventoryRoot (Join-Path $CaseHome 'InventoryReports') -Tenant $script:Tenant) + '.tmp'
         # Run 1 collects three, one after another. Another run writes its per-stream state file while Sub B is
         # collected. The folder appears while Sub C, the last one, is collected: the save of its result fails,
         # and no save follows. Nothing else went wrong, so the run clears the state it could not save, and
-        # handles the files of the state as at a clean end: the file of the other run goes too.
+        # handles the files of the state as at a clean end: the file of the other run is moved aside, whole.
         $R1 = script:Invoke-Step -CaseHome $CaseHome -Names $Three -Streams 1 -Scenario @{ OtherRunFileIds = @('B'); BlockIds = @('C') }
         $R1.ExitCode | Should -Be 2 -Because $R1.Why
         $R1.Collected | Should -Be $Three -Because $R1.Why
         $R1.Reports | Should -Be $Three -Because $R1.Why
         $R1.Text | Should -Contain $script:ClearedNotClean -Because $R1.Why
         @(script:Get-CleanWords $R1) | Should -BeNullOrEmpty -Because 'a run that ends 2 for a failed save does not call itself clean'
-        @($R1.Text | Where-Object { $_ -like 'Removed the per-stream state files*' }) | Should -Be @(('Removed the per-stream state files {0}, which another run wrote and no run can resume.' -f $script:OtherLeaf)) -Because $R1.Why
+        # The file of the other run is renamed in place to <name>.other-run-<UTC time>, and the run says so.
+        $Aside = @(Get-ChildItem -LiteralPath (Join-Path $CaseHome 'InventoryReports') -File -Force | Where-Object { $_.Name -like ($script:OtherLeaf + '.other-run-*') })
+        $Aside.Count | Should -Be 1 -Because $R1.Why
+        $Aside[0].Name | Should -Match ('^' + [regex]::Escape($script:OtherLeaf) + '\.other-run-\d{8}-\d{6}(-\d+)?$')
+        (Get-Content -LiteralPath $Aside[0].FullName -Raw | ConvertFrom-Json).RunId | Should -Be 'another-run' -Because 'the file is the other run''s, kept as that run wrote it'
+        $R1.Text | Should -Contain 'Per-stream state files of another run were in this folder. This run does not use them: not their completed subscriptions, not their reports and not their retry counts.' -Because $R1.Why
+        @($R1.Text | Where-Object { $_ -like '* was moved aside to *' }) | Should -Be @(('  {0} was moved aside to {1}, kept for inspection; no run reads it again.' -f $script:OtherLeaf, $Aside[0].Name)) -Because $R1.Why
         @($R1.Text | Where-Object { $_ -like 'The per-stream state files * were written by another run*' }) | Should -BeNullOrEmpty -Because $R1.Why
         $R1.Text | Should -Not -Contain $script:Banner -Because 'the resume state file is gone by then'
         $R1.ExitLines | Should -Be @($script:SaveOwn) -Because $R1.Why
@@ -639,7 +645,7 @@ Describe 'The warning for per-stream state files a run read at its start and kee
         Test-Path -LiteralPath $script:StreamFile.FullName -PathType Leaf | Should -BeTrue
     }
 
-    It 'says that a later run does not read them when a resume state file is there that holds another run''s id' {
+    It 'says that a later run that continues the run of that file does not use them and moves them aside when a resume state file is there that holds another run''s id' {
         Set-Content -LiteralPath $script:State -Value '{"TenantID":"t","CompletedSubscriptionIds":[],"FailedAttempts":[],"RunId":"run-0"}' -Encoding utf8
         $R = script:Invoke-Cleanup
         $R.Said | Should -Be @(($script:KeptNotRead -f '.resume-state-000000000000.json', '.resume-state-000000000000-stream-0.json'))
