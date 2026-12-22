@@ -153,7 +153,7 @@ Describe 'New-RdaAllSubHtmlSummary aggregate report' {
 
         New-RdaAllSubHtmlSummary -RunOutputDirectory $Run -HtmlFile $Out -CollectorFailures @($Partial) | Out-Null
         $Html = Get-Content -Path $Out -Raw
-        $Html | Should -Match '<b>1 collector\(s\) partly collected</b> in 1 subscription\(s\) across the run \(collectors that could not read all of their rows after their retries: throttling, a timeout, a server error or a partial answer; the rows they read are in the inventory files of the reports\)\.'
+        $Html | Should -Match '<b>1 collector\(s\) partly collected</b> in 1 subscription\(s\) across the run \(collectors that could not read all of their rows after their retries \(throttling, a timeout, a server error or a partial answer\), or that wrote errors that did not stop them; the rows they read are in the inventory files of the reports\)\.'
         $Html | Should -Not -Match 'resource types in the report'
         $Html | Should -Not -Match 'threw during collection'
         $Html | Should -Not -MatchExactly 'MISSING'

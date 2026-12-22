@@ -131,7 +131,8 @@ Symptom: the run summary shows a collector failure for a subscription; that
 service's key is present but **empty** in the report. A collector named
 **partly collected** (for example the AVD user counts, after their retries)
 did not fail outright: its key holds the rows it read, and the same recipe
-collects it again.
+collects it again. A collector is also named partly collected when it wrote
+errors that did not stop it.
 
 ```powershell
 # 1. Re-collect just that service, seeded from the original dictionary

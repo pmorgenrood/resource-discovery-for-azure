@@ -125,12 +125,12 @@ Describe 'Collector-failure banner in the HTML report' {
     It 'names a collector that wrote some of its rows as partly collected, never as missing' {
         $R = Invoke-Summary -CollectorFailures @(New-PartialFailure -Module 'AVDUsers') -Inventory $script:InventoryWithAvdUsers
 
-        $R.Html | Should -Match '<b>Partly collected:</b> 1 collector\(s\) could not read all of their rows after their retries \(throttling, a timeout, a server error or a partial answer\): <code>AVDUsers</code>\. The rows they read are in the inventory file of this report \(Inventory_\*\.json\); collect the subscription again for the rest\.'
+        $R.Html | Should -Match '<b>Partly collected:</b> 1 collector\(s\) could not read all of their rows after their retries \(throttling, a timeout, a server error or a partial answer\), or wrote errors that did not stop them: <code>AVDUsers</code>\. The rows they read are in the inventory file of this report \(Inventory_\*\.json\); collect the subscription again for the rest\.'
         $R.Html | Should -Not -Match 'Incomplete collection'
         $R.Html | Should -Not -MatchExactly 'MISSING'
         $R.Html | Should -Match '<span class="incomplete-note">'
         ($R.Console | Where-Object { $_ -cmatch 'MISSING|missing because' }) | Should -BeNullOrEmpty
-        $R.Console[-1] | Should -Be '  Collection INCOMPLETE: 1 collector(s) partly collected (the rows they read are in the inventory file, the rest were not read after their retries): AVDUsers'
+        $R.Console[-1] | Should -Be '  Collection INCOMPLETE: 1 collector(s) partly collected (the rows they read are in the inventory file; the rest were not read after their retries, or the collector wrote errors that did not stop it): AVDUsers'
     }
 
     It 'says the rows a partly collected collector read are in the inventory file, since this page does not show them' {
@@ -148,9 +148,9 @@ Describe 'Collector-failure banner in the HTML report' {
         $R = Invoke-Summary -CollectorFailures @((New-Failure -Module 'VMSS'), (New-PartialFailure -Module 'AVDUsers')) -Inventory $script:InventoryWithAvdUsers
 
         $R.Html | Should -Match '<b>Incomplete collection:</b> 1 resource type\(s\) could not be collected and are MISSING from this report - not empty because there are none, but because the collector errored: <code>VMSS</code>\.'
-        $R.Html | Should -Match '<b>Partly collected:</b> 1 collector\(s\) could not read all of their rows after their retries \(throttling, a timeout, a server error or a partial answer\): <code>AVDUsers</code>\. The rows they read are in the inventory file of this report \(Inventory_\*\.json\); collect the subscription again for the rest\.'
+        $R.Html | Should -Match '<b>Partly collected:</b> 1 collector\(s\) could not read all of their rows after their retries \(throttling, a timeout, a server error or a partial answer\), or wrote errors that did not stop them: <code>AVDUsers</code>\. The rows they read are in the inventory file of this report \(Inventory_\*\.json\); collect the subscription again for the rest\.'
         $R.Console[-2] | Should -Be '  Collection INCOMPLETE: 1 resource type(s) missing because the collector errored: VMSS'
-        $R.Console[-1] | Should -Be '  Collection INCOMPLETE: 1 collector(s) partly collected (the rows they read are in the inventory file, the rest were not read after their retries): AVDUsers'
+        $R.Console[-1] | Should -Be '  Collection INCOMPLETE: 1 collector(s) partly collected (the rows they read are in the inventory file; the rest were not read after their retries, or the collector wrote errors that did not stop it): AVDUsers'
     }
 
     It 'renders no banner when -CollectorFailures is omitted' {
@@ -168,6 +168,39 @@ Describe 'Collector-failure banner in the HTML report' {
         $NullOnly = Invoke-Summary -CollectorFailures @($null)
         $NullOnly.Html | Should -Not -Match 'Incomplete collection'
         $NullOnly.Html | Should -Not -Match '<span class="incomplete-note">'
+    }
+}
+
+Describe 'The partly collected banner, as the offline masker reads it' {
+    # Protect-RdaReport.ps1 reads the collectors a page names as partly collected from this banner
+    # (Get-RdaPagePartialCollector, lifted from Functions/OfflineObfuscation.Functions.ps1). It reads the words
+    # this page writes, and those of a report written before the banner named errors that did not stop a
+    # collector, so such a report still masks.
+    BeforeAll {
+        $Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../Functions/OfflineObfuscation.Functions.ps1'), [ref]$null, [ref]$null)
+        $Fn = @($Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $N.Name -eq 'Get-RdaPagePartialCollector' }, $true))
+        $Fn | Should -HaveCount 1
+        . ([scriptblock]::Create($Fn[0].Extent.Text))
+        $script:OldBanner = '<div class="coverage-banner"><span class="coverage-icon">&#9888;</span><div><b>Partly collected:</b> 1 collector(s) could not read all of their rows after their retries (throttling, a timeout, a server error or a partial answer): <code>AVDUsers</code>. The rows they read are in the inventory file of this report (Inventory_*.json); collect the subscription again for the rest.</div></div>'
+        $script:NewBanner = '<div class="coverage-banner"><span class="coverage-icon">&#9888;</span><div><b>Partly collected:</b> 1 collector(s) could not read all of their rows after their retries (throttling, a timeout, a server error or a partial answer), or wrote errors that did not stop them: <code>AVDUsers</code>. The rows they read are in the inventory file of this report (Inventory_*.json); collect the subscription again for the rest.</div></div>'
+    }
+
+    It 'reads the banner in the words this page writes' {
+        $R = Invoke-Summary -CollectorFailures @(New-PartialFailure -Module 'AVDUsers') -Inventory $script:InventoryWithAvdUsers
+        $R.Html.Contains($script:NewBanner, [System.StringComparison]::Ordinal) | Should -BeTrue
+        @(Get-RdaPagePartialCollector -Html $R.Html) | Should -Be @('AVDUsers')
+        @(Get-RdaPagePartialCollector -Html ('<html><body>' + $script:NewBanner + '</body></html>')) | Should -Be @('AVDUsers')
+    }
+
+    It 'reads the banner in the words of a report written before' {
+        @(Get-RdaPagePartialCollector -Html ('<html><body>' + $script:OldBanner + '</body></html>')) | Should -Be @('AVDUsers')
+    }
+
+    It 'refuses either banner cut short' {
+        foreach ($Banner in $script:OldBanner, $script:NewBanner)
+        {
+            { Get-RdaPagePartialCollector -Html ($Banner -replace '\. The rows they read.*?</div></div>', '') } | Should -Throw '*banner is cut off*'
+        }
     }
 }
 

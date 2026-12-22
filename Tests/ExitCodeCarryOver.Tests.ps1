@@ -38,6 +38,9 @@
 # RunSummary.log: under pwsh -File the wrapper's $Subscriptions is the global
 # one, which ResourceInventory.ps1 replaces with every subscription of the tenant.
 #
+# One run has a collector that writes an error that does not stop it: its
+# subscription completes, stays on the retry list, and the run exits 4.
+#
 # Run with: Invoke-Pester ./Tests/ExitCodeCarryOver.Tests.ps1 -Output Detailed
 # =============================================================================
 
@@ -483,13 +486,21 @@ if ($FailSub.Count -gt 0)
 '@
         # A collector, in the copy only, that fails for the scenario's
         # CollectorFailSub, so that subscription's run records a collector
-        # failure and still writes its report.
+        # failure and still writes its report. For CollectorPartialSub it
+        # writes an error that does not stop it, so that subscription's run
+        # names it partly collected.
         @'
 param($Sub, $Resources, $Task, $ResourceIdDictionary)
-$CollectorFailSub = (Get-Content -LiteralPath $env:RDA_STANDIN_AZURE -Raw | ConvertFrom-Json).CollectorFailSub
+$StandInCollectorScenario = Get-Content -LiteralPath $env:RDA_STANDIN_AZURE -Raw | ConvertFrom-Json
+$CollectorFailSub = $StandInCollectorScenario.CollectorFailSub
 if ($Task -eq 'Processing' -and $CollectorFailSub -and @($Resources | Where-Object { $_.subscriptionId -eq $CollectorFailSub }).Count -gt 0)
 {
     throw 'stand-in: this collector failed'
+}
+$CollectorPartialSub = $StandInCollectorScenario.CollectorPartialSub
+if ($Task -eq 'Processing' -and $CollectorPartialSub -and @($Resources | Where-Object { $_.subscriptionId -eq $CollectorPartialSub }).Count -gt 0)
+{
+    Write-Error 'stand-in: an error that does not stop this collector'
 }
 '@ | Set-Content -LiteralPath (Join-Path $script:Tool 'Services/Networking/StandInCollector.ps1') -Encoding utf8
 
@@ -559,7 +570,7 @@ function Get-UsageAggregates
         # value, as when a native command failed at the prompt before the run.
         function script:Invoke-CarryOverRun
         {
-            param([object[]]$Subs, [string[]]$FailSub = @(), [int]$Streams = 1, [int]$PriorExitCode = -1, [string]$CollectorFailSub = '', [switch]$CorruptStreamSummary, [string]$StreamSummaryJson = '', [switch]$MissingStreamSummary, [string]$Stream1SummaryJson = '', [switch]$Resume, [string[]]$Stream0Completed = @(), [switch]$RemoveRoot, [string]$StaleStreamSummaryJson = '', [switch]$StreamSummaryFolderBeforeRun, [string]$ImportFailStream = '', [switch]$NarrationFail, [switch]$VerboseFail, [switch]$FailuresLogFail, [switch]$OtherRun, [switch]$PinnedCompute, [switch]$StreamNarrationFail, [switch]$ResumeRemoveFail, [switch]$ConsumptionPageFail, [switch]$MetricsTokenFail, [switch]$ResumeFailedOnly, [object]$SeedState = $null, [string]$ReuseHome = '', [switch]$ConsumptionTokenFail, [switch]$StreamStateBlocked, [switch]$UnifiedStateBlocked, [string[]]$Stream1Failed = @(), [string[]]$Stream7FailedUnreadable = @(), [switch]$UnifiedStateUnreadable, [string]$HomeName = 'home', [switch]$StandInInventory, [switch]$Stream7Unparseable, [string[]]$Stream7LockedDuringRun = @(), [switch]$SummaryStateBlocked, [switch]$ResumeRemoveSoftFail, [switch]$BracketTool, [switch]$SnapshotPartialFail, [switch]$Stream0Unparseable, [string]$Stream1StateJson = '', [switch]$Fresh, [string]$GoneBy = '', [string]$GoneSub = '', [switch]$CarryStopStateBlocked, [switch]$StreamFileStuck, [switch]$StreamFileRewriteBlocked, [switch]$GoneAfterProbe, [string[]]$NoRoleSub = @(), [string]$FinalSaveFailSub = '')
+            param([object[]]$Subs, [string[]]$FailSub = @(), [int]$Streams = 1, [int]$PriorExitCode = -1, [string]$CollectorFailSub = '', [string]$CollectorPartialSub = '', [switch]$CorruptStreamSummary, [string]$StreamSummaryJson = '', [switch]$MissingStreamSummary, [string]$Stream1SummaryJson = '', [switch]$Resume, [string[]]$Stream0Completed = @(), [switch]$RemoveRoot, [string]$StaleStreamSummaryJson = '', [switch]$StreamSummaryFolderBeforeRun, [string]$ImportFailStream = '', [switch]$NarrationFail, [switch]$VerboseFail, [switch]$FailuresLogFail, [switch]$OtherRun, [switch]$PinnedCompute, [switch]$StreamNarrationFail, [switch]$ResumeRemoveFail, [switch]$ConsumptionPageFail, [switch]$MetricsTokenFail, [switch]$ResumeFailedOnly, [object]$SeedState = $null, [string]$ReuseHome = '', [switch]$ConsumptionTokenFail, [switch]$StreamStateBlocked, [switch]$UnifiedStateBlocked, [string[]]$Stream1Failed = @(), [string[]]$Stream7FailedUnreadable = @(), [switch]$UnifiedStateUnreadable, [string]$HomeName = 'home', [switch]$StandInInventory, [switch]$Stream7Unparseable, [string[]]$Stream7LockedDuringRun = @(), [switch]$SummaryStateBlocked, [switch]$ResumeRemoveSoftFail, [switch]$BracketTool, [switch]$SnapshotPartialFail, [switch]$Stream0Unparseable, [string]$Stream1StateJson = '', [switch]$Fresh, [string]$GoneBy = '', [string]$GoneSub = '', [switch]$CarryStopStateBlocked, [switch]$StreamFileStuck, [switch]$StreamFileRewriteBlocked, [switch]$GoneAfterProbe, [string[]]$NoRoleSub = @(), [string]$FinalSaveFailSub = '')
             $CaseDir = Join-Path $script:WorkDir ([guid]::NewGuid().ToString('N').Substring(0, 8))
             # ReuseHome: the next run on the same machine, with the resume
             # state the run before left.
@@ -739,7 +750,7 @@ function Get-UsageAggregates
             }
             $RunWrapper = Join-Path $RunTool 'Run-AllSubscriptions.ps1'
             $Scenario = Join-Path $CaseDir 'scenario.json'
-            [pscustomobject]@{ Tenant = $script:Tenant; Subscriptions = @($Subs); FailSub = @($FailSub); CollectorFailSub = $CollectorFailSub; RemoveRoot = [bool]$RemoveRoot; Plant = @($Plant); ImportFailStream = $ImportFailStream; NarrationFail = [bool]$NarrationFail; VerboseFail = [bool]$VerboseFail; FailuresLogFail = [bool]$FailuresLogFail; StreamNarrationFail = [bool]$StreamNarrationFail; ResumeRemoveFail = [bool]$ResumeRemoveFail; ResumeRemoveSoftFail = [bool]$ResumeRemoveSoftFail; SummaryFolderAtStart = [bool]$StreamSummaryFolderBeforeRun; ConsumptionPageFail = [bool]$ConsumptionPageFail; MetricsTokenFail = [bool]$MetricsTokenFail; ConsumptionTokenFail = [bool]$ConsumptionTokenFail; UnifiedStateOnce = [bool]$UnifiedStateBlocked; SummaryStateFail = [bool]$SummaryStateBlocked; SnapshotPartialFail = [bool]$SnapshotPartialFail; GoneBy = $GoneBy; GoneSub = $GoneSub; CarryStopStateBlocked = [bool]$CarryStopStateBlocked; StreamFileStuck = [bool]$StreamFileStuck; GoneAfterProbe = [bool]$GoneAfterProbe; NoRoleSub = @($NoRoleSub); FinalSaveFailSub = $FinalSaveFailSub } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Scenario -Encoding utf8
+            [pscustomobject]@{ Tenant = $script:Tenant; Subscriptions = @($Subs); FailSub = @($FailSub); CollectorFailSub = $CollectorFailSub; CollectorPartialSub = $CollectorPartialSub; RemoveRoot = [bool]$RemoveRoot; Plant = @($Plant); ImportFailStream = $ImportFailStream; NarrationFail = [bool]$NarrationFail; VerboseFail = [bool]$VerboseFail; FailuresLogFail = [bool]$FailuresLogFail; StreamNarrationFail = [bool]$StreamNarrationFail; ResumeRemoveFail = [bool]$ResumeRemoveFail; ResumeRemoveSoftFail = [bool]$ResumeRemoveSoftFail; SummaryFolderAtStart = [bool]$StreamSummaryFolderBeforeRun; ConsumptionPageFail = [bool]$ConsumptionPageFail; MetricsTokenFail = [bool]$MetricsTokenFail; ConsumptionTokenFail = [bool]$ConsumptionTokenFail; UnifiedStateOnce = [bool]$UnifiedStateBlocked; SummaryStateFail = [bool]$SummaryStateBlocked; SnapshotPartialFail = [bool]$SnapshotPartialFail; GoneBy = $GoneBy; GoneSub = $GoneSub; CarryStopStateBlocked = [bool]$CarryStopStateBlocked; StreamFileStuck = [bool]$StreamFileStuck; GoneAfterProbe = [bool]$GoneAfterProbe; NoRoleSub = @($NoRoleSub); FinalSaveFailSub = $FinalSaveFailSub } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Scenario -Encoding utf8
 
             # ConsumptionPageFail runs the consumption phase (see
             # Get-UsageAggregates in the stand-in), MetricsTokenFail the
@@ -941,6 +952,16 @@ function Get-UsageAggregates
         $Run.Console | Should -Match ([regex]::Escape($Hidden))
         $Run.RunSummary | Should -Match ([regex]::Escape($Made))
         $Run.RunSummary | Should -Match ([regex]::Escape($Hidden))
+    }
+
+    It 'sequential: a collector that writes an error that does not stop it keeps its subscription on the retry list, and the run exits 4' {
+        $Run = Invoke-CarryOverRun -Subs @($script:SubA, $script:SubB) -CollectorPartialSub $script:SubB.Id
+        $Run.ExitCode | Should -Be 4 -Because $Run.Console
+        $Run.Console | Should -Match 'Completed subscription: Sub B'
+        $Run.Console | Should -Not -Match 'ERROR processing subscription' -Because $Run.Console
+        $Run.Console | Should -Match ([regex]::Escape('StandInCollector (partly collected): 1 error(s) did not stop it; the first: stand-in: an error that does not stop this collector.'))
+        $Run.FailedIds | Should -Be @($script:SubB.Id)
+        $Run.ZipCount | Should -Be 1 -Because 'both reports are consolidated'
     }
 
     It 'sequential: exit 2 when every subscription failed says no consolidated zip was made' {

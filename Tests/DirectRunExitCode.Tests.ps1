@@ -13,8 +13,17 @@
 # subscription, and the wrapper reports collector failures through its own
 # exit code.
 #
+# A collector can also write errors that do not stop it (a cmdlet that finds
+# nothing, a Write-Error) and still return rows. The script's error preference
+# is SilentlyContinue, so such an error shows nowhere unless the collector loop
+# reads it: the run names that collector as partly collected in the report, the
+# log and the diagnostics log, keeps its rows, and exits 4. Errors a collector
+# hides itself (-ErrorAction SilentlyContinue or Ignore, or its own try/catch)
+# stay hidden.
+#
 # This test is SELF-CONTAINED: it copies the script and its folders to a temp
-# dir, adds small collectors there (one returns a record, the others throw),
+# dir, adds small collectors there (one returns a record, the others throw or
+# write errors),
 # and runs the REAL ResourceInventory.ps1 in a child pwsh with -SkipMetrics
 # -SkipConsumption and offline stand-ins for the Azure CLI and Az calls the
 # run makes. No live Azure. Generic names and the documentation placeholder
@@ -48,6 +57,36 @@ if ($Task -eq 'Processing')
 param($Sub, $Resources, $Task, $ResourceIdDictionary)
 if ($Task -eq 'Processing') { throw 'stand-in collector error' }
 '@ | Set-Content -Path (Join-Path $StandInServices 'StandInFailing.ps1') -Encoding utf8
+    # Writes a Get-Item miss and a Write-Error for its one resource, neither of
+    # which stops it, and returns the resource's row.
+    @'
+param($Sub, $Resources, $Task, $ResourceIdDictionary)
+if ($Task -eq 'Processing')
+{
+    foreach ($1 in $Resources)
+    {
+        $Missing = Join-Path ([System.IO.Path]::GetTempPath()) ('standin-missing-' + [guid]::NewGuid().ToString('N'))
+        $Found = Get-Item -LiteralPath $Missing
+        Write-Error 'stand-in error that does not stop the collector'
+        @{ 'ID' = $1.id; 'Name' = $1.name; 'Location' = $1.location; 'Found' = [bool]$Found }
+    }
+}
+'@ | Set-Content -Path (Join-Path $StandInServices 'StandInPartial.ps1') -Encoding utf8
+    # The same misses, each hidden by the collector itself.
+    @'
+param($Sub, $Resources, $Task, $ResourceIdDictionary)
+if ($Task -eq 'Processing')
+{
+    foreach ($1 in $Resources)
+    {
+        $Missing = Join-Path ([System.IO.Path]::GetTempPath()) ('standin-missing-' + [guid]::NewGuid().ToString('N'))
+        $null = Get-Item -LiteralPath $Missing -ErrorAction SilentlyContinue
+        $null = Get-Item -LiteralPath $Missing -ErrorAction Ignore
+        try { Write-Error 'stand-in error the collector catches' -ErrorAction Stop } catch { $null = $_ }
+        @{ 'ID' = $1.id; 'Name' = $1.name; 'Location' = $1.location }
+    }
+}
+'@ | Set-Content -Path (Join-Path $StandInServices 'StandInQuiet.ps1') -Encoding utf8
     # Five failing collectors in a row trip the collector circuit breaker, which
     # ends the collection phase before the inventory is written: no report.
     foreach ($i in 1..5)
@@ -148,6 +187,8 @@ exit $Code
             Console     = ($Console -join "`n")
             Html        = @(Get-ChildItem -Path $Out -Filter 'ResourcesReport_*.html' -File)
             Zip         = @(Get-ChildItem -Path $Out -Filter 'ResourcesReport_*.zip' -File)
+            Inventory   = @(Get-ChildItem -Path $Out -Filter 'Inventory_*.json' -File)
+            Diagnostics = @(Get-ChildItem -Path $Out -Filter 'Diagnostics_*.log' -File)
         }
     }
 }
@@ -194,6 +235,65 @@ Describe 'Direct run with no collector failure' {
     It 'exits 0' {
         $script:Clean.ProcessExit | Should -Be 0
         $script:Clean.State.ExitCode | Should -Be 0
+    }
+}
+
+Describe 'Direct run with a collector that writes errors that do not stop it' {
+    BeforeAll {
+        $script:Partial = Invoke-DirectRun -Service 'StandInWorking,StandInPartial'
+        $script:PartialInventory = Get-Content -LiteralPath $script:Partial.Inventory[0].FullName -Raw | ConvertFrom-Json
+        # The run with no error, from its own block above, or made here when that block was not run.
+        if (-not $script:Clean) { $script:Clean = Invoke-DirectRun -Service 'StandInWorking' }
+        $script:CleanInventory = Get-Content -LiteralPath $script:Clean.Inventory[0].FullName -Raw | ConvertFrom-Json
+    }
+
+    It 'names it as partly collected in the report, and not as missing' {
+        $Html = Get-Content -LiteralPath $script:Partial.Html[0].FullName -Raw
+        $Html | Should -Match '<b>Partly collected:</b> 1 collector\(s\)[^<]*<code>StandInPartial</code>'
+        $Html | Should -Not -Match 'Incomplete collection:'
+    }
+
+    It 'names it in the log with the count of its errors and the first one' {
+        $script:Partial.Console | Should -Match 'Collector INCOMPLETE: StandInPartial: 2 error\(s\) did not stop it; the first: Cannot find path'
+    }
+
+    It 'names it in the diagnostics log with the facts of its first error' {
+        $Diag = Get-Content -LiteralPath $script:Partial.Diagnostics[0].FullName -Raw
+        $Diag | Should -Match 'Collector failures: 1'
+        $Diag | Should -Match 'StandInPartial \(partly collected\): \(message not kept: exception=System\.Management\.Automation\.ItemNotFoundException\)'
+    }
+
+    It 'keeps its rows, and the rows of the other collector are those of a run with no error' {
+        @($script:PartialInventory.StandInPartial).Count | Should -Be 1
+        $script:PartialInventory.StandInPartial[0].Name | Should -Be 'nsg-demo'
+        $script:PartialInventory.StandInPartial[0].Found | Should -BeFalse
+        # Each row's fields by name: the stand-in rows are hashtables, whose key order is not the same in two processes.
+        $Fields = { param($Rows) @($Rows | ForEach-Object { (@($_.PSObject.Properties | Sort-Object Name | ForEach-Object { '{0}={1}' -f $_.Name, $_.Value })) -join '|' }) }
+        $Working = & $Fields $script:PartialInventory.StandInWorking
+        $Working.Count | Should -Be 1
+        $Working | Should -Be (& $Fields $script:CleanInventory.StandInWorking)
+    }
+
+    It 'exits 4' {
+        $script:Partial.ProcessExit | Should -Be 4
+        $script:Partial.State.ExitCode | Should -Be 4
+        $script:Partial.State.CollectorFailures | Should -Be 1
+    }
+}
+
+Describe 'Direct run with a collector that hides its own errors' {
+    BeforeAll {
+        $script:Quiet = Invoke-DirectRun -Service 'StandInQuiet'
+    }
+
+    It 'names nothing, keeps its rows and exits 0' {
+        $Html = Get-Content -LiteralPath $script:Quiet.Html[0].FullName -Raw
+        $Html | Should -Not -Match 'Partly collected:'
+        $Html | Should -Not -Match 'Incomplete collection:'
+        $script:Quiet.Console | Should -Not -Match 'Collector INCOMPLETE'
+        @((Get-Content -LiteralPath $script:Quiet.Inventory[0].FullName -Raw | ConvertFrom-Json).StandInQuiet).Count | Should -Be 1
+        $script:Quiet.ProcessExit | Should -Be 0
+        $script:Quiet.State.CollectorFailures | Should -Be 0
     }
 }
 

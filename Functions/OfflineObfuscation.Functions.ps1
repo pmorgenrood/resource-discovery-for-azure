@@ -2003,14 +2003,16 @@ function Get-RdaPageFailedCollector
 }
 
 # The collectors a plain report page names as partly collected in its 'Partly collected' banner: the rows they read
-# are in the inventory file of the report, the rest could not be read after their retries. Throws when that banner
-# is cut or lists fewer collectors than it counts. (Get-RdaPageFailedCollector checks that the page itself is whole.)
+# are in the inventory file of the report, the rest could not be read after their retries, or the collector wrote
+# errors that did not stop it. The banner is read in its words since that case was named, and in the words of a
+# report written before, which name only the retries. Throws when that banner is cut or lists fewer collectors than
+# it counts. (Get-RdaPageFailedCollector checks that the page itself is whole.)
 function Get-RdaPagePartialCollector
 {
     param([string]$Html)
 
     if ($Html -notmatch '<b>Partly collected:</b>') { return @() }
-    if ($Html -notmatch '<b>Partly collected:</b> (\d+) collector\(s\) could not read all of their rows after their retries \(throttling, a timeout, a server error or a partial answer\): (.*?)\. The rows they read are in the inventory file of this report \(Inventory_\*\.json\); collect the subscription again for the rest\.</div></div>') { throw 'the report page''s partly collected banner is cut off' }
+    if ($Html -notmatch '<b>Partly collected:</b> (\d+) collector\(s\) could not read all of their rows after their retries \(throttling, a timeout, a server error or a partial answer\)(?:, or wrote errors that did not stop them)?: (.*?)\. The rows they read are in the inventory file of this report \(Inventory_\*\.json\); collect the subscription again for the rest\.</div></div>') { throw 'the report page''s partly collected banner is cut off' }
     $Stated = [int]$Matches[1]
     $Names = @([regex]::Matches($Matches[2], '<code>([^<]+)</code>') | ForEach-Object { [System.Net.WebUtility]::HtmlDecode($_.Groups[1].Value) })
     if ($Names.Count -ne $Stated) { throw 'the report page''s partly collected banner lists fewer collectors than it counts' }

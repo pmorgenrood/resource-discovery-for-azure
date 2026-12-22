@@ -2381,10 +2381,44 @@ function ExecuteInventoryProcessing()
             $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
             try
             {
-                $Result = & $Module -Sub $Subscriptions -Resources $Resource -Task "Processing" -ResourceIdDictionary $(if ($Obfuscate.IsPresent) { $ResourceIdDictionary } else { $null })
+                # The run's SilentlyContinue preference (top of this file) writes nothing for an error that does
+                # not stop a collector, such as a cmdlet that finds nothing or a Write-Error, so the rows it could
+                # not make would go missing with no line. The collector runs with Continue, and its error stream
+                # is merged into its output (2>&1) and taken out of it here: each such error is a reason it is
+                # partly collected (below). Errors it hides itself (-ErrorAction SilentlyContinue or Ignore, or
+                # its own try/catch) stay hidden, and an error that stops it still reaches the catch below.
+                # https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_preference_variables
+                # https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_redirection
+                $CollectorOutput = & {
+                    $ErrorActionPreference = 'Continue'
+                    & $Module -Sub $Subscriptions -Resources $Resource -Task "Processing" -ResourceIdDictionary $(if ($Obfuscate.IsPresent) { $ResourceIdDictionary } else { $null })
+                } 2>&1
+                $CollectorErrors = @($CollectorOutput | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] })
+                # With no such error the output is the collector's, as it returned it.
+                if ($CollectorErrors.Count -eq 0) { $Result = $CollectorOutput }
+                else
+                {
+                    $Result = @($CollectorOutput | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] })
+                    if ($Result.Count -eq 0) { $Result = $null }
+                }
+                $CollectorOutput = $null
                 $ConsecutiveCollectorFailures = 0
 
                 Write-Log -Message ("DONE  ({0}/{1}) {2}" -f $ModuleIndex, $ModuleTotal, $ModName) -NoConsole -ToDebugLog
+
+                $CollectorFacts = ''
+                if ($CollectorErrors.Count -gt 0)
+                {
+                    foreach ($CollectorError in @($CollectorErrors | Select-Object -First 20))
+                    {
+                        Write-Log -Message ("ERROR ({0}/{1}) {2}: {3}" -f $ModuleIndex, $ModuleTotal, $ModName, $CollectorError.Exception.Message) -NoConsole -ToDebugLog
+                    }
+                    $FirstErrorText = ([string]$CollectorErrors[0].Exception.Message).Trim()
+                    if ($FirstErrorText -notmatch '[.!?]\z') { $FirstErrorText += '.' }
+                    $CollectorIncomplete.Add(("{0} error(s) did not stop it; the first: {1}" -f $CollectorErrors.Count, $FirstErrorText))
+                    $CollectorFacts = Get-RdaErrorFacts $CollectorErrors[0]
+                }
+                $CollectorErrors = $null
 
                 if ($CollectorIncomplete.Count -gt 0)
                 {
@@ -2393,7 +2427,7 @@ function ExecuteInventoryProcessing()
                         Id         = $SubscriptionID
                         Module     = $ModName
                         Message    = ($CollectorIncomplete -join ' ')
-                        Facts      = ''
+                        Facts      = $CollectorFacts
                         Incomplete = $true
                     }
                     $Global:CollectorFailures += $CollectorFailure
