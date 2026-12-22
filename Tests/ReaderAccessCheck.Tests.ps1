@@ -1003,11 +1003,14 @@ Describe 'Run-AllSubscriptions.ps1 up-front role check' {
         Remove-Variable -Name Subscriptions, CompletedIds, Resume, AllowPartialAccess, SkipConsumption, FailedAttempts, TenantID, ResumeStateFile -Scope Script -ErrorAction SilentlyContinue
     }
 
-    It 'keeps a subscription whose check could not finish on the retry list as a failed run, but not one without a read role' {
+    # The failed run is counted once the run starts collecting
+    # (Add-RoleCheckRunCount, with the run's record), not by the check itself.
+    It 'keeps a subscription whose check could not finish on the retry list, with no failed run counted by the check, but not one without a read role' {
         . $script:GateBlock
         @($FailedAttempts | ForEach-Object { '{0}|{1}|{2}' -f $_.Id, $_.Attempts, $_.Reason }) | Should -Be @(
-            'sub-c|1|skipped by the up-front role check: role check inconclusive after retries (caller permissions: HTTP 429)'
+            'sub-c|0|skipped by the up-front role check: role check inconclusive after retries (caller permissions: HTTP 429)'
         )
+        @($RoleCheckAdded | ForEach-Object { $_.Id }) | Should -Be @('sub-c') -Because 'the run counts it when it starts collecting'
         $Saved = Get-Content -LiteralPath $script:ResumeStateFile -Raw | ConvertFrom-Json
         @($Saved.FailedAttempts | ForEach-Object { $_.Id }) | Should -Be @('sub-c')
         @($Saved.CompletedSubscriptionIds) | Should -BeNullOrEmpty
@@ -1024,17 +1027,17 @@ Describe 'Run-AllSubscriptions.ps1 up-front role check' {
         $script:Subscriptions = @([pscustomobject]@{ Id = 'sub-a'; Name = 'Alpha' }, [pscustomobject]@{ Id = 'sub-c'; Name = 'Charlie' })
         . $script:GateBlock
         @($AccessDecision.Inaccessible | ForEach-Object { $_.State }) | Should -Be @('Disagree')
-        @($FailedAttempts | ForEach-Object { '{0}|{1}' -f $_.Id, $_.Attempts }) | Should -Be @('sub-c|1')
+        @($FailedAttempts | ForEach-Object { '{0}|{1}' -f $_.Id, $_.Attempts }) | Should -Be @('sub-c|0')
         @($FailedAttempts)[0].Reason | Should -BeLike 'skipped by the up-front role check: role assignments show read access*'
     }
 
-    It 'records the failed run before it stops, so each stopped run counts, and takes the subscription off the completed list' {
+    It 'saves the entry when it stops, with its count as it was, since a run that stops without collecting counts no failed run, and takes the subscription off the completed list' {
         $script:Subscriptions = @([pscustomobject]@{ Id = 'sub-b'; Name = 'Bravo' }, [pscustomobject]@{ Id = 'sub-c'; Name = 'Charlie' })
         $script:FailedAttempts = @([pscustomobject]@{ Id = 'sub-c'; Name = 'Charlie'; LastFailedAt = '2026-01-01T00:00:00Z'; Reason = 'an earlier failure'; Attempts = 2 })
         $script:CompletedIds = @('sub-c', 'sub-z')
         { . $script:GateBlock } | Should -Throw 'EXIT 1'
         $Saved = Get-Content -LiteralPath $script:ResumeStateFile -Raw | ConvertFrom-Json
-        @($Saved.FailedAttempts | ForEach-Object { '{0}|{1}' -f $_.Id, $_.Attempts }) | Should -Be @('sub-c|3')
+        @($Saved.FailedAttempts | ForEach-Object { '{0}|{1}|{2}' -f $_.Id, $_.Attempts, $_.Reason }) | Should -Be @('sub-c|2|skipped by the up-front role check: role check inconclusive after retries (caller permissions: HTTP 429)')
         @($Saved.CompletedSubscriptionIds) | Should -Be @('sub-z')
     }
 
@@ -1667,7 +1670,7 @@ Describe 'Resume-state helpers: the retry list and an unreadable per-stream file
         New-Item -ItemType Directory -Path $script:Dir -Force | Out-Null
     }
 
-    It 'Add-RoleCheckRetryAttempts adds the skips that can pass later, counts each run and takes them off the completed list' {
+    It 'Add-RoleCheckRetryAttempts adds the skips that can pass later with their count as it was and takes them off the completed list' {
         $Decision = Resolve-AccessPreflight -Probed @(
             [pscustomobject]@{ Id = 'sub-a'; Name = 'Alpha'; State = 'Readable' }
             [pscustomobject]@{ Id = 'sub-b'; Name = 'Bravo'; State = 'NoAccess'; Reason = 'no role grants read access (roles visible: none)' }
@@ -1678,13 +1681,38 @@ Describe 'Resume-state helpers: the retry list and an unreadable per-stream file
         $R = Add-RoleCheckRetryAttempts -FailedAttempts $Existing -CompletedIds @('sub-a', 'sub-c') -Decision $Decision
         @($R.Added | ForEach-Object { $_.Id }) | Should -Be @('sub-c', 'sub-d')
         @($R.FailedAttempts | Sort-Object Id | ForEach-Object { '{0}|{1}|{2}' -f $_.Id, $_.Attempts, $_.Reason }) | Should -Be @(
-            'sub-c|1|skipped by the up-front role check: role check inconclusive after retries (caller permissions: HTTP 429)'
-            'sub-d|3|skipped by the up-front role check: the two answers disagree'
+            'sub-c|0|skipped by the up-front role check: role check inconclusive after retries (caller permissions: HTTP 429)'
+            'sub-d|2|skipped by the up-front role check: the two answers disagree'
         )
         @($R.CompletedIds) | Should -Be @('sub-a')
         $None = Add-RoleCheckRetryAttempts -FailedAttempts @() -CompletedIds 'sub-a' -Decision $null
         @($None.Added) | Should -BeNullOrEmpty
         @($None.CompletedIds) | Should -Be @('sub-a')
+
+        # Counted when the run starts collecting: one more failed run each, with
+        # the check's reason; an entry the list does not hold is skipped.
+        $Counted = @(Add-RoleCheckRunCount -FailedAttempts @($R.FailedAttempts | Where-Object { $_.Id -ne 'sub-d' }) -Added $R.Added)
+        @($Counted | Sort-Object Id | ForEach-Object { '{0}|{1}|{2}' -f $_.Id, $_.Attempts, $_.Reason }) | Should -Be @(
+            'sub-c|1|skipped by the up-front role check: role check inconclusive after retries (caller permissions: HTTP 429)'
+        )
+        @(Add-RoleCheckRunCount -FailedAttempts $R.FailedAttempts -Added @() | Sort-Object Id | ForEach-Object { '{0}|{1}' -f $_.Id, $_.Attempts }) | Should -Be @('sub-c|0', 'sub-d|2')
+    }
+
+    It 'Start-RunCollection counts the role check''s runs, writes the run''s record, and saves the counted list' {
+        $Path = Join-Path $script:Dir 'state.json'
+        $Record = [pscustomobject]@{ RunId = 'run-one'; Info = [ordered]@{}; NewRun = $true }
+        # The wrapper holds its record in the script variable $RunRecord, and
+        # every save writes it (Get-ResumeStateRunRecord), so the save after the
+        # record keeps the run id.
+        $script:RunRecord = $Record
+        $List = @([pscustomobject]@{ Id = 'sub-c'; Name = 'Charlie'; LastFailedAt = '2026-01-01T00:00:00Z'; Reason = 'skipped by the up-front role check: r'; Attempts = 0 })
+        try { $Out = @(Start-RunCollection -Path $Path -Tenant 't' -Record $Record -Ids @('sub-a') -FailedAttempts $List -Reports @() -RoleCheckAdded @([pscustomobject]@{ Id = 'sub-c'; Name = 'Charlie' })) }
+        finally { Remove-Variable -Name RunRecord -Scope Script -ErrorAction SilentlyContinue }
+        @($Out | ForEach-Object { '{0}|{1}' -f $_.Id, $_.Attempts }) | Should -Be @('sub-c|1')
+        $Saved = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+        [string]$Saved.RunId | Should -Be 'run-one'
+        @($Saved.FailedAttempts | ForEach-Object { '{0}|{1}' -f $_.Id, $_.Attempts }) | Should -Be @('sub-c|1')
+        @($Saved.CompletedSubscriptionIds) | Should -Be @('sub-a')
     }
 
     It 'says what Add-RoleCheckRetryAttempts adds once, right above it, and above Remove-NoRoleRetryAttempts only what that one takes off' {
@@ -1703,7 +1731,7 @@ Describe 'Resume-state helpers: the retry list and an unreadable per-stream file
         ([regex]::Matches($AllComments, [regex]::Escape($Lead))).Count | Should -Be 1
         $Adds = & $Above 'Add-RoleCheckRetryAttempts'
         $Adds.StartsWith($Lead, [System.StringComparison]::Ordinal) | Should -BeTrue -Because $Adds
-        $Adds | Should -Match 'put on the retry list as a failed run'
+        $Adds | Should -Match 'put on the retry list with its reason and its count of failed runs as it was'
         $Removes = & $Above 'Remove-NoRoleRetryAttempts'
         $Removes.StartsWith('The retry-list entries ($FailedAttempts) of the subscriptions the up-front role check ($Decision) skipped because the identity has no read role on them (State NoAccess)', [System.StringComparison]::Ordinal) | Should -BeTrue -Because $Removes
         $Removes | Should -Not -Match 'put on the retry list'
@@ -2601,20 +2629,23 @@ exit 1
 
         if ($Route -eq '-Resume')
         {
-            # -Resume: nothing else left to collect; Sub X is skipped again and counted.
+            # -Resume: nothing else left to collect; Sub X is skipped again, and
+            # the run goes on to its collection (it carries Sub A), so it is counted.
             $R1 = script:Invoke-WrapperRun -Arguments '-Resume', '-Obfuscate'
             $R1.ExitCode | Should -Be 0
             $R1.Text | Should -Contain 'Skipping (already completed): Sub A (sub-a)'
+            & $AttemptsOf | Should -Be @(2)
         }
         else
         {
-            # -ResumeFailedOnly: nothing on its retry list can be read, so it stops,
-            # and the stopped run is counted too.
+            # -ResumeFailedOnly: nothing on its retry list can be read, so it stops
+            # without collecting anything; the stopped run is not counted.
             $R1 = script:Invoke-WrapperRun -Arguments '-ResumeFailedOnly', '-Obfuscate'
             $R1.ExitCode | Should -Be 1
             @(script:Get-AccessStopLines $R1).Count | Should -BeGreaterThan 0
+            & $AttemptsOf | Should -Be @(1)
+            @((script:Read-WrapperState).Attempts)[0].Reason | Should -BeLike 'skipped by the up-front role check: *'
         }
-        & $AttemptsOf | Should -Be @(2)
 
         # The cause is gone: the same kind of run collects Sub X and clears the state.
         # -ResumeFailedOnly puts only Sub X into its consolidated zip, so it keeps
@@ -2634,6 +2665,34 @@ exit 1
         $R2.Text | Should -Contain 'Resume state cleared (clean run).'
         Test-Path -LiteralPath $script:CaseState | Should -BeFalse
         @(script:Get-WrapperZipEntries | Where-Object { $_.Text.Contains('skipped by the up-front role check') -or $_.Name -like '*.resume-state*' } | ForEach-Object { '{0} {1}' -f $_.Zip, $_.Name }) | Should -BeNullOrEmpty
+    }
+
+    # Each run that collects counts one failed run for a subscription the check
+    # skips; a run that stops without collecting counts none. A check that
+    # never finishes still reaches the retry limit after three runs that collect.
+    It 'counts a run for a subscription whose check cannot finish only when the run collects, and the third such run reaches the retry limit' {
+        $Subs = @($script:SubA, $script:SubX)
+        $AttemptsOf = { @((script:Read-WrapperState).Attempts | Where-Object { $_.Id -eq $script:SubX.Id } | ForEach-Object { [int]$_.Attempts }) }
+        script:Set-WrapperScenario -Subs $Subs -Unknown @($script:SubX.Id)
+
+        $R0 = script:Invoke-WrapperRun
+        $R0.ExitCode | Should -Be 0
+        & $AttemptsOf | Should -Be @(1) -Because 'the run collected Sub A'
+        # Two runs that stop without collecting: -ResumeFailedOnly finds nothing on its list it can read.
+        foreach ($Stop in 'first', 'second')
+        {
+            $Stopped = script:Invoke-WrapperRun -Arguments '-ResumeFailedOnly'
+            $Stopped.ExitCode | Should -Be 1 -Because $Stop
+            & $AttemptsOf | Should -Be @(1) -Because ('the {0} stopped run collected nothing' -f $Stop)
+        }
+        $R1 = script:Invoke-WrapperRun -Arguments '-Resume'
+        & $AttemptsOf | Should -Be @(2) -Because ($R1.Text -join "`n")
+        $R2 = script:Invoke-WrapperRun -Arguments '-Resume'
+        & $AttemptsOf | Should -Be @(3) -Because ($R2.Text -join "`n")
+        # Past the limit: the next run leaves it out, and counts nothing more.
+        $R3 = script:Invoke-WrapperRun -Arguments '-Resume'
+        @($R3.Text | Where-Object { $_ -like 'Retry Limit Reached:*' }).Count | Should -Be 1 -Because ($R3.Text -join "`n")
+        & $AttemptsOf | Should -Be @(3)
     }
 
     It 'does not put a subscription without a read role on the retry list' {

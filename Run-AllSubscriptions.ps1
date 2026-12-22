@@ -443,12 +443,13 @@ $NotAttemptedSubscriptions = @()
 $NetworkStopKept = @()
 $NetworkStopReason = 'not collected: Azure could not be reached for 10 minutes, so the run stopped; to go on, run the command this run prints at its end'
 # The subscriptions not collected because the sign-in ran out and could not be
-# renewed without a person (Get-RdaSignInLoss), { Id; Name; Reason }: in a
-# sequential run every one after the one whose collection met it, and a
-# stream's NotAttempted rows with that reason. Nothing is counted for them, and
+# renewed without a person (Get-RdaSignInLoss), { Id; Name; Reason; SignIn }: in
+# a sequential run the one whose collection met it and every one after it, and
+# a stream's NotAttempted rows with that reason. Nothing is counted for them, and
 # -Resume collects them once the operator signed in again. $SignInLost is set
-# once a sequential run has met it. The one whose collection met it is failed,
-# with its own error and that reason on the retry list (Get-RdaSignInLostReason).
+# once a sequential run has met it. The one whose collection met it gets its
+# write-ahead count back: an entry it had keeps its count, with its own error
+# and that reason (Get-RdaSignInLostReason), and a new one is taken off again.
 # $SignInLossKind is why (Get-RdaSignInLostKind), from this run or a stream, for
 # the advice at the end; $SignInCheck bounds the token checks of the run's failed
 # subscriptions (New-RdaSignInCheckState).
@@ -1962,6 +1963,9 @@ if (($Resume -or $ResumeFailedOnly) -and @($FailedAttempts | Where-Object { $nul
 # are kept for the end-of-run 0-resource labels.
 $AccessProbed = @()
 $AccessDecision = $null
+# The subscriptions this check put on the retry list, counted as a failed run
+# once the run starts collecting (Add-RoleCheckRunCount, with Write-StartOfRunId).
+$RoleCheckAdded = @()
 $ScopeForProbe = if ($Resume) { @($Subscriptions | Where-Object { -not ($CompletedIds -contains $_.Id) }) } else { @($Subscriptions) }
 if ($ScopeForProbe.Count -gt 0)
 {
@@ -1979,10 +1983,13 @@ if ($ScopeForProbe.Count -gt 0)
     Write-AccessPreflightReport -Decision $AccessDecision -ScopeCount $ScopeForProbe.Count -Resume:$Resume
     # A subscription skipped because the check could not finish, or because the
     # two answers disagree while a role change takes effect, stays on the retry
-    # list as a failed run, also when the run stops here, so the state is kept
-    # and the retry limit ends its retries unless a run has -RetryLimitReached
+    # list, also when the run stops here, so the state is kept. Its failed run
+    # is counted only when the run starts collecting (Add-RoleCheckRunCount), so
+    # a start that stops while it sets up counts none, and the retry limit ends the
+    # retries of one that fails every run unless a run has -RetryLimitReached
     # (Add-RoleCheckRetryAttempts).
     $RoleCheckRetry = Add-RoleCheckRetryAttempts -FailedAttempts $FailedAttempts -CompletedIds $CompletedIds -Decision $AccessDecision
+    $RoleCheckAdded = @($RoleCheckRetry.Added)
     # A subscription on the retry list that this check finds with no read role
     # is taken off it, as one with no read role is never put on it: no run can
     # retry it until the role is granted, and a retry entry would keep the
@@ -2035,15 +2042,6 @@ $ListedSubscriptionIds = @($AllSubscriptions | ForEach-Object { [string]$_.Id })
 $RetryNotListed = @($FailedAttempts | Where-Object { $null -ne $_ -and $ListedSubscriptionIds -notcontains [string]$_.Id })
 $RoleCheckSkippedIds = @(if ($null -ne $AccessDecision) { @($AccessDecision.InaccessibleIds) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ } })
 $RetryNotInRunIds = @($FailedAttempts | Where-Object { $null -ne $_ -and $RunSubscriptionIds -notcontains [string]$_.Id -and $ListedSubscriptionIds -contains [string]$_.Id -and $RoleCheckSkippedIds -notcontains [string]$_.Id } | ForEach-Object { [string]$_.Id })
-
-# The retry-list entries past the limit that this run does not collect: those
-# skipped above, those the access check skipped as not readable, and those
-# outside this run's subscription set (one that a listing with warnings or
-# errors did not show; one that is not enabled was taken off the list above).
-# Built after every start-up filter of the subscription list. While one is
-# still on the retry list at the end, its report is missing, so the run ends
-# with exit 2 (Retry Limit Reached).
-$RetryLimitedNotInRunIds = @(Get-RetryLimitedAttempts -FailedAttempts $FailedAttempts | Where-Object { $RunSubscriptionIds -notcontains [string]$_.Id } | ForEach-Object { [string]$_.Id })
 
 # -UseMetricsBatch only: the metrics batch API needs the Microsoft.Insights
 # resource provider registered on each subscription. Read its state on every
@@ -2177,11 +2175,12 @@ Write-Host ("Host: {0} vCPU / {1}." -f $AutoTune.VCpu, $RamLabel) -ForegroundCol
 # interrupted parallel run left (see the clean-up below).
 $NothingLeftToCollect = $Resume -and $null -ne $AccessDecision -and $AccessDecision.ReadableCount -eq 0 -and $AccessDecision.CompletedCount -gt 0
 # The retry entries of this run's subscriptions whose last run did not start
-# their stream because it could not load its Az context snapshot (marked
-# NotCounted, see Add-FailedAttempt): that run is not counted toward the retry
-# limit, so streams that fail the same way on every run would never end. One
-# stream needs no snapshot (the run collects in this process), so this run uses
-# one: each of them then completes, or fails a counted run.
+# their stream because it could not load the Az.Accounts module or its Az
+# context snapshot (marked NotCounted, see Add-FailedAttempt): that run is not
+# counted toward the retry limit, so streams that fail the same way on every run
+# would never end. One stream needs neither (the run collects in this process,
+# which signed in), so this run uses one: each of them then completes, or fails
+# a counted run.
 $RunSubIds = @($Subscriptions | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.Id })
 $SnapshotNotLoaded = @($FailedAttempts | Where-Object { $null -ne $_ -and $null -ne $_.PSObject.Properties['NotCounted'] -and $_.NotCounted -eq $true -and $RunSubIds -contains [string]$_.Id })
 if ($NothingLeftToCollect -and $ParallelStreams -gt 1)
@@ -2194,7 +2193,7 @@ if ($NothingLeftToCollect -and $ParallelStreams -gt 1)
 elseif ($SnapshotNotLoaded.Count -gt 0 -and $ParallelStreams -gt 1)
 {
     $StreamsAsked = if ($StreamsAuto) { 'the {0} chosen automatically' -f $ParallelStreams } else { 'the {0} passed' -f $ParallelStreams }
-    Write-Host ("Parallelism: -ParallelStreams 1 (the last run's stream could not load its Az context snapshot for {0} subscription(s) on the retry list, so one stream instead of {1}; this covers all of this run's subscriptions, also when -ParallelStreams was passed, because one stream needs no snapshot), -ConcurrencyLimit {2} ({3})." -f $SnapshotNotLoaded.Count, $StreamsAsked, $ConcurrencyLimit, $ConcurrencySrc) -ForegroundColor DarkGray
+    Write-Host ("Parallelism: -ParallelStreams 1 (the last run's stream could not load the Az.Accounts module or its Az context snapshot for {0} subscription(s) on the retry list, so one stream instead of {1}; this covers all of this run's subscriptions, also when -ParallelStreams was passed, because one stream needs neither), -ConcurrencyLimit {2} ({3})." -f $SnapshotNotLoaded.Count, $StreamsAsked, $ConcurrencyLimit, $ConcurrencySrc) -ForegroundColor DarkGray
     $ParallelStreams = 1
     $StreamsSrc = 'snapshot not loaded on the last run'
 }
@@ -2297,7 +2296,7 @@ if ($ParallelStreams -le 1)
     # Another run's per-stream files are moved aside first; then the new run
     # id, right before collecting (see the run id note above).
     Move-OtherRunStreamStateFilesOrStop -Files $OtherRunStreamFiles
-    if ($RunRecordPending) { $RunRecordPending = $false; $RunId = [string]$RunRecord.RunId; Write-StartOfRunId -Path $ResumeStateFile -Tenant $ResumeScope -Record $RunRecord -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports }
+    if ($RunRecordPending) { $RunRecordPending = $false; $RunId = [string]$RunRecord.RunId; $FailedAttempts = Start-RunCollection -Path $ResumeStateFile -Tenant $ResumeScope -Record $RunRecord -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports -RoleCheckAdded $RoleCheckAdded }
     $SubTotal = @($Subscriptions).Count
     $SubIndex = 0
     foreach ($Sub in $Subscriptions)
@@ -2575,8 +2574,11 @@ if ($ParallelStreams -le 1)
             # A sign-in that ran out and cannot be renewed without a person: a
             # token check made here is refused for that (Get-RdaSignInLoss, which
             # $SignInCheck keeps to a bounded cost). The run collects no more
-            # subscriptions (the top of the loop) and says so once; this sub keeps
-            # its own error on the retry list, with the sign-in's reason added.
+            # subscriptions (the top of the loop) and says so once. The sign-in
+            # stopped this sub, not the sub itself, so it is named under Sign-In
+            # Ran Out with the ones after it, not as failed, and its write-ahead
+            # count is taken back: an entry it had keeps its count, with its own
+            # error and the sign-in's reason, and a new one is taken off again.
             # Unset while the check runs, so a Ctrl+C in it is still a Ctrl+C (the finally).
             $FailureReason = $ErrRecord.Exception.Message
             $SubscriptionHandled = $false
@@ -2588,12 +2590,13 @@ if ($ParallelStreams -le 1)
                 $SignInLossKind = $Loss.Kind
                 $FailureReason = Get-RdaSignInLostReason -Failure $FailureReason
                 Write-Host (Get-RdaSignInLostLine -Tenant $TenantID -Kind $Loss.Kind -DeviceLogin ([bool]$DeviceLogin)) -ForegroundColor Red
+                $SignInStopSubscriptions += [pscustomobject]@{ Id = $Sub.Id; Name = $Sub.Name; Reason = $FailureReason; SignIn = [string]$Loss.Kind }
             }
 
             # The write-ahead step already took any earlier completion of this
             # sub out, so a later -Resume collects it again. Stopped by the
             # network: named as not collected below instead.
-            if (-not $Global:RdaNetworkDown)
+            if (-not $Global:RdaNetworkDown -and $null -eq $Loss)
             {
                 $FailedSubscriptions += $Sub.Name
                 $FailedSubscriptionDetail += [pscustomobject]@{ Name = $Sub.Name; Id = $Sub.Id }
@@ -2606,6 +2609,7 @@ if ($ParallelStreams -le 1)
             $FailedAttempts = Set-FailedAttemptReason -Existing $FailedAttempts `
                 -Id $Sub.Id -Name $Sub.Name `
                 -Reason $FailureReason
+            if ($null -ne $Loss) { $FailedAttempts = Restore-FailedAttemptCount -Existing $FailedAttempts -Before $FailedBeforeWriteAhead -Id $Sub.Id -DropNew }
             Save-CompletedSubscriptionIds -Path $ResumeStateFile -Tenant $ResumeScope -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports
         }
         finally
@@ -2706,7 +2710,7 @@ else
         # re-run. The move of another run's files and the new run id first, as
         # in the sequential path.
         Move-OtherRunStreamStateFilesOrStop -Files $OtherRunStreamFiles
-        if ($RunRecordPending) { $RunRecordPending = $false; $RunId = [string]$RunRecord.RunId; Write-StartOfRunId -Path $ResumeStateFile -Tenant $ResumeScope -Record $RunRecord -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports }
+        if ($RunRecordPending) { $RunRecordPending = $false; $RunId = [string]$RunRecord.RunId; $FailedAttempts = Start-RunCollection -Path $ResumeStateFile -Tenant $ResumeScope -Record $RunRecord -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports -RoleCheckAdded $RoleCheckAdded }
         if ($PendingSubscriptions.Count -eq 0)
         {
             Write-Host "Nothing left to process: every eligible subscription was completed by an earlier run." -ForegroundColor Green
@@ -2835,9 +2839,10 @@ else
                 }
                 try { $DiagLines | Out-File -LiteralPath $DiagFile -Append -Encoding utf8 }
                 catch { Write-Verbose ("DiagFile write failed at {0}: {1}" -f $DiagFile, $_.Exception.Message) }
-                # As in the sequential branch: a sign-in that ran out is said once
-                # and adds its reason to the sub's own error; a Ctrl+C during the
-                # check is still a Ctrl+C.
+                # As in the sequential branch: a sign-in that ran out is said once,
+                # adds its reason to the sub's own error, names the sub under
+                # Sign-In Ran Out and takes its write-ahead count back; a Ctrl+C
+                # during the check is still a Ctrl+C.
                 $FailureReason = $ErrRecord.Exception.Message
                 $SubscriptionHandled = $false
                 $Loss = Get-RdaSignInLoss -Tenant $TenantID -State $SignInCheck
@@ -2848,10 +2853,11 @@ else
                     $SignInLossKind = $Loss.Kind
                     $FailureReason = Get-RdaSignInLostReason -Failure $FailureReason
                     Write-Host (Get-RdaSignInLostLine -Tenant $TenantID -Kind $Loss.Kind -DeviceLogin ([bool]$DeviceLogin)) -ForegroundColor Red
+                    $SignInStopSubscriptions += [pscustomobject]@{ Id = $Sub.Id; Name = $Sub.Name; Reason = $FailureReason; SignIn = [string]$Loss.Kind }
                 }
                 # Same as the sequential branch: the write-ahead step already took
                 # any earlier completion out, and a network stop is named below.
-                if (-not $Global:RdaNetworkDown)
+                if (-not $Global:RdaNetworkDown -and $null -eq $Loss)
                 {
                     $FailedSubscriptions += $Sub.Name
                     $FailedSubscriptionDetail += [pscustomobject]@{ Name = $Sub.Name; Id = $Sub.Id }
@@ -2862,6 +2868,7 @@ else
                 $FailedAttempts = Set-FailedAttemptReason -Existing $FailedAttempts `
                     -Id $Sub.Id -Name $Sub.Name `
                     -Reason $FailureReason
+                if ($null -ne $Loss) { $FailedAttempts = Restore-FailedAttemptCount -Existing $FailedAttempts -Before $FailedBeforeWriteAhead -Id $Sub.Id -DropNew }
                 Save-CompletedSubscriptionIds -Path $ResumeStateFile -Tenant $ResumeScope -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports
             }
             finally
@@ -2975,7 +2982,7 @@ else
             # Az context snapshot and the worker check, right before the streams
             # start (see the run id note above).
             Move-OtherRunStreamStateFilesOrStop -Files $OtherRunStreamFiles
-            if ($RunRecordPending) { $RunRecordPending = $false; $RunId = [string]$RunRecord.RunId; Write-StartOfRunId -Path $ResumeStateFile -Tenant $ResumeScope -Record $RunRecord -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports }
+            if ($RunRecordPending) { $RunRecordPending = $false; $RunId = [string]$RunRecord.RunId; $FailedAttempts = Start-RunCollection -Path $ResumeStateFile -Tenant $ResumeScope -Record $RunRecord -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports -RoleCheckAdded $RoleCheckAdded }
 
             # Round-robin split: sub 0 -> stream 0, sub 1 -> stream 1, ..., sub N -> stream (N % StreamCount).
             # This balances the slices regardless of how subscription sizes vary,
@@ -3237,9 +3244,6 @@ else
                     $StreamSummaryCompletedIds += @($Read.ResourceCounts | ForEach-Object { [string]$_.Id })
                     foreach ($f in @($Read.Failed))
                     {
-                        # The one whose collection met a lost sign-in names why (SignIn), so the
-                        # end of the run says what to do also when it was the stream's last.
-                        if ($null -ne $f.PSObject.Properties['SignIn'] -and -not [string]::IsNullOrWhiteSpace([string]$f.SignIn)) { $SignInLossKind = [string]$f.SignIn }
                         $FailedSubscriptions += ("{0} (stream-{1}: {2})" -f $f.Name, $S.StreamId, $f.Reason)
                         $FailedSubscriptionDetail += [pscustomobject]@{ Name = $f.Name; Id = $f.Id }
                         $StreamSummaryFailed += $f
@@ -3257,13 +3261,14 @@ else
                         # Not collected this run either: each goes on the retry
                         # list (below), so -ResumeFailedOnly retries it. The cause
                         # is the stream's, not the subscription's, so its count
-                        # of failed runs stays as it was. A stream that did not
-                        # load its Az context snapshot ('autosave' or 'import')
-                        # marks its subscriptions as not counted, so a new entry
-                        # starts at 0 and the run says so.
-                        $NotCounted = @('autosave', 'import') -contains $Read.FailedStep
+                        # of failed runs stays as it was. Whatever step stopped
+                        # the stream (it did not load the Az.Accounts module,
+                        # 'module', or its Az context snapshot, 'autosave' or
+                        # 'import'), its subscriptions are marked as not counted,
+                        # so a new entry starts at 0, the run says so, and the
+                        # next run uses one stream, which needs neither.
                         $StreamNotStarted += @($Read.Failed | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.Id) -and [string]$_.Id -ne '<unknown>' } |
-                                ForEach-Object { [pscustomobject]@{ Id = [string]$_.Id; Name = [string]$_.Name; Reason = [string]$_.Reason; NotCounted = $NotCounted } })
+                                ForEach-Object { [pscustomobject]@{ Id = [string]$_.Id; Name = [string]$_.Name; Reason = [string]$_.Reason; NotCounted = $true } })
                     }
                     # The subs this stream did not collect; nothing is counted for
                     # them (they keep the entry they had). Stopped by network loss
@@ -3279,9 +3284,10 @@ else
                             $NotAttemptedSubscriptions += [pscustomobject]@{ Id = [string]$n.Id; Name = [string]$n.Name; Reason = [string]$n.Reason }
                             continue
                         }
-                        # Not started because the stream's sign-in ran out (its reason is
-                        # the fixed one): named under Sign-In Ran Out, as in a
-                        # sequential run, and -Resume collects it.
+                        # Not collected because the stream's sign-in ran out (its reason
+                        # is the fixed one), the one whose collection met it included:
+                        # named under Sign-In Ran Out, as in a sequential run, and
+                        # -Resume collects it.
                         if ([string]$n.Reason -ceq $SignInLostReason)
                         {
                             $SignInStopSubscriptions += [pscustomobject]@{ Id = [string]$n.Id; Name = [string]$n.Name; Reason = [string]$n.Reason; SignIn = $(if ($null -ne $n.PSObject.Properties['SignIn']) { [string]$n.SignIn } else { '' }) }
@@ -3565,10 +3571,11 @@ else
             $FailedAttempts = Merge-RecoveredFailedAttempts -ExistingFailedAttempts $FailedAttempts -RecoveredFailedAttempts $AllFailedFromStreams -CompletedIds $CompletedIds
             # A stream that did not start wrote no state, so its subs are added
             # here, after the merge, which drops entries of completed subs. The
-            # stream's cause (its sign-in did not load) is not the subscription's,
-            # so an entry already there keeps its count of failed runs, and a new
-            # one starts at 1. A name the stream did not have is taken from the
-            # run's list.
+            # stream's cause (it did not load the Az.Accounts module or its Az
+            # context snapshot) is not the subscription's, so an entry already
+            # there keeps its count of failed runs, and a new one starts at 0;
+            # each is marked as not counted (Add-FailedAttempt -NotCounted). A name
+            # the stream did not have is taken from the run's list.
             foreach ($NotStarted in @($StreamNotStarted | Where-Object { $null -ne $_ }))
             {
                 $NotStartedId = [string]$NotStarted.Id
@@ -3585,17 +3592,31 @@ else
                 }
             }
             # Each sub of a stream that ended without a summary goes on the retry
-            # list as one more failed run, unless its stream's own file already
-            # recorded this run's failure of it (merged above). A stream starts
-            # from the parent's entries for its slice and saves them as they are,
-            # so only an entry it counted on from them this run (more failed runs
-            # than the parent's entry: #68, whatever the clocks say) counts.
+            # list, unless its stream's own file already recorded this run's
+            # failure of it (merged above). A stream starts from the parent's
+            # entries for its slice and saves them as they are, so only an entry
+            # it counted on from them this run (more failed runs than the
+            # parent's entry: #68, whatever the clocks say) counts. A stream
+            # saves and reads back one more failed run of a sub ahead of
+            # collecting it (write-ahead), so when its own file of this run was
+            # read, a sub that file holds no such count for was never reached:
+            # its entry keeps its count (0 for a new one). When that file is
+            # missing or could not be read, which subs it reached is not known,
+            # so each counts one more failed run: a sub that ends its stream on
+            # every run still reaches the retry limit.
             $FailedThisRunIds = @($AllFailedFromStreams | Where-Object {
                     $null -ne $_ -and (Get-FailedAttemptCount -Entry $_) -gt $(if ($PriorAttempts.ContainsKey([string]$_.Id)) { $PriorAttempts[[string]$_.Id] } else { 0 })
                 } | ForEach-Object { [string]$_.Id })
+            $ReadStreamPaths = @($ReadStreamFiles | ForEach-Object { [System.IO.Path]::GetFullPath($_.FullName) })
+            $StreamFileReadIds = @(foreach ($StreamRow in @($StreamSummaries | Where-Object { $null -ne $_ -and $_.PSObject.Properties['Subs'] }))
+                {
+                    if ($ReadStreamPaths -contains [System.IO.Path]::GetFullPath((Get-ResumeStatePath -InventoryRoot $InventoryRoot -Tenant $ResumeScope -Stream ([string]$StreamRow.StreamId)))) { @($StreamRow.Subs | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.Id }) }
+                })
             foreach ($Lost in @($Unfinished | Where-Object { $FailedThisRunIds -notcontains [string]$_.Id }))
             {
-                $FailedAttempts = Add-FailedAttempt -Existing $FailedAttempts -Id ([string]$Lost.Id) -Name ([string]$Lost.Name) -Reason 'its stream ended without a summary (see the stream lines above)'
+                $LostReason = 'its stream ended without a summary (see the stream lines above)'
+                if ($StreamFileReadIds -contains [string]$Lost.Id) { $FailedAttempts = Set-FailedAttemptReason -Existing $FailedAttempts -Id ([string]$Lost.Id) -Name ([string]$Lost.Name) -Reason $LostReason -AtLeast 0 }
+                else { $FailedAttempts = Add-FailedAttempt -Existing $FailedAttempts -Id ([string]$Lost.Id) -Name ([string]$Lost.Name) -Reason $LostReason }
             }
             # A sub a stream's summary lists as failed whose failure this run its
             # stream's own file does not hold (that file could not be read, or
@@ -3832,7 +3853,11 @@ $FreshCommand = Get-WrapperRunCommand -TenantID $TenantID -Mode '-Fresh' -Settin
 # the run stops with exit 2 before the consolidated zip is built (as for a
 # report of this run that is missing, below). Each one is taken off the
 # completed list and put on the retry list first, so the next run of the same
-# command collects it again instead of stopping the same way.
+# command collects it again instead of stopping the same way. This run did not
+# collect it, so no failed run is counted: an entry keeps its count, and a new
+# one starts at 0. It is not marked as not counted (Add-FailedAttempt
+# -NotCounted): that mark is for a stream that did not start, and makes the
+# next run use one stream.
 if (@($UncarriedSkipped).Count -gt 0)
 {
     Write-Host ""
@@ -3843,7 +3868,7 @@ if (@($UncarriedSkipped).Count -gt 0)
         Write-Host ("  - {0} ({1}): {2}" -f $U.Name, $U.Id, $U.Reason) -ForegroundColor Red
         $CompletedIds = @($CompletedIds | Where-Object { [string]$_ -ne [string]$U.Id })
         $CompletedReports = @($CompletedReports | Where-Object { $null -ne $_ -and [string]$_.Id -ne [string]$U.Id })
-        $FailedAttempts = Add-FailedAttempt -Existing $FailedAttempts -Id ([string]$U.Id) -Name ([string]$U.Name) -Reason ('its earlier report could not be carried: {0}' -f $U.Reason)
+        $FailedAttempts = Set-FailedAttemptReason -Existing $FailedAttempts -Id ([string]$U.Id) -Name ([string]$U.Name) -Reason ('its earlier report could not be carried: {0}' -f $U.Reason) -AtLeast 0
     }
     Save-CompletedSubscriptionIds -Path $ResumeStateFile -Tenant $ResumeScope -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports
     # Read back: the save only warns when its write fails, and a state that
@@ -4355,7 +4380,13 @@ if ($null -ne $OuterZipFile)
 # left out are owed, so the run ends with exit 2.
 $RetryLimited = @(Get-RetryLimitedAttempts -FailedAttempts $FailedAttempts)
 $RetryLimitedIds = @($RetryLimited | ForEach-Object { [string]$_.Id })
-$RetryLimitedOwed = @($RetryLimited | Where-Object { $RetryLimitedNotInRunIds -contains [string]$_.Id })
+# Those past the limit that this run does not collect: those skipped at its
+# start, those the access check skipped as not readable, and those outside this
+# run's subscription set (one that a listing with warnings or errors did not
+# show; one that is not enabled was taken off the list at the start). Read from
+# the retry list at the end, so a role-check entry that the count at the start
+# of collecting (Start-RunCollection) put past the limit is among them.
+$RetryLimitedOwed = @($RetryLimited | Where-Object { $RunSubscriptionIds -notcontains [string]$_.Id })
 # Those past the limit are named under Retry Limit Reached, not here.
 $RetryOwedNotInRun = @($FailedAttempts | Where-Object { $null -ne $_ -and $RetryNotInRunIds -contains [string]$_.Id -and $RetryLimitedIds -notcontains [string]$_.Id })
 
@@ -4736,12 +4767,11 @@ if ($NotAttemptedSubscriptions.Count -gt 0)
 }
 $SignInStopSubscriptions = @($SignInStopSubscriptions | Where-Object { $null -ne $_ } | Sort-Object -Property Id -Unique -Culture 'en-US')
 if ($SignInStopSubscriptions.Count -gt 0 -and $null -eq $SignInLossKind) { $SignInLossKind = $SignInStopSubscriptions | ForEach-Object { if ($null -ne $_.PSObject.Properties['SignIn']) { [string]$_.SignIn } } | Where-Object { $_ } | Select-Object -First 1 }
-if ($SignInStopSubscriptions.Count -gt 0 -or $null -ne $SignInLossKind)
+if ($SignInStopSubscriptions.Count -gt 0)
 {
-    # Also when the one whose collection met it was the last (of the run or of a
-    # stream's slice): it is on the retry list, and the sign-in must be fixed first.
-    if ($SignInStopSubscriptions.Count -gt 0) { Write-Host ("Sign-In Ran Out:         {0} ({1}) - the sign-in to Azure ran out and could not be renewed without you, so the run stopped before it collected them; no failed run is counted for them" -f [string]($SignInStopSubscriptions.Count), [string](@($SignInStopSubscriptions | ForEach-Object { $_.Name }) -join ', ')) -ForegroundColor Yellow }
-    else { Write-Host 'Sign-In Ran Out:         the sign-in to Azure ran out and could not be renewed without you while the last subscription was collected; it is on the retry list' -ForegroundColor Yellow }
+    # The one whose collection met it is named too (in a parallel run, one for
+    # each stream that met it), so a run whose last subscription met it says so.
+    Write-Host ("Sign-In Ran Out:         {0} ({1}) - the sign-in to Azure ran out and could not be renewed without you, so the run did not collect them; no failed run is counted for them" -f [string]($SignInStopSubscriptions.Count), [string](@($SignInStopSubscriptions | ForEach-Object { $_.Name }) -join ', ')) -ForegroundColor Yellow
     $SignInFix = Get-RdaSignInLostAdvice -Kind $SignInLossKind -Tenant $TenantID -DeviceLogin ([bool]$DeviceLogin)
     # As every other line here that names a way on: only the new run when a run that continues this one is not safe.
     if ($ContinueUnsafe)

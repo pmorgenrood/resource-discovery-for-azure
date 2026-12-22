@@ -1234,10 +1234,11 @@ function Add-FailedAttempt
         [string]$Id,
         [string]$Name,
         [string]$Reason,
-        # The subscription was not attempted (its stream did not load its Az
-        # context snapshot): keep it on the retry list with its count of failed
-        # runs unchanged, 0 when it had no entry, and mark the entry so the end
-        # of the run can say it was not counted.
+        # The subscription was not attempted (its stream did not start: it did
+        # not load the Az.Accounts module or its Az context snapshot): keep it on
+        # the retry list with its count of failed runs unchanged, 0 when it had
+        # no entry, and mark the entry so the end of the run can say it was not
+        # counted and the next run uses one stream.
         [switch]$NotCounted
     )
     $List = @($Existing | Where-Object { $_ })
@@ -1367,17 +1368,17 @@ function Get-ContinueUnsafe
 }
 
 # Name the retry-list entries whose last run was not counted toward the retry
-# limit (Add-FailedAttempt -NotCounted): their stream did not load its Az
-# context snapshot. Prints nothing when there are none. -FreshOnly: a run that
-# continues this one is not safe (Get-ContinueUnsafe), so the way named is a
-# new run.
+# limit (Add-FailedAttempt -NotCounted): their stream did not start, as it did
+# not load the Az.Accounts module or its Az context snapshot. Prints nothing
+# when there are none. -FreshOnly: a run that continues this one is not safe
+# (Get-ContinueUnsafe), so the way named is a new run.
 function Write-NotCountedRetrySummary
 {
     param([object]$FailedAttempts, [switch]$FreshOnly)
     $List = @(@($FailedAttempts) | Where-Object { $null -ne $_ -and $null -ne $_.PSObject.Properties['NotCounted'] -and $_.NotCounted -eq $true })
     if ($List.Count -eq 0) { return }
-    $Next = if ($FreshOnly) { 'A new run with -Fresh (below) collects them again.' } else { 'The next run that continues this one collects them with one stream, which needs no Az context snapshot.' }
-    Write-Host ("Not counted toward the retry limit: {0} ({1}) - the last run for these did not start their stream (it did not load its Az context snapshot), so that run is not counted as a failed run; each keeps its count. {2}" -f $List.Count, (@($List | ForEach-Object { $_.Name }) -join ', '), $Next) -ForegroundColor Yellow
+    $Next = if ($FreshOnly) { 'A new run with -Fresh (below) collects them again.' } else { 'The next run that continues this one collects them with one stream, which needs neither: it collects in the process that signed in.' }
+    Write-Host ("Not counted toward the retry limit: {0} ({1}) - the last run for these did not start their stream (it did not load the Az.Accounts module or its Az context snapshot), so that run is not counted as a failed run; each keeps its count. {2}" -f $List.Count, (@($List | ForEach-Object { $_.Name }) -join ', '), $Next) -ForegroundColor Yellow
 }
 
 # Remove a sub's FailedAttempts entry once it has succeeded on a retry, so
@@ -1400,14 +1401,19 @@ function Remove-FailedAttempt
 # Used when Azure could not be reached for the whole network wait while the sub
 # was collected: the network stopped that run, not the sub, so it does not
 # count toward the retry limit. The entry and its reason stay, so a
-# -ResumeFailedOnly run collects it again.
+# -ResumeFailedOnly run collects it again. -DropNew, for a sign-in that ran out
+# while the sub was collected (Get-RdaSignInLoss): an entry $Before did not have
+# is taken off, so the sub is left as the subscriptions the run did not start
+# after it: not completed, not on the retry list, and a run with -Resume
+# collects it.
 function Restore-FailedAttemptCount
 {
     # [object]: same single-element collapse as Add-FailedAttempt.
-    param([object]$Existing, [object]$Before, [string]$Id)
+    param([object]$Existing, [object]$Before, [string]$Id, [switch]$DropNew)
     $Prior = @($Before | Where-Object { $_ -and [string]$_.Id -eq $Id }) | Select-Object -First 1
     $Count = if ($null -ne $Prior) { Get-FailedAttemptCount -Entry $Prior } else { 0 }
     $List = @($Existing | Where-Object { $_ })
+    if ($DropNew -and $null -eq $Prior) { return @($List | Where-Object { [string]$_.Id -ne $Id }) }
     foreach ($Entry in @($List | Where-Object { [string]$_.Id -eq $Id })) { $Entry.Attempts = $Count }
     return $List
 }
@@ -3192,12 +3198,14 @@ function Remove-NoRoleRetryAttempts
 # The subscriptions the up-front role check skipped for a cause that can pass
 # on a later run: the check could not finish (Unknown), or the two answers
 # disagree while a role change takes effect (Disagree). Each one is put on the
-# retry list as a failed run (Add-FailedAttempt, so the run count goes up) and
-# taken off the completed list, so the resume state is kept and -Resume and
-# -ResumeFailedOnly check it again, as for any failed subscription: it stays on
-# the list, with its run count and reason, until a later run collects it. A
-# subscription skipped for a missing role is not added: it needs Reader first. Pure; the caller persists. Returns
-# { FailedAttempts; CompletedIds; Added }.
+# retry list with its reason and its count of failed runs as it was (0 for a
+# new entry), and taken off the completed list, so the resume state is kept and
+# -Resume and -ResumeFailedOnly check it again, as for any failed subscription:
+# it stays on the list, with its run count and reason, until a later run
+# collects it. The failed run is counted only once the run starts collecting
+# (Add-RoleCheckRunCount), so a start that stops while it sets up counts none. A
+# subscription skipped for a missing role is not added: it needs Reader first.
+# Pure; the caller persists. Returns { FailedAttempts; CompletedIds; Added }.
 function Add-RoleCheckRetryAttempts
 {
     param([object]$FailedAttempts, [object]$CompletedIds, $Decision)
@@ -3205,7 +3213,7 @@ function Add-RoleCheckRetryAttempts
     $List = @($FailedAttempts | Where-Object { $_ })
     foreach ($Skip in $Added)
     {
-        $List = @(Add-FailedAttempt -Existing $List -Id ([string]$Skip.Id) -Name ([string]$Skip.Name) -Reason ('skipped by the up-front role check: {0}' -f $Skip.Reason))
+        $List = @(Set-FailedAttemptReason -Existing $List -Id ([string]$Skip.Id) -Name ([string]$Skip.Name) -Reason ('skipped by the up-front role check: {0}' -f $Skip.Reason) -AtLeast 0)
     }
     $AddedIds = @($Added | ForEach-Object { [string]$_.Id })
     return [pscustomobject]@{
@@ -3213,6 +3221,40 @@ function Add-RoleCheckRetryAttempts
         CompletedIds   = @(@($CompletedIds) | Where-Object { $_ -and $AddedIds -notcontains [string]$_ })
         Added          = $Added
     }
+}
+
+# One more failed run for each subscription the up-front role check put on the
+# retry list this run ($Added, from Add-RoleCheckRetryAttempts), counted when
+# the run starts collecting: the caller does it with the run's record
+# (Write-StartOfRunId), after every setup stop. A start that stops while it sets
+# up (a setup stop, an up-front check that stops the run, Ctrl+C) collected
+# nothing, so it counts nothing; a subscription whose check fails on every run
+# that collects still reaches the retry limit. An entry the list does not hold
+# is skipped. Pure; the caller persists.
+function Add-RoleCheckRunCount
+{
+    param([object]$FailedAttempts, [object]$Added)
+    $List = @($FailedAttempts | Where-Object { $_ })
+    foreach ($Skip in @(@($Added) | Where-Object { $null -ne $_ }))
+    {
+        $Entry = @($List | Where-Object { [string]$_.Id -eq [string]$Skip.Id }) | Select-Object -First 1
+        if ($null -eq $Entry) { continue }
+        $List = @(Add-FailedAttempt -Existing $List -Id ([string]$Entry.Id) -Name ([string]$Entry.Name) -Reason ([string]$Entry.Reason))
+    }
+    return $List
+}
+
+# The start of collecting, the same in each of the three ways the run collects:
+# the role check's failed runs are counted (Add-RoleCheckRunCount), the run's
+# record is written (Write-StartOfRunId), and the counted list is saved when the
+# check put any subscription on the retry list. Returns the retry list.
+function Start-RunCollection
+{
+    param([string]$Path, [string]$Tenant, [object]$Record, [string[]]$Ids = @(), [object]$FailedAttempts, [object]$Reports, [object]$RoleCheckAdded)
+    $List = @(Add-RoleCheckRunCount -FailedAttempts $FailedAttempts -Added $RoleCheckAdded)
+    Write-StartOfRunId -Path $Path -Tenant $Tenant -Record $Record -Ids $Ids -FailedAttempts $List -Reports $Reports
+    if (@(@($RoleCheckAdded) | Where-Object { $null -ne $_ }).Count -gt 0) { Save-CompletedSubscriptionIds -Path $Path -Tenant $Tenant -Ids $Ids -FailedAttempts $List -Reports $Reports }
+    return $List
 }
 
 # Write the retry list and the completed ids into the resume state file and
@@ -3348,8 +3390,10 @@ function Write-NotCollectedSummary
 
 # The number of failed runs a retry-list entry records (its Attempts): one more
 # for each run that failed the subscription, removed when it completes. 0 is a
-# subscription on the retry list that no run has failed: its stream did not load
-# its Az context snapshot (Add-FailedAttempt -NotCounted). An entry without a
+# subscription on the retry list that no run has failed: its stream did not
+# start (Add-FailedAttempt -NotCounted), its role check was put on the list by a
+# start that stopped while it set up (Add-RoleCheckRetryAttempts), its stream
+# ended without reaching it, or its earlier report could not be carried. An entry without a
 # whole number of at least 0 there (written by hand, or damaged) counts as one
 # failed run, so it is retried as before instead of stopping the run.
 function Get-FailedAttemptCount
@@ -5813,9 +5857,8 @@ function Write-StreamState
 #                          empty, Count a whole number of 0 or more, Zip
 #                          empty or a path
 #   Failed                 absent, or a list of rows: Id text, Name text or
-#                          empty, Reason text, and SignIn absent or text (why
-#                          the sign-in ran out, on the row of the subscription
-#                          whose collection met it: Get-RdaSignInLostKind)
+#                          empty, Reason text, and SignIn absent or text (as
+#                          on NotAttempted; the worker writes it there)
 #   ConsumptionRecords     absent, or a whole number of 0 or more
 #   ConsumptionFailedSubs, MetricsFailedSubs, CollectorFailures
 #                          absent, or lists of rows: Id text; Name, Message
@@ -5834,8 +5877,10 @@ function Write-StreamState
 #                          because it could not save their write-ahead
 #                          count first, because Azure could not be
 #                          reached (Network $true when present), or because
-#                          the sign-in ran out (SignIn as on Failed) (an
-#                          outcome row: nothing is counted)
+#                          the sign-in ran out, the one whose collection met
+#                          it included (SignIn absent or text: why the sign-in
+#                          ran out, Get-RdaSignInLostKind) (an outcome row:
+#                          nothing is counted)
 #   RunReports             absent, or a list of report records
 #                          (New-CompletedReportRecord): Id text, Name text or
 #                          empty, Zip a path relative to the inventory folder

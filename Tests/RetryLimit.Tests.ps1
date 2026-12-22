@@ -143,7 +143,14 @@ Export-ModuleMember -Function Get-AzMetric
     # files that run's streams wrote are its own (Test-StreamStateRunId).
     $RunIdAt = script:Find-TopIndex -What 'the read of the run id the resume state holds' -Match { param($s) $s.Extent.Text -eq '$RunId = [string](Get-ResumeStateRunId -Path $ResumeStateFile -Tenant $ResumeScope)' }
     if ($RunIdAt -ge $SeedAt) { throw 'Expected the read of the run id ahead of the startup read of the completed ids in Run-AllSubscriptions.ps1.' }
-    $StartText = $Top[$RunIdAt].Extent.Text + "`n" + (script:Join-Top -From $SeedAt -To $RecordAt)
+    # The wrapper builds the run's record above the startup read and marks it
+    # pending; the first of the three ways the run collects counts the failed
+    # runs of the role check's entries and writes the record
+    # (Start-RunCollection). The stand-in record has the run id read above and no
+    # start time, settings or cost window, as a file of an earlier version has,
+    # so writing it changes nothing else these tests read.
+    $RecordText = "`$RunRecord = [pscustomobject]@{ RunId = [string]`$RunId; Info = [ordered]@{}; NewRun = `$false }; `$RunRecordPending = `$true"
+    $StartText = $Top[$RunIdAt].Extent.Text + "`n" + $RecordText + "`n" + (script:Join-Top -From $SeedAt -To $RecordAt)
 
     # The sequential loop: the body of `if ($ParallelStreams -le 1)`.
     $SeqIf = @($Ast.FindAll({ $args[0] -is [System.Management.Automation.Language.IfStatementAst] -and $args[0].Clauses[0].Item1.Extent.Text -eq '$ParallelStreams -le 1' -and $args[0].Parent -is [System.Management.Automation.Language.NamedBlockAst] }, $true))
@@ -1279,7 +1286,10 @@ Describe 'A stream that did not start on the parallel path' {
     }
     BeforeEach { script:New-Case }
 
-    It 'counts a failed run when the stream could not load Az.Accounts, and names that cause' {
+    # The stream stopped without reaching any subscription, so no failed run
+    # is counted for them, as for a snapshot it did not load; the next run uses
+    # one stream, which loads no module of its own.
+    It 'keeps the count when the stream could not load Az.Accounts, names that cause, and says which entries were not counted' {
         Mock Import-Module -ParameterFilter { $Name -eq 'Az.Accounts' } -MockWith { throw 'stand-in: the module cannot be loaded' }
         Mock Get-AzContextAutosaveSetting -MockWith { [pscustomobject]@{ Mode = 'Process'; ContextFile = 'None'; CacheFile = 'None' } }
         $Global:RdaRlFailIds = @()
@@ -1287,11 +1297,20 @@ Describe 'A stream that did not start on the parallel path' {
         foreach ($Id in 'sub-a', 'sub-b')
         {
             $Entry = script:Get-Entry -Id $Id
-            [int]$Entry.Attempts | Should -Be 1
+            [int]$Entry.Attempts | Should -Be 0
             $Entry.Reason | Should -Be 'stream did not start: the Az.Accounts module could not be loaded'
         }
-        @(script:Get-Lines -Run $Run -Like 'Not counted toward the retry limit:*') | Should -BeNullOrEmpty
+        @(script:Get-Lines -Run $Run -Like 'Not counted toward the retry limit:*') | Should -Be @("Not counted toward the retry limit: 2 (Sub A, Sub B) - the last run for these did not start their stream (it did not load the Az.Accounts module or its Az context snapshot), so that run is not counted as a failed run; each keeps its count. The next run that continues this one collects them with one stream, which needs neither: it collects in the process that signed in.")
         $Run.Result.WrapperExitCode | Should -Be 2
+
+        # The entries are marked, so the next run uses one stream (the wrapper's
+        # choice, above the parts run here; Tests/AzContextSnapshot.Tests.ps1
+        # runs it), which loads no module of its own and collects both.
+        @(script:Get-Entry -Id 'sub-a').NotCounted | Should -BeTrue
+        $Next = script:Invoke-Run -Subs @($script:A, $script:B) -Streams 1 -Resume
+        @($Next.Calls | Sort-Object -Unique) | Should -Be @('sub-a', 'sub-b')
+        $Next.Result.WrapperExitCode | Should -Be 0
+        Test-Path -LiteralPath $script:State | Should -BeFalse
     }
 
     It 'keeps the count, names the import cause, and says which entries were not counted, when the stream did not load its snapshot' {
@@ -1305,7 +1324,7 @@ Describe 'A stream that did not start on the parallel path' {
             [int]$Entry.Attempts | Should -Be 0
             $Entry.Reason | Should -Be 'stream did not start: Az context autosave could not be turned off'
         }
-        @(script:Get-Lines -Run $Run -Like 'Not counted toward the retry limit:*') | Should -Be @("Not counted toward the retry limit: 2 (Sub A, Sub B) - the last run for these did not start their stream (it did not load its Az context snapshot), so that run is not counted as a failed run; each keeps its count. The next run that continues this one collects them with one stream, which needs no Az context snapshot.")
+        @(script:Get-Lines -Run $Run -Like 'Not counted toward the retry limit:*') | Should -Be @("Not counted toward the retry limit: 2 (Sub A, Sub B) - the last run for these did not start their stream (it did not load the Az.Accounts module or its Az context snapshot), so that run is not counted as a failed run; each keeps its count. The next run that continues this one collects them with one stream, which needs neither: it collects in the process that signed in.")
         $Run.Result.WrapperExitCode | Should -Be 2
 
         # A run whose stream starts and fails a subscription counts it, and the

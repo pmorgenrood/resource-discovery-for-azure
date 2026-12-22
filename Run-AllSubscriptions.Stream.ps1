@@ -254,7 +254,7 @@ catch
             Reason        = $Reason
             # The step that stopped the stream: 'module' (Az.Accounts did not
             # load), 'autosave' or 'import' (its Az context snapshot was not
-            # loaded). The parent counts no failed run for the last two.
+            # loaded). The parent counts no failed run for any of them.
             FailedStep    = $ImportStep
             Completed     = @()
             Failed        = @(0..([Math]::Max($SubscriptionIds.Count, $SubscriptionNames.Count) - 1) | ForEach-Object {
@@ -639,8 +639,11 @@ for ($i = 0; $i -lt $PairCount; $i++)
         # A sign-in that ran out and cannot be renewed without a person (a token
         # check made here is refused for that: Get-RdaSignInLoss, kept to a bounded
         # cost by $SignInCheck): this stream starts no further subscription (the
-        # top of the loop) and says so once; this sub keeps its own error, with
-        # the sign-in's reason added, and names why (SignIn) for the parent.
+        # top of the loop) and says so once. The sign-in stopped this sub, not
+        # the sub itself, so it is a NotAttempted row with the fixed reason the
+        # parent reads and why (SignIn), as the rest of the slice is, and its
+        # write-ahead count is taken back: an entry it had keeps its count, with
+        # its own error and the sign-in's reason, and a new one is taken off.
         $FailureReason = $ErrRecord.Exception.Message
         $Loss = Get-RdaSignInLoss -Tenant $TenantID -State $SignInCheck
         if ($null -ne $Loss)
@@ -656,7 +659,7 @@ for ($i = 0; $i -lt $PairCount; $i++)
         }
         elseif ($null -ne $Loss)
         {
-            $FailedSubs += [pscustomobject]@{ Id = $SubId; Name = $SubName; Reason = $FailureReason; SignIn = [string]$Loss.Kind }
+            $NotAttemptedSubs += [pscustomobject]@{ Id = $SubId; Name = $SubName; Reason = (Get-RdaSignInLostReason); SignIn = [string]$Loss.Kind }
         }
         else
         {
@@ -671,6 +674,7 @@ for ($i = 0; $i -lt $PairCount; $i++)
         # The write-ahead step counted this failed run; only the reason is set.
         $FailedAttempts = Set-FailedAttemptReason -Existing $FailedAttempts `
             -Id $SubId -Name $SubName -Reason $FailureReason
+        if ($null -ne $Loss -and -not $Global:RdaNetworkDown) { $FailedAttempts = Restore-FailedAttemptCount -Existing $FailedAttempts -Before $Undo.Failed -Id $SubId -DropNew }
         # The write-ahead step already took any earlier completion of it out,
         # so the file and the summary do not list it as both.
         Write-StreamState -Path $StreamStateFile -Completed @($Completed) -FailedAttempts $FailedAttempts -Reports $Reports
