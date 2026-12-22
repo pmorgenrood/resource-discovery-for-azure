@@ -2238,6 +2238,40 @@ function Resolve-RdaRealPath([string]$Path)
     throw 'a path holds too many links'
 }
 
+# The report name and the stamp of a file a run names <Prefix><report name>_<stamp><Suffix>. ResourceInventory.ps1
+# names its folder, report zip, page and every file of the report after its -ReportName (ResourcesReport when it
+# is not given) and its stamp ($Global:CurrentDateTime: the run's time and a process number). The name is taken as
+# the run wrote it, as a -Obfuscate run keeps it: one character or more, none of them a control character or a
+# mark a file name cannot hold where a run writes one (/ \ : * ? " < > |), so no path can be made of it. The stamp
+# is taken only in the form a run writes. Case for case. $null for a name of any other form.
+function Get-RdaRunFileName
+{
+    param([string]$Name, [string]$Prefix, [string]$Suffix)
+    $Pattern = '^{0}([^\x00-\x1F\x7F/\\:*?"<>|]+)_(\d{{14}}(?:\d{{3}})?(?:[0-9a-f]{{4}})?){1}\z' -f [regex]::Escape($Prefix), [regex]::Escape($Suffix)
+    $Found = [regex]::Match($Name, $Pattern, [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+    if (-not $Found.Success) { return $null }
+    [pscustomobject]@{ ReportName = $Found.Groups[1].Value; Stamp = $Found.Groups[2].Value }
+}
+
+# True when a value shows where a masked report shows its report name, case-insensitive: in the name itself, or
+# across its edge in a name made of it. Protect-RdaReport.ps1 names the folder <name><stamp>, the files Inventory_,
+# Metrics_, Consumption_, Diagnostics_ and ObfuscationDictionary_<name>_<stamp> (the zip and the page, <name>_<stamp>,
+# lie within each of them) and titles the page 'Azure Resource Inventory - <name> - '. The text around the name is
+# taken only as far as a value of this length reaches into the name from it: text every report holds (Inventory_,
+# the stamp) is not of the name. Nothing past the stamp is taken: a value would have to hold the whole stamp.
+function Test-RdaReportNameHolds
+{
+    param([string]$ReportName, [string]$Stamp, [string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+    $Reach = $Value.Length - 1
+    foreach ($Around in @(@('', $Stamp), @('Inventory_', "_$Stamp"), @('Metrics_', "_$Stamp"), @('Consumption_', "_$Stamp"), @('Diagnostics_', "_$Stamp"), @('ObfuscationDictionary_', "_$Stamp"), @('Azure Resource Inventory - ', ' - ')))
+    {
+        $Near = $Around[0].Substring([Math]::Max(0, $Around[0].Length - $Reach)) + $ReportName + $Around[1].Substring(0, [Math]::Min($Around[1].Length, $Reach))
+        if ($Near.IndexOf($Value, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+    }
+    $false
+}
+
 # True for a consumption time as the run writes it ('M/d/yyyy h:mm:ss tt', invariant) or an
 # ISO 8601 time.
 function Test-RdaUsageTime([string]$Text)

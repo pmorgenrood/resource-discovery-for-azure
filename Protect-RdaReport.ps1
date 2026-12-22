@@ -6,14 +6,20 @@
 
 .DESCRIPTION
     Reads a plain report - the consolidated AllSubscriptions_ResourcesReport_*.zip
-    of Run-AllSubscriptions.ps1, one ResourcesReport_*.zip, or a folder that holds
-    ResourcesReport_*.zip files - and writes the masked report and its obfuscation
-    dictionaries to a new folder, laid out as a -Obfuscate run lays out its
-    inventory folder:
+    of Run-AllSubscriptions.ps1, one report zip of ResourceInventory.ps1
+    (<ReportName>_<stamp>.zip, ResourcesReport_<stamp>.zip when -ReportName was not
+    given), or a folder that holds ResourcesReport_*.zip files - and writes the masked
+    report and its obfuscation dictionaries to a new folder, laid out as a -Obfuscate
+    run lays out its inventory folder:
 
         <OutputDirectory>/AllSubscriptions_ResourcesReport_<stamp>.zip   (share this)
         <OutputDirectory>/ResourcesReport<stamp>/ResourcesReport_<stamp>.zip
         <OutputDirectory>/ResourcesReport<stamp>/ObfuscationDictionary_ResourcesReport_<stamp>.json  (keep local)
+
+    A report zip made with -ReportName keeps that name as written, as a -Obfuscate
+    run of that name keeps it: in its folder <ReportName><stamp>, its zip and file
+    names, its dictionary's name and its page title. A report name that holds a
+    subscription name of the report is refused, as those would show it.
 
     Each report is masked with the live run's own functions (token loop, row,
     metric and consumption masking, dictionary), loaded from ResourceInventory.ps1
@@ -138,6 +144,7 @@ try
     $InStage = Join-Path $Work 'in'
     New-Item -ItemType Directory -Path $InStage -Force | Out-Null
     $OuterName = $null
+    $SingleZip = $null
     if ($InputItem.PSIsContainer)
     {
         Copy-Item -Path (Join-Path ([WildcardPattern]::Escape($InputItem.FullName)) '*') -Destination $InStage -Recurse -Force
@@ -152,10 +159,13 @@ try
         $InvMember = @($Names | Where-Object { $_ -like 'Inventory_*.json' })
         if ($InvMember.Count -gt 0)
         {
-            # One report zip: named as a run names it, whatever it was renamed to; only a
-            # stamp of the form a run writes is taken (no path can be made of it).
-            if ($InvMember[0] -cnotmatch '^Inventory_ResourcesReport_(\d{14}(?:\d{3})?(?:[0-9a-f]{4})?)\.json$') { Stop-RdaOfflineMask 'The report''s inventory file is not named as a run names one. Nothing was written.' }
-            Copy-Item -LiteralPath $InputItem.FullName -Destination (Join-Path $InStage ('ResourcesReport_{0}.zip' -f $Matches[1]))
+            # One report zip: named as a run names it, <report name>_<stamp>.zip, by the report
+            # name and stamp of its inventory file, whatever the zip was renamed to; only a name
+            # and a stamp of the form a run writes are taken (no path can be made of them).
+            $RunName = Get-RdaRunFileName -Name $InvMember[0] -Prefix 'Inventory_' -Suffix '.json'
+            if ($null -eq $RunName) { Stop-RdaOfflineMask 'The report''s inventory file is not named as a run names one. Nothing was written.' }
+            $SingleZip = Join-Path $InStage ('{0}_{1}.zip' -f $RunName.ReportName, $RunName.Stamp)
+            Copy-Item -LiteralPath $InputItem.FullName -Destination $SingleZip
         }
         else
         {
@@ -169,7 +179,9 @@ try
     {
         $OuterName = 'AllSubscriptions_ResourcesReport_{0}.zip' -f (Get-Date -Format 'yyyy-MM-dd_HH-mm-ss')
     }
-    $ReportZips = @(Get-ChildItem -LiteralPath $InStage -Filter 'ResourcesReport_*.zip' -File | Sort-Object Name)
+    # A report zip given alone is the one report; a consolidated zip or folder holds the wrapper's
+    # report zips, which it names ResourcesReport_<stamp>.zip.
+    $ReportZips = if ($null -ne $SingleZip) { @(Get-Item -LiteralPath $SingleZip) } else { @(Get-ChildItem -LiteralPath $InStage -Filter 'ResourcesReport_*.zip' -File | Sort-Object Name) }
     if ($ReportZips.Count -eq 0) { Stop-RdaOfflineMask 'No ResourcesReport_*.zip report was found in -Path.' }
     # Each report's page sits in the folder the wrapper names after its stamp; no other page is known.
     $KnownOuter = @($ReportZips | ForEach-Object { $_.Name; ($_.Name -replace '^ResourcesReport_(.+)\.zip$', 'HTML$1/ResourcesReport_$1.html') }) + @('RunSummary.log', 'MainSummary.html')
@@ -221,13 +233,15 @@ try
 
     foreach ($ReportZip in $ReportZips)
     {
-        # ResourcesReport_<stamp>.zip: report name ResourcesReport, run stamp <stamp>,
-        # and the folder a run keeps it in, ResourcesReport<stamp>.
+        # <report name>_<stamp>.zip: the run's report name (ResourcesReport when -ReportName was
+        # not given), its stamp, and the folder a run keeps it in, <report name><stamp>.
         # The stamp is the run's time and a process number (ResourceInventory.ps1,
         # $Global:CurrentDateTime), so a stamp of any other form is not printed or kept.
-        if ($ReportZip.Name -cnotmatch '^(ResourcesReport)_(\d{14}(?:\d{3})?(?:[0-9a-f]{4})?)\.zip$') { Stop-RdaOfflineMask 'A report zip is not named as a run names one (ResourcesReport_<stamp>.zip). Nothing was written.' }
-        $ReportName = $Matches[1]
-        $Stamp = $Matches[2]
+        # The wrapper's report zips, in a consolidated zip or folder, are named ResourcesReport.
+        $RunName = Get-RdaRunFileName -Name $ReportZip.Name -Prefix '' -Suffix '.zip'
+        if ($null -eq $RunName -or ($null -ne $OuterName -and $RunName.ReportName -cne 'ResourcesReport')) { Stop-RdaOfflineMask 'A report zip is not named as a run names one (ResourcesReport_<stamp>.zip). Nothing was written.' }
+        $ReportName = $RunName.ReportName
+        $Stamp = $RunName.Stamp
         if (@([RdaZipCheck]::BadMembers($ReportZip.FullName)).Count -gt 0) { Stop-RdaOfflineMask ("{0}: a file in it is cut off or damaged (it does not match the size and CRC the zip recorded). Nothing was written." -f $ReportZip.Name) }
         $Folder = $ReportName + $Stamp
         $In = Join-Path $Work ('r-' + $Stamp)
@@ -245,7 +259,7 @@ try
             Diagnostics = "Diagnostics_{0}_{1}.log" -f $ReportName, $Stamp
             Inventory   = "Inventory_{0}_{1}.json" -f $ReportName, $Stamp
         }
-        $MetricsFiles = @(Get-ChildItem -LiteralPath $In -File | Where-Object { $_.Name -cmatch ('^Metrics_{0}_{1}(__\d+)?\.json$' -f $ReportName, $Stamp) } | Sort-Object Name)
+        $MetricsFiles = @(Get-ChildItem -LiteralPath $In -File | Where-Object { $_.Name -cmatch ('^Metrics_{0}_{1}(__\d+)?\.json$' -f [regex]::Escape($ReportName), $Stamp) } | Sort-Object Name)
         foreach ($Member in @(Get-ChildItem -LiteralPath $In -Recurse -File -Force))
         {
             # A run's report zip holds its files at the top level only.
@@ -388,6 +402,13 @@ try
             }
         }
         $Global:Subscriptions = @($SubNames.Keys | ForEach-Object { [pscustomobject]@{ id = $_; name = $SubNames[$_] } })
+        # The masked report keeps its report name in its folder, zip, file names and page title, as a -Obfuscate run
+        # of that name does, so a report name that holds a subscription name of the report would show it: refused,
+        # naming neither. ResourcesReport, the name a run gives when -ReportName is not given, is the tool's own.
+        if ($ReportName -cne 'ResourcesReport' -and @($SubNames.Values | Where-Object { Test-RdaReportNameHolds -ReportName $ReportName -Stamp $Stamp -Value $_ }).Count -gt 0)
+        {
+            Stop-RdaOfflineMask 'The report name holds a subscription name of the report, a value of the customer''s, and a masked report keeps its report name in its folder, zip, file names and page title. Make the report again with a -ReportName that holds none. Nothing was written.'
+        }
         $InScope = @($SubNames.Keys)
         # A row or metric record whose subscription the report does not name (no display name
         # anywhere) would get no token from the run's token loop, so its id would be masked as a

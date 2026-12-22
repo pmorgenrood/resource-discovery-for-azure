@@ -8,10 +8,11 @@ Azure sign-in and makes no Azure call.
 ./Protect-RdaReport.ps1 -Path ~/InventoryReports/AllSubscriptions_ResourcesReport_<timestamp>.zip
 ```
 
-`-Path` takes the consolidated `AllSubscriptions_ResourcesReport_*.zip`, one
-`ResourcesReport_*.zip`, or a folder that holds `ResourcesReport_*.zip` files (an unzipped
-consolidated zip). `-OutputDirectory` is a new or empty folder; by default it is next to `-Path`,
-named `<name of -Path>_masked`.
+`-Path` takes the consolidated `AllSubscriptions_ResourcesReport_*.zip`, one report zip of
+`ResourceInventory.ps1` (`<ReportName>_<stamp>.zip`, `ResourcesReport_<stamp>.zip` when `-ReportName`
+was not given, under any name it was renamed to), or a folder that holds `ResourcesReport_*.zip` files
+(an unzipped consolidated zip). `-OutputDirectory` is a new or empty folder; by default it is next to
+`-Path`, named `<name of -Path>_masked`.
 
 ## What it writes
 
@@ -20,8 +21,15 @@ The same layout a `-Obfuscate` run leaves in its inventory folder:
 | File | Share it? |
 |---|---|
 | `<OutputDirectory>/AllSubscriptions_ResourcesReport_<timestamp>.zip` (the name of `-Path` when it is the name a run gives one, else a new one with the time of the mask) | Yes: this is the masked report |
-| `<OutputDirectory>/ResourcesReport<stamp>/ResourcesReport_<stamp>.zip` | Yes (it is also inside the consolidated zip) |
-| `<OutputDirectory>/ResourcesReport<stamp>/ObfuscationDictionary_ResourcesReport_<stamp>.json` | No: it maps the tokens back to the real values |
+| `<OutputDirectory>/<ReportName><stamp>/<ReportName>_<stamp>.zip` | Yes (it is also inside the consolidated zip) |
+| `<OutputDirectory>/<ReportName><stamp>/ObfuscationDictionary_<ReportName>_<stamp>.json` | No: it maps the tokens back to the real values |
+
+`<ReportName>` is the report name of the run, `ResourcesReport` in a consolidated zip (the wrapper
+gives no other). A report made with `-ReportName` keeps that name as written, as a `-Obfuscate` run
+of that name keeps it: in its folder, its zip, its file names, its dictionary's name and its page
+title. A name that holds a subscription name of the report (case aside, or across the edge of a name
+made of it) is refused before anything is written; one that holds another real name or id of the report
+is refused by the leak scan (see below).
 
 Every report keeps its file names and members. The masking is the `-Obfuscate` run's own code
 (`Add-RdaObfuscationToken`, `Protect-RdaCollectorRow`, `Protect-RdaMetricRecord`,
@@ -47,6 +55,7 @@ It stops with exit code `1` and leaves nothing behind when:
   diagnostics log or main summary), or the main summary's failure counts do not fit the run summary's;
 - the report holds a file it does not know how to mask, or text a run does not write where it is (a
   phase or collector name the code has not, a line of a summary not in the writer's form);
+- the report name, given with `-ReportName`, holds a subscription name of the report;
 - a masked field, or any file it wrote, still holds a real name or id of the report.
 
 Its messages print no value from the report. Exit code `2` means `-Path` was not found, a script file
