@@ -150,6 +150,29 @@ BeforeAll {
         }
         return @($Diff | Select-Object -Unique)
     }
+
+    # A FabricCapacities section as its collector writes it (Services/Analytics/FabricCapacities.ps1), in the
+    # synthetic estate's subscription and group: Airflow job lists of fixed words and whole numbers, of two
+    # jobs, of one, and of none, each job's keys in the collector's order.
+    $script:FabricJobLists = @(
+        '[{"NodeSize":"Large","ShutdownPolicy":"AlwaysOn","MinNodeCount":5,"MaxNodeCount":8},{"NodeSize":"Small","ShutdownPolicy":"OneHourInactivity","MinNodeCount":null,"MaxNodeCount":5}]'
+        '[{"NodeSize":null,"ShutdownPolicy":null,"MinNodeCount":0,"MaxNodeCount":null}]'
+        '[]'
+    )
+    # Name, State, ActiveHours, ActiveHoursSource and AirflowStatus of each row, whose jobs are the list of its place.
+    $FabricRows = @(
+        @('fabcapdemo01', 'Active', '700', 'ActivityLog', 'Collected'),
+        @('fabcapdemo02', 'Active', '720', 'ActivityLog', 'Partial'),
+        @('fabcapdemo03', 'Paused', 'null', 'Unavailable', 'NoFabricAccess'))
+    $script:FabricSectionJson = '[' + ((0..2 | ForEach-Object {
+                '{{"ID":"/subscriptions/12345678-1234-1234-1234-123456789012/resourcegroups/rg-demo/providers/microsoft.fabric/capacities/{0}","Subscription":"Demo Subscription","ResourceGroup":"rg-demo","Name":"{0}","Location":"eastus","SKU":"F2","State":"{1}","WindowStart":"2026-11-12T00:00:00Z","WindowEnd":"2026-12-12T00:00:00Z","WindowHours":720,"ActiveHours":{2},"ActiveHoursSource":"{3}","AirflowStatus":"{4}","AirflowJobs":{5}}}' -f $FabricRows[$_][0], $FabricRows[$_][1], $FabricRows[$_][2], $FabricRows[$_][3], $FabricRows[$_][4], $script:FabricJobLists[$_]
+            }) -join ',') + ']'
+    # The plain inventory text with that section in place of its empty one (or added when it has none).
+    function script:Add-RdaTestFabricSection([string]$Text, [string]$Section)
+    {
+        if ($Text.Contains('"FabricCapacities":[]')) { return $Text.Replace('"FabricCapacities":[]', ('"FabricCapacities":' + $Section)) }
+        return ('{"FabricCapacities":' + $Section + ',' + $Text.Substring(1))
+    }
 }
 
 Describe 'The offline field rules name every field a collector masks' {
@@ -539,6 +562,46 @@ Describe 'Names and types are kept as a run writes them' {
         }
         $Rec['MetricSeries'] = @([long]1, 2.5)
         Test-RdaMetricRecordShape -Record $Rec -Shape $script:Shape | Should -BeTrue
+    }
+
+    It 'reads a Fabric capacity''s Airflow job list as its collector builds it, and takes there only the collector''s fixed words and whole numbers' {
+        $Jobs = $script:Shape.FixedLists['FabricCapacities']['AirflowJobs']
+        @($Jobs.Keys) | Should -BeExactly @('NodeSize', 'ShutdownPolicy', 'MinNodeCount', 'MaxNodeCount') -Because 'the collector writes a job''s keys in this order'
+        @($Jobs['NodeSize']) | Should -BeExactly @('Small', 'Large')
+        @($Jobs['ShutdownPolicy']) | Should -BeExactly @('AlwaysOn', 'OneHourInactivity')
+        $null -eq $Jobs['MinNodeCount'] | Should -BeTrue -Because 'a node count is a whole number, read through no list of words'
+        $null -eq $Jobs['MaxNodeCount'] | Should -BeTrue -Because 'a node count is a whole number, read through no list of words'
+        @($script:Shape.Nested['FabricCapacities']['AirflowJobs'] | Sort-Object) | Should -BeExactly @('MaxNodeCount', 'MinNodeCount', 'NodeSize', 'ShutdownPolicy')
+        @($script:Shape.FixedLists.Keys | Where-Object { $script:Shape.FixedLists[$_].Count -gt 0 }) | Should -BeExactly @('FabricCapacities') -Because 'no other collector builds such a list'
+        $Id = '/subscriptions/12345678-1234-1234-1234-123456789012/resourcegroups/rg-a/providers/microsoft.fabric/capacities/cap-a'
+        $Check = { param($List) Get-RdaUnknownInventoryShape -Rows @{ FabricCapacities = @(@{ ID = $Id; Name = 'cap-a'; AirflowStatus = 'Collected'; AirflowJobs = $List }) } -Shape $script:Shape }
+        $Good = @{ NodeSize = 'Large'; ShutdownPolicy = 'AlwaysOn'; MinNodeCount = [long]5; MaxNodeCount = [long]8 }
+        & $Check @() | Should -BeNullOrEmpty -Because 'a capacity with no job read writes an empty list'
+        & $Check @($Good) | Should -BeNullOrEmpty
+        & $Check @($Good, @{ NodeSize = $null; ShutdownPolicy = 'OneHourInactivity'; MinNodeCount = [long]0; MaxNodeCount = $null }) | Should -BeNullOrEmpty -Because 'a word or count the collector could not read is null'
+        # A value no run of the collector writes: text that is not one of the key's words (a name, an e-mail
+        # address, a word in another case), a number where a word is, and a count below 0, not whole, or not a number.
+        foreach ($Bad in @(
+                @{ NodeSize = 'ops.admin@contoso-corp.com' }, @{ NodeSize = 'capdatadev01' }, @{ NodeSize = 'Medium' }, @{ NodeSize = 'large' }, @{ NodeSize = [long]1 },
+                @{ ShutdownPolicy = 'Small' }, @{ MinNodeCount = [long]-1 }, @{ MinNodeCount = '5' }, @{ MaxNodeCount = 2.5 }, @{ MaxNodeCount = $true }, @{ MaxNodeCount = 'Large' }
+            ))
+        {
+            $Job = $Good.Clone(); foreach ($K in $Bad.Keys) { $Job[$K] = $Bad[$K] }
+            & $Check @($Job) | Should -BeExactly 'a nested value the FabricCapacities collector does not write' -Because ('{0} = {1}' -f @($Bad.Keys)[0], @($Bad.Values)[0])
+        }
+        # Only a job's keys, in their case, holding plain values; the list holds jobs only.
+        $Extra = $Good.Clone(); $Extra['Owner'] = 'ops.admin@contoso-corp.com'
+        $Lower = @{}; foreach ($K in $Good.Keys) { $Lower[$K.ToLowerInvariant()] = $Good[$K] }
+        $Deep = $Good.Clone(); $Deep['NodeSize'] = @{ Name = 'Large' }
+        & $Check @($Extra) | Should -BeExactly 'a nested field the FabricCapacities collector does not write' -Because 'a job has no Owner key'
+        & $Check @($Lower) | Should -BeExactly 'a nested field the FabricCapacities collector does not write' -Because 'a job''s keys are in the collector''s case'
+        & $Check @($Deep) | Should -BeExactly 'a nested field the FabricCapacities collector does not write' -Because 'a job holds plain values'
+        & $Check @('contoso-secret') | Should -BeExactly 'a nested field the FabricCapacities collector does not write' -Because 'the list holds jobs only'
+        & $Check 'contoso-secret' | Should -BeExactly 'a nested field the FabricCapacities collector does not write' -Because 'the field holds a list of jobs'
+        # The collector's words are Azure's there: a report value equal to one is not looked for in the list.
+        $Exempt = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        Add-RdaExemptValue -Rows @{ FabricCapacities = @(@{ ID = $Id; AirflowJobs = @($Good) }) } -Metrics @() -Rules @() -Exempt $Exempt -FixedLists $script:Shape.FixedLists
+        @($Exempt | Sort-Object) | Should -BeExactly @('AlwaysOn', 'Large')
     }
 }
 
@@ -1633,6 +1696,9 @@ Describe 'Protect-RdaReport.ps1 refuses what it cannot mask fully' {
         @{ Case = 'a metric record with a null MetricSeries and MetricError false that is the last of its file'; Kind = 'metric-last'; Says = 'is not the shape a run writes' }
         @{ Case = 'an InstanceData value without one of main''s 18 fields'; Kind = 'info-key'; Says = 'not the shape a run writes' }
         @{ Case = 'usage of a subscription the report does not name'; Kind = 'other-sub'; Says = 'subscription the report does not name' }
+        @{ Case = 'a real name in a Fabric capacity''s Airflow job list'; Kind = 'fabric-name'; Says = 'a nested value the FabricCapacities collector does not write' }
+        @{ Case = 'an e-mail address in a Fabric capacity''s Airflow job list'; Kind = 'fabric-email'; Says = 'a nested value the FabricCapacities collector does not write' }
+        @{ Case = 'a node count written as text in a Fabric capacity''s Airflow job list'; Kind = 'fabric-count-text'; Says = 'a nested value the FabricCapacities collector does not write' }
     ) {
         $In = switch ($Kind)
         {
@@ -1686,6 +1752,14 @@ Describe 'Protect-RdaReport.ps1 refuses what it cannot mask fully' {
             'info-key' { & $script:Planted 'Consumption_*.csv' { param($T) $T -replace '""AHB"":""[^"]*"",', '' } }
             'cut-row' { & $script:Planted 'Consumption_*.csv' { param($T) $L = @($T.TrimEnd() -split "`r?`n"); $L[-1] = $L[-1] -replace '(,[^,]*){3}$', ''; ($L -join "`n") + "`n" } }
             'other-sub' { & $script:Planted 'Consumption_*.csv' { param($T) $L = @($T.TrimEnd() -split "`r?`n"); $L[-1] = $L[-1] -replace '12345678-1234-1234-1234-123456789012', '99999999-9999-9999-9999-999999999999'; ($L -join "`n") + "`n" } }
+            # The Fabric section a run writes, with one job value no run of its collector writes: a VM's
+            # name of the report, an e-mail address, a count as text.
+            { $_ -like 'fabric-*' }
+            {
+                $script:FabricBad = @{ 'fabric-name' = @('"NodeSize":"Large"', '"NodeSize":"vm-web-01"'); 'fabric-email' = @('"NodeSize":"Large"', '"NodeSize":"ops.admin@contoso-corp.com"'); 'fabric-count-text' = @('"MinNodeCount":5', '"MinNodeCount":"5"') }[$Kind]
+                $script:FabricSectionJson.Contains($script:FabricBad[0]) | Should -BeTrue -Because 'the change applies to the section'
+                & $script:Planted 'Inventory_*.json' { param($T) script:Add-RdaTestFabricSection $T $script:FabricSectionJson.Replace($script:FabricBad[0], $script:FabricBad[1]) }
+            }
             { $_ -in 'crc', 'cut-zip' }
             {
                 $Copy = Join-Path $script:Work ([guid]::NewGuid().ToString('N') + '.zip')
@@ -2791,6 +2865,57 @@ Describe 'Protect-RdaReport.ps1 masks what a plain report holds only in part as 
         $Inv = ConvertFrom-RdaJsonText -Text $M.Members[@($M.Members.Keys | Where-Object { $_ -like 'Inventory_*' })[0]]
         @($Inv['VirtualMachines'] | Where-Object { $null -ne $_['Set'] } | ForEach-Object { $_['Set'] }) | Should -Be @('obfuscated') -Because 'the set is no row of this report and its collector did not fail for this report'
         ($M.Members.Values -join "`n") | Should -Not -Match 'vmss-other-01'
+    }
+
+    It 'masks a report with Fabric capacities whose Airflow jobs hold fixed words and whole numbers <Case>, writes each job list as the collector does, and Reveal gives the section back' -ForEach @(
+        @{ Case = 'as a run writes them'; Tag = $null }
+        @{ Case = 'beside a tag value equal to a word of a job'; Tag = 'AlwaysOn' }
+    ) {
+        $Zip = & $script:Change @{ 'Inventory_*.json' = { param($T) $T = script:Add-RdaTestFabricSection $T $script:FabricSectionJson; if ($Tag) { $T = $T.Replace('"Value":"cc-demo"', ('"Value":"{0}"' -f $Tag)) }; $T } }
+        $PlainMembers = script:Read-Zip $Zip
+        $InvName = @($PlainMembers.Keys | Where-Object { $_ -like 'Inventory_*' })[0]
+        $PlainMembers[$InvName].Contains('"FabricCapacities":' + $script:FabricSectionJson) | Should -BeTrue -Because 'the section is in the plain report'
+        if ($Tag) { $PlainMembers[$InvName].Contains(('"Value":"{0}"' -f $Tag)) | Should -BeTrue -Because 'the tag value is in the plain report' }
+        $Plain = @((ConvertFrom-RdaJsonText -Text $PlainMembers[$InvName])['FabricCapacities'])
+        $Plain.Count | Should -Be 3
+
+        $MaskedOut = Join-Path $script:Work ([guid]::NewGuid().ToString('N'))
+        $R = script:Invoke-Protect -Path $Zip -Out $MaskedOut
+        $R.ExitCode | Should -Be 0 -Because ($R.Text -join ' | ')
+        $Folder = @(Get-ChildItem -LiteralPath $MaskedOut -Directory)[0].FullName
+        $MZip = @(Get-ChildItem -LiteralPath $Folder -Filter 'ResourcesReport_*.zip')[0].FullName
+        $DPath = @(Get-ChildItem -LiteralPath $Folder -Filter 'ObfuscationDictionary_*.json')[0].FullName
+        $Dict = Read-RdaJsonFile -Path $DPath
+        $Text = (script:Read-Zip $MZip)[$InvName]
+        $Out = @((ConvertFrom-RdaJsonText -Text $Text)['FabricCapacities'])
+        $Out.Count | Should -Be $Plain.Count
+        for ($i = 0; $i -lt $Plain.Count; $i++)
+        {
+            $P = $Plain[$i]; $O = $Out[$i]
+            $Dict.ResourceIdMap[$O['ID']] | Should -BeExactly $P['ID'] -Because "row $i's masked id maps back to its plain id"
+            foreach ($K in 'Name', 'ResourceGroup', 'Subscription') { $O[$K] | Should -Not -BeExactly $P[$K] -Because "row $i's $K is masked" }
+            $Keep = $P.Clone(); $Back = $O.Clone()
+            foreach ($K in 'ID', 'Name', 'ResourceGroup', 'Subscription') { $Keep.Remove($K); $Back.Remove($K) }
+            (script:ConvertTo-SortedJson $Back) | Should -BeExactly (script:ConvertTo-SortedJson $Keep) -Because "row $i keeps every other field as written"
+        }
+        # Each job list as the collector writes it: a job's keys in the collector's order, a list of one or none a list.
+        foreach ($Jobs in $script:FabricJobLists)
+        {
+            ([regex]::Matches($Text, [regex]::Escape('"AirflowJobs":' + $Jobs))).Count | Should -Be 1 -Because "the masked inventory holds the job list $Jobs as written"
+        }
+        $Text | Should -Not -Match 'fabcapdemo|rg-demo|Demo Subscription'
+        if ($Tag) { $Text.Contains(('"Value":"{0}"' -f $Tag)) | Should -BeFalse -Because 'the tag value is masked' }
+
+        $RevZip = Join-Path $MaskedOut 'revealed.zip'
+        & $script:Pwsh -NoProfile -NonInteractive -File (Join-Path $script:RepoRoot 'Reveal.ps1') -InputZip $MZip -DictionaryPath $DPath -All -OutputZip $RevZip *> $null
+        $LASTEXITCODE | Should -Be 0 -Because 'Reveal ends with exit code 0'
+        $RevText = (script:Read-Zip $RevZip)[$InvName]
+        $Rev = @((ConvertFrom-RdaJsonText -Text $RevText)['FabricCapacities'])
+        (script:ConvertTo-SortedJson $Rev) | Should -BeExactly (script:ConvertTo-SortedJson $Plain) -Because 'Reveal gives the section back as the plain report holds it'
+        foreach ($Jobs in $script:FabricJobLists)
+        {
+            ([regex]::Matches($RevText, [regex]::Escape('"AirflowJobs":' + $Jobs))).Count | Should -Be 1 -Because "the revealed inventory holds the job list $Jobs as the plain one does"
+        }
     }
 }
 
