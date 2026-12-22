@@ -79,9 +79,13 @@ out of time is given up and the run goes on.
 | Azure Monitor data plane token (`-UseBatchMetrics`) | 120 s | none |
 | Resource Graph count for the `Metrics:` line before collecting (one query for each 1,000 subscriptions, one attempt each; the line is left out when one fails) | 120 s | none |
 
-A metric request that runs out of its time limit is retried with its own
-retries; it does not start the network wait. A metric request that fails because
-the network did not carry it does.
+A metric request that runs out of its time limit is sent once more, within its
+own retries, and a second time limit ends it; it does not start the network
+wait. A metric request that fails because the network did not carry it does.
+With `-UseBatchMetrics`, a batch request that gets no answer at all, before any
+batch request of its region was answered in this run, is not retried, and the
+rest of the run collects the metrics of that region one resource at a time (see
+[Faster metrics for big tenants](../README.md#faster-metrics-for-big-tenants--usebatchmetrics)).
 
 A network wait repeats only while each wait ends with Azure answering. When the
 cap in the table is reached, the next network failure of that call uses the

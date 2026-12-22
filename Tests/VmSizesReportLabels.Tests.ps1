@@ -302,7 +302,7 @@ Describe 'Direct run end banner: one subscription with both kinds is listed unde
         $Global:MetricsFailedSubs = @($script:MetricsE, $script:SizesE)
         $Text = "function Get-DirectRunRetryCommand { 'retry command' }`n`$RetryTenant = 't'`n`$RetryArgs = @{}`n" + $script:DirectBannerText
         $Lines = Invoke-Block $Text
-        $Lines | Should -Contain 'Metrics are incomplete for 1 subscription(s): Azure Monitor requests still failed after their retries (throttling, timeout or server error):'
+        $Lines | Should -Contain 'Metrics are incomplete for 1 subscription(s): Azure Monitor requests still failed after their retries:'
         $Lines | Should -Contain 'VM sizes incomplete: 1 subscription(s). Compute VM size lookups still failed after their retries for: sub-e (sub-e)'
     }
 }

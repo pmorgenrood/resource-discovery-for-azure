@@ -96,6 +96,8 @@ function Get-AzMetric
             throw "Operation returned an invalid status code 'BadRequest'"
         }
     }
+    # RDA_TEST_METRIC_SERVER_ERROR_FOR lists resource names (';') whose every request fails with a server error.
+    if (@($env:RDA_TEST_METRIC_SERVER_ERROR_FOR -split ';' | Where-Object { $_ }) -contains ($ResourceId -split '/')[-1]) { throw "Operation returned an invalid status code 'InternalServerError'" }
     # RDA_TEST_METRIC_MULTI_ERROR makes every multi-name request fail in a chosen way.
     switch ($(if ($Names.Count -gt 1) { $env:RDA_TEST_METRIC_MULTI_ERROR } else { '' }))
     {
@@ -107,6 +109,8 @@ function Get-AzMetric
         'ServerError' { throw "Operation returned an invalid status code 'InternalServerError'" }
         'Throttled' { throw "Operation returned an invalid status code 'TooManyRequests'" }
         'NotFound' { throw "Operation returned an invalid status code 'NotFound'" }
+        # Get-AzMetric's own text around the exception it wraps: that exception's whole text, stack trace included.
+        'WrappedWithStackTrace' { throw [System.Management.Automation.PSInvalidOperationException]::new("Exception type: HttpRequestException, Message: System.Net.Http.HttpRequestException: Operation returned an invalid status code 'ServiceUnavailable'`n   at Microsoft.Azure.Management.Monitor.MetricsOperations.ListWithHttpMessagesAsync()`n   at Microsoft.Azure.Commands.Insights.MonitorCmdletBase.ExecuteCmdlet(), Code: Null, Status code:Null, Reason phrase: Null", [System.Net.Http.HttpRequestException]::new("Operation returned an invalid status code 'ServiceUnavailable'", $null, [System.Net.HttpStatusCode]::ServiceUnavailable)) }
     }
     # RDA_TEST_METRIC_SINGLE_ERROR makes every single-name request fail in a chosen way.
     switch ($(if ($Names.Count -eq 1) { $env:RDA_TEST_METRIC_SINGLE_ERROR } else { '' }))
@@ -213,7 +217,7 @@ Export-ModuleMember -Function Get-AzMetric
     # diagnostics lines.
     function Invoke-MetricsRun
     {
-        param([object[]]$Resources, [string]$RunName, [string]$Invalid = '', [string]$Omit = '', [string]$MultiError = '', [string]$SingleError = '', [int]$SingleDelayMs = 0, [hashtable]$Points = @{}, [object[]]$Subscriptions = $script:Subscriptions)
+        param([object[]]$Resources, [string]$RunName, [string]$Invalid = '', [string]$Omit = '', [string]$MultiError = '', [string]$SingleError = '', [int]$SingleDelayMs = 0, [hashtable]$Points = @{}, [object[]]$Subscriptions = $script:Subscriptions, [string]$ServerErrorFor = '', [int]$CallTimeout = 120, [int]$ProgressSeconds = -1)
 
         $RunDir = Join-Path $TestDrive $RunName
         $CallDir = Join-Path $RunDir 'calls'
@@ -230,13 +234,17 @@ Export-ModuleMember -Function Get-AzMetric
         $env:RDA_TEST_METRIC_OMIT = $Omit
         $env:RDA_TEST_METRIC_MULTI_ERROR = $MultiError
         $env:RDA_TEST_METRIC_SINGLE_ERROR = $SingleError
+        $env:RDA_TEST_METRIC_SERVER_ERROR_FOR = $ServerErrorFor
         $env:RDA_TEST_SINGLE_DELAY_MS = $(if ($SingleDelayMs -gt 0) { [string]$SingleDelayMs } else { '' })
         $env:RDA_TEST_METRIC_POINTS = $PointsFile
         $Global:DebugLogFile = Join-Path $RunDir 'debug.log'
 
         try
         {
-            $null = & $script:MetricsScript -Subscriptions $Subscriptions -Resources $Resources -Task 'Processing' -ConcurrencyLimit 16 -FilePath (Join-Path $RunDir 'Metrics_test') -Obfuscate $false *>&1
+            # Only when a test asks for it, so the other tests run the same on a script without it.
+            $Extra = @{}
+            if ($ProgressSeconds -ge 0) { $Extra['MetricsProgressSeconds'] = $ProgressSeconds }
+            $Output = @(& $script:MetricsScript -Subscriptions $Subscriptions -Resources $Resources -Task 'Processing' -ConcurrencyLimit 16 -FilePath (Join-Path $RunDir 'Metrics_test') -Obfuscate $false -MetricsCallTimeoutSeconds $CallTimeout @Extra *>&1)
         }
         finally
         {
@@ -252,6 +260,7 @@ Export-ModuleMember -Function Get-AzMetric
             Files      = $Files
             Records    = @($Files | ForEach-Object { $_.Records })
             DebugLines = @(if (Test-Path -LiteralPath (Join-Path $RunDir 'debug.log')) { Get-Content -LiteralPath (Join-Path $RunDir 'debug.log') })
+            Output     = @($Output | ForEach-Object { [string]$_ })
         }
     }
 
@@ -274,7 +283,7 @@ Export-ModuleMember -Function Get-AzMetric
 AfterAll {
     $env:PSModulePath = $script:OriginalModulePath
     $Global:DebugLogFile = $script:OriginalDebugLogFile
-    Remove-Item -Path 'Env:RDA_TEST_METRIC_CALL_DIR', 'Env:RDA_TEST_METRIC_INVALID', 'Env:RDA_TEST_METRIC_OMIT', 'Env:RDA_TEST_METRIC_MULTI_ERROR', 'Env:RDA_TEST_METRIC_SINGLE_ERROR', 'Env:RDA_TEST_SINGLE_DELAY_MS', 'Env:RDA_TEST_METRIC_POINTS' -ErrorAction SilentlyContinue
+    Remove-Item -Path 'Env:RDA_TEST_METRIC_CALL_DIR', 'Env:RDA_TEST_METRIC_INVALID', 'Env:RDA_TEST_METRIC_OMIT', 'Env:RDA_TEST_METRIC_MULTI_ERROR', 'Env:RDA_TEST_METRIC_SINGLE_ERROR', 'Env:RDA_TEST_METRIC_SERVER_ERROR_FOR', 'Env:RDA_TEST_SINGLE_DELAY_MS', 'Env:RDA_TEST_METRIC_POINTS' -ErrorAction SilentlyContinue
 }
 
 Describe 'Metrics.ps1 Azure Monitor requests per resource' {
@@ -326,6 +335,33 @@ Describe 'Metrics.ps1 Azure Monitor requests per resource' {
         $DtuDaily = @($Run.Calls | Where-Object { $_.ResourceId -eq $Dtu.Id -and $_.AggregationType -eq 'Maximum' -and $_.TimeGrain -eq '1.00:00:00' })
         $DtuDaily.Count | Should -Be 1
         @($DtuDaily[0].MetricName | Sort-Object) | Should -Be @('dtu_limit', 'storage', 'storage_percent')
+    }
+
+    It 'asks a data warehouse (known by <Case>) for its DWU metrics, not for the DTU, storage and log IO ones' -ForEach @(
+        @{ Case = 'its kind'; Kind = 'v12.0,user,datawarehouse,gen2'; Tier = '' }
+        @{ Case = 'its SKU tier'; Kind = 'v12.0,user'; Tier = 'DataWarehouse' }
+    ) {
+        $Dw = New-TestResource -Type 'microsoft.sql/servers/databases' -Provider 'Microsoft.Sql/servers/sql-test/databases' -Name 'db-dw' -Kind $Kind
+        if ($Tier) { $Dw | Add-Member -NotePropertyName sku -NotePropertyValue ([pscustomobject]@{ name = 'DW100c'; tier = $Tier }) }
+        $Run = Invoke-MetricsRun -Resources @($Dw) -RunName ('sql-dw-' + ($Case -replace '\W', ''))
+
+        $Asked = @($Run.Calls | ForEach-Object { @($_.MetricName) } | Sort-Object)
+        $Asked | Should -Be @('cpu_percent', 'dwu_limit', 'dwu_used', 'physical_data_read_percent')
+        @($Run.Records | ForEach-Object { $_.Metric } | Sort-Object) | Should -Be $Asked
+        @($Run.Records | Where-Object { $_.MetricError }).Count | Should -Be 0
+        # dwu_limit as dtu_limit: the last day, one point a day.
+        $Limit = @($Run.Calls | Where-Object { @($_.MetricName) -contains 'dwu_limit' })
+        $Limit.Count | Should -Be 1
+        $Limit[0].TimeGrain | Should -Be '1.00:00:00'
+        $Limit[0].AggregationType | Should -Be 'Maximum'
+    }
+
+    It 'keeps the DTU metrics of a database of another tier' {
+        $Db = New-TestResource -Type 'microsoft.sql/servers/databases' -Provider 'Microsoft.Sql/servers/sql-test/databases' -Name 'db-standard' -Kind 'v12.0,user'
+        $Db | Add-Member -NotePropertyName sku -NotePropertyValue ([pscustomobject]@{ name = 'Standard'; tier = 'Standard' })
+        $Run = Invoke-MetricsRun -Resources @($Db) -RunName 'sql-standard'
+
+        @($Run.Records | ForEach-Object { $_.Metric } | Sort-Object) | Should -Be @('allocated_data_storage', 'cpu_percent', 'dtu_limit', 'dtu_used', 'log_write_percent', 'physical_data_read_percent', 'storage', 'storage_percent')
     }
 }
 
@@ -564,6 +600,17 @@ Describe 'Metrics.ps1 fallback when Azure rejects a grouped request' {
         @($Run.DebugLines | Where-Object { $_ -match 'Azure Monitor requests: 1 for 4 metric definition\(s\), of which 0 single-metric fallback request\(s\)' }).Count | Should -Be 1
     }
 
+    It 'writes the reason of a request that kept failing on one debug-log line, without the stack trace Get-AzMetric puts in its message' {
+        $Run = Invoke-MetricsRun -Resources @($script:Disk) -RunName 'failure-text-one-line' -MultiError 'WrappedWithStackTrace'
+
+        @($Run.Calls | Where-Object { @($_.MetricName).Count -eq 4 }).Count | Should -Be 4
+        foreach ($Name in $script:DiskMetricNames)
+        {
+            @($Run.DebugLines | Where-Object { $_ -match ("  Error idx=[0-9]+ .*/{0} interval=.* attempts=4 [0-9.,]+s Get-AzMetric failed after 4 attempt\(s\): Operation returned an invalid status code 'ServiceUnavailable'$" -f [regex]::Escape($Name)) }).Count | Should -Be 1 -Because ($Run.DebugLines -join "`n")
+        }
+        @($Run.DebugLines | Where-Object { $_ -match '^\s+at ' -or $_.Contains('Status code:Null') }).Count | Should -Be 0 -Because ($Run.DebugLines -join "`n")
+    }
+
     It 'retries a throttled grouped request and does not fall back to one request per metric' {
         $Run = Invoke-MetricsRun -Resources @($script:Disk) -RunName 'fallback-throttled' -MultiError 'Throttled'
 
@@ -675,6 +722,30 @@ Describe 'Metrics.ps1 batches' {
         $FilesPerResource.Count | Should -Be 125
         @($FilesPerResource.Keys | Where-Object { $FilesPerResource[$_].Count -ne 1 }) | Should -BeNullOrEmpty
         $Run.Calls.Count | Should -Be 125
+        @($Run.DebugLines | Where-Object { $_ -match 'Metrics: \d+ of \d+ metric definition' }).Count | Should -Be 0 -Because 'the phase ended before 300 s had passed'
+    }
+
+    It 'says how far the phase is at the end of each batch but the last, on the console and in the debug log' {
+        # 130 disks x 4 metrics = 520 definitions: batches of 252, 252 and 16.
+        $Disks = @(1..130 | ForEach-Object { New-TestDisk -Name ('disk-{0:d3}' -f $_) })
+        $Run = Invoke-MetricsRun -Resources $Disks -RunName 'progress-lines' -ProgressSeconds 0
+
+        $Lines = @($Run.DebugLines | Where-Object { $_ -match 'Metrics: \d+ of \d+ metric definition' })
+        $Lines.Count | Should -Be 2 -Because ($Run.DebugLines -join "`n")
+        $Lines[0] | Should -Match 'Metrics: 252 of 520 metric definition\(s\) done \(48%\), 0 failed so far; \d+:\d\d:\d\d elapsed\.$'
+        $Lines[1] | Should -Match 'Metrics: 504 of 520 metric definition\(s\) done \(96%\), 0 failed so far; \d+:\d\d:\d\d elapsed\.$'
+        @($Run.Output | Where-Object { $_ -match 'Metrics: (252|504) of 520 metric definition\(s\) done' }).Count | Should -Be 2 -Because ($Run.Output -join "`n")
+    }
+
+    It 'counts the definitions that failed so far in the progress line' {
+        # 64 disks: a batch of 252 definitions, then one of 4. Every grouped request is
+        # rejected and so is every request for one metric, so all 252 failed.
+        $Disks = @(1..64 | ForEach-Object { New-TestDisk -Name ('disk-{0:d3}' -f $_) })
+        $Run = Invoke-MetricsRun -Resources $Disks -RunName 'progress-failed' -MultiError 'BadRequest' -SingleError 'BadRequest' -ProgressSeconds 0
+
+        $Lines = @($Run.DebugLines | Where-Object { $_ -match 'Metrics: \d+ of \d+ metric definition' })
+        $Lines.Count | Should -Be 1 -Because ($Run.DebugLines -join "`n")
+        $Lines[0] | Should -Match 'Metrics: 252 of 256 metric definition\(s\) done \(98%\), 252 failed so far; '
     }
 }
 
@@ -692,7 +763,7 @@ Describe 'Metrics.ps1 subscriptions whose grouped request still fails after its 
         Remove-Variable -Name MetricsFailedSubs -Scope Global -ErrorAction SilentlyContinue
     }
 
-    It 'records the subscription as metrics incomplete when the grouped request fails with <MultiError> on every attempt' -ForEach @(@{ MultiError = 'Throttled' }, @{ MultiError = 'ServerError' }) {
+    It 'records the subscription as metrics incomplete when the grouped request fails with <MultiError> on every attempt' -ForEach @(@{ MultiError = 'Throttled'; Reason = 'throttling' }, @{ MultiError = 'ServerError'; Reason = 'server error' }) {
         $Run = Invoke-MetricsRun -Resources @($script:IncompleteDisk) -RunName ('incomplete-' + $MultiError) -MultiError $MultiError
 
         $Entries = @($Global:MetricsFailedSubs)
@@ -702,7 +773,7 @@ Describe 'Metrics.ps1 subscriptions whose grouped request still fails after its 
         $Entries[0].Complete | Should -BeOfType [bool]
         $Entries[0].Complete | Should -BeFalse
         $Entries[0].ReportFolder | Should -Be 'ResourcesReport_incomplete'
-        $Entries[0].Message | Should -Be 'Azure Monitor requests for 1 resource(s) still failed after their retries (throttling, timeout or server error); their metrics are recorded as errors.'
+        $Entries[0].Message | Should -Be ('Azure Monitor requests for 1 resource(s) still failed after their retries ({0}); their metrics are recorded as errors.' -f $Reason)
         @(Get-MetricsIncompleteEntries -Entries $Global:MetricsFailedSubs).Count | Should -Be 1
 
         # The grouped request is kept: no request for one metric is made.
@@ -749,8 +820,8 @@ Describe 'Metrics.ps1 subscriptions whose grouped request still fails after its 
         $Second.Count | Should -Be 1
         $First[0].Name | Should -Be 'test-subscription'
         $Second[0].Name | Should -Be 'second-subscription'
-        $First[0].Message | Should -Be 'Azure Monitor requests for 2 resource(s) still failed after their retries (throttling, timeout or server error); their metrics are recorded as errors.'
-        $Second[0].Message | Should -Be 'Azure Monitor requests for 1 resource(s) still failed after their retries (throttling, timeout or server error); their metrics are recorded as errors.'
+        $First[0].Message | Should -Be 'Azure Monitor requests for 2 resource(s) still failed after their retries (server error); their metrics are recorded as errors.'
+        $Second[0].Message | Should -Be 'Azure Monitor requests for 1 resource(s) still failed after their retries (server error); their metrics are recorded as errors.'
         # The phase line covers the whole run.
         @($Run.DebugLines | Where-Object { $_ -like '*Metrics incomplete for 2 subscription(s): Azure Monitor requests for 3 resource(s) still failed after their retries*' }).Count | Should -Be 1
     }
@@ -771,7 +842,7 @@ Describe 'Metrics.ps1 subscriptions whose single-metric request still fails afte
         Remove-Variable -Name MetricsFailedSubs -Scope Global -ErrorAction SilentlyContinue
     }
 
-    It 'records the subscription as metrics incomplete when a single-metric request fails with <SingleError> on every attempt' -ForEach @(@{ SingleError = 'Throttled' }, @{ SingleError = 'ServiceUnavailable' }) {
+    It 'records the subscription as metrics incomplete when a single-metric request fails with <SingleError> on every attempt' -ForEach @(@{ SingleError = 'Throttled'; Reason = 'throttling' }, @{ SingleError = 'ServiceUnavailable'; Reason = 'server error' }) {
         # The VM's two metrics are requested one at a time, each with its own request.
         $Run = Invoke-MetricsRun -Resources @($script:IncompleteVm) -RunName ('single-' + $SingleError) -SingleError $SingleError
 
@@ -782,7 +853,7 @@ Describe 'Metrics.ps1 subscriptions whose single-metric request still fails afte
         $Entries[0].Complete | Should -BeOfType [bool]
         $Entries[0].Complete | Should -BeFalse
         $Entries[0].ReportFolder | Should -Be 'ResourcesReport_single'
-        $Entries[0].Message | Should -Be 'Azure Monitor requests for 1 resource(s) still failed after their retries (throttling, timeout or server error); their metrics are recorded as errors.'
+        $Entries[0].Message | Should -Be ('Azure Monitor requests for 1 resource(s) still failed after their retries ({0}); their metrics are recorded as errors.' -f $Reason)
         @(Get-MetricsIncompleteEntries -Entries $Global:MetricsFailedSubs).Count | Should -Be 1
 
         # Each request keeps its retries: 4 attempts for each of the 2 metrics, or 7
@@ -800,7 +871,7 @@ Describe 'Metrics.ps1 subscriptions whose single-metric request still fails afte
         $Entries.Count | Should -Be 1
         $Entries[0].Id | Should -Be $script:SubscriptionId
         $Entries[0].Complete | Should -BeFalse
-        $Entries[0].Message | Should -Be 'Azure Monitor requests for 1 resource(s) still failed after their retries (throttling, timeout or server error); their metrics are recorded as errors.'
+        $Entries[0].Message | Should -Be 'Azure Monitor requests for 1 resource(s) still failed after their retries (server error); their metrics are recorded as errors.'
 
         # One rejected grouped request, then 4 attempts for each of the 4 metrics.
         @($Run.Calls | Where-Object { @($_.MetricName).Count -eq 4 }).Count | Should -Be 1
@@ -829,9 +900,9 @@ Describe 'Metrics.ps1 subscriptions whose single-metric request still fails afte
 
 Describe 'Metrics.ps1 requests Azure Monitor answers with NotFound (404)' {
     # A 404 cannot turn into data on a retry: the resource is gone (or being deleted) or is not
-    # in this subscription. It used to take all 4 attempts and their backoff (~100 s per request
-    # on a live run); it now ends after 1. The records, the incomplete entry and the exit code
-    # stay as they were: a 404 is still an Error and still makes the subscription incomplete.
+    # in this subscription. It ends after 1 attempt, not 4 with their backoff (~100 s per
+    # request on a live run). Its records are errors, as for any failed request; the resource
+    # is gone, not failed, so it does not make the subscription metrics incomplete.
     BeforeAll {
         $script:NotFoundVm = New-TestResource -Type 'microsoft.compute/virtualmachines' -Provider 'Microsoft.Compute/virtualMachines' -Name 'vm-notfound'
         $script:NotFoundDisk = New-TestDisk -Name 'disk-notfound'
@@ -869,16 +940,32 @@ Describe 'Metrics.ps1 requests Azure Monitor answers with NotFound (404)' {
         }
     }
 
-    It 'still records the subscription as metrics incomplete, with the same entry as a server error' {
-        $null = Invoke-MetricsRun -Resources @($script:NotFoundDisk) -RunName 'notfound-incomplete' -MultiError 'NotFound'
-        $NotFoundEntries = @($Global:MetricsFailedSubs)
-        $Global:MetricsFailedSubs = @()
-        $null = Invoke-MetricsRun -Resources @($script:NotFoundDisk) -RunName 'notfound-incomplete-5xx' -MultiError 'ServerError'
-        $ServerErrorEntries = @($Global:MetricsFailedSubs)
+    It 'does not record the subscription as metrics incomplete for a resource gone since discovery (<Shape>), as it does for a server error' -ForEach @(
+        @{ Shape = 'grouped'; Multi = 'NotFound'; Single = '' }
+        @{ Shape = 'single'; Multi = ''; Single = 'NotFound' }
+        @{ Shape = 'single, HTTP 404'; Multi = ''; Single = 'Status404' }
+        # The grouped request is rejected, and each of its metrics, asked for on its own, is not found.
+        @{ Shape = 'a metric of a rejected group'; Multi = 'BadRequest'; Single = 'NotFound' }
+    ) {
+        $Resource = if ($Shape -in 'grouped', 'a metric of a rejected group') { $script:NotFoundDisk } else { $script:NotFoundVm }
+        $Run = Invoke-MetricsRun -Resources @($Resource) -RunName ('notfound-gone-' + ($Shape -replace '\W', '')) -MultiError $Multi -SingleError $Single
+        @($Global:MetricsFailedSubs).Count | Should -Be 0
+        @($Run.DebugLines | Where-Object { $_ -match 'Not found by Azure Monitor \(HTTP 404, not retried\): 1 resource\(s\), deleted or moved after discovery\.' }).Count | Should -Be 1
+        # Case-sensitive: the not-found line itself says they do not make the subscription's metrics incomplete.
+        @($Run.DebugLines | Where-Object { $_ -cmatch 'Metrics incomplete' }).Count | Should -Be 0 -Because ($Run.DebugLines -join "`n")
 
-        $NotFoundEntries.Count | Should -Be 1
-        $NotFoundEntries[0].Complete | Should -BeFalse
-        ($NotFoundEntries | ConvertTo-Json -Depth 5 -Compress) | Should -Be ($ServerErrorEntries | ConvertTo-Json -Depth 5 -Compress)
+        $Global:MetricsFailedSubs = @()
+        $null = Invoke-MetricsRun -Resources @($script:NotFoundDisk) -RunName ('notfound-gone-5xx-' + ($Shape -replace '\W', '')) -MultiError 'ServerError'
+        @($Global:MetricsFailedSubs).Count | Should -Be 1
+        $Global:MetricsFailedSubs[0].Complete | Should -BeFalse
+    }
+
+    It 'still records the subscription as metrics incomplete when another resource of it failed after its retries' {
+        # The gone disk's 404 and another disk's server errors: the entry counts the failed one only.
+        $Other = New-TestDisk -Name 'disk-5xx'
+        $null = Invoke-MetricsRun -Resources @($script:NotFoundDisk, $Other) -RunName 'notfound-and-5xx' -MultiError 'NotFound' -ServerErrorFor 'disk-5xx'
+        @($Global:MetricsFailedSubs).Count | Should -Be 1
+        $Global:MetricsFailedSubs[0].Message | Should -Match '^Azure Monitor requests for 1 resource\(s\) '
     }
 
     It 'writes the same error records as a request that failed after all its retries (<Shape>)' -ForEach @(
@@ -912,7 +999,7 @@ Describe 'Metrics.ps1 requests Azure Monitor answers with NotFound (404)' {
         @($Run.DebugLines | Where-Object { $_ -match ("  Error idx=.*vm-dropping/.* attempts=1 .* - not found because the resource is being deleted \(its state is '{0}'\); not retried$" -f $State) }).Count | Should -Be 2
         $Run.Records.Count | Should -Be 2
         @($Run.Records | Where-Object { -not $_.MetricError }).Count | Should -Be 0
-        @($Global:MetricsFailedSubs).Count | Should -Be 1 -Because 'the exit code is kept: a 404 still makes the subscription incomplete'
+        @($Global:MetricsFailedSubs).Count | Should -Be 0 -Because 'a resource not found at metrics time is gone, not failed'
     }
 
     It 'adds no deleting note for a 404 on a resource that is not being deleted, nor for a 5xx on a deleting one' {
@@ -931,5 +1018,32 @@ Describe 'Metrics.ps1 requests Azure Monitor answers with NotFound (404)' {
         $Run = Invoke-MetricsRun -Resources @($script:NotFoundVm) -RunName ('notfound-kept-' + $SingleError) -SingleError $SingleError
 
         $Run.Calls.Count | Should -Be $Calls
+    }
+}
+
+Describe 'Metrics.ps1 requests that get no answer within their time limit' {
+    BeforeAll {
+        $script:SlowVm = New-TestResource -Type 'microsoft.compute/virtualmachines' -Provider 'Microsoft.Compute/virtualMachines' -Name 'vm-slow'
+    }
+    BeforeEach {
+        $Global:MetricsFailedSubs = @()
+    }
+    AfterAll {
+        Remove-Variable -Name MetricsFailedSubs -Scope Global -ErrorAction SilentlyContinue
+    }
+
+    It 'sends a request that timed out once more, not 3 more times' {
+        # The VM's two metrics are requested one at a time; each takes 4 s, past the 2 s limit.
+        $Run = Invoke-MetricsRun -Resources @($script:SlowVm) -RunName 'timeout-twice' -SingleDelayMs 4000 -CallTimeout 2
+
+        $Run.Calls.Count | Should -Be 4 -Because 'two attempts for each of the 2 metrics'
+        foreach ($Name in 'Percentage CPU', 'Available Memory Bytes')
+        {
+            @($Run.DebugLines | Where-Object { $_ -match ('  Timeout idx=[0-9]+ .*/{0} interval=.* attempts=2 .*Timed out after 2s' -f [regex]::Escape($Name)) }).Count | Should -Be 1 -Because ($Run.DebugLines -join "`n")
+        }
+        # Still a failure after its retries: the subscription is metrics incomplete,
+        # and its entry says why.
+        @($Global:MetricsFailedSubs).Count | Should -Be 1
+        $Global:MetricsFailedSubs[0].Message | Should -BeExactly 'Azure Monitor requests for 1 resource(s) still failed after their retries (timeout); their metrics are recorded as errors.'
     }
 }

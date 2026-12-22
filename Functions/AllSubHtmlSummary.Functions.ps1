@@ -813,13 +813,17 @@ function New-RdaAllSubHtmlSummary
     }
     if ($MetricsIncompleteList.Count -gt 0)
     {
+        # The reasons the entries give (Get-MetricsIncompleteReasons, fixed words, no
+        # names), in brackets, or none.
+        $MetricsReasons = Get-MetricsIncompleteReasons -Entries $MetricsIncompleteList
+        $MetricsReasonText = if ($MetricsReasons) { ' ({0})' -f $MetricsReasons } else { '' }
         if ($IsObfuscated)
         {
-            [void]$Banners.AppendFormat('<div class="banner warn"><b>Metrics incomplete: {0} subscription(s).</b> Azure Monitor requests still failed after their retries (throttling, timeout or server error) for those subscriptions.</div>', $MetricsIncompleteList.Count)
+            [void]$Banners.AppendFormat('<div class="banner warn"><b>Metrics incomplete: {0} subscription(s).</b> Azure Monitor requests still failed after their retries{1} for those subscriptions.</div>', $MetricsIncompleteList.Count, (ConvertTo-HtmlSafe $MetricsReasonText))
         }
         else
         {
-            [void]$Banners.AppendFormat('<div class="banner warn"><b>Metrics incomplete: {0} subscription(s).</b> Azure Monitor requests still failed after their retries (throttling, timeout or server error) for: {1}</div>', $MetricsIncompleteList.Count, (ConvertTo-HtmlSafe (($MetricsIncompleteList | ForEach-Object { [string]$_.Name }) -join ', ')))
+            [void]$Banners.AppendFormat('<div class="banner warn"><b>Metrics incomplete: {0} subscription(s).</b> Azure Monitor requests still failed after their retries{1} for: {2}</div>', $MetricsIncompleteList.Count, (ConvertTo-HtmlSafe $MetricsReasonText), (ConvertTo-HtmlSafe (($MetricsIncompleteList | ForEach-Object { [string]$_.Name }) -join ', ')))
         }
     }
     if ($SizesIncompleteList.Count -gt 0)

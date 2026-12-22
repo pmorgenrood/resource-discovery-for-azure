@@ -1454,7 +1454,7 @@ Describe 'A subscription whose grouped metric requests still fail after their re
         $Run1.Result.WrapperExitCode | Should -Be 3
         $At = [array]::IndexOf(@($Run1.Text), '=================== FAILED (metrics) ===================')
         $At | Should -BeGreaterOrEqual 0
-        @($Run1.Text[($At + 1)..($At + 2)]) | Should -Be @('Metrics are incomplete for 1 subscription(s): Azure Monitor requests still failed after their retries (throttling, timeout or server error):', '  - sub-x (sub-x)')
+        @($Run1.Text[($At + 1)..($At + 2)]) | Should -Be @('Metrics are incomplete for 1 subscription(s): Azure Monitor requests still failed after their retries (throttling):', '  - sub-x (sub-x)')
         @(script:Get-Lines -Run $Run1 -Like '  ./Run-AllSubscriptions.ps1 -TenantID t -Resume') | Should -Be @('  ./Run-AllSubscriptions.ps1 -TenantID t -Resume')
         @(script:Get-Lines -Run $Run1 -Like 'Metrics Auth Failures*').Count | Should -Be 0 -Because 'a throttled subscription is not a sign-in problem'
         [int](script:Get-Entry -Id 'sub-x').Attempts | Should -Be 1

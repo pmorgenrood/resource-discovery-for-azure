@@ -24,7 +24,10 @@ param(
     # point it at a local listener.
     [string]$MetricsBatchEndpointFormat = 'https://{0}.metrics.monitor.azure.com',
     # Internal: seconds each Azure Monitor request may take. Tests lower it.
-    [int]$MetricsCallTimeoutSeconds = 120
+    [int]$MetricsCallTimeoutSeconds = 120,
+    # Internal: the fewest seconds between two progress lines of the metrics
+    # phase. Tests lower it.
+    [int]$MetricsProgressSeconds = 300
 )
 
 
@@ -520,6 +523,22 @@ if ($Task -eq 'Processing' -or $Task -eq 'Estimate')
         {
             $Subscription = $SubLookup[$sqlDb.subscriptionId]
 
+            # A dedicated SQL pool (formerly SQL DW) is a database of the DataWarehouse
+            # SKU tier, whose kind holds 'datawarehouse'. It has DWU metrics, and Azure
+            # rejects the DTU, storage and log IO ones for it (BadRequest): the
+            # Microsoft.Sql/servers/databases list marks them "Not applicable to data
+            # warehouses", and dwu_limit and dwu_used "Applies only to data warehouses":
+            # https://learn.microsoft.com/en-us/azure/azure-monitor/reference/supported-metrics/microsoft-sql-servers-databases-metrics
+            # Its limit and use are asked like dtu_limit and dtu_used below.
+            if ([string]$sqlDb.kind -match 'datawarehouse' -or [string]$sqlDb.sku.tier -eq 'DataWarehouse')
+            {
+                $MetricDefs.Add([RdaMetricDefinition]@{ MetricIndex = $MetricCountId++; MetricName = 'dwu_limit'; StartTime = $MetricTimeOneDay; EndTime = $MetricEndTime; Interval = '1.00:00:00'; Aggregation = 'Maximum'; Measure = 'Largest'; Id = $sqlDb.Id; SubName = $Subscription.Name; ResourceGroup = $sqlDb.ResourceGroup; Name = $sqlDb.Name; Location = $sqlDb.Location; Service = 'SQL Database'; Series = 'false' })
+                $MetricDefs.Add([RdaMetricDefinition]@{ MetricIndex = $MetricCountId++; MetricName = 'dwu_used'; StartTime = $MetricStartTime; EndTime = $MetricEndTime; Interval = '1:00:00'; Aggregation = 'Maximum'; Measure = 'Average'; Id = $sqlDb.Id; SubName = $Subscription.Name; ResourceGroup = $sqlDb.ResourceGroup; Name = $sqlDb.Name; Location = $sqlDb.Location; Service = 'SQL Database'; Series = 'true' })
+                $MetricDefs.Add([RdaMetricDefinition]@{ MetricIndex = $MetricCountId++; MetricName = 'cpu_percent'; StartTime = $MetricStartTime; EndTime = $MetricEndTime; Interval = '1:00:00'; Aggregation = 'Maximum'; Measure = 'Largest'; Id = $sqlDb.Id; SubName = $Subscription.Name; ResourceGroup = $sqlDb.ResourceGroup; Name = $sqlDb.Name; Location = $sqlDb.Location; Service = 'SQL Database'; Series = 'true' })
+                $MetricDefs.Add([RdaMetricDefinition]@{ MetricIndex = $MetricCountId++; MetricName = 'physical_data_read_percent'; StartTime = $MetricStartTime; EndTime = $MetricEndTime; Interval = '01:00:00'; Aggregation = 'Average'; Measure = 'Largest'; Id = $sqlDb.Id; SubName = $Subscription.Name; ResourceGroup = $sqlDb.ResourceGroup; Name = $sqlDb.Name; Location = $sqlDb.Location; Service = 'SQL Database'; Series = 'false' })
+                continue
+            }
+
             if ($sqlDb.kind -match 'vcore')
             {
                 $MetricDefs.Add([RdaMetricDefinition]@{ MetricIndex = $MetricCountId++; MetricName = 'cpu_limit'; StartTime = $MetricTimeOneDay; EndTime = $MetricEndTime; Interval = '1.00:00:00'; Aggregation = 'Maximum'; Measure = 'Largest'; Id = $sqlDb.Id; SubName = $Subscription.Name; ResourceGroup = $sqlDb.ResourceGroup; Name = $sqlDb.Name; Location = $sqlDb.Location; Service = 'SQL Database'; Series = 'false' })
@@ -814,6 +833,11 @@ if ($Task -eq 'Processing' -or $Task -eq 'Estimate')
         $MetricTimeoutSeconds = 0
     }
     $MetricMaxRetries = 3
+    # Of those retries, at most this many follow an attempt that got no answer within
+    # its time limit: a request Azure Monitor did not answer in 120 s rarely answers
+    # on the third or fourth try, and each such try costs the whole time limit
+    # (2 attempts: about 242 s, not about 487 s). Per-resource and batch.
+    $MetricMaxTimeoutRetries = 1
     # Throttling (429) has its OWN retry budget and honours the server's Retry-After: a throttle wave used to exhaust
     # the 3 generic retries in ~28s and record the metric as failed, when waiting the directed few seconds would have succeeded.
     $MetricMaxThrottleRetries = 6
@@ -857,10 +881,23 @@ if ($Task -eq 'Processing' -or $Task -eq 'Estimate')
     $MetricRequestCounts = [long[]]::new(2)
 
     # The resource id of every request, grouped or for one metric, that still failed
-    # after its retries for a reason other than BadRequest (throttling, timeout,
-    # server error). Their subscriptions are recorded as metrics incomplete at the
-    # end of the phase.
+    # after its retries for a reason other than BadRequest or NotFound (throttling,
+    # timeout, server error). Their subscriptions are recorded as metrics incomplete
+    # at the end of the phase.
     $MetricFailedGroupIds = [System.Collections.Concurrent.ConcurrentBag[string]]::new()
+    # For each of those requests, its resource id (Id) and why it failed (Reason, in
+    # the fixed words of Get-MetricFailureReason), for the incomplete entry.
+    $MetricFailedReasons = [System.Collections.Concurrent.ConcurrentBag[psobject]]::new()
+    # The resource id of every request Azure answered with NotFound (404): Azure
+    # Resource Manager finds no such resource, because it was deleted (or moved)
+    # after discovery
+    # (https://learn.microsoft.com/en-us/azure/azure-resource-manager/troubleshooting/error-not-found).
+    # Azure Monitor gives the failure as an ErrorResponse with its code
+    # (https://learn.microsoft.com/en-us/rest/api/monitor/metrics/list?view=rest-monitor-2023-10-01).
+    # Such a resource is gone, not failed: its metrics are recorded as errors, and
+    # it does not make its subscription metrics incomplete, since no later run can
+    # collect it either.
+    $MetricGoneIds = [System.Collections.Concurrent.ConcurrentBag[string]]::new()
 
     # $MetricCount is $MetricDefs.Count, set above. The guard keeps a run with no
     # definitions from building groups or making any Get-AzMetric call.
@@ -922,6 +959,32 @@ if ($Task -eq 'Processing' -or $Task -eq 'Estimate')
     $MetricBatchTokenRenewed = @{}
     $MetricBatchTokens = @{}
     $MetricBatchTenantOfSub = @{}
+    # Region -> why its batch endpoint is not used: a batch request there got no
+    # HTTP answer at all (it timed out, or the connection failed) before any
+    # batch request of that region was answered in this run.
+    # Packets a firewall drops cost a full time limit per attempt, so the rest of
+    # the run sends that region's metrics on the per-resource path, which talks
+    # to Azure Resource Manager instead. Kept for the whole run, the next
+    # subscriptions' too, and dropped when a new run starts: the wrapper and a
+    # direct run of ResourceInventory.ps1 call Reset-RdaNetworkState once as
+    # they start, which makes a new $Global:RdaAbandonedBaseline, so the list is
+    # kept with the baseline it was made under. A stream process makes none
+    # (it stays $null), and keeps the list for its whole life, which is its run.
+    $OffRegionsRun = Get-Variable -Name 'RdaAbandonedBaseline' -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+    $OffRegionsHeld = Get-Variable -Name 'RdaMetricsBatchOffRegions' -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+    if ($null -eq $OffRegionsHeld -or $OffRegionsHeld.Regions -isnot [System.Collections.Concurrent.ConcurrentDictionary[string, string]] -or $OffRegionsHeld.Answered -isnot [System.Collections.Concurrent.ConcurrentDictionary[string, int]] -or -not [object]::ReferenceEquals($OffRegionsHeld.Run, $OffRegionsRun))
+    {
+        $Global:RdaMetricsBatchOffRegions = [pscustomobject]@{
+            Run      = $OffRegionsRun
+            Regions  = [System.Collections.Concurrent.ConcurrentDictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            Answered = [System.Collections.Concurrent.ConcurrentDictionary[string, int]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        }
+    }
+    $MetricBatchOffRegions = $Global:RdaMetricsBatchOffRegions.Regions
+    # The regions whose batch endpoint gave an HTTP answer (any status) in this
+    # run, kept with the list above under the same run: a later request there
+    # that gets no answer, in this subscription or the next, uses its retries.
+    $MetricBatchRegionAnswered = $Global:RdaMetricsBatchOffRegions.Answered
     if ($UseBatchMetrics -and $MetricGroups.Count -gt 0)
     {
         $BatchEnvironment = if ($null -ne $MetricAzContext -and $null -ne $MetricAzContext.Environment) { [string]$MetricAzContext.Environment.Name } else { '' }
@@ -1174,6 +1237,8 @@ function Add-MetricRecord
     $MetricsProcessed = 0
     $BatchGroups = [System.Collections.Generic.List[object]]::new()
     $BatchDefCount = 0
+    # Phase seconds at the last progress line (none yet).
+    $ProgressLineAt = 0.0
 
     # A batch is made of whole groups, so one call's metrics never land in different
     # Metrics_*.json files. A batch closes once it holds at least $RangeBatch
@@ -1229,6 +1294,7 @@ function Add-MetricRecord
                 # renewed earlier whose new token has not worked since, sends its groups to
                 # the per-resource path and stops batching that tenant this phase.
                 $PassUnits = $BatchUnits
+                $OffRegionsBefore = [System.Collections.Generic.HashSet[string]]::new([string[]]@($MetricBatchOffRegions.Keys), [System.StringComparer]::OrdinalIgnoreCase)
                 for ($BatchPass = 1; $BatchPass -le 2 -and @($PassUnits).Count -gt 0; $BatchPass++)
                 {
                     $LastBatchPass = ($BatchPass -eq 2)
@@ -1264,6 +1330,7 @@ function Add-MetricRecord
                         $EndpointFormat = $using:MetricsBatchEndpointFormat
                         $CallTimeoutSeconds = $using:MetricTimeoutSeconds
                         $CallMaxRetries = $using:MetricMaxRetries
+                        $CallMaxTimeoutRetries = $using:MetricMaxTimeoutRetries
                         $CallMaxRetryAfterSeconds = $using:MetricMaxRetryAfterSeconds
                         $ThreadJobLimit = $using:ConcurrencyLimit
                         $DiagBag = $using:MetricDiagnostics
@@ -1274,6 +1341,8 @@ function Add-MetricRecord
                         $NetworkWaitOn = [bool]$using:BatchNetworkWaitOn
                         $NetFnDef = $using:MetricNetworkFnDef
                         $NetworkGaveUp = [bool]$using:MetricNetworkGaveUp
+                        $OffRegions = $using:MetricBatchOffRegions
+                        $RegionAnswered = $using:MetricBatchRegionAnswered
                         if ($NetworkWaitOn)
                         {
                             Set-Item -Path function:Get-RdaExceptionChain -Value ([scriptblock]::Create($NetFnDef.Chain))
@@ -1445,7 +1514,7 @@ function Add-MetricRecord
                         }
 
                         $Reason = $null
-                        if ($OffSubs.TryGetValue($Unit.SubscriptionId, [ref]$Reason))
+                        if ($OffSubs.TryGetValue($Unit.SubscriptionId, [ref]$Reason) -or $OffRegions.ContainsKey([string]$Unit.Region))
                         {
                             Send-AllGroupsOn
                             return
@@ -1478,9 +1547,11 @@ function Add-MetricRecord
                         $Kind = $null
                         $RetryAfter = 0
                         $RetryAfterWaited = 0
+                        $TimedOutAttempts = 0
                         # Same rules as one Get-AzMetric request: at most 1 + $CallMaxRetries
-                        # attempts. When $CallTimeoutSeconds is positive, each attempt is bounded by
-                        # it; 401, 403, 400 and 404 end at once (the same request is refused the
+                        # attempts, of which at most 1 + $CallMaxTimeoutRetries run out of their
+                        # time limit. When $CallTimeoutSeconds is positive, each attempt is bounded
+                        # by it; 401, 403, 400 and 404 end at once (the same request is refused the
                         # same way again).
                         while ($Attempt -le $CallMaxRetries)
                         {
@@ -1505,6 +1576,7 @@ function Add-MetricRecord
                             # request does: -TimeoutSec alone does not cover reading the body. Wait-Job
                             # bounds it when $CallTimeoutSeconds is positive; zero waits until it ends.
                             $Failure = $null
+                            $Status = $null
                             $Job = Start-ThreadJob -ScriptBlock { param($RequestArgs) Invoke-WebRequest @RequestArgs } -ArgumentList @{ Method = 'Post'; Uri = $Uri; Headers = @{ Authorization = 'Bearer ' + $Token }; ContentType = 'application/json'; Body = $Body; TimeoutSec = $CallTimeoutSeconds; ErrorAction = 'Stop' } -ThrottleLimit $ThreadJobLimit
                             $WaitTimeoutSeconds = -1
                             if ($CallTimeoutSeconds -gt 0)
@@ -1518,10 +1590,12 @@ function Add-MetricRecord
                                 if ($null -eq $Failure)
                                 {
                                     $Kind = $null
+                                    [void]$RegionAnswered.TryAdd([string]$Unit.Region, 1)
                                     break
                                 }
                                 $LastError = [string]$Failure.Exception.Message
                                 $Status = Get-BatchStatusCode -Exception $Failure.Exception
+                                if ($null -ne $Status) { [void]$RegionAnswered.TryAdd([string]$Unit.Region, 1) }
                                 $RetryAfter = Get-BatchRetryAfter -Exception $Failure.Exception
                                 $Kind = if ($Status -eq 401) { 'TokenRefused' }
                                 elseif ($Status -eq 403) { 'Refused' }
@@ -1539,8 +1613,21 @@ function Add-MetricRecord
                                 $AbandonedCalls.Enqueue($Job)
                                 $Kind = 'Error'
                                 $LastError = ('Timed out after {0}s' -f $CallTimeoutSeconds)
+                                $TimedOutAttempts++
                             }
                             if ($Kind -in 'Refused', 'TokenRefused', 'BadRequest', 'NetworkLost') { break }
+                            # No HTTP answer at all (the request timed out, or the connection
+                            # failed), and no batch request of this region has been answered in
+                            # this run: its batch endpoint is taken as not reachable from here.
+                            # Not retried; once this batch of requests ends, the rest of the run
+                            # sends that region's metrics on the per-resource path (see
+                            # $MetricBatchOffRegions).
+                            if ($Kind -eq 'Error' -and $null -eq $Status -and -not $RegionAnswered.ContainsKey([string]$Unit.Region))
+                            {
+                                [void]$OffRegions.TryAdd([string]$Unit.Region, $LastError)
+                                break
+                            }
+                            if ($TimedOutAttempts -gt $CallMaxTimeoutRetries) { break }
                             if ($Attempt -lt $CallMaxRetries)
                             {
                                 $Throttled = $Kind -eq 'Throttled'
@@ -1733,6 +1820,14 @@ function Add-MetricRecord
                     }
                 }
 
+                # A region turned off in this batch of requests: one line on the console.
+                foreach ($OffRegion in @($MetricBatchOffRegions.Keys | Sort-Object))
+                {
+                    if ($OffRegionsBefore.Contains($OffRegion)) { continue }
+                    $OffLine = ('Metrics: the Azure Monitor batch endpoint for region {0} ({1}) did not answer ({2}). The rest of this run collects the metrics of that region one resource at a time, as without -UseBatchMetrics. To batch them, let this computer reach {1} over HTTPS.' -f $OffRegion, ($MetricsBatchEndpointFormat -f $OffRegion), $MetricBatchOffRegions[$OffRegion])
+                    Write-MetricsDiag ('[batch] ' + $OffLine)
+                    Write-Log -Message $OffLine -Severity 'Warning'
+                }
                 foreach ($Outcome in $BatchOutcomes) { $DispatchItems.Add($Outcome.Group) }
                 $BatchOutcomes = $null
                 $BatchUnits = $null
@@ -1749,6 +1844,7 @@ function Add-MetricRecord
                 $AzContext = $using:MetricAzContext
                 $CallTimeoutSeconds = $using:MetricTimeoutSeconds
                 $CallMaxRetries = $using:MetricMaxRetries
+                $CallMaxTimeoutRetries = $using:MetricMaxTimeoutRetries
                 $CallMaxThrottleRetries = $using:MetricMaxThrottleRetries
                 $CallMaxRetryAfterSeconds = $using:MetricMaxRetryAfterSeconds
                 $RetryAfterFnDef = $using:MetricRetryAfterFnDef
@@ -1758,6 +1854,8 @@ function Add-MetricRecord
                 $MetricBag = ($using:Tmp).Metrics
                 $RequestCounts = $using:MetricRequestCounts
                 $FailedGroupIds = $using:MetricFailedGroupIds
+                $GoneIds = $using:MetricGoneIds
+                $FailedReasons = $using:MetricFailedReasons
                 # Network loss: the group goes in this list, unrecorded, and is sent again
                 # after the wait on the main thread (see $MetricNetworkFnDef).
                 $NetworkRetryGroups = $using:NetworkRetry
@@ -1765,7 +1863,8 @@ function Add-MetricRecord
                 $NetworkWaitOn = [bool]$using:MetricNetworkWaitOn
                 $NetworkGaveUp = [bool]$using:MetricNetworkGaveUp
                 $NetFnDef = $using:MetricNetworkFnDef
-                if ($NetworkWaitOn)
+                # Also when the wait is off: Get-MetricFailureReason reads a network failure with it.
+                if ($null -ne $NetFnDef)
                 {
                     Set-Item -Path function:Get-RdaExceptionChain -Value ([scriptblock]::Create($NetFnDef.Chain))
                     Set-Item -Path function:Test-RdaNetworkFailure -Value ([scriptblock]::Create($NetFnDef.Test))
@@ -1784,13 +1883,18 @@ function Add-MetricRecord
                 # longer) longer than what is left ends it, unsent.
                 # $JitterSeconds (drawn by the caller, under 1 s) is part of the wait: SleepSeconds is
                 # the exact sleep, and the budget counts it whole.
+                # An attempt that ran out of its time limit ($TimedOut; $TimedOutAttempts counts this
+                # one too) is retried only while at most $MaxTimeoutRetries of them have been
+                # retried, within the generic budget.
                 function Get-RdaMetricRetryPlan
                 {
                     param(
                         [int]$Attempt, [bool]$Throttled, [int]$ThrottledAttempts, [double]$RetryAfterSeconds, [bool]$Permanent,
-                        [int]$MaxRetries, [int]$MaxThrottleRetries, [double]$MaxRetryAfterSeconds, [double]$RetryAfterWaited = 0, [double]$JitterSeconds = 0
+                        [int]$MaxRetries, [int]$MaxThrottleRetries, [double]$MaxRetryAfterSeconds, [double]$RetryAfterWaited = 0, [double]$JitterSeconds = 0,
+                        [bool]$TimedOut = $false, [int]$TimedOutAttempts = 0, [int]$MaxTimeoutRetries = [int]::MaxValue
                     )
                     if ($Permanent) { return @{ Retry = $false; SleepSeconds = 0 } }
+                    if ($TimedOut -and $TimedOutAttempts -gt $MaxTimeoutRetries) { return @{ Retry = $false; SleepSeconds = 0 } }
                     $Retry = if ($Throttled) { $ThrottledAttempts -le $MaxThrottleRetries } else { $Attempt -lt $MaxRetries }
                     if (-not $Retry) { return @{ Retry = $false; SleepSeconds = 0 } }
                     $Backoff = [math]::Min([math]::Pow(2, $Attempt), 30)
@@ -1905,6 +2009,172 @@ function Add-MetricRecord
                     return $false
                 }
 
+                # Why a request still failed after its retries, in fixed words for the metrics
+                # incomplete entry and the banners (no error text, which can hold names and
+                # ids): 'timeout', 'throttling', 'not sent' (every request slot held by stuck
+                # requests), 'network' (the network did not carry it, or the network wait gave
+                # up), 'server error' (HTTP 5xx), 'sign-in refused' (HTTP 401), 'access refused'
+                # (HTTP 403), 'HTTP <code>' for another status, 'sign-in' (the Az sign-in could
+                # not give a token), or 'other error'.
+                function Get-MetricFailureReason
+                {
+                    param([bool]$TimedOut, [bool]$Throttled, [string]$LastError, $Exception)
+
+                    if ($LastError -like 'Not sent: Azure could not be reached*') { return 'network' }
+                    if ($LastError -like 'Not sent:*') { return 'not sent' }
+                    if ($TimedOut) { return 'timeout' }
+                    if ($Throttled) { return 'throttling' }
+                    if ($Exception -isnot [System.Exception]) { return 'other error' }
+                    $Code = $null
+                    $Chain = Get-MetricExceptionChain -Exception $Exception
+                    foreach ($Ex in $Chain)
+                    {
+                        $Status = Get-MetricExceptionStatus -Ex $Ex
+                        # Get-AzMetric names the status only in its message: "invalid status code 'InternalServerError'".
+                        if ($null -eq $Status -and [string]$Ex.Message -match "invalid status code '?(\w+)") { $Status = $Matches[1] }
+                        if ($null -eq $Status) { continue }
+                        $Number = 0
+                        if ([int]::TryParse([string]$Status, [ref]$Number)) { $Code = $Number }
+                        else { try { $Code = [int]([System.Net.HttpStatusCode][string]$Status) } catch { $Code = $null } }
+                        if ($null -ne $Code -and $Code -gt 0) { break }
+                        $Code = $null
+                    }
+                    if ($null -ne $Code)
+                    {
+                        if ($Code -ge 500) { return 'server error' }
+                        if ($Code -eq 401) { return 'sign-in refused' }
+                        if ($Code -eq 403) { return 'access refused' }
+                        return ('HTTP {0}' -f $Code)
+                    }
+                    if ((Get-Command -Name 'Test-RdaNetworkFailure' -ErrorAction SilentlyContinue) -and (Test-RdaNetworkFailure -Exception $Exception)) { return 'network' }
+                    foreach ($Ex in $Chain)
+                    {
+                        # Az.Accounts asks to run Connect-AzAccount when it has no token to give; Entra ID errors carry an AADSTS code.
+                        if ([string]$Ex.Message -match 'Connect-AzAccount|AADSTS\d+') { return 'sign-in' }
+                    }
+                    return 'other error'
+                }
+
+                # One line for the debug log about a failed Get-AzMetric attempt. Get-AzMetric
+                # reports an Azure Monitor error as an exception whose message holds the SDK
+                # exception's full text, stack trace included, with "Code: Null, Status
+                # code:Null". The SDK exception it wraps carries Azure's answer: the HTTP status
+                # (Response.StatusCode) and Azure's own error code and message (Body, else the
+                # JSON in Response.Content). So that exception is looked for in the chain
+                # (inner exceptions and a wrapped error record's exception, outermost first, at
+                # most 10). With no HTTP answer in the chain (a network or client failure) the
+                # text is the message of the first exception that is not PowerShell's own and the
+                # messages under it, outer first, joined with ' -> ' (for a timeout: the
+                # HttpClient reason, then the socket's), without stack traces; if they are all
+                # empty, the deepest message that is not. Either way only one line is kept.
+                function Get-MetricFailureText
+                {
+                    param([System.Exception]$Exception)
+
+                    $Chain = [System.Collections.Generic.List[object]]::new()
+                    $Innermost = $null
+                    $InnermostDepth = -1
+                    $FirstMessage = $null
+                    $Pending = [System.Collections.Generic.Queue[object]]::new()
+                    $Pending.Enqueue(@($Exception, 0))
+                    while ($Pending.Count -gt 0 -and $Chain.Count -lt 10)
+                    {
+                        $Ex, $Depth = $Pending.Dequeue()
+                        if ($null -eq $Ex) { continue }
+                        $Chain.Add($Ex)
+                        $HasMessage = -not [string]::IsNullOrWhiteSpace([string]$Ex.Message)
+                        if ($HasMessage -and $null -eq $FirstMessage) { $FirstMessage = [string]$Ex.Message }
+                        if ($HasMessage -and $Depth -gt $InnermostDepth) { $Innermost = $Ex; $InnermostDepth = $Depth }
+                        if ($Ex -is [System.AggregateException])
+                        {
+                            foreach ($Inner in $Ex.InnerExceptions) { $Pending.Enqueue(@($Inner, ($Depth + 1))) }
+                        }
+                        else
+                        {
+                            $Pending.Enqueue(@($Ex.InnerException, ($Depth + 1)))
+                        }
+                        # An error record's exception, unless it is the exception itself or only a
+                        # copy of its message (ParentContainsErrorRecordException).
+                        if ($null -ne $Ex.PSObject.Properties['ErrorRecord'] -and $null -ne $Ex.ErrorRecord -and -not [object]::ReferenceEquals($Ex.ErrorRecord.Exception, $Ex) -and $Ex.ErrorRecord.Exception -isnot [System.Management.Automation.ParentContainsErrorRecordException])
+                        {
+                            $Pending.Enqueue(@($Ex.ErrorRecord.Exception, ($Depth + 1)))
+                        }
+                    }
+                    $Text = $null
+                    foreach ($Ex in $Chain)
+                    {
+                        $Response = if ($null -ne $Ex.PSObject.Properties['Response']) { $Ex.Response } else { $null }
+                        if ($null -eq $Response -or $null -eq $Response.PSObject.Properties['StatusCode'] -or $null -eq $Response.StatusCode) { continue }
+
+                        $Status = $Response.StatusCode
+                        $Text = if ($Status -is [System.Enum] -and [System.Enum]::IsDefined($Status.GetType(), $Status)) { 'HTTP {0} {1}' -f [int]$Status, $Status } elseif ($Status -is [System.Enum]) { 'HTTP {0}' -f [int]$Status } else { 'HTTP ' + [string]$Status }
+
+                        $Code = $null
+                        $Message = $null
+                        $Body = if ($null -ne $Ex.PSObject.Properties['Body']) { $Ex.Body } else { $null }
+                        if ($null -ne $Body)
+                        {
+                            if ($null -ne $Body.PSObject.Properties['Code']) { $Code = [string]$Body.Code }
+                            if ($null -ne $Body.PSObject.Properties['Message']) { $Message = [string]$Body.Message }
+                        }
+                        if ([string]::IsNullOrWhiteSpace($Code) -and [string]::IsNullOrWhiteSpace($Message) -and $null -ne $Response.PSObject.Properties['Content'] -and -not [string]::IsNullOrWhiteSpace([string]$Response.Content))
+                        {
+                            # Azure's error JSON: {"code":..,"message":..}, or the same under "error".
+                            try
+                            {
+                                $Json = [string]$Response.Content | ConvertFrom-Json -ErrorAction Stop
+                                if ($null -ne $Json.PSObject.Properties['error'] -and $null -ne $Json.error) { $Json = $Json.error }
+                                if ($null -ne $Json.PSObject.Properties['code']) { $Code = [string]$Json.code }
+                                if ($null -ne $Json.PSObject.Properties['message']) { $Message = [string]$Json.message }
+                            }
+                            catch
+                            {
+                                $Code = $null
+                                $Message = $null
+                            }
+                        }
+                        if (-not [string]::IsNullOrWhiteSpace($Code)) { $Text += ', Azure error ' + $Code }
+                        if (-not [string]::IsNullOrWhiteSpace($Message)) { $Text += ': ' + $Message }
+                        break
+                    }
+                    if ($null -eq $Text)
+                    {
+                        # The exception Get-AzMetric's wrapper wraps: the first one that is not a
+                        # PowerShell type. Then its own inner exceptions, each message once.
+                        $Wrapped = $null
+                        foreach ($Ex in $Chain)
+                        {
+                            if (-not $Ex.GetType().FullName.StartsWith('System.Management.Automation.', [System.StringComparison]::Ordinal)) { $Wrapped = $Ex; break }
+                        }
+                        # Depth first, so each branch of an AggregateException is followed down
+                        # before the next one.
+                        $Parts = [System.Collections.Generic.List[string]]::new()
+                        $Walk = [System.Collections.Generic.Stack[object]]::new()
+                        if ($null -ne $Wrapped) { $Walk.Push($Wrapped) }
+                        while ($Walk.Count -gt 0 -and $Parts.Count -lt 10)
+                        {
+                            $Ex = $Walk.Pop()
+                            # A stack trace and everything after it are dropped.
+                            $Part = (([string]$Ex.Message) -split '\r?\n\s+at ', 2)[0].Trim()
+                            if ($Part.Length -gt 0 -and -not $Parts.Contains($Part)) { $Parts.Add($Part) }
+                            $Inners = if ($Ex -is [System.AggregateException]) { @($Ex.InnerExceptions) } else { @($Ex.InnerException) }
+                            for ($k = $Inners.Count - 1; $k -ge 0; $k--) { if ($null -ne $Inners[$k]) { $Walk.Push($Inners[$k]) } }
+                        }
+                        if ($Parts.Count -gt 0)
+                        {
+                            $Text = [string]::Join(' -> ', $Parts)
+                        }
+                        else
+                        {
+                            $Text = if ($null -ne $Innermost) { [string]$Innermost.Message } else { [string]$FirstMessage }
+                            $Text = ($Text -split '\r?\n\s+at ', 2)[0]
+                        }
+                    }
+
+                    # One line: any line break becomes a space.
+                    return (($Text -replace '\s*(\r\n|\r|\n)\s*', ' ').Trim())
+                }
+
                 # One Get-AzMetric request with the per-call timeout and retry/backoff.
                 # Returns the outcome rather than throwing, so the caller decides how a
                 # failure is recorded for each definition. BadRequest is true when the
@@ -1927,7 +2197,7 @@ function Add-MetricRecord
                     }
                     $CallOutcome = 'Success'
                     $CallAttempts = 0
-                    $Request = [PSCustomObject]@{ Succeeded = $false; Query = $null; Outcome = $null; Attempts = 0; ErrorMessage = $null; BadRequest = $false; NotFound = $false; NetworkLost = $false }
+                    $Request = [PSCustomObject]@{ Succeeded = $false; Query = $null; Outcome = $null; Attempts = 0; ErrorMessage = $null; BadRequest = $false; NotFound = $false; NetworkLost = $false; Reason = $null }
 
                     $MetricArgs = @{
                         ResourceId      = $Def.Id
@@ -1948,9 +2218,11 @@ function Add-MetricRecord
                     {
                         $Attempt = 0
                         $ThrottledAttempts = 0
+                        $TimedOutAttempts = 0
                         $RetryAfterWaited = 0
                         $Succeeded = $false
                         $LastError = $null
+                        $LastException = $null
                         $MetricQuery = $null
 
                         while (-not $Succeeded)
@@ -1999,6 +2271,7 @@ function Add-MetricRecord
                                 catch
                                 {
                                     $LastError = $_.Exception.Message
+                                    $LastException = $_.Exception
                                     # Check BadRequest first: a 400 message can hold '429'
                                     # inside an id and must not be retried as throttled.
                                     if ($StopOnBadRequest)
@@ -2027,6 +2300,9 @@ function Add-MetricRecord
                                         # For the network wait's first line on the main thread.
                                         $NetworkRetryFailureQueue.Enqueue($_.Exception)
                                     }
+                                    # The checks above read the message as Get-AzMetric gave it; the
+                                    # debug log gets one line. Should building it fail, that message is kept.
+                                    try { $LastError = Get-MetricFailureText -Exception $_.Exception } catch { $null = $_ }
                                 }
                                 finally
                                 {
@@ -2037,7 +2313,9 @@ function Add-MetricRecord
                             {
                                 # Timed out: treat as a failed attempt.
                                 $TimedOut = $true
+                                $TimedOutAttempts++
                                 $LastError = ("Timed out after {0}s" -f $CallTimeoutSeconds)
+                                $LastException = $null
                                 # Not Stop-Job / Remove-Job -Force: they wait for the stuck call to
                                 # return, which on a dead connection is never. Told to stop and left.
                                 # shortcut: a left job keeps its Start-ThreadJob slot until its call ends, and
@@ -2075,7 +2353,8 @@ function Add-MetricRecord
                             # so the budget counts the exact sleep.
                             $Jitter = (Get-Random -Minimum 0 -Maximum 1000) / 1000.0
                             $Plan = Get-RdaMetricRetryPlan -Attempt $Attempt -Throttled $Throttled -ThrottledAttempts $ThrottledAttempts -RetryAfterSeconds $RetryAfterSeconds -Permanent $NotFound `
-                                -MaxRetries $CallMaxRetries -MaxThrottleRetries $CallMaxThrottleRetries -MaxRetryAfterSeconds $CallMaxRetryAfterSeconds -RetryAfterWaited $RetryAfterWaited -JitterSeconds $Jitter
+                                -MaxRetries $CallMaxRetries -MaxThrottleRetries $CallMaxThrottleRetries -MaxRetryAfterSeconds $CallMaxRetryAfterSeconds -RetryAfterWaited $RetryAfterWaited -JitterSeconds $Jitter `
+                                -TimedOut $TimedOut -TimedOutAttempts $TimedOutAttempts -MaxTimeoutRetries $CallMaxTimeoutRetries
                             if ($Plan.Retry)
                             {
                                 if ($Throttled -and $RetryAfterSeconds -gt 0) { $RetryAfterWaited += $Plan.SleepSeconds }
@@ -2096,6 +2375,7 @@ function Add-MetricRecord
                             $Request.BadRequest = $BadRequest
                             $Request.NotFound = $NotFound
                             $Request.NetworkLost = $NetworkLost
+                            $Request.Reason = Get-MetricFailureReason -TimedOut $TimedOut -Throttled $Throttled -LastError $LastError -Exception $LastException
                             throw ("Get-AzMetric failed after {0} attempt(s): {1}" -f $CallAttempts, $LastError)
                         }
 
@@ -2129,9 +2409,14 @@ function Add-MetricRecord
                         $NetworkRetryGroups.Add([object[]]$GroupDefs)
                         return
                     }
-                    if (-not $Request.Succeeded -and -not $Request.BadRequest)
+                    if ($Request.NotFound)
+                    {
+                        $GoneIds.Add([string]$GroupDefs[0].Id)
+                    }
+                    elseif (-not $Request.Succeeded -and -not $Request.BadRequest)
                     {
                         $FailedGroupIds.Add([string]$GroupDefs[0].Id)
+                        $FailedReasons.Add([pscustomobject]@{ Id = [string]$GroupDefs[0].Id; Reason = [string]$Request.Reason })
                     }
                     Add-MetricRecord -Def $GroupDefs[0] -Request $Request -MetricQuery $Request.Query -CallStopwatch $CallStopwatch
                 }
@@ -2149,9 +2434,14 @@ function Add-MetricRecord
                     # reports this time even when it is recorded after a fallback request
                     # for another metric of the group.
                     $GroupSeconds = $CallStopwatch.Elapsed.TotalSeconds
-                    if (-not $Request.Succeeded -and -not $Request.BadRequest)
+                    if ($Request.NotFound)
+                    {
+                        $GoneIds.Add([string]$GroupDefs[0].Id)
+                    }
+                    elseif (-not $Request.Succeeded -and -not $Request.BadRequest)
                     {
                         $FailedGroupIds.Add([string]$GroupDefs[0].Id)
+                        $FailedReasons.Add([pscustomobject]@{ Id = [string]$GroupDefs[0].Id; Reason = [string]$Request.Reason })
                     }
 
                     # Index the response by metric name so each definition gets its own metric.
@@ -2199,9 +2489,14 @@ function Add-MetricRecord
                                 $NetworkRetryGroups.Add([object[]]@($Def))
                                 continue
                             }
-                            if (-not $SingleRequest.Succeeded -and -not $SingleRequest.BadRequest)
+                            if ($SingleRequest.NotFound)
+                            {
+                                $GoneIds.Add([string]$Def.Id)
+                            }
+                            elseif (-not $SingleRequest.Succeeded -and -not $SingleRequest.BadRequest)
                             {
                                 $FailedGroupIds.Add([string]$Def.Id)
+                                $FailedReasons.Add([pscustomobject]@{ Id = [string]$Def.Id; Reason = [string]$SingleRequest.Reason })
                             }
                             Add-MetricRecord -Def $Def -Request $SingleRequest -MetricQuery $SingleRequest.Query -CallStopwatch $SingleStopwatch -ExtraSeconds $GroupSeconds
                         }
@@ -2246,6 +2541,16 @@ function Add-MetricRecord
                 if ($rec.Outcome -ne 'Success') { $DiagNonSuccess.Add($rec) }
             }
             $DiagSlowest = @($DiagSlowest + $BatchDiag | Sort-Object ElapsedSec -Descending | Select-Object -First 5)
+            # A batch with metric definitions that failed says so in the debug log when it
+            # ends, so a phase stopped before its summary still shows them; the summary
+            # lists each one.
+            $BatchFailed = @($BatchDiag | Where-Object { $_.Outcome -ne 'Success' })
+            if ($BatchFailed.Count -gt 0)
+            {
+                $BatchSlowestFailed = @($BatchFailed | Sort-Object ElapsedSec -Descending)[0]
+                Write-MetricsDiag ("Batch {0}: {1} of {2} metric definition(s) failed in {3}s (Timeout: {4}, Throttled: {5}, Error: {6}); the slowest: {7} idx={8} {9}/{10}/{11} interval={12}: {13}" -f $RangeIdx, $BatchFailed.Count, $BatchDiag.Count, [math]::Round($BatchStopwatch.Elapsed.TotalSeconds, 1), @($BatchFailed | Where-Object { $_.Outcome -eq 'Timeout' }).Count, @($BatchFailed | Where-Object { $_.Outcome -eq 'Throttled' }).Count, @($BatchFailed | Where-Object { $_.Outcome -eq 'Error' }).Count, $BatchSlowestFailed.Outcome, $BatchSlowestFailed.MetricIndex, $BatchSlowestFailed.Service, $BatchSlowestFailed.Name, $BatchSlowestFailed.Metric, $BatchSlowestFailed.Interval, $BatchSlowestFailed.Error)
+            }
+            $BatchFailed = $null
             $BatchDiag = $null
 
             Write-Verbose ("[Metrics] Batch {0} complete in {1}s. Cumulative diagnostics: {2} metric definition record(s) so far." -f $RangeIdx, [math]::Round($BatchStopwatch.Elapsed.TotalSeconds, 1), $DiagTotal)
@@ -2258,6 +2563,18 @@ function Add-MetricRecord
             $OutputPath = $FilePath + "_" + $RangeIdx + ".json"
             $Tmp | ConvertTo-Json -depth 5 -compress | Out-File -LiteralPath $OutputPath -Encoding utf8
             $Tmp.Metrics.Clear()
+
+            # The bar is not drawn in every host (a stream process, a transcript), so a
+            # long phase also says where it is, on the console and in the debug log: at
+            # the end of a batch, once $MetricsProgressSeconds have passed since the
+            # start or the last such line. The last batch is followed by the summary.
+            $PhaseSeconds = $PhaseStopwatch.Elapsed.TotalSeconds
+            if ($MetricsProcessed -lt $MetricCount -and ($PhaseSeconds - $ProgressLineAt) -ge $MetricsProgressSeconds)
+            {
+                $ProgressLineAt = $PhaseSeconds
+                $PhaseElapsed = $PhaseStopwatch.Elapsed
+                Write-Log -Message ('Metrics: {0} of {1} metric definition(s) done ({2}%), {3} failed so far; {4}:{5:D2}:{6:D2} elapsed.' -f $MetricsProcessed, $MetricCount, [int][math]::Floor(100 * $MetricsProcessed / $MetricCount), ($DiagTotal - $DiagOutcomeCounts['Success']), [int][math]::Floor($PhaseElapsed.TotalHours), $PhaseElapsed.Minutes, $PhaseElapsed.Seconds) -Severity 'Info' -ToDebugLog
+            }
 
             $RangeIdx++
         }
@@ -2303,6 +2620,12 @@ function Add-MetricRecord
         }
     }
 
+    $GoneIdSet = [System.Collections.Generic.HashSet[string]]::new([string[]]@($MetricGoneIds), [System.StringComparer]::OrdinalIgnoreCase)
+    if ($GoneIdSet.Count -gt 0)
+    {
+        Write-MetricsDiag ("Not found by Azure Monitor (HTTP 404, not retried): {0} resource(s), deleted or moved after discovery. Their metrics are recorded as errors; they do not make their subscription metrics incomplete." -f $GoneIdSet.Count)
+    }
+
     if ($DiagTotal -gt 0)
     {
         $Slowest = $DiagSlowest
@@ -2314,7 +2637,7 @@ function Add-MetricRecord
     }
 
     # A subscription with a request that still failed after its retries (not
-    # BadRequest) is metrics incomplete: one entry in $Global:MetricsFailedSubs,
+    # BadRequest, not NotFound) is metrics incomplete: one entry in $Global:MetricsFailedSubs,
     # as for metrics skipped for the sign-in, with Complete = $false so the wrapper
     # tells the two apart. The wrapper lists it at the end of the run and keeps it
     # on the retry list; the failed records stay in the report with MetricError true.
@@ -2324,8 +2647,21 @@ function Add-MetricRecord
         $FailedResources = @($Resources | Where-Object { $null -ne $_ -and $FailedIdSet.Contains([string]$_.Id) })
         $FailedSubIds = @($FailedResources | ForEach-Object { [string]$_.subscriptionId } | Select-Object -Unique)
         $MetricsReportFolder = if ($Global:DefaultPath) { Split-Path -Path ($Global:DefaultPath.TrimEnd([IO.Path]::DirectorySeparatorChar, '/', '\')) -Leaf } else { $null }
-        $IncompleteFormat = 'Azure Monitor requests for {0} resource(s) still failed after their retries (throttling, timeout or server error); their metrics are recorded as errors.'
-        $IncompleteMsg = ($IncompleteFormat -f $FailedIdSet.Count)
+        # Why they failed, each reason once: the words of Get-MetricFailureReason in
+        # this order, then any other ('HTTP <code>', 'other error') in sort order.
+        # $Ids: the resources to read the reasons of ($null: all of them).
+        $ReasonOrder = @('timeout', 'throttling', 'server error', 'network', 'sign-in refused', 'sign-in', 'access refused', 'not sent')
+        $ReasonsOf = {
+            param([System.Collections.Generic.HashSet[string]]$Ids)
+            $Seen = @($MetricFailedReasons | Where-Object { $null -eq $Ids -or $Ids.Contains([string]$_.Id) } | ForEach-Object { if ([string]::IsNullOrEmpty([string]$_.Reason)) { 'other error' } else { [string]$_.Reason } } | Sort-Object -Unique)
+            $Known = @($ReasonOrder | Where-Object { $Seen -contains $_ })
+            $Other = @($Seen | Where-Object { $ReasonOrder -notcontains $_ })
+            $Words = @($Known) + @($Other)
+            if ($Words.Count -eq 0) { $Words = @('other error') }
+            $Words -join ', '
+        }
+        $IncompleteFormat = 'Azure Monitor requests for {0} resource(s) still failed after their retries ({1}); their metrics are recorded as errors.'
+        $IncompleteMsg = ($IncompleteFormat -f $FailedIdSet.Count, (& $ReasonsOf $null))
         if ($null -eq $Global:MetricsFailedSubs) { $Global:MetricsFailedSubs = @() }
         foreach ($FailedSubId in $FailedSubIds)
         {
@@ -2337,7 +2673,7 @@ function Add-MetricRecord
             {
                 if ([string]$FailedResource.subscriptionId -eq $FailedSubId) { [void]$SubFailedIds.Add([string]$FailedResource.Id) }
             }
-            $SubIncompleteMsg = ($IncompleteFormat -f $SubFailedIds.Count)
+            $SubIncompleteMsg = ($IncompleteFormat -f $SubFailedIds.Count, (& $ReasonsOf $SubFailedIds))
             $Global:MetricsFailedSubs += [pscustomobject]@{ Name = $FailedSubName; Id = $FailedSubId; Message = $SubIncompleteMsg; ReportFolder = $MetricsReportFolder; Complete = $false }
         }
         Write-MetricsDiag ("Metrics incomplete for {0} subscription(s): {1}" -f $FailedSubIds.Count, $IncompleteMsg)
