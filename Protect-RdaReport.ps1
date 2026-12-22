@@ -459,7 +459,7 @@ try
             foreach ($Row in $Rows[$Rule.Section]) { if ($Row.ContainsKey($Rule.Field)) { & $AddTokenRow (Get-RdaReferencedId -Rule $Rule -Row $Row) $null $null } }
         }
 
-        Add-RdaExemptValue -Rows $Rows -Metrics @($Metrics.Values) -Rules $Rules -Exempt $Exempt
+        Add-RdaExemptValue -Rows $Rows -Metrics @($Metrics.Values) -Rules $Rules -Exempt $Exempt -FixedLists $Shape.FixedLists
 
         # --- Mask, in a run's order: tokens, metrics, collector rows, consumption ---
         Add-RdaObfuscationToken -Rows $TokenRows
@@ -524,6 +524,20 @@ try
         }
 
         # --- Write the masked inventory and metrics with the run's own writers ---
+        # A list of fixed words and whole numbers holds records the collector builds as [ordered]
+        # (a Fabric capacity's AirflowJobs): each is written with its keys in the collector's order,
+        # as a run writes it, and a list of one or of none stays a list.
+        foreach ($Section in @($Rows.Keys))
+        {
+            $Lists = $Shape.FixedLists[$Section]
+            foreach ($Field in @(if ($null -ne $Lists) { $Lists.Keys }))
+            {
+                foreach ($Row in @($Rows[$Section] | Where-Object { $_[$Field] -is [array] }))
+                {
+                    $Row[$Field] = [object[]]@(foreach ($Item in $Row[$Field]) { $InOrder = [ordered]@{}; foreach ($Key in $Lists[$Field].Keys) { if ($Item.ContainsKey($Key)) { $InOrder[$Key] = $Item[$Key] } }; $InOrder })
+                }
+            }
+        }
         $InvObject = [pscustomobject]$Inventory
         $InvOut = Join-Path $Out $Expected.Inventory
         Write-InventoryJson -InputObject $InvObject -Path $InvOut

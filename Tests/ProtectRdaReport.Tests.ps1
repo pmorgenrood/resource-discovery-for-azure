@@ -577,6 +577,7 @@ Describe 'Names and types are kept as a run writes them' {
         $Check = { param($List) Get-RdaUnknownInventoryShape -Rows @{ FabricCapacities = @(@{ ID = $Id; Name = 'cap-a'; AirflowStatus = 'Collected'; AirflowJobs = $List }) } -Shape $script:Shape }
         $Good = @{ NodeSize = 'Large'; ShutdownPolicy = 'AlwaysOn'; MinNodeCount = [long]5; MaxNodeCount = [long]8 }
         & $Check @() | Should -BeNullOrEmpty -Because 'a capacity with no job read writes an empty list'
+        & $Check $null | Should -BeNullOrEmpty -Because 'a null holds nothing to mask, in this field as in any other'
         & $Check @($Good) | Should -BeNullOrEmpty
         & $Check @($Good, @{ NodeSize = $null; ShutdownPolicy = 'OneHourInactivity'; MinNodeCount = [long]0; MaxNodeCount = $null }) | Should -BeNullOrEmpty -Because 'a word or count the collector could not read is null'
         # A value no run of the collector writes: text that is not one of the key's words (a name, an e-mail
@@ -602,6 +603,36 @@ Describe 'Names and types are kept as a run writes them' {
         $Exempt = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
         Add-RdaExemptValue -Rows @{ FabricCapacities = @(@{ ID = $Id; AirflowJobs = @($Good) }) } -Metrics @() -Rules @() -Exempt $Exempt -FixedLists $script:Shape.FixedLists
         @($Exempt | Sort-Object) | Should -BeExactly @('AlwaysOn', 'Large')
+    }
+
+    It 'takes a record list key''s words only from a variable its collector sets to text constants, and reads any other key as a whole number' {
+        # A collector of its own, beside the run's own files the shape reads.
+        $Root = Join-Path ([IO.Path]::GetTempPath()) ('RdaShape_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        try
+        {
+            New-Item -ItemType Directory -Path (Join-Path $Root 'Services/Test'), (Join-Path $Root 'Extension') | Out-Null
+            Copy-Item -LiteralPath (Join-Path $script:RepoRoot 'ResourceInventory.ps1') -Destination $Root
+            Copy-Item -LiteralPath (Join-Path $script:RepoRoot 'Extension/Metrics.ps1') -Destination (Join-Path $Root 'Extension')
+            Set-Content -LiteralPath (Join-Path $Root 'Services/Test/Fake.ps1') -Value @'
+param($Resources, $Picked)
+$Ways = @('Up', 'Down')
+$Copy = $Ways
+$Read = Get-Way
+foreach ($1 in $Resources)
+{
+    $List = @()
+    foreach ($2 in $1.items) { $List += [ordered]@{ 'Way' = Get-Word $2.way $Ways; 'Size' = Get-Count $1.size; 'Copy' = Get-Word $2.copy $Copy; 'Read' = Get-Word $2.read $Read; 'Pick' = Get-Word $2.pick $Picked } }
+    $Obj = @{ 'ID' = $1.id; 'Items' = @($List); 'Zones' = @($Ways) }
+}
+'@
+            $Lists = (Get-RdaReportShape -RepoRoot $Root).FixedLists['Fake']
+            @($Lists.Keys) | Should -BeExactly @('Items') -Because 'a list of text holds no records'
+            @($Lists['Items'].Keys) | Should -BeExactly @('Way', 'Size', 'Copy', 'Read', 'Pick')
+            @($Lists['Items']['Way']) | Should -BeExactly @('Up', 'Down')
+            # A loop variable, a variable set from another or from a command, a parameter.
+            foreach ($K in 'Size', 'Copy', 'Read', 'Pick') { $null -eq $Lists['Items'][$K] | Should -BeTrue -Because "$K is read through no variable set to text constants only" }
+        }
+        finally { Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }
 
