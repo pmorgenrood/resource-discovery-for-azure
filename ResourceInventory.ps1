@@ -2867,7 +2867,7 @@ function ExecuteInventoryProcessing()
         $FullPageRows = 1000
         # What to do about a pull that ended early, said with its reason; the retry
         # limit is the wrapper's (Get-RetryLimitedAttempts, Get-ConsumptionFailedAdvice).
-        $CutAdvice = 'Run the same command again to read it again; with Run-AllSubscriptions.ps1, a subscription that fails 3 runs in a row is not collected again by a run that continues (Retry Limit Reached), and the run says so.'
+        $CutAdvice = 'Run the same command again to read it again; with Run-AllSubscriptions.ps1, run the same command again (without -Fresh), and a subscription that fails 3 runs in a row is not collected again by a run that continues (Retry Limit Reached), and the run says so.'
 
         foreach ($sub in $Global:Subscriptions)
         {
