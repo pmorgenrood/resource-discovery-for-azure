@@ -506,8 +506,12 @@ pwsh -NoProfile -File ./Run-AllSubscriptions.ps1 -TenantID "12345678-1234-1234-1
     [Time limits on Azure calls](#time-limits-on-azure-calls) is reached; then
     its capacity's row is `ApiUnavailable` at once (Fabric calls are tried again
     only after a `429`);
-  - a batch metric request of `-UseMetricsBatch` (`metrics.monitor.azure.com`)
-    is made again until that cap is reached; then it uses its own retries.
+  - a batch metric request of `-UseBatchMetrics` (`metrics.monitor.azure.com`)
+    is made again until that cap is reached; then it uses its own retries. A
+    batch metric request of a region whose batch requests have had no answer in
+    this run is the one exception: it is not retried, and the rest of the run
+    collects the metrics of that region one resource at a time (see
+    [Time limits on Azure calls](#time-limits-on-azure-calls)).
 - The Logs query of the AVD user counts goes to another host than Azure Resource
   Manager, a host the health check does not ask. When such a query fails for the
   network again right after a wait that ended with Azure answering, that query
