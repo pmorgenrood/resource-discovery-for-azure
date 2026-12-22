@@ -14,6 +14,12 @@
 # run reach, one the lost sign-in left, and one a network stop kept with an
 # incomplete report are each owed to the run that continues this one.
 #
+# And whether a subscription is left on no retry list ($OnNoRetryList), so that
+# the summary does not name -ResumeFailedOnly as a way on: a retry of the list
+# would leave it out. One the lost sign-in left not started is such a
+# subscription unless the retry list holds it, and the two lines the summary
+# prints then name Sign-In Ran Out, where it is listed.
+#
 # The seam: the wrapper's own statements, read from Run-AllSubscriptions.ps1
 # with the PowerShell parser and run here with the variables they read.
 #
@@ -48,6 +54,22 @@ BeforeAll {
         "foreach (`$Name in @(`$Owed.Keys)) { Set-Variable -Name `$Name -Value `$Owed[`$Name] }`n" +
         $ClearDue[0].Extent.Text + "`n" +
         "& `$ClearStateDue")
+
+    # The statements that work out $OnNoRetryList, in the wrapper's order, run with the lists they read.
+    $OffList = @($Ast.EndBlock.Statements | Where-Object { $_.Extent.Text -match '^\$(OnRetryListIds|FailedOffRetryList|NotReachedOffRetryList|SignInStopOffRetryList|OnNoRetryList) = ' })
+    if (@($OffList | Where-Object { $_.Extent.Text.StartsWith('$OnNoRetryList = ') }).Count -ne 1) { throw 'Expected one $OnNoRetryList in the wrapper.' }
+    $script:OnNoRetryListBlock = [scriptblock]::Create(
+        "param([hashtable]`$Left)`n" +
+        "`$FailedAttempts = @(); `$FailedSubscriptionDetail = @(); `$NotAttemptedSubscriptions = @(); `$SignInStopSubscriptions = @(); `$NotCollected = @()`n" +
+        "foreach (`$Name in @(`$Left.Keys)) { Set-Variable -Name `$Name -Value `$Left[`$Name] }`n" +
+        (@($OffList | ForEach-Object { $_.Extent.Text }) -join "`n") + "`n" +
+        "`$OnNoRetryList")
+    # The text of the Write-Host in each branch the summary takes on $OnNoRetryList alone.
+    $script:OnNoRetryListLines = @($Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.IfStatementAst] }, $true) |
+            ForEach-Object { $_.Clauses } | Where-Object { $_.Item1.Extent.Text -eq '$OnNoRetryList' } | ForEach-Object {
+                $Said = $_.Item2.Find({ param($N) $N -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $N.Parent -is [System.Management.Automation.Language.CommandAst] -and $N.Parent.GetCommandName() -eq 'Write-Host' -and $N.Parent.CommandElements[0] -ne $N }, $true)
+                if ($null -ne $Said) { $Said.Value }
+            })
 
     $script:NotListed = @([pscustomobject]@{ Id = 'sub-b'; Name = 'Sub B' })
     $script:SignInStop = @([pscustomobject]@{ Id = 'sub-c'; Name = 'Sub C'; Reason = 'the sign-in to Azure ran out' })
@@ -98,5 +120,20 @@ Describe 'The clear of the resume state at the end of the run' {
         @{ Case = 'a subscription whose report a network stop kept incomplete'; Owed = @{ NetworkStopKept = @([pscustomobject]@{ Id = 'sub-a'; Name = 'Sub A' }) } }
     ) {
         & $script:ClearDueBlock $Owed $script:State | Should -BeFalse
+    }
+}
+
+Describe 'A subscription on no retry list at the end of the run' {
+    It 'is one the lost sign-in left not started that the retry list does not hold' {
+        & $script:OnNoRetryListBlock @{ SignInStopSubscriptions = $script:SignInStop } | Should -BeTrue
+    }
+
+    It 'is not one the lost sign-in left that the retry list holds' {
+        & $script:OnNoRetryListBlock @{ SignInStopSubscriptions = $script:SignInStop; FailedAttempts = @([pscustomobject]@{ Id = 'sub-c' }) } | Should -BeFalse
+    }
+
+    It 'is named under Sign-In Ran Out in the two lines the summary prints while one is left' {
+        $script:OnNoRetryListLines | Should -HaveCount 2
+        foreach ($Line in $script:OnNoRetryListLines) { $Line | Should -BeLike '*under Not Collected or Sign-In Ran Out below*' }
     }
 }

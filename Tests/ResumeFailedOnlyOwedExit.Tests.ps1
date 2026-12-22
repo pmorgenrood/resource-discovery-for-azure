@@ -349,9 +349,9 @@ Describe 'A -ResumeFailedOnly run that leaves a subscription not collected' -Ski
 
 Describe 'The way on a run names while a subscription is on no retry list' -Skip:$IsWindows {
     BeforeAll {
-        $script:ResumeAdvice = 'Run the same command without -Fresh or -ResumeFailedOnly, with -Resume, to retry them and to collect the subscriptions under Not Collected below that are on no retry list; one that is still without a read role is named and not collected.'
+        $script:ResumeAdvice = 'Run the same command without -Fresh or -ResumeFailedOnly, with -Resume, to retry them and to collect the subscriptions under Not Collected or Sign-In Ran Out below that are on no retry list; one that is still without a read role is named and not collected.'
         $script:RetryListAdvice = 'Re-run with -ResumeFailedOnly to retry them.'
-        $script:NotFailedOnly = 'Not -ResumeFailedOnly: it would leave out a subscription that is on no retry list (named under Subscriptions Failed above, or under Not Collected below).'
+        $script:NotFailedOnly = 'Not -ResumeFailedOnly: it would leave out a subscription that is on no retry list (named under Subscriptions Failed above, or under Not Collected or Sign-In Ran Out below).'
         $script:StaysLine = "It stays in the retry list, so the command this run names at its end collects 'Sub {0}' again (after 3 failed runs in a row, only with -RetryLimitReached)."
 
         # The lines of a run that name -ResumeFailedOnly as a way on: every line that holds the switch,
