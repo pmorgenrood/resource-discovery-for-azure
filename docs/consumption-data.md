@@ -108,8 +108,8 @@ returned and these five are empty.
 | `ResourceId` | `InstanceData.Microsoft.Resources.resourceUri` | ARM resource URI the usage is attributed to. Under `-Obfuscate`, identifying segments are masked but the ARM path *structure* is preserved (see below). |
 | `ResourceLocation` | `InstanceData.Microsoft.Resources.location` | Location of the resource. |
 | `ConsumptionMeter` | `InstanceData.Microsoft.Resources.additionalInfo.ConsumptionMeter` | Meter identifier from the resource's additional info (may be empty). |
-| `ReservationId` | `additionalInfo.ReservationId` | Reservation the usage was applied to, if any. Masked to `obfuscated` under `-Obfuscate`. |
-| `ReservationOrderId` | `additionalInfo.ReservationOrderId` | Reservation order, if any. Masked to `obfuscated` under `-Obfuscate`. |
+| `ReservationId` | `additionalInfo.ReservationId` | Reservation the usage was applied to, if any. Under `-Obfuscate` it holds its own token, one per reservation, which Reveal gives back with `-Fields FreeText`. |
+| `ReservationOrderId` | `additionalInfo.ReservationOrderId` | Reservation order, if any. Masked like `ReservationId`. |
 
 ## What is NOT included
 
@@ -128,23 +128,34 @@ returned and these five are empty.
 
 ## Obfuscation of consumption data
 
-When `-Obfuscate` is used, consumption is masked with a scheme **separate** from
-the inventory obfuscation dictionary:
+When `-Obfuscate` is used, consumption is masked with the run's own obfuscation
+dictionaries, the ones the inventory uses, so a resource has one masked id in both
+files:
 
 - `ResourceId` / `resourceUri` is rebuilt segment-by-segment. The subscription
   id, resource group name, and resource name segments are replaced with
   `prod_`/`nonprod_` tokens, but the **ARM path structure is preserved**
-  (`/subscriptions/<tok>/resourcegroups/<tok>/providers/<rp>/<type>/<tok>`),
-  including the resource provider and type and the `mc_` AKS-managed-RG marker.
-  This lets the ingestion dashboard categorise rows (AKS, VMSS, etc.) without
-  seeing real identifiers.
-- The tokens use per-run caches keyed by the real value, so the same real
-  sub/RG/name always maps to the same token **within a run** (deterministic).
-- These caches are **independent of** the inventory `ObfuscationDictionary`.
-  Consumption tokens are therefore internally consistent but do **not** equal the
-  inventory tokens for the same resource — categorisation relies on the path
-  structure, not an ID-to-inventory join.
-- `ReservationId` and `ReservationOrderId` are flattened to `obfuscated`.
+  (`/subscriptions/<tok>/resourcegroups/<tok>/providers/<rp>/<type>/<tok>`):
+  the resource provider and type segments are kept, so rows can still be
+  grouped by type without real identifiers. A resource group is one token with
+  no marker; the name token of a resource in an AKS node resource group
+  (`mc_...`), in an id that holds `databricks`, or in a scale set path carries
+  an `aks_`, `databricks_` or `vmss_` hint.
+- A `ResourceId` the inventory holds takes that resource's masked id. Any other
+  one is masked the same way, reusing the tokens the run already gave its
+  subscription, resource group and parent resource; its new tokens are recorded
+  in the run's `ObfuscationDictionary_*.json`, so `Reveal.ps1` can reverse them.
+  A tenant-scope `/providers/...` id keeps that shape, with no subscription or
+  group; a value that is no ARM path gets one `prod_`/`nonprod_` token, as the
+  inventory's masker gives it.
+- The same real subscription, resource group, or resource at the same id path
+  maps to the same token **within a run** (deterministic); a run seeded with
+  `-ObfuscationDictionary` reuses the seed's tokens.
+- `ReservationId` and `ReservationOrderId` each hold the run's free-text token of
+  the value (`FreeTextMap` in the dictionary), so within one subscription's run
+  the rows of one reservation share one token. Each subscription of a
+  `Run-AllSubscriptions.ps1` run makes its own dictionary, so in the consolidated
+  report a reservation that several subscriptions use has one token for each.
 
 ## Per-subscription health and failure-point reporting
 
@@ -209,14 +220,22 @@ Merge-RecoveryData `
     -RecoverConsumption
 ```
 
-The rebuilt bundle has complete consumption; inventory and metrics are carried
-over from the original run unchanged, the HTML report is regenerated, and a
-fresh ZIP is written. `Merge-RecoveryData` returns `ConsumptionSource = recovery`
-so you can confirm the replacement happened.
+The rebuilt bundle has complete consumption. Its inventory takes, in place of
+the original run's, each collector the recovery run's inventory holds (all of
+them, or only the `-Service` ones when step 1 had `-Service`; `-Service` on the
+merge narrows it again) and keeps the original run's other collectors. Metrics
+are carried over from the original run unchanged unless the merge has
+`-RecoverMetrics` (step 1 then without `-SkipMetrics`). The HTML report is
+regenerated, and a fresh ZIP is written. `Merge-RecoveryData` returns
+`ConsumptionSource = recovery` and `MergedServiceKeys` so you can confirm what
+was replaced.
 
-> Note: consumption uses the per-run token scheme described above, so the
-> replaced consumption file is internally consistent and categorises correctly
-> even though its tokens differ from the original run's — nothing downstream
-> joins consumption tokens to inventory tokens.
+> Note: the recovery run is seeded with the original run's
+> `ObfuscationDictionary_*.json`, and consumption is masked with the same run
+> dictionaries as the inventory, so the replaced consumption file gives a
+> resource the same masked id as the inventory of the original run. The merge
+> stops, before it writes anything, when the two dictionaries share no id (a
+> recovery run that was not seeded) or when only one of the two bundles has a
+> dictionary.
 
 See also: [Recovery and diagnostics features](recovery-and-diagnostics.md).

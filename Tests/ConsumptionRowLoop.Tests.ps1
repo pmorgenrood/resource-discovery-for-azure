@@ -14,6 +14,10 @@
 #    from the earlier loop. They may only be taken again from the earlier loop
 #    (RDA_CONSUMPTION_TEST_SOURCE pointing at a ResourceInventory.ps1 that has
 #    it, with RDA_CONSUMPTION_TEST_PRINT set), never from the current one.
+# Under -Obfuscate the run's free-text dictionary is made, as a run makes it,
+# so a reservation cell holds its free-text token; the earlier loop wrote
+# 'obfuscated' there. Both checks put that word back in those cells only, and
+# a test of its own checks the tokens.
 # The hash is of the raw file bytes, with the platform's line end (Export-Csv
 # writes [Environment]::NewLine) made LF so one value fits every platform; a
 # line end other than the platform's fails the test.
@@ -44,6 +48,13 @@ BeforeAll {
     # The row masking the loop calls (a build from before it was its own function has none).
     $RowFn = @($Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $N.Name -eq 'Protect-RdaUsageRow' }, $true))
     if ($RowFn.Count -eq 1) { . ([scriptblock]::Create($RowFn[0].Extent.Text)) }
+    # The free-text masking the row masking calls for a reservation, as the run
+    # loads it (Functions/ResourceInventory.Functions.ps1).
+    $FnAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:RepoRoot 'Functions/ResourceInventory.Functions.ps1'), [ref]$null, [ref]$null)
+    $FreeTextFn = @($FnAst.FindAll({ param($N) $N -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $N.Name -in @('Global:Protect-FreeTextValue', 'Protect-FreeTextValue') }, $true))
+    if ($FreeTextFn.Count -ne 1) { throw 'Protect-FreeTextValue was not found.' }
+    . ([scriptblock]::Create($FreeTextFn[0].Extent.Text))
+    $script:TokenShape = '^(prod|nonprod)_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 
     function Get-UsageAggregates { param($ReportedStartTime, $ReportedEndTime, $AggregationGranularity, $ShowDetails, $ContinuationToken) }
     function Set-AzContext { param($Subscription, $Context, $Scope) }
@@ -92,6 +103,9 @@ BeforeAll {
         $script:ConsumptionWindow = $script:Window
         $script:ResourceGroup = if ($Mode -eq 'ResourceGroup') { 'rg-one' } else { $null }
         $script:Obfuscate = [switch]($Mode -eq 'Obfuscate')
+        # A -Obfuscate run always makes the free-text dictionary (ResourceInventory.ps1
+        # sets it to $null, then to a new one under -Obfuscate).
+        $Global:FreeTextDictionary = if ($Mode -eq 'Obfuscate') { New-Object 'System.Collections.Generic.Dictionary[string,string]' } else { $null }
         $script:ResourceIdDictionary = @{}
         if ($Mode -eq 'Obfuscate')
         {
@@ -103,14 +117,30 @@ BeforeAll {
         $Written = Test-Path -LiteralPath $Global:ConsumptionFileCsv
         if ($Written) { $Bytes = [System.IO.File]::ReadAllBytes($Global:ConsumptionFileCsv) }
         $Text = [System.Text.Encoding]::UTF8.GetString($Bytes)
+        # A reservation cell of a -Obfuscate run holds the run's free-text token,
+        # where the frozen loop wrote 'obfuscated'. The Frozen values put that
+        # word back in those cells only, so every other byte is held to the
+        # frozen loop's; the tests check the tokens on their own.
+        $FreeText = @{}
+        $FrozenText = $Text
+        if ($null -ne $Global:FreeTextDictionary)
+        {
+            foreach ($Real in $Global:FreeTextDictionary.Keys) { $FreeText[$Real] = $Global:FreeTextDictionary[$Real] }
+            foreach ($Token in $FreeText.Values) { $FrozenText = $FrozenText.Replace(('"{0}"' -f $Token), '"obfuscated"') }
+        }
+        # The comma keeps an empty array an array (an answer with no rows writes no bytes).
+        $FrozenBytes = if ($Bytes.Count -eq 0) { , $Bytes } else { , [System.Text.Encoding]::UTF8.GetBytes($FrozenText) }
         $NewLine = [Environment]::NewLine
         $Lf = if ($NewLine -eq "`n") { $Text } else { $Text.Replace($NewLine, "`n") }
+        $FrozenLf = if ($NewLine -eq "`n") { $FrozenText } else { $FrozenText.Replace($NewLine, "`n") }
         $Hasher = [System.Security.Cryptography.SHA256]::Create()
-        $Hash = [System.BitConverter]::ToString($Hasher.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Lf))).Replace('-', '')
+        $Hash = [System.BitConverter]::ToString($Hasher.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($FrozenLf))).Replace('-', '')
         $Hasher.Dispose()
         $Lines = if ($Lf.Length -eq 0) { @() } else { @($Lf.TrimEnd("`n") -split "`n") }
         [pscustomobject]@{
             Bytes       = $Bytes
+            FrozenBytes = $FrozenBytes
+            FreeText    = $FreeText
             Text        = $Lf
             Hash        = $Hash
             Rows        = [math]::Max(0, $Lines.Count - 1)
@@ -122,6 +152,11 @@ BeforeAll {
             RecordCount = $Global:ConsumptionRecordCount
         }
     }
+}
+
+AfterAll {
+    # A later file in the same session must not find a -Obfuscate free-text dictionary.
+    Remove-Variable -Name 'FreeTextDictionary' -Scope Global -ErrorAction SilentlyContinue
 }
 
 Describe 'Billing row loop: the Consumption CSV byte for byte' {
@@ -180,7 +215,7 @@ Describe 'Billing row loop: the Consumption CSV byte for byte' {
         $Rows = if ($null -ne $Pick) { @(& $Pick) } else { @($script:Rows | Select-Object -First $Count) }
         $Old = Invoke-Phase -Mode $Mode -Base -Rows $Rows -PageSize $PageSize -Shape $Shape
         $New = Invoke-Phase -Mode $Mode -Rows $Rows -PageSize $PageSize -Shape $Shape
-        [System.Convert]::ToBase64String($New.Bytes) | Should -BeExactly ([System.Convert]::ToBase64String($Old.Bytes))
+        [System.Convert]::ToBase64String($New.FrozenBytes) | Should -BeExactly ([System.Convert]::ToBase64String($Old.Bytes))
         $New.RecordCount | Should -Be $Old.RecordCount
         $New.FailedSubs | Should -Be $Old.FailedSubs
         $New.FailedSubs | Should -Be 0
@@ -197,7 +232,7 @@ Describe 'Billing row loop: the Consumption CSV byte for byte' {
         @($Rows | Where-Object { $_.InstanceData -like ('*{0}*' -f $script:MissUri) }).Count | Should -Be 1
         $Old = Invoke-Phase -Mode Obfuscate -Base -Rows $Rows
         $New = Invoke-Phase -Mode Obfuscate -Rows $Rows
-        [System.Convert]::ToBase64String($New.Bytes) | Should -BeExactly ([System.Convert]::ToBase64String($Old.Bytes))
+        [System.Convert]::ToBase64String($New.FrozenBytes) | Should -BeExactly ([System.Convert]::ToBase64String($Old.Bytes))
         Should -Invoke Get-ObfuscatedResourceId -ParameterFilter { $ResourceId -eq $script:MissUri.ToLowerInvariant() } -Times 2 -Exactly
         $Masked = '/subscriptions/prod_s2/resourcegroups/prod_r2/providers/masked/prod_' + $script:MissUri.Length
         $Last = @($New.Text | ConvertFrom-Csv)[-1]
@@ -232,6 +267,15 @@ Describe 'Billing row loop: the Consumption CSV byte for byte' {
         $Run.Text | Should -Match '"res-1","order-1"'
         $Run.Text | Should -Match 'resourcegroups/rg-two/'
         (Invoke-Phase -Mode ResourceGroup).Text | Should -Not -Match 'resourcegroups/rg-two/'
-        (Invoke-Phase -Mode Obfuscate).Text | Should -Match '"obfuscated","obfuscated"'
+    }
+
+    It 'gives a reservation and its order their free-text tokens under -Obfuscate, as a run does' {
+        $Run = Invoke-Phase -Mode Obfuscate
+        @($Run.FreeText.Keys | Sort-Object) | Should -Be @('order-1', 'res-1')
+        $Run.FreeText['res-1'] | Should -Match $script:TokenShape
+        $Run.FreeText['order-1'] | Should -Match $script:TokenShape
+        $Run.Text | Should -Match ('"{0}","{1}"' -f $Run.FreeText['res-1'], $Run.FreeText['order-1'])
+        $Run.Text | Should -Not -Match '"obfuscated"'
+        $Run.Text | Should -Not -Match 'res-1|order-1'
     }
 }

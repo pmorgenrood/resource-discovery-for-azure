@@ -23,6 +23,77 @@ function ConvertTo-LookupTable
     return $Table
 }
 
+# The dictionary file with every value as the file writes it. ConvertFrom-Json reads a text in
+# upper-case ISO date-and-time form ('2024-05-01T10:00:00Z') as a date, which would reveal a tag
+# or free-text value as other text. This reads the file with the JSON reader ConvertFrom-Json
+# uses (Newtonsoft.Json, shipped with PowerShell 7) told not to read dates, with its depth limit,
+# token by token into the maps. A text value at the top level or in a map stays text; a number,
+# true/false or null is the same value, a key written twice keeps its last value, and a list or an
+# object is ConvertFrom-Json's own reading of it, dates included. A file this reader does not take
+# (not JSON, empty, a root that is not an object or text after it, an empty key, two keys that
+# differ only in letter case) is read by ConvertFrom-Json as before: it stops on what it cannot
+# read, and what it reads goes on as before.
+function Read-RevealDictionary
+{
+    param([string]$Path)
+    # Read token by token from the file into the maps, so no whole-file text or parser tree is held.
+    $Kind = [Newtonsoft.Json.JsonToken]
+    $CommentKind = $Kind::Comment; $StartObject = $Kind::StartObject; $StartArray = $Kind::StartArray
+    $File = [System.IO.StreamReader]::new((Convert-Path -LiteralPath $Path), [System.Text.UTF8Encoding]::new($false), $true)
+    $Reader = [Newtonsoft.Json.JsonTextReader]::new($File)
+    $Reader.DateParseHandling = [Newtonsoft.Json.DateParseHandling]::None
+    $Reader.MaxDepth = 1024
+    # The next token that is not a comment; false at the end of the file.
+    $Next = { do { $More = $Reader.Read() } while ($More -and $Reader.TokenType -eq $Kind::Comment); $More }
+    # A list or an object as ConvertFrom-Json reads it inside an object (kept whole by the comma).
+    $Value = { if ($Reader.TokenType -eq $Kind::StartObject -or $Reader.TokenType -eq $Kind::StartArray) { , ('{"v":' + [Newtonsoft.Json.Linq.JToken]::ReadFrom($Reader).ToString([Newtonsoft.Json.Formatting]::None) + '}' | ConvertFrom-Json -Depth 1024).v } else { $Reader.Value } }
+    $Out = $null
+    try
+    {
+        if (-not (& $Next) -or $Reader.TokenType -ne $Kind::StartObject) { throw [System.FormatException]::new('root') }
+        $Dict = [System.Management.Automation.PSObject]::new()
+        $TopNames = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        while ((& $Next) -and $Reader.TokenType -eq $Kind::PropertyName)
+        {
+            $Name = [string]$Reader.Value
+            $Prior = $null
+            if ($Name -eq '' -or ($TopNames.TryGetValue($Name, [ref]$Prior) -and $Prior -cne $Name)) { throw [System.FormatException]::new('key') }
+            $TopNames[$Name] = $Name
+            if (-not (& $Next)) { throw [System.FormatException]::new('end') }
+            $Dict.PSObject.Properties.Remove($Name)
+            if ($Reader.TokenType -ne $Kind::StartObject) { $Dict.PSObject.Properties.Add([psnoteproperty]::new($Name, (& $Value))); continue }
+            $Map = [System.Management.Automation.PSObject]::new()
+            $Names = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            while ($true)
+            {
+                if (-not $Reader.Read()) { throw [System.FormatException]::new('end') }
+                if ($Reader.TokenType -eq $Kind::Comment) { continue }
+                if ($Reader.TokenType -ne $Kind::PropertyName) { break }
+                $Key = [string]$Reader.Value
+                $Prior = $null
+                if ($Key -eq '' -or ($Names.TryGetValue($Key, [ref]$Prior) -and $Prior -cne $Key)) { throw [System.FormatException]::new('key') }
+                $Names[$Key] = $Key
+                # Inline, not the blocks above: this runs once per entry.
+                do { $More = $Reader.Read() } while ($More -and $Reader.TokenType -eq $CommentKind)
+                if (-not $More) { throw [System.FormatException]::new('end') }
+                $V = if ($Reader.TokenType -eq $StartObject -or $Reader.TokenType -eq $StartArray) { & $Value } else { $Reader.Value }
+                # A key written again (same letter case: $Prior holds it) keeps its last value.
+                if ($null -ne $Prior) { $Map.PSObject.Properties.Remove($Key) }
+                $Map.PSObject.Properties.Add([psnoteproperty]::new($Key, $V))
+            }
+            if ($Reader.TokenType -ne $Kind::EndObject) { throw [System.FormatException]::new('map') }
+            $Dict.PSObject.Properties.Add([psnoteproperty]::new($Name, $Map))
+        }
+        # The root must end here, with nothing after it but comments.
+        if ($Reader.TokenType -ne $Kind::EndObject -or (& $Next)) { throw [System.FormatException]::new('end') }
+        $Out = $Dict
+    }
+    catch { $Out = $null }
+    finally { $Reader.Close(); $File.Dispose() }
+    if ($null -ne $Out) { return $Out }
+    return (Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json)
+}
+
 function Get-RgNameFromResourceId
 {
     param([string]$ResourceId)
@@ -106,7 +177,9 @@ function Convert-RevealString
             $Val = $null
             if ($m.Groups['pre'].Success -and $null -ne $PathReplacements -and $PathReplacements.ContainsKey($Tok)) { $Val = $PathReplacements[$Tok] }
             elseif ($Replacements.ContainsKey($Tok)) { $Val = $Replacements[$Tok] }
-            if ($null -eq $Val) { return $m.Value }
+            # An empty real value (a resource with no resource group) is a whole cell's value only:
+            # as a part of a path it would leave an empty part, so the token stays there.
+            if ($null -eq $Val -or ($m.Groups['pre'].Success -and $Val -eq '')) { return $m.Value }
             $script:FileHits++
             return $Pre + (& $Escape $Val)
         })
@@ -158,24 +231,30 @@ function Invoke-RdaReveal
     $ErrorActionPreference = 'Stop'
 
     # ---- Resolve inputs ----------------------------------------------------
-    if (-not (Test-Path -Path $InputZip -PathType Leaf))
+    # A full path, as written (no wildcards), from the current location: .NET calls below read a
+    # relative path from the process folder, and a bare file name has no folder part.
+    $InputZip = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InputZip)
+    if (-not (Test-Path -LiteralPath $InputZip -PathType Leaf))
     {
         throw "Input zip not found: $InputZip"
     }
 
     if ([string]::IsNullOrEmpty($DictionaryPath))
     {
-        $DictionaryPath = Get-ChildItem -Path $SearchDirectory -Filter 'ObfuscationDictionary_*.json' -ErrorAction SilentlyContinue |
+        $DictionaryPath = Get-ChildItem -LiteralPath $SearchDirectory -Filter 'ObfuscationDictionary_*.json' -ErrorAction SilentlyContinue |
             Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
     }
-    if ([string]::IsNullOrEmpty($DictionaryPath) -or -not (Test-Path -Path $DictionaryPath -PathType Leaf))
+    if ([string]::IsNullOrEmpty($DictionaryPath) -or -not (Test-Path -LiteralPath $DictionaryPath -PathType Leaf))
     {
         throw "No ObfuscationDictionary_*.json found. Pass -DictionaryPath, or run from the folder that holds it."
     }
 
+    # The output too, so a relative -OutputZip is read from the current location, not the process folder.
+    if (-not [string]::IsNullOrEmpty($OutputZip)) { $OutputZip = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputZip) }
     if ([string]::IsNullOrEmpty($OutputZip))
     {
-        $InDir = Split-Path -Path $InputZip -Parent
+        # -LiteralPath takes no -Parent (another parameter set); the parent is its default.
+        $InDir = Split-Path -LiteralPath $InputZip
         $InBase = [System.IO.Path]::GetFileNameWithoutExtension($InputZip)
         $OutputZip = Join-Path $InDir ($InBase + '_revealed.zip')
     }
@@ -183,8 +262,8 @@ function Invoke-RdaReveal
     # -All is a convenience for a full reveal: expand to every dimension the
     # dictionary can reverse (overriding -Fields). NOTE this is NOT a perfect
     # undo of -Obfuscate: fields that were nulled or stamped with the lossy
-    # 'obfuscated' sentinel are destroyed at obfuscation time. Everything stored
-    # in the dictionary comes back.
+    # 'obfuscated' sentinel keep no real value (docs/obfuscation-and-unmask.md
+    # lists them). Everything stored in the dictionary comes back.
     if ($All)
     {
         $Fields = @('ResourceGroup', 'Subscription', 'Tag', 'ResourceName', 'ResourceId', 'FreeText')
@@ -196,7 +275,7 @@ function Invoke-RdaReveal
     Write-Host ("Output zip  : {0}" -f $OutputZip)
 
     # ---- Load dictionary ---------------------------------------------------
-    $Dict = Get-Content -Path $DictionaryPath -Raw | ConvertFrom-Json
+    $Dict = Read-RevealDictionary -Path $DictionaryPath
 
     $RgMap = ConvertTo-LookupTable $Dict.ResourceGroupMap
     $SubMap = ConvertTo-LookupTable $Dict.SubscriptionMap
@@ -215,7 +294,12 @@ function Invoke-RdaReveal
         foreach ($token in $RgMap.Keys)
         {
             $RgName = Get-RgNameFromResourceId $RgMap[$token]
-            if (-not [string]::IsNullOrEmpty($RgName)) { $Replacements[$token] = $RgName }
+            # A row with no id is filed under a stand-in id that writes a missing group '~norg'.
+            if ($RgName -eq '~norg' -and [string]$RgMap[$token] -match '(?i)/providers/rda\.noid/') { $Replacements[$token] = '' }
+            elseif (-not [string]::IsNullOrEmpty($RgName)) { $Replacements[$token] = $RgName }
+            # A resource with no resource group (a subscription- or tenant-scope id) is masked
+            # with a group token too, filed under its own id; its real group is empty.
+            elseif ([string]$RgMap[$token] -match '(?i)^/(subscriptions|providers)/') { $Replacements[$token] = '' }
         }
     }
 
@@ -414,7 +498,7 @@ function Invoke-RdaReveal
         [System.IO.Compression.ZipFile]::ExtractToDirectory($InputZip, $TmpRoot)
 
         $TotalHits = 0
-        $Files = Get-ChildItem -Path $TmpRoot -Recurse -File
+        $Files = Get-ChildItem -LiteralPath $TmpRoot -Recurse -File
         if ($EmitProgress) { Write-RdaProgress -Activity 'Revealing report' -CurrentItem ('Scanning {0} member file(s)' -f @($Files).Count) -Index 2 -Total 3 }
         foreach ($file in $Files)
         {
@@ -426,7 +510,7 @@ function Invoke-RdaReveal
                 # Field-aware reveal: re-export through the CSV writer so a
                 # revealed value containing a comma/quote is correctly quoted and
                 # cannot break the column structure a raw text replace could.
-                $Rows = @(Import-Csv -Path $file.FullName)
+                $Rows = @(Import-Csv -LiteralPath $file.FullName)
                 if ($Rows.Count -gt 0)
                 {
                     foreach ($row in $Rows)
@@ -441,13 +525,13 @@ function Invoke-RdaReveal
                     }
                     if ($script:FileHits -gt 0)
                     {
-                        $Rows | Export-Csv -Path $file.FullName -NoTypeInformation -Encoding utf8
+                        $Rows | Export-Csv -LiteralPath $file.FullName -NoTypeInformation -Encoding utf8
                     }
                 }
             }
             else
             {
-                $Content = Get-Content -Path $file.FullName -Raw
+                $Content = Get-Content -LiteralPath $file.FullName -Raw
                 if ([string]::IsNullOrEmpty($Content)) { continue }
 
                 $EscapeMode = switch ($Ext)
@@ -467,7 +551,7 @@ function Invoke-RdaReveal
 
                 if ($script:FileHits -gt 0 -or $BannerReplaced)
                 {
-                    Set-Content -Path $file.FullName -Value $NewContent -Encoding utf8 -NoNewline
+                    Set-Content -LiteralPath $file.FullName -Value $NewContent -Encoding utf8 -NoNewline
                 }
             }
 
@@ -491,7 +575,7 @@ function Invoke-RdaReveal
         # ZipFile.CreateFromDirectory throws if the destination already exists.
         if ($EmitProgress) { Write-RdaProgress -Activity 'Revealing report' -CurrentItem 'Compressing output' -Index 3 -Total 3 }
         $OutputZipPartial = ($OutputZip -replace '\.zip$', '') + '.partial.zip'
-        if (Test-Path -Path $OutputZipPartial) { Remove-Item -Path $OutputZipPartial -Force }
+        if (Test-Path -LiteralPath $OutputZipPartial) { Remove-Item -LiteralPath $OutputZipPartial -Force }
         # includeBaseDirectory = $false so the archive entries sit at the root
         # (the members of $TmpRoot), matching the previous
         # Compress-Archive -Path "$TmpRoot\*" layout the ingestion server expects.
@@ -504,12 +588,12 @@ function Invoke-RdaReveal
         Write-Host ("Output: {0}" -f $OutputZip) -ForegroundColor Green
         if ($All)
         {
-            Write-Host "Full reveal: all dictionary-backed dimensions restored. Fields nulled at obfuscation time (e.g. Description) or marked 'obfuscated' are lossy and remain so." -ForegroundColor Yellow
+            Write-Host "Full reveal: all dictionary-backed dimensions restored. Fields a masked run keeps no real value for (empty, or marked 'obfuscated') are lossy and remain so; docs/obfuscation-and-unmask.md lists them." -ForegroundColor Yellow
         }
         Write-Host "This zip contains the real values you chose to reveal - share only with the intended ingestion party."
     }
     finally
     {
-        if (Test-Path -Path $TmpRoot) { Remove-Item -Path $TmpRoot -Recurse -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $TmpRoot) { Remove-Item -LiteralPath $TmpRoot -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }

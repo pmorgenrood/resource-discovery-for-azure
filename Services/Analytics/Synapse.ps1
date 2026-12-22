@@ -21,7 +21,9 @@ if ($Task -eq 'Processing')
                 'Location'                     = $1.LOCATION;
                 'WorkspaceType'                = [string]$Data.extraProperties.WorkspaceType;
                 'ManagedVirtualNetwork'        = $Data.managedVirtualNetwork;
-                'ManagedResourceGroup'         = if ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0) { 'obfuscated' } else { $Data.managedResourceGroupName };
+                # Under -Obfuscate ResourceInventory.ps1 masks the real name with the
+                # group's own token, the one the ids of the resources in it have.
+                'ManagedResourceGroup'         = $Data.managedResourceGroupName;
             }
 
             [void]$Tmp.Add($Obj)

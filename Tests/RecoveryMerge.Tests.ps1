@@ -192,6 +192,45 @@ Describe 'Merge-RecoveryData inventory splice' {
         Test-Path -Path $Result.OutputZip | Should -BeTrue
         Test-Path -Path $Result.OutputHtml | Should -BeTrue
     }
+
+    It 'merges bundles in folders with [ or ] in their names and writes only to the output folder (<Label>)' -ForEach @(
+        @{ Label = 'gap consumption and metrics'; Recover = $false },
+        @{ Label = '-RecoverConsumption -RecoverMetrics'; Recover = $true }
+    ) {
+        $Plain = New-Case
+        $Csv = "$script:CsvHeader`n{},Compute,m1,A-METER,eastus,vm,1,Hours,2026-01-01,2026-01-02,/id,eastus,,,"
+        New-Bundle -Dir $Plain.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -ConsumptionCsv $Csv -MetricsFiles @{ '__0' = '{"Metrics":["gap-metric"]}' }
+        New-Bundle -Dir $Plain.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) }) -ConsumptionCsv $Csv -MetricsFiles @{ '__0' = '{"Metrics":["rec-metric"]}' }
+        # Read as a wildcard pattern, 'gap[1]_x' is 'gap1_x' and 'out[1]_x' is 'out1_x': that
+        # folder is made here, and nothing may be written to it.
+        $Id = [guid]::NewGuid().ToString('N').Substring(0, 8)
+        $Gap = Join-Path $script:TmpRoot ('gap[1]_' + $Id)
+        $Rec = Join-Path $script:TmpRoot ('rec[ab]_' + $Id)
+        $Out = Join-Path $script:TmpRoot ('out[1]_' + $Id)
+        $Decoy = Join-Path $script:TmpRoot ('out1_' + $Id)
+        [System.IO.Directory]::Move($Plain.Gap, $Gap)
+        [System.IO.Directory]::Move($Plain.Recovery, $Rec)
+        [void][System.IO.Directory]::CreateDirectory($Decoy)
+
+        $Result = Merge-RecoveryData -GapBundlePath $Gap -RecoveryBundlePath $Rec -OutputPath $Out -RecoverConsumption:$Recover -RecoverMetrics:$Recover -WarningAction SilentlyContinue
+
+        $Result.OutputZip | Should -Be (Join-Path $Out ('{0}.zip' -f $script:GapBase))
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $Zip = [System.IO.Compression.ZipFile]::OpenRead($Result.OutputZip)
+        try { $Names = @($Zip.Entries | ForEach-Object { $_.FullName }) } finally { $Zip.Dispose() }
+        $Names | Should -Contain ('Inventory_{0}.json' -f $script:GapBase)
+        $Names | Should -Contain ('{0}.html' -f $script:GapBase)
+        $Names | Should -Contain ('Consumption_{0}.csv' -f $script:GapBase)
+        $Names | Should -Contain ('Metrics_{0}__0.json' -f $script:GapBase)
+        $Merged = [System.IO.File]::ReadAllText($Result.OutputInventory) | ConvertFrom-Json
+        $Merged.PSObject.Properties.Name | Should -Contain 'VirtualMachines'
+        $Merged.PSObject.Properties.Name | Should -Contain 'AppServices'
+        $Source = if ($Recover) { 'recovery' } else { 'gap' }
+        $Result.ConsumptionSource | Should -Be $Source
+        $Result.MetricsSource | Should -Be $Source
+        [System.IO.File]::ReadAllText((Join-Path $Out ('Metrics_{0}__0.json' -f $script:GapBase))) | Should -Match ('{0}-metric' -f $(if ($Recover) { 'rec' } else { 'gap' }))
+        @([System.IO.Directory]::GetFileSystemEntries($Decoy)).Count | Should -Be 0
+    }
 }
 
 Describe 'Merge-RecoveryData -Service selection and fail-loud guards' {
@@ -495,21 +534,171 @@ Describe 'Merge-RecoveryData metrics handling' {
     }
 }
 
-Describe 'Merge-RecoveryData guards (advisory warnings)' {
+Describe 'Merge-RecoveryData masking guards (stop before anything is written)' {
 
-    It 'warns when the recovery dictionary shares no ResourceIdMap tokens with the gap (likely unseeded recovery)' {
+    It 'stops when the recovery dictionary shares no ResourceIdMap token with the gap (unseeded recovery)' {
         $C = New-Case
         $GapDict = [ordered]@{ GeneratedAt = '2026-01-01 00:00:00'; ResourceIdMap = [ordered]@{ 'prod_gapTok' = '/id/gap' } }
         $RecDict = [ordered]@{ GeneratedAt = '2026-01-02 00:00:00'; ResourceIdMap = [ordered]@{ 'prod_recTok' = '/id/rec' } }
         New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -Dictionary $GapDict
         New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) }) -Dictionary $RecDict
 
-        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue
-
-        ($Result.Warnings -join "`n") | Should -Match 'share NO ResourceIdMap tokens'
+        { Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue } |
+            Should -Throw -ExpectedMessage '*share no ResourceIdMap token*-ObfuscationDictionary*'
+        Test-Path -Path $C.Output | Should -BeFalse -Because 'the stop comes before the output folder is made, so nothing is left for the next run to trip on'
     }
 
-    It 'does NOT warn about token overlap when the dictionaries share ResourceIdMap tokens (seeded recovery)' {
+    It 'stops even under -ErrorAction SilentlyContinue when no ResourceIdMap token is shared' {
+        $C = New-Case
+        $GapDict = [ordered]@{ GeneratedAt = '2026-01-01 00:00:00'; ResourceIdMap = [ordered]@{ 'prod_gapTok' = '/id/gap' } }
+        $RecDict = [ordered]@{ GeneratedAt = '2026-01-02 00:00:00'; ResourceIdMap = [ordered]@{ 'prod_recTok' = '/id/rec' } }
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -Dictionary $GapDict
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) }) -Dictionary $RecDict
+
+        { Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -ErrorAction SilentlyContinue -WarningAction SilentlyContinue } |
+            Should -Throw -ExpectedMessage '*share no ResourceIdMap token*'
+        Test-Path -Path $C.Output | Should -BeFalse
+    }
+
+    It 'stops when only the gap bundle has a dictionary, naming the recovery bundle' {
+        $C = New-Case
+        $GapDict = [ordered]@{ GeneratedAt = '2026-01-01 00:00:00'; ResourceIdMap = [ordered]@{ 'prod_gapTok' = '/id/gap' } }
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -Dictionary $GapDict
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) })
+
+        { Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue } |
+            Should -Throw -ExpectedMessage ('*recovery bundle ''{0}'' has no ObfuscationDictionary*-Obfuscate -ObfuscationDictionary*' -f $C.Recovery)
+        Test-Path -Path $C.Output | Should -BeFalse -Because 'no file may be written or zipped when real values could ship in a masked bundle'
+    }
+
+    It 'stops when only the recovery bundle has a dictionary, naming the gap bundle' {
+        $C = New-Case
+        $RecDict = [ordered]@{ GeneratedAt = '2026-01-02 00:00:00'; ResourceIdMap = [ordered]@{ 'prod_recTok' = '/id/rec' } }
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) })
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) }) -Dictionary $RecDict
+
+        { Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue } |
+            Should -Throw -ExpectedMessage ('*gap bundle ''{0}'' has no ObfuscationDictionary*-Obfuscate*into a new folder*' -f $C.Gap)
+        Test-Path -Path $C.Output | Should -BeFalse
+    }
+
+    It 'stops when neither bundle has a dictionary but the <Masked> inventory holds masked tokens, naming it' -ForEach @(
+        @{ Masked = 'gap' },
+        @{ Masked = 'recovery' },
+        @{ Masked = 'gap and recovery' }
+    ) {
+        $C = New-Case
+        # A masked run's dictionary sits in its report folder, outside the zip; a bundle taken from the zip alone has none.
+        $GapName = if ($Masked -match 'gap') { 'prod_' + [guid]::NewGuid().ToString() } else { 'vm01' }
+        $RecName = if ($Masked -match 'recovery') { 'nonprod_' + [guid]::NewGuid().ToString() } else { 'app01' }
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record $GapName)) })
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record $RecName)) })
+        $GapPart = "the gap bundle '{0}' (1 masked token(s) in 'Inventory_{1}.json')" -f $C.Gap, $script:GapBase
+        $RecPart = "the recovery bundle '{0}' (1 masked token(s) in 'Inventory_{1}.json')" -f $C.Recovery, $script:RecBase
+        $Found = switch ($Masked) { 'gap' { $GapPart } 'recovery' { $RecPart } default { $GapPart + ' and ' + $RecPart } }
+
+        $Thrown = $null
+        try { $null = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue }
+        catch { $Thrown = $_.Exception.Message }
+
+        $Thrown | Should -BeExactly ("Merge-RecoveryData: neither bundle has an ObfuscationDictionary_*.json, but masked names and ids were found in {0}. Merged without a dictionary, masked rows could sit next to real names and ids, and could not be revealed. Nothing was written to '{1}'. Put each masked run's ObfuscationDictionary_*.json back in its bundle folder (a masked run writes it in its report folder, outside the report zip), then run this merge again. If a dictionary is lost, re-run that bundle into a new folder (the default when -OutputDirectory is not set), masked the same way as the other bundle, then run this merge again pointed at it." -f $Found, $C.Output)
+        Test-Path -Path $C.Output | Should -BeFalse -Because 'no file may be written or zipped when masked and real rows could share one bundle'
+    }
+
+    It 'goes on to the one-dictionary stop once the masked gap''s dictionary is put back' {
+        $C = New-Case
+        $Token = 'prod_' + [guid]::NewGuid().ToString()
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record $Token)) })
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) })
+        { Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue } |
+            Should -Throw -ExpectedMessage '*neither bundle has an ObfuscationDictionary*'
+
+        $GapDict = [ordered]@{ GeneratedAt = '2026-01-01 00:00:00'; ResourceIdMap = [ordered]@{ $Token = '/id/gap' } }
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Dictionary $GapDict
+        { Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue } |
+            Should -Throw -ExpectedMessage ('*recovery bundle ''{0}'' has no ObfuscationDictionary*' -f $C.Recovery)
+        Test-Path -Path $C.Output | Should -BeFalse
+    }
+
+    It 'merges two plain bundles with no dictionary and no masked token' {
+        $C = New-Case
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) })
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) })
+
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue
+
+        @($Result.Warnings).Count | Should -Be 0
+        Test-Path -Path $Result.OutputZip | Should -BeTrue
+    }
+
+    It 'merges on the next run once the recovery is re-run without -Obfuscate into a new folder' {
+        $C = New-Case
+        $RecDict = [ordered]@{ GeneratedAt = '2026-01-02 00:00:00'; ResourceIdMap = [ordered]@{ 'prod_recTok' = '/id/rec' } }
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) })
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) }) -Dictionary $RecDict
+        { Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue } | Should -Throw
+
+        # A re-run into the same folder would leave the old dictionary there and stop again; a new folder is the way out.
+        $NewRecovery = $C.Recovery + '_rerun'
+        New-Bundle -Dir $NewRecovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) })
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $NewRecovery -OutputPath $C.Output -WarningAction SilentlyContinue
+
+        @($Result.Warnings).Count | Should -Be 0
+        $Result.OutputDictionary | Should -BeNullOrEmpty
+        Test-Path -Path $Result.OutputZip | Should -BeTrue
+    }
+
+    It 'does not stop or warn on token overlap when the gap ResourceIdMap is empty (<Case>)' -ForEach @(
+        @{ Case = 'empty map'; GapIdMap = [ordered]@{} },
+        @{ Case = 'no map'; GapIdMap = $null }
+    ) {
+        $C = New-Case
+        # A masked run over a subscription with no resources writes an empty ResourceIdMap;
+        # a seeded recovery that then finds resources shares no token with it, and no re-run can change that.
+        $GapDict = [ordered]@{ GeneratedAt = '2026-01-01 00:00:00'; SubscriptionMap = [ordered]@{ 'prod_subtok' = 'Gap Sub' } }
+        if ($null -ne $GapIdMap) { $GapDict['ResourceIdMap'] = $GapIdMap }
+        $RecDict = [ordered]@{ GeneratedAt = '2026-01-02 00:00:00'; ResourceIdMap = [ordered]@{ 'prod_recNew' = '/id/new' }; SubscriptionMap = [ordered]@{ 'prod_subtok' = 'Gap Sub' } }
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @() }) -Dictionary $GapDict
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) }) -Dictionary $RecDict
+
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue
+
+        ($Result.Warnings -join "`n") | Should -Not -Match 'share no ResourceIdMap token'
+        Test-Path -Path $Result.OutputZip | Should -BeTrue
+    }
+
+    It 'leaves an existing output folder untouched when it stops' {
+        $C = New-Case
+        $GapDict = [ordered]@{ GeneratedAt = '2026-01-01 00:00:00'; ResourceIdMap = [ordered]@{ 'prod_gapTok' = '/id/gap' } }
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -Dictionary $GapDict
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) })
+        New-Item -ItemType Directory -Path $C.Output -Force | Out-Null
+
+        { Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue } |
+            Should -Throw -ExpectedMessage '*has no ObfuscationDictionary*'
+        @(Get-ChildItem -Path $C.Output -Force).Count | Should -Be 0 -Because 'no inventory, csv, metrics, html, dictionary or zip is written before the stop'
+    }
+
+    It 'merges cleanly on the next run once the recovery is re-run seeded with the gap dictionary' {
+        $C = New-Case
+        $GapDict = [ordered]@{ GeneratedAt = '2026-01-01 00:00:00'; ResourceIdMap = [ordered]@{ 'prod_gapTok' = '/id/gap' } }
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -Dictionary $GapDict
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) })
+        { Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue } | Should -Throw
+
+        # The way out: the seeded recovery re-run writes its dictionary, and the same merge command passes.
+        $SeededDict = [ordered]@{ GeneratedAt = '2026-01-02 00:00:00'; ResourceIdMap = [ordered]@{ 'prod_gapTok' = '/id/gap'; 'prod_recNew' = '/id/new' } }
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) }) -Dictionary $SeededDict
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue
+
+        @($Result.Warnings).Count | Should -Be 0
+        Test-Path -Path $Result.OutputZip | Should -BeTrue
+    }
+}
+
+Describe 'Merge-RecoveryData guards (advisory warnings)' {
+
+    It 'merges with no warning when the dictionaries share ResourceIdMap tokens (seeded recovery)' {
         $C = New-Case
         $GapDict = [ordered]@{ GeneratedAt = '2026-01-01 00:00:00'; ResourceIdMap = [ordered]@{ 'prod_shared' = '/id/shared' } }
         $RecDict = [ordered]@{ GeneratedAt = '2026-01-02 00:00:00'; ResourceIdMap = [ordered]@{ 'prod_shared' = '/id/shared'; 'prod_recNew' = '/id/new' } }
@@ -518,18 +707,8 @@ Describe 'Merge-RecoveryData guards (advisory warnings)' {
 
         $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue
 
-        ($Result.Warnings -join "`n") | Should -Not -Match 'share NO ResourceIdMap tokens'
-    }
-
-    It 'warns about mixed obfuscation state when only one bundle has a dictionary' {
-        $C = New-Case
-        $GapDict = [ordered]@{ GeneratedAt = '2026-01-01 00:00:00'; ResourceIdMap = [ordered]@{ 'prod_gapTok' = '/id/gap' } }
-        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -Dictionary $GapDict
-        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) })
-
-        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue
-
-        ($Result.Warnings -join "`n") | Should -Match 'only one of the gap/recovery bundles has an ObfuscationDictionary'
+        @($Result.Warnings).Count | Should -Be 0
+        Test-Path -Path $Result.OutputZip | Should -BeTrue
     }
 
     It 'warns when a replaced inventory key has fewer records than the gap held' {
@@ -566,6 +745,173 @@ Describe 'Merge-RecoveryData guards (advisory warnings)' {
         ($Result.Warnings -join "`n") | Should -Match 'billing window differs'
     }
 
+    It 'warns when -RecoverConsumption billing window moved two days across a year end, with the same row count' {
+        $C = New-Case
+        function Get-TestDayLine { param([datetime]$From) [string]::Join("`n", [string[]]@(0..29 | ForEach-Object { '{},Compute,m' + $_ + ',X,eastus,vm,1,Hours,"' + $From.AddDays($_).ToString('M/d/yyyy h:mm:ss tt', [System.Globalization.CultureInfo]::InvariantCulture) + '","' + $From.AddDays($_ + 1).ToString('M/d/yyyy h:mm:ss tt', [System.Globalization.CultureInfo]::InvariantCulture) + '",/id,eastus,,,' })) }
+        $GapCsv = "$script:CsvHeader`n" + (Get-TestDayLine ([datetime]'2025-12-15'))
+        $RecCsv = "$script:CsvHeader`n" + (Get-TestDayLine ([datetime]'2025-12-17'))
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -ConsumptionCsv $GapCsv
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -ConsumptionCsv $RecCsv
+
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverConsumption -WarningAction SilentlyContinue
+
+        @($Result.Warnings | Where-Object { [regex]::IsMatch([string]$_, 'billing window differs', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant') }).Count | Should -BeGreaterThan 0
+        @($Result.Warnings | Where-Object { [regex]::IsMatch([string]$_, 'gap: 12/15/2025 12:00:00 AM\.\.1/14/2026 12:00:00 AM; recovery: 12/17/2025 12:00:00 AM\.\.1/16/2026 12:00:00 AM', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant') }).Count | Should -BeGreaterThan 0
+    }
+
+    It 'warns that the times differ, not that the window moved, when the endpoints are the same and a middle day is missing' {
+        $C = New-Case
+        function Get-TestDayLine { param([int[]]$Offsets) [string]::Join("`n", [string[]]@($Offsets | ForEach-Object { '{},Compute,m' + $_ + ',X,eastus,vm,1,Hours,"' + ([datetime]'2026-03-01').AddDays($_).ToString('M/d/yyyy h:mm:ss tt', [System.Globalization.CultureInfo]::InvariantCulture) + '","' + ([datetime]'2026-03-01').AddDays($_ + 1).ToString('M/d/yyyy h:mm:ss tt', [System.Globalization.CultureInfo]::InvariantCulture) + '",/id,eastus,,,' })) }
+        $GapCsv = "$script:CsvHeader`n" + (Get-TestDayLine (0..9))
+        $RecCsv = "$script:CsvHeader`n" + (Get-TestDayLine (@(0..4) + @(6..9)))
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -ConsumptionCsv $GapCsv
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -ConsumptionCsv $RecCsv
+
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverConsumption -WarningAction SilentlyContinue
+
+        @($Result.Warnings | Where-Object { [regex]::IsMatch([string]$_, '0 start and 0 end time\(s\) only in the recovery CSV, 1 start and 1 end time\(s\) only in the gap CSV', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant') }).Count | Should -BeGreaterThan 0
+        @($Result.Warnings | Where-Object { [regex]::IsMatch([string]$_, 'billing window differs', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant') }).Count | Should -Be 0
+    }
+
+    It 'compares only the endpoints when a file holds more distinct times than are kept: <Case>' -ForEach @(
+        @{ Case = 'same endpoints'; RecEnd = 10; Moved = $false }
+        @{ Case = 'the end moved'; RecEnd = 11; Moved = $true }
+    ) {
+        $C = New-Case
+        $Csv = "$script:CsvHeader`n{},Compute,m1,G1,eastus,vm,1,Hours,2026-03-01,2026-03-02,/id,eastus,,,"
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -ConsumptionCsv $Csv
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -ConsumptionCsv $Csv
+        # The summaries of two files whose kept times differ (a capped side keeps only some):
+        # the merge reads the gap CSV first, then the recovery CSV.
+        $script:CapEnd = $RecEnd
+        $script:CapCalls = 0
+        Mock Get-RdaConsumptionCsvSummary {
+            $Day = [datetime]::new(2026, 3, 1, 0, 0, 0, [System.DateTimeKind]::Utc)
+            $script:CapCalls++
+            $Gap = ($script:CapCalls -eq 1)
+            $End = if ($Gap) { 10 } else { $script:CapEnd }
+            [pscustomobject]@{ RowCount = 20000; StartTimes = @($Day.Ticks, $Day.AddDays($(if ($Gap) { 1 } else { 2 })).Ticks); EndTimes = @($Day.AddDays($End).Ticks); MinStart = 's'; MaxEnd = 'e' + $End; MinStartDate = $Day; MaxEndDate = $Day.AddDays($End); UnreadTimes = 0; TimesCapped = (-not $Gap); TimeCap = 10000 }
+        }
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverConsumption -WarningAction SilentlyContinue
+        @($Result.Warnings | Where-Object { [regex]::IsMatch([string]$_, 'more than 10000 distinct start times, or more than 10000 distinct end times; only the first start and the last end', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant') }).Count | Should -Be 1
+        @($Result.Warnings | Where-Object { [regex]::IsMatch([string]$_, 'but not the same start and end times', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant') }).Count | Should -Be 0 -Because 'the kept times of a capped file are not all its times'
+        @($Result.Warnings | Where-Object { [regex]::IsMatch([string]$_, 'billing window differs', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant') }).Count | Should -Be ([int]$Moved)
+    }
+
+    It 'counts the times in one file only quickly when both files hold the cap of times' {
+        $C = New-Case
+        $Csv = "$script:CsvHeader`n{},Compute,m1,G1,eastus,vm,1,Hours,2026-03-01,2026-03-02,/id,eastus,,,"
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -ConsumptionCsv $Csv
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -ConsumptionCsv $Csv
+        # Two uncapped summaries of 10000 times each with the same endpoints: only the first
+        # and the last time are shared (gap first, then recovery).
+        $script:CapCalls = 0
+        Mock Get-RdaConsumptionCsvSummary {
+            $script:CapCalls++
+            $Day = [datetime]::new(2026, 3, 1, 0, 0, 0, [System.DateTimeKind]::Utc)
+            $Odd = [long]($script:CapCalls - 1)
+            $Times = [long[]]@(0) + [long[]]@(1..9998 | ForEach-Object { [long]$_ * 2 + $Odd }) + [long[]]@(1000000)
+            $Ticks = [long[]]@($Times | ForEach-Object { $Day.Ticks + $_ })
+            [pscustomobject]@{ RowCount = 10000; StartTimes = $Ticks; EndTimes = $Ticks; MinStart = 's'; MaxEnd = 'e'; MinStartDate = $Day; MaxEndDate = $Day.AddTicks(1000000); UnreadTimes = 0; TimesCapped = $false; TimeCap = 10000 }
+        }
+        $Took = Measure-Command { $script:CapResult = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverConsumption -WarningAction SilentlyContinue }
+        @($script:CapResult.Warnings | Where-Object { [regex]::IsMatch([string]$_, '9998 start and 9998 end time\(s\) only in the recovery CSV, 9998 start and 9998 end time\(s\) only in the gap CSV', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant') }).Count | Should -Be 1
+        # A list search per time took about 8 seconds for two of the four counts.
+        $Took.TotalSeconds | Should -BeLessThan 4
+    }
+
+    It 'gives no capped warning when the other window cannot be told, only that the windows were not compared' {
+        $C = New-Case
+        $Csv = "$script:CsvHeader`n{},Compute,m1,G1,eastus,vm,1,Hours,2026-03-01,2026-03-02,/id,eastus,,,"
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -ConsumptionCsv $Csv
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -ConsumptionCsv $Csv
+        # The gap file is capped; in the recovery file no end time reads (gap first, then recovery).
+        $script:CapCalls = 0
+        Mock Get-RdaConsumptionCsvSummary {
+            $Day = [datetime]::new(2026, 3, 1, 0, 0, 0, [System.DateTimeKind]::Utc)
+            $script:CapCalls++
+            if ($script:CapCalls -eq 1) { [pscustomobject]@{ RowCount = 20000; StartTimes = @($Day.Ticks); EndTimes = @($Day.AddDays(1).Ticks); MinStart = 's'; MaxEnd = 'e'; MinStartDate = $Day; MaxEndDate = $Day.AddDays(1); UnreadTimes = 0; TimesCapped = $true; TimeCap = 10000 } }
+            else { [pscustomobject]@{ RowCount = 20000; StartTimes = @($Day.Ticks); EndTimes = @(); MinStart = 's'; MaxEnd = $null; MinStartDate = $Day; MaxEndDate = $null; UnreadTimes = 20000; TimesCapped = $false; TimeCap = 10000 } }
+        }
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverConsumption -WarningAction SilentlyContinue
+        @($Result.Warnings | Where-Object { [regex]::IsMatch([string]$_, 'could not be told', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant') }).Count | Should -Be 1
+        @($Result.Warnings | Where-Object { [regex]::IsMatch([string]$_, 'only the first start and the last end', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant') }).Count | Should -Be 0 -Because 'nothing was compared'
+    }
+
+    It 'names an end time that differs when the starts and the window are the same' {
+        $C = New-Case
+        $GapCsv = "$script:CsvHeader`n{},Compute,m1,G1,eastus,vm,1,Hours,2026-01-01,2026-01-02,/id,eastus,,,`n{},Compute,m2,G2,eastus,vm,1,Hours,2026-01-02,2026-01-03,/id,eastus,,,`n{},Compute,m3,G3,eastus,vm,1,Hours,2026-01-03,2026-01-04,/id,eastus,,,"
+        $RecCsv = "$script:CsvHeader`n{},Compute,m1,R1,eastus,vm,1,Hours,2026-01-01,2026-01-02,/id,eastus,,,`n{},Compute,m2,R2,eastus,vm,1,Hours,2026-01-02,2026-01-02T12:00:00,/id,eastus,,,`n{},Compute,m3,R3,eastus,vm,1,Hours,2026-01-03,2026-01-04,/id,eastus,,,"
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -ConsumptionCsv $GapCsv
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -ConsumptionCsv $RecCsv
+
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverConsumption -WarningAction SilentlyContinue
+
+        @($Result.Warnings | Where-Object { [regex]::IsMatch([string]$_, '0 start and 1 end time\(s\) only in the recovery CSV, 0 start and 1 end time\(s\) only in the gap CSV', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant') }).Count | Should -BeGreaterThan 0
+    }
+
+    It 'warns when the recovery billing window moved one day across a month end, with the same row count' {
+        $C = New-Case
+        function Get-TestDayLine { param([datetime]$From) [string]::Join("`n", [string[]]@(0..29 | ForEach-Object { '{},Compute,m' + $_ + ',X,eastus,vm,1,Hours,"' + $From.AddDays($_).ToString('M/d/yyyy h:mm:ss tt', [System.Globalization.CultureInfo]::InvariantCulture) + '","' + $From.AddDays($_ + 1).ToString('M/d/yyyy h:mm:ss tt', [System.Globalization.CultureInfo]::InvariantCulture) + '",/id,eastus,,,' })) }
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -ConsumptionCsv ("$script:CsvHeader`n" + (Get-TestDayLine ([datetime]'2026-09-01')))
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -ConsumptionCsv ("$script:CsvHeader`n" + (Get-TestDayLine ([datetime]'2026-09-02')))
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverConsumption -WarningAction SilentlyContinue
+        @($Result.Warnings | Where-Object { [regex]::IsMatch([string]$_, 'gap: 9/1/2026 12:00:00 AM\.\.10/1/2026 12:00:00 AM; recovery: 9/2/2026 12:00:00 AM\.\.10/2/2026 12:00:00 AM', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant') }).Count | Should -BeGreaterThan 0
+    }
+
+    It 'says the window cannot be told when no end time reads, never that the windows are the same' {
+        $C = New-Case
+        $GapCsv = "$script:CsvHeader`n{},Compute,m1,G1,eastus,vm,1,Hours,2026-01-01,bad-gap,/id,eastus,,,"
+        $RecCsv = "$script:CsvHeader`n{},Compute,m1,R1,eastus,vm,1,Hours,2026-01-01,bad-recovery,/id,eastus,,,"
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -ConsumptionCsv $GapCsv
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -ConsumptionCsv $RecCsv
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverConsumption -WarningAction SilentlyContinue
+        @($Result.Warnings | Where-Object { [regex]::IsMatch([string]$_, 'could not be told', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant') }).Count | Should -BeGreaterThan 0
+        @($Result.Warnings | Where-Object { [regex]::IsMatch([string]$_, 'same billing window', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant') }).Count | Should -Be 0
+    }
+
+    It 'reads one time written two ways as the same time in the two files' {
+        $C = New-Case
+        $GapCsv = "$script:CsvHeader`n{},Compute,m1,G1,eastus,vm,1,Hours,1/1/2026 12:00:00 AM,1/2/2026 12:00:00 AM,/id,eastus,,,"
+        $RecCsv = "$script:CsvHeader`n{},Compute,m1,R1,eastus,vm,1,Hours,2026-01-01,2026-01-02,/id,eastus,,,"
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -ConsumptionCsv $GapCsv
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -ConsumptionCsv $RecCsv
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverConsumption -WarningAction SilentlyContinue
+        @($Result.Warnings | Where-Object { [regex]::IsMatch([string]$_, 'billing window', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant') }).Count | Should -Be 0
+    }
+
+    It 'does not say gap rows are dropped when only the recovery holds an extra day' {
+        $C = New-Case
+        function Get-TestDayLine { param([int[]]$Offsets) [string]::Join("`n", [string[]]@($Offsets | ForEach-Object { '{},Compute,m' + $_ + ',X,eastus,vm,1,Hours,"' + ([datetime]'2026-03-01').AddDays($_).ToString('M/d/yyyy h:mm:ss tt', [System.Globalization.CultureInfo]::InvariantCulture) + '","' + ([datetime]'2026-03-01').AddDays($_ + 1).ToString('M/d/yyyy h:mm:ss tt', [System.Globalization.CultureInfo]::InvariantCulture) + '",/id,eastus,,,' })) }
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -ConsumptionCsv ("$script:CsvHeader`n" + (Get-TestDayLine (@(0..4) + @(6..9))))
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -ConsumptionCsv ("$script:CsvHeader`n" + (Get-TestDayLine (0..9)))
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverConsumption -WarningAction SilentlyContinue
+        @($Result.Warnings | Where-Object { [regex]::IsMatch([string]$_, '1 start and 1 end time\(s\) only in the recovery CSV, 0 start and 0 end time\(s\) only in the gap CSV\.', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant') }).Count | Should -BeGreaterThan 0
+        @($Result.Warnings | Where-Object { [regex]::IsMatch([string]$_, 'are dropped', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant') }).Count | Should -Be 0
+    }
+
+    It 'warns about recovery times that do not read as a date, and still compares the rest' {
+        $C = New-Case
+        $GapCsv = "$script:CsvHeader`n{},Compute,m1,G1,eastus,vm,1,Hours,2026-01-01,2026-01-02,/id,eastus,,,`n{},Compute,m3,G3,eastus,vm,1,Hours,2026-01-03,2026-01-04,/id,eastus,,,"
+        $RecCsv = "$script:CsvHeader`n{},Compute,m1,R1,eastus,vm,1,Hours,2026-01-01,2026-01-02,/id,eastus,,,`n{},Compute,m2,R2,eastus,vm,1,Hours,soon,2026-01-02,/id,eastus,,,`n{},Compute,m4,R4,eastus,vm,1,Hours,2026-01-02,2026-01-03,/id,eastus,,,`n{},Compute,m3,R3,eastus,vm,1,Hours,2026-01-03,2026-01-04,/id,eastus,,,"
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -ConsumptionCsv $GapCsv
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -ConsumptionCsv $RecCsv
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverConsumption -WarningAction SilentlyContinue
+        @($Result.Warnings | Where-Object { [regex]::IsMatch([string]$_, 'the recovery consumption CSV has 1 start or end time\(s\) that do not read as a date', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant') }).Count | Should -BeGreaterThan 0
+        @($Result.Warnings | Where-Object { [regex]::IsMatch([string]$_, '1 start and 1 end time\(s\) only in the recovery CSV, 0 start and 0 end time\(s\) only in the gap CSV', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant') }).Count | Should -BeGreaterThan 0 -Because 'the times that read are still compared'
+        @($Result.Warnings | Where-Object { [regex]::IsMatch([string]$_, 'soon', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant') }).Count | Should -Be 0 -Because 'an unread time is no endpoint'
+    }
+
+    It 'warns about an empty start time among times that read' {
+        $C = New-Case
+        $GapCsv = "$script:CsvHeader`n{},Compute,m1,G1,eastus,vm,1,Hours,2026-01-01,2026-01-02,/id,eastus,,,"
+        $RecCsv = "$script:CsvHeader`n{},Compute,m1,R1,eastus,vm,1,Hours,2026-01-01,2026-01-02,/id,eastus,,,`n{},Compute,m2,R2,eastus,vm,1,Hours,,2026-01-02,/id,eastus,,,"
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -ConsumptionCsv $GapCsv
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -ConsumptionCsv $RecCsv
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverConsumption -WarningAction SilentlyContinue
+        @($Result.Warnings | Where-Object { [regex]::IsMatch([string]$_, 'the recovery consumption CSV has 1 start or end time\(s\) that do not read as a date', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant') }).Count | Should -BeGreaterThan 0
+    }
+
     It 'emits the HTML-does-not-render-metrics advisory under -RecoverMetrics' {
         $C = New-Case
         New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -MetricsFiles @{ '__0' = '{"Metrics":["gap-metric"]}' }
@@ -589,7 +935,8 @@ Describe 'Merge-RecoveryData guards (advisory warnings)' {
         # Dictionary from a DIFFERENT run: none of the gap inventory's tokens appear.
         $WrongDict = [ordered]@{ GeneratedAt = '2026-01-01 00:00:00'; ResourceIdMap = [ordered]@{ 'prod_99999999-9999-9999-9999-999999999999' = '/id/x' } }
         New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory $GapInv -Dictionary $WrongDict
-        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) })
+        # The recovery carries the same dictionary (seeded from it), so only the gap's wrong dictionary is at fault.
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) }) -Dictionary $WrongDict
 
         { Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue } |
             Should -Throw -ExpectedMessage '*does NOT match its inventory*'
@@ -606,7 +953,8 @@ Describe 'Merge-RecoveryData guards (advisory warnings)' {
             )
         }
         $WrongDict = [ordered]@{ GeneratedAt = '2026-01-02 00:00:00'; ResourceIdMap = [ordered]@{ 'prod_dddddddd-dddd-dddd-dddd-dddddddddddd' = '/id/y' } }
-        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) })
+        # The gap carries the same dictionary, so only the recovery's wrong dictionary is at fault.
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) }) -Dictionary $WrongDict
         New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory $RecInv -Dictionary $WrongDict
 
         { Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue } |
@@ -682,9 +1030,10 @@ Describe 'Merge-RecoveryData dictionary merge and packaging' {
             ResourceIdMap       = [ordered]@{ 'prod_tokA' = '/id/a' }
             SubscriptionNameMap = [ordered]@{ 'prod_subtok' = 'Gap Sub' }
         }
+        # Seeded recovery: it shares the gap's token and adds one of its own.
         $RecDict = [ordered]@{
             GeneratedAt   = '2026-01-02 00:00:00'
-            ResourceIdMap = [ordered]@{ 'prod_tokB' = '/id/b' }
+            ResourceIdMap = [ordered]@{ 'prod_tokA' = '/id/a'; 'prod_tokB' = '/id/b' }
             TagMap        = [ordered]@{ 'prod_tagtok' = 'payments' }
         }
         New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -Dictionary $GapDict
@@ -704,7 +1053,7 @@ Describe 'Merge-RecoveryData dictionary merge and packaging' {
         $C = New-Case
         $GapDict = [ordered]@{ GeneratedAt = '2026-01-01 00:00:00'; ResourceIdMap = [ordered]@{ 'prod_tokA' = '/id/a' } }
         New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -Dictionary $GapDict
-        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) })
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) }) -Dictionary $GapDict
 
         $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output
 

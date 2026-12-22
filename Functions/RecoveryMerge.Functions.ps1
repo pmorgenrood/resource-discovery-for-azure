@@ -49,6 +49,99 @@ if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'InventoryJson.Functio
 }
 . (Join-Path $PSScriptRoot 'InventoryJson.Functions.ps1')
 
+# -- Summarise a consumption CSV for the -RecoverConsumption checks: the row count,
+#    the distinct start and end times and the earliest start and latest end. The file
+#    is read one row at a time and only the distinct time texts that read are kept (one
+#    per billing day), so a file of millions of rows needs no more memory than a small one.
+#    Times are read in the forms the collector and ISO text write ('M/d/yyyy h:mm:ss tt',
+#    which the collector writes with the invariant culture (ResourceInventory.ps1); a
+#    file of an earlier build, written with the en-US culture's own pattern, can have a
+#    narrow no-break space U+202F (newer ICU) or nothing before AM/PM
+#    ('M/d/yyyy h:mm:sstt'); and ISO dates and times with up to seven
+#    fraction digits), as UTC when they name no zone,
+#    so one instant written two ways is one time whatever the merge host's zone; a time
+#    in another form (a dotted day-first date, a text) or an empty cell is counted
+#    (UnreadTimes) and left out. A time with no zone is read as written, so the gap and
+#    recovery bundles line up only when their collector hosts share a time zone.
+#    shortcut: a slashed day-first text with a day of 12 or less fits the en-US form and
+#    reads month first; the collector never writes one.
+#    Each side keeps at most $TimeCap distinct times (instants; the collector writes one per
+#    billing day, and hourly times for over a year still fit) and at most $TimeCap read
+#    texts. Past that the times are still read for the endpoints and the unread count, but
+#    no more are kept, and TimesCapped says the distinct times are not all there.
+function Get-RdaConsumptionCsvSummary([string]$Path, [int]$TimeCap = 10000)
+{
+    # The U+202F form is named for .NET before 5 (PowerShell 7.0), where a space in a form
+    # matches no U+202F.
+    $Forms = [string[]]@('M/d/yyyy h:mm:ss tt', ('M/d/yyyy h:mm:ss' + [char]0x202F + 'tt'), 'M/d/yyyy h:mm:sstt', 'yyyy-MM-dd', 'yyyy-MM-ddTHH:mm:ss.FFFFFFFK')
+    $Styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+    $RowCount = 0
+    $UnreadTimes = 0
+    # Each time is read as its row is read. Only the texts that read are kept, with their
+    # ticks (a few per billing day), as a cache; a text that does not read is counted and
+    # dropped, so a file of unreadable times needs no more memory than a good one. The
+    # distinct instants are kept apart, so two texts of one instant are one time.
+    $Sides = foreach ($Column in 'UsageStartTime', 'UsageEndTime')
+    {
+        $IsStart = ($Column -ceq 'UsageStartTime')
+        @{
+            Column   = $Column
+            Cache    = [System.Collections.Generic.Dictionary[string, long]]::new([System.StringComparer]::Ordinal)
+            Instants = [System.Collections.Generic.HashSet[long]]::new()
+            AtTick   = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+            Text     = $null
+            First    = $IsStart
+            Capped   = $false
+            Tick     = $(if ($IsStart) { [long]::MaxValue } else { [long]::MinValue })
+        }
+    }
+    Import-Csv -LiteralPath $Path -ErrorAction Stop | ForEach-Object {
+        $RowCount++
+        foreach ($Side in $Sides)
+        {
+            $Text = [string]$_.($Side.Column)
+            $Tick = 0L
+            if (-not $Side.Cache.TryGetValue($Text, [ref]$Tick))
+            {
+                $When = [datetime]::MinValue
+                if (-not [datetime]::TryParseExact($Text, $Forms, [cultureinfo]::InvariantCulture, $Styles, [ref]$When)) { $UnreadTimes++; continue }
+                $Tick = $When.Ticks
+                if ($Side.Cache.Count -lt $TimeCap) { $Side.Cache[$Text] = $Tick }
+            }
+            if (-not $Side.Instants.Contains($Tick))
+            {
+                if ($Side.Instants.Count -lt $TimeCap) { [void]$Side.Instants.Add($Tick) } else { $Side.Capped = $true }
+            }
+            # The earliest start is the first text read at that instant; the latest end the
+            # last new text read at that instant (AtTick holds the texts seen at the latest
+            # instant so far; the endpoints are texts, compared by ticks).
+            if ($Side.First) { if ($Tick -lt $Side.Tick) { $Side.Tick = $Tick; $Side.Text = $Text } }
+            elseif ($Tick -gt $Side.Tick) { $Side.Tick = $Tick; $Side.Text = $Text; $Side.AtTick.Clear(); [void]$Side.AtTick.Add($Text) }
+            elseif ($Tick -eq $Side.Tick -and $Side.AtTick.Add($Text)) { $Side.Text = $Text }
+        }
+    }
+    # The distinct instants of a side, sorted as numbers (the ticks), which no culture changes.
+    function Get-DistinctInstant
+    {
+        param($Instants)
+        $Instants | Sort-Object -Property { [long]$_ }
+    }
+    $FirstStart = $Sides[0].Text
+    $LastEnd = $Sides[1].Text
+    [PSCustomObject]@{
+        RowCount     = $RowCount
+        StartTimes   = @(Get-DistinctInstant $Sides[0].Instants)
+        EndTimes     = @(Get-DistinctInstant $Sides[1].Instants)
+        MinStart     = $FirstStart
+        MaxEnd       = $LastEnd
+        MinStartDate = $(if ($null -ne $FirstStart) { [datetime]::new($Sides[0].Tick, [System.DateTimeKind]::Utc) } else { $null })
+        MaxEndDate   = $(if ($null -ne $LastEnd) { [datetime]::new($Sides[1].Tick, [System.DateTimeKind]::Utc) } else { $null })
+        UnreadTimes  = $UnreadTimes
+        TimesCapped  = ($Sides[0].Capped -or $Sides[1].Capped)
+        TimeCap      = $TimeCap
+    }
+}
+
 function Merge-RecoveryData
 {
     [CmdletBinding()]
@@ -95,8 +188,9 @@ function Merge-RecoveryData
     # collected here so it is returned in the result's .Warnings property (lets
     # callers/tests assert them). These guards catch operator-discipline traps
     # that would otherwise produce a bundle that LOOKS complete but is subtly
-    # wrong (mismatched obfuscation tokens, a shifted billing window, a silent
-    # record downgrade). They never block the merge - they surface the risk.
+    # wrong (a shifted billing window, a silent record downgrade). They never
+    # block the merge - they surface the risk. Masking that differs between
+    # the two bundles is not a warning: it stops the merge (below).
     $MergeWarnings = [System.Collections.Generic.List[string]]::new()
     function Add-MergeWarning([string]$Message)
     {
@@ -104,21 +198,21 @@ function Merge-RecoveryData
         $MergeWarnings.Add($Message)
     }
 
-    # -- Summarise a consumption CSV (row count + billing window endpoints) so
-    #    the -RecoverConsumption path can flag a shrunk row set or a shifted
-    #    billing period. Endpoints are compared as strings only (same tool, same
-    #    format on both sides), so equality/inequality is a reliable drift signal
-    #    without needing culture-aware date parsing. -----------------------------
-    function Get-ConsumptionCsvStats([string]$Path)
+    # -- The DISTINCT masked tokens in one inventory file's text. The pattern
+    #    counts every prod_/nonprod_<guid> token that is not joined to a letter,
+    #    digit or '_' on either side (\b).
+    function Get-InventoryMaskedToken
     {
-        $Rows = @(Import-Csv -Path $Path -ErrorAction Stop)
-        $Starts = @($Rows | ForEach-Object { $_.UsageStartTime } | Where-Object { $_ } | Sort-Object -Unique)
-        $Ends = @($Rows | ForEach-Object { $_.UsageEndTime } | Where-Object { $_ } | Sort-Object -Unique)
-        [PSCustomObject]@{
-            RowCount = @($Rows).Count
-            MinStart = ($Starts | Select-Object -First 1)
-            MaxEnd   = ($Ends | Select-Object -Last 1)
+        param([string]$InventoryPath)
+
+        $InventoryText = Get-Content -LiteralPath $InventoryPath -Raw
+        $InventoryTokens = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($TokenMatch in [regex]::Matches($InventoryText, '(?i)\b(?:prod|nonprod)_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b'))
+        {
+            [void]$InventoryTokens.Add($TokenMatch.Value)
         }
+        # The comma keeps PowerShell from unrolling the set into its items.
+        return , $InventoryTokens
     }
 
     # -- Verify an ObfuscationDictionary actually BELONGS to a given inventory.
@@ -135,7 +229,7 @@ function Merge-RecoveryData
         param([string]$DictionaryPath, [string]$InventoryPath)
 
         $DictKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-        $Dict = Get-Content -Path $DictionaryPath -Raw | ConvertFrom-Json
+        $Dict = Get-Content -LiteralPath $DictionaryPath -Raw | ConvertFrom-Json
         foreach ($MapProp in $Dict.PSObject.Properties)
         {
             # Only object-valued properties are token maps; skip scalar metadata
@@ -146,16 +240,9 @@ function Merge-RecoveryData
             }
         }
 
-        # Collect the DISTINCT obfuscation tokens present in the inventory text.
-        # The pattern counts every prod_/nonprod_<guid> token in the inventory text that
-        # is not joined to a letter, digit or '_' on either side (\b); each must be a key
-        # of one of the dictionary's maps.
-        $InventoryText = Get-Content -Path $InventoryPath -Raw
-        $InventoryTokens = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-        foreach ($TokenMatch in [regex]::Matches($InventoryText, '(?i)\b(?:prod|nonprod)_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b'))
-        {
-            [void]$InventoryTokens.Add($TokenMatch.Value)
-        }
+        # Each distinct token in the inventory must be a key of one of the
+        # dictionary's maps.
+        $InventoryTokens = Get-InventoryMaskedToken -InventoryPath $InventoryPath
 
         $Unmatched = @($InventoryTokens | Where-Object { -not $DictKeys.Contains($_) })
         [PSCustomObject]@{
@@ -169,7 +256,7 @@ function Merge-RecoveryData
     function Get-BundleFile
     {
         param([string]$Directory, [string]$Filter, [switch]$Optional)
-        $MatchingFiles = @(Get-ChildItem -Path $Directory -Filter $Filter -File -ErrorAction SilentlyContinue |
+        $MatchingFiles = @(Get-ChildItem -LiteralPath $Directory -Filter $Filter -File -ErrorAction SilentlyContinue |
                 Sort-Object LastWriteTime -Descending)
         if (@($MatchingFiles).Count -gt 1)
         {
@@ -187,8 +274,8 @@ function Merge-RecoveryData
         return $Found
     }
 
-    if (-not (Test-Path -Path $GapBundlePath -PathType Container)) { throw ("Merge-RecoveryData: GapBundlePath not found: {0}" -f $GapBundlePath) }
-    if (-not (Test-Path -Path $RecoveryBundlePath -PathType Container)) { throw ("Merge-RecoveryData: RecoveryBundlePath not found: {0}" -f $RecoveryBundlePath) }
+    if (-not (Test-Path -LiteralPath $GapBundlePath -PathType Container)) { throw ("Merge-RecoveryData: GapBundlePath not found: {0}" -f $GapBundlePath) }
+    if (-not (Test-Path -LiteralPath $RecoveryBundlePath -PathType Container)) { throw ("Merge-RecoveryData: RecoveryBundlePath not found: {0}" -f $RecoveryBundlePath) }
     # Full path with every link (symbolic link or junction) on it followed,
     # so a link and its target compare equal. Parts that do not exist yet are
     # kept as written. Read against the PowerShell location, '~' expanded.
@@ -286,32 +373,71 @@ function Merge-RecoveryData
     # resources will not join - silent referential corruption in a bundle that
     # otherwise looks complete. We cannot repair that here, but we CAN detect the
     # tell-tale: a seeded recovery's ResourceIdMap shares (almost) all of the gap's
-    # tokens, whereas an unseeded one shares none. Warn loudly on zero overlap.
+    # tokens, whereas an unseeded one shares none. Zero overlap STOPS the merge.
+    # Every guard in this block runs before the output folder is created, so a
+    # stopped merge writes, zips and leaves nothing; the way out is to fix the
+    # named bundle and run the same merge again.
     if ($GapDictionaryFile -and $RecoveryDictionaryFile)
     {
+        # Counted inside the try, thrown after it, so the stop is never turned
+        # into the "could not compare" warning below.
+        $SharedIdKeyCount = $null
         try
         {
-            $GapDictCheck = Get-Content -Path $GapDictionaryFile.FullName -Raw | ConvertFrom-Json
-            $RecoveryDictCheck = Get-Content -Path $RecoveryDictionaryFile.FullName -Raw | ConvertFrom-Json
-            $GapIdKeys = @($GapDictCheck.ResourceIdMap.PSObject.Properties.Name)
-            $RecoveryIdKeys = @($RecoveryDictCheck.ResourceIdMap.PSObject.Properties.Name)
+            $GapDictCheck = Get-Content -LiteralPath $GapDictionaryFile.FullName -Raw | ConvertFrom-Json
+            $RecoveryDictCheck = Get-Content -LiteralPath $RecoveryDictionaryFile.FullName -Raw | ConvertFrom-Json
+            # Drop the $null that an empty or missing map yields, so an empty
+            # ResourceIdMap (a run that found no resources) counts as 0 keys and
+            # the check below is skipped instead of stopping a merge that no
+            # re-run could ever get past.
+            $GapIdKeys = @($GapDictCheck.ResourceIdMap.PSObject.Properties.Name | Where-Object { $_ })
+            $RecoveryIdKeys = @($RecoveryDictCheck.ResourceIdMap.PSObject.Properties.Name | Where-Object { $_ })
             if (@($GapIdKeys).Count -gt 0 -and @($RecoveryIdKeys).Count -gt 0)
             {
-                $SharedIdKeys = @($RecoveryIdKeys | Where-Object { $_ -in $GapIdKeys })
-                if (@($SharedIdKeys).Count -eq 0)
-                {
-                    Add-MergeWarning ('the recovery and gap obfuscation dictionaries share NO ResourceIdMap tokens. This almost always means the recovery run was NOT seeded with the gap bundle''s dictionary (-ObfuscationDictionary <gap dict>). Cross-references in the recovered service(s) will carry mismatched tokens and will not join, so the merged bundle''s referential integrity is likely broken. Re-run the recovery seeded with the gap dictionary, or confirm the two bundles belong together.')
-                }
+                $SharedIdKeyCount = @($RecoveryIdKeys | Where-Object { $_ -in $GapIdKeys }).Count
             }
         }
         catch
         {
             Add-MergeWarning ('could not compare the gap/recovery obfuscation dictionaries for compatibility (seed check skipped): {0}' -f $_.Exception.Message)
         }
+        if ($SharedIdKeyCount -eq 0)
+        {
+            throw ("Merge-RecoveryData: the recovery bundle's dictionary '{0}' and the gap bundle's dictionary '{1}' share no ResourceIdMap token. The recovery run was almost certainly not seeded with the gap dictionary, so the same resource would carry different tokens in different files of the merged bundle. Nothing was written to '{2}'. Re-run the recovery with -Obfuscate -ObfuscationDictionary '{3}' into a new folder (the default when -OutputDirectory is not set; a reused folder still holds the old files), then run this merge again with -RecoveryBundlePath pointing at it." -f $RecoveryDictionaryFile.Name, $GapDictionaryFile.Name, $OutputPath, $GapDictionaryFile.FullName)
+        }
     }
-    elseif (($null -ne $GapDictionaryFile) -ne ($null -ne $RecoveryDictionaryFile))
+    elseif ($GapDictionaryFile)
     {
-        Add-MergeWarning ('only one of the gap/recovery bundles has an ObfuscationDictionary. Mixed obfuscation state suggests the two bundles were produced with different -Obfuscate settings; confirm they belong together before shipping the merged bundle.')
+        # Masked gap, recovery without a dictionary: the recovery inventory may
+        # hold real names and ids, which would ship inside a masked zip.
+        throw ("Merge-RecoveryData: the recovery bundle '{0}' has no ObfuscationDictionary_*.json, but the gap bundle has '{1}'. The recovery run was probably not masked, so its real names and ids would ship inside a masked bundle. Nothing was written to '{2}'. Re-run the recovery with -Obfuscate -ObfuscationDictionary '{3}' into a new folder (the default when -OutputDirectory is not set; a reused folder still holds the old files), then run this merge again with -RecoveryBundlePath pointing at it. If the recovery run was masked and its dictionary was moved, put it back in that folder." -f $RecoveryBundlePath, $GapDictionaryFile.Name, $OutputPath, $GapDictionaryFile.FullName)
+    }
+    elseif ($RecoveryDictionaryFile)
+    {
+        # Masked recovery, gap without a dictionary: the gap inventory may hold
+        # real names and ids next to masked recovered rows.
+        throw ("Merge-RecoveryData: the gap bundle '{0}' has no ObfuscationDictionary_*.json, but the recovery bundle has '{1}'. The gap run was probably not masked, so real names and ids would sit next to masked rows in one bundle. Nothing was written to '{2}'. If the gap run was masked and its dictionary was moved, put it back in that folder. Otherwise re-run the gap bundle with -Obfuscate, or re-run the recovery without -Obfuscate to match it, into a new folder (the default when -OutputDirectory is not set; a reused folder still holds the old files), then run this merge again pointed at the new folder." -f $GapBundlePath, $RecoveryDictionaryFile.Name, $OutputPath)
+    }
+    else
+    {
+        # Neither bundle has a dictionary. A masked run writes its dictionary
+        # in its report folder, outside the report zip, so a masked bundle can
+        # come here without one; its inventory still holds prod_/nonprod_
+        # tokens. Merged with a plain bundle, real names and ids would sit next
+        # to masked rows; and with no dictionary the masked rows cannot be
+        # revealed or checked against each other.
+        $MaskedSides = @(foreach ($Side in @(
+                    @{ Label = 'gap'; Path = $GapBundlePath; Inv = $GapInventoryFile },
+                    @{ Label = 'recovery'; Path = $RecoveryBundlePath; Inv = $RecoveryInventoryFile }
+                ))
+            {
+                $MaskedCount = (Get-InventoryMaskedToken -InventoryPath $Side.Inv.FullName).Count
+                if ($MaskedCount -gt 0) { "the {0} bundle '{1}' ({2} masked token(s) in '{3}')" -f $Side.Label, $Side.Path, $MaskedCount, $Side.Inv.Name }
+            })
+        if ($MaskedSides.Count -gt 0)
+        {
+            throw ("Merge-RecoveryData: neither bundle has an ObfuscationDictionary_*.json, but masked names and ids were found in {0}. Merged without a dictionary, masked rows could sit next to real names and ids, and could not be revealed. Nothing was written to '{1}'. Put each masked run's ObfuscationDictionary_*.json back in its bundle folder (a masked run writes it in its report folder, outside the report zip), then run this merge again. If a dictionary is lost, re-run that bundle into a new folder (the default when -OutputDirectory is not set), masked the same way as the other bundle, then run this merge again pointed at it." -f ($MaskedSides -join ' and '), $OutputPath)
+        }
     }
 
     # -- Guard: dictionary-belongs-to-its-inventory (HARD FAIL) ---------------
@@ -356,8 +482,8 @@ function Merge-RecoveryData
     }
 
     # -- Load inventories -----------------------------------------------------
-    $GapInventory = Get-Content -Path $GapInventoryFile.FullName -Raw | ConvertFrom-Json
-    $RecoveryInventory = Get-Content -Path $RecoveryInventoryFile.FullName -Raw | ConvertFrom-Json
+    $GapInventory = Get-Content -LiteralPath $GapInventoryFile.FullName -Raw | ConvertFrom-Json
+    $RecoveryInventory = Get-Content -LiteralPath $RecoveryInventoryFile.FullName -Raw | ConvertFrom-Json
 
     # Determine which service keys to splice in. Default = every collector key the
     # recovery run produced (excluding the 'Version' marker); -Service narrows it.
@@ -440,19 +566,19 @@ function Merge-RecoveryData
     $RecoveryMetricsFiles = @()
     if ($RecoverMetrics)
     {
-        $RecoveryMetricsFiles = @(Get-ChildItem -Path $RecoveryBundlePath -Filter 'Metrics_*.json' -File -ErrorAction SilentlyContinue)
+        $RecoveryMetricsFiles = @(Get-ChildItem -LiteralPath $RecoveryBundlePath -Filter 'Metrics_*.json' -File -ErrorAction SilentlyContinue)
         if ($RecoveryMetricsFiles.Count -eq 0)
         {
             throw ("Merge-RecoveryData: -RecoverMetrics was requested but the recovery bundle '{0}' has no Metrics_*.json. Re-run the recovery WITHOUT -SkipMetrics. Nothing was written." -f $RecoveryBundlePath)
         }
     }
     $SummaryScript = Join-Path (Split-Path -Path $PSScriptRoot -Parent) 'Extension/Summary.ps1'
-    if (-not (Test-Path -Path $SummaryScript -PathType Leaf))
+    if (-not (Test-Path -LiteralPath $SummaryScript -PathType Leaf))
     {
         throw ("Merge-RecoveryData: report generator not found at '{0}'. Keep the Extension folder with the Functions folder. Nothing was written." -f $SummaryScript)
     }
 
-    if (-not (Test-Path -Path $OutputPath -PathType Container))
+    if (-not (Test-Path -LiteralPath $OutputPath -PathType Container))
     {
         New-Item -Path $OutputPath -ItemType Directory -Force | Out-Null
     }
@@ -505,15 +631,57 @@ function Merge-RecoveryData
         {
             try
             {
-                $GapConsumptionStats = Get-ConsumptionCsvStats -Path $GapConsumptionFile.FullName
-                $RecoveryConsumptionStats = Get-ConsumptionCsvStats -Path $RecoveryConsumptionFile.FullName
+                $GapConsumptionStats = Get-RdaConsumptionCsvSummary -Path $GapConsumptionFile.FullName
+                $RecoveryConsumptionStats = Get-RdaConsumptionCsvSummary -Path $RecoveryConsumptionFile.FullName
                 if ($GapConsumptionStats.RowCount -gt 0 -and $RecoveryConsumptionStats.RowCount -lt $GapConsumptionStats.RowCount)
                 {
                     Add-MergeWarning ('the recovery consumption CSV has FEWER rows than the gap CSV ({0} vs {1}). -RecoverConsumption whole-file-replaces, so the extra gap rows will be dropped. Confirm the recovery consumption pull completed fully before shipping.' -f $RecoveryConsumptionStats.RowCount, $GapConsumptionStats.RowCount)
                 }
-                if ($GapConsumptionStats.RowCount -gt 0 -and $RecoveryConsumptionStats.RowCount -gt 0 -and ($GapConsumptionStats.MinStart -ne $RecoveryConsumptionStats.MinStart -or $GapConsumptionStats.MaxEnd -ne $RecoveryConsumptionStats.MaxEnd))
+                foreach ($Side in @(@('gap', $GapConsumptionStats), @('recovery', $RecoveryConsumptionStats)))
                 {
-                    Add-MergeWarning ('the recovery consumption billing window differs from the gap bundle''s (gap: {0}..{1}; recovery: {2}..{3}). The recovery run pulls a NOW-relative window, so the merged bundle''s consumption will reflect the recovery date, not the original run''s. Re-run recovery close to the original run date if the billing period must match.' -f $GapConsumptionStats.MinStart, $GapConsumptionStats.MaxEnd, $RecoveryConsumptionStats.MinStart, $RecoveryConsumptionStats.MaxEnd)
+                    if ($Side[1].UnreadTimes -gt 0) { Add-MergeWarning ('the {0} consumption CSV has {1} start or end time(s) that do not read as a date; the billing-window check, when it runs, uses the times that read.' -f $Side[0], $Side[1].UnreadTimes) }
+                }
+                if ($GapConsumptionStats.RowCount -gt 0 -and $RecoveryConsumptionStats.RowCount -gt 0)
+                {
+                    # By time read as a date: the two windows are the same when both files hold
+                    # the same start and end times; when the endpoints match, some time is in
+                    # one file only. With an endpoint that no time gives, the window cannot be
+                    # told.
+                    $Known = ($null -ne $GapConsumptionStats.MinStartDate -and $null -ne $GapConsumptionStats.MaxEndDate -and $null -ne $RecoveryConsumptionStats.MinStartDate -and $null -ne $RecoveryConsumptionStats.MaxEndDate)
+                    # A file with more distinct times than the summary keeps is compared by its
+                    # endpoints only.
+                    $Capped = ($GapConsumptionStats.TimesCapped -or $RecoveryConsumptionStats.TimesCapped)
+                    if ($Capped -and $Known) { Add-MergeWarning ('the gap or the recovery consumption CSV holds more than {0} distinct start times, or more than {0} distinct end times; only the first start and the last end of the two files were compared.' -f $GapConsumptionStats.TimeCap) }
+                    $SameTimes = if ($Capped) { ($GapConsumptionStats.MinStartDate -eq $RecoveryConsumptionStats.MinStartDate -and $GapConsumptionStats.MaxEndDate -eq $RecoveryConsumptionStats.MaxEndDate) }
+                    else { (($GapConsumptionStats.StartTimes -join '|') -eq ($RecoveryConsumptionStats.StartTimes -join '|') -and ($GapConsumptionStats.EndTimes -join '|') -eq ($RecoveryConsumptionStats.EndTimes -join '|')) }
+                    if (-not $Known)
+                    {
+                        Add-MergeWarning ('the billing window of the gap or the recovery consumption CSV could not be told (in one file no start time, or no end time, reads as a date); the two windows were not compared.')
+                    }
+                    elseif (-not $SameTimes -and $GapConsumptionStats.MinStartDate -eq $RecoveryConsumptionStats.MinStartDate -and $GapConsumptionStats.MaxEndDate -eq $RecoveryConsumptionStats.MaxEndDate)
+                    {
+                        # The times in one file only, counted with set lookups (each side holds up to
+                        # TimeCap times, so a list search per time would take seconds).
+                        function Get-TimeOnlyInFirst
+                        {
+                            param($First, $Second)
+                            $Seen = [System.Collections.Generic.HashSet[long]]::new()
+                            foreach ($T in $Second) { [void]$Seen.Add([long]$T) }
+                            $Only = 0
+                            foreach ($T in $First) { if (-not $Seen.Contains([long]$T)) { $Only++ } }
+                            $Only
+                        }
+                        $StartsOnlyRecovery = Get-TimeOnlyInFirst $RecoveryConsumptionStats.StartTimes $GapConsumptionStats.StartTimes
+                        $StartsOnlyGap = Get-TimeOnlyInFirst $GapConsumptionStats.StartTimes $RecoveryConsumptionStats.StartTimes
+                        $EndsOnlyRecovery = Get-TimeOnlyInFirst $RecoveryConsumptionStats.EndTimes $GapConsumptionStats.EndTimes
+                        $EndsOnlyGap = Get-TimeOnlyInFirst $GapConsumptionStats.EndTimes $RecoveryConsumptionStats.EndTimes
+                        $Dropped = if ($StartsOnlyGap + $EndsOnlyGap -gt 0) { ' -RecoverConsumption whole-file-replaces, so the rows of the times only in the gap CSV are dropped.' } else { '' }
+                        Add-MergeWarning (('the recovery consumption CSV and the gap CSV cover the same billing window ({0}..{1}) but not the same start and end times: {2} start and {3} end time(s) only in the recovery CSV, {4} start and {5} end time(s) only in the gap CSV.' -f $GapConsumptionStats.MinStart, $GapConsumptionStats.MaxEnd, $StartsOnlyRecovery, $EndsOnlyRecovery, $StartsOnlyGap, $EndsOnlyGap) + $Dropped)
+                    }
+                    elseif (-not $SameTimes)
+                    {
+                        Add-MergeWarning ('the recovery consumption billing window differs from the gap bundle''s (gap: {0}..{1}; recovery: {2}..{3}). The recovery run pulls a NOW-relative window, so the merged bundle''s consumption will reflect the recovery date, not the original run''s. Re-run recovery close to the original run date if the billing period must match.' -f $GapConsumptionStats.MinStart, $GapConsumptionStats.MaxEnd, $RecoveryConsumptionStats.MinStart, $RecoveryConsumptionStats.MaxEnd)
+                    }
                 }
             }
             catch
@@ -524,11 +692,11 @@ function Merge-RecoveryData
     }
     if ($ConsumptionSourceFile)
     {
-        Copy-Item -Path $ConsumptionSourceFile.FullName -Destination $OutConsumptionFile -Force
+        Copy-Item -LiteralPath $ConsumptionSourceFile.FullName -Destination $OutConsumptionFile -Force
     }
     else
     {
-        "InstanceData,MeterCategory,MeterId,MeterName,MeterRegion,MeterSubCategory,Quantity,Unit,UsageStartTime,UsageEndTime,ResourceId,ResourceLocation,ConsumptionMeter,ReservationId,ReservationOrderId" | Out-File -FilePath $OutConsumptionFile -Encoding utf8
+        "InstanceData,MeterCategory,MeterId,MeterName,MeterRegion,MeterSubCategory,Quantity,Unit,UsageStartTime,UsageEndTime,ResourceId,ResourceLocation,ConsumptionMeter,ReservationId,ReservationOrderId" | Out-File -LiteralPath $OutConsumptionFile -Encoding utf8
     }
     # -- Metrics source. By default carry ALL gap Metrics_*.json forward verbatim.
     #    The metrics phase writes one file per batch (Metrics_<base>__<idx>.json),
@@ -549,7 +717,7 @@ function Merge-RecoveryData
         {
             $Suffix = $MetricsFile.BaseName -replace ('^Metrics_' + [regex]::Escape($RecoveryBase)), ''
             $RebasedName = 'Metrics_' + $BundleBase + $Suffix + '.json'
-            Copy-Item -Path $MetricsFile.FullName -Destination (Join-Path $OutputPath $RebasedName) -Force
+            Copy-Item -LiteralPath $MetricsFile.FullName -Destination (Join-Path $OutputPath $RebasedName) -Force
             $OutMetricsFiles.Add((Join-Path $OutputPath $RebasedName))
         }
         $MetricsSource = 'recovery'
@@ -562,18 +730,18 @@ function Merge-RecoveryData
     }
     else
     {
-        $GapMetricsFiles = @(Get-ChildItem -Path $GapBundlePath -Filter 'Metrics_*.json' -File -ErrorAction SilentlyContinue)
+        $GapMetricsFiles = @(Get-ChildItem -LiteralPath $GapBundlePath -Filter 'Metrics_*.json' -File -ErrorAction SilentlyContinue)
         if ($GapMetricsFiles.Count -gt 0)
         {
             foreach ($MetricsFile in $GapMetricsFiles)
             {
-                Copy-Item -Path $MetricsFile.FullName -Destination (Join-Path $OutputPath $MetricsFile.Name) -Force
+                Copy-Item -LiteralPath $MetricsFile.FullName -Destination (Join-Path $OutputPath $MetricsFile.Name) -Force
                 $OutMetricsFiles.Add((Join-Path $OutputPath $MetricsFile.Name))
             }
         }
         else
         {
-            @{ Metrics = @() } | ConvertTo-Json -Depth 5 -Compress | Out-File -FilePath $OutMetricsFile -Encoding utf8
+            @{ Metrics = @() } | ConvertTo-Json -Depth 5 -Compress | Out-File -LiteralPath $OutMetricsFile -Encoding utf8
             $OutMetricsFiles.Add($OutMetricsFile)
         }
         $MetricsSource = 'gap'
@@ -587,10 +755,10 @@ function Merge-RecoveryData
     $DictionaryMerged = $false
     if ($GapDictionaryFile)
     {
-        $MergedDictionary = Get-Content -Path $GapDictionaryFile.FullName -Raw | ConvertFrom-Json
+        $MergedDictionary = Get-Content -LiteralPath $GapDictionaryFile.FullName -Raw | ConvertFrom-Json
         if ($RecoveryDictionaryFile)
         {
-            $RecoveryDictionary = Get-Content -Path $RecoveryDictionaryFile.FullName -Raw | ConvertFrom-Json
+            $RecoveryDictionary = Get-Content -LiteralPath $RecoveryDictionaryFile.FullName -Raw | ConvertFrom-Json
             foreach ($MapProp in $RecoveryDictionary.PSObject.Properties)
             {
                 $MapName = $MapProp.Name
@@ -609,7 +777,7 @@ function Merge-RecoveryData
                 }
             }
         }
-        $MergedDictionary | ConvertTo-Json -Depth 5 | Out-File -FilePath $OutDictionaryFile -Encoding utf8
+        $MergedDictionary | ConvertTo-Json -Depth 5 | Out-File -LiteralPath $OutDictionaryFile -Encoding utf8
         $DictionaryMerged = $true
     }
 
@@ -625,8 +793,35 @@ function Merge-RecoveryData
     #    batches), and those must not ship in this zip. The dictionary is
     #    deliberately NOT zipped. ---
     $ZipPaths = @($OutHtmlFile, $OutConsumptionFile, $OutInventoryFile) + @($OutMetricsFiles)
-    if (Test-Path -Path $OutZipFile) { Remove-Item -Path $OutZipFile -Force }
-    Compress-Archive -Path $ZipPaths -CompressionLevel Fastest -DestinationPath $OutZipFile
+    if (Test-Path -LiteralPath $OutZipFile) { Remove-Item -LiteralPath $OutZipFile -Force }
+    # Written with ZipFile, not Compress-Archive: Compress-Archive resolves the folder of its
+    # -DestinationPath as a wildcard pattern, so for an -OutputPath 'out[1]' it writes the zip
+    # into a folder 'out1' when there is one. Each file is an entry of its own name at the top
+    # level, in this order, as Compress-Archive writes a list of files. The zip is built under a
+    # temporary name in the output folder and moved into place once complete. .NET reads a
+    # relative path against the process folder, so each path is first made full against the
+    # PowerShell location.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $ZipFull = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutZipFile)
+    $ZipTemp = [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName($ZipFull), ('.rda-{0}.partial' -f [guid]::NewGuid().ToString('N')))
+    try
+    {
+        $Archive = [System.IO.Compression.ZipFile]::Open($ZipTemp, [System.IO.Compression.ZipArchiveMode]::Create)
+        try
+        {
+            foreach ($ZipPath in $ZipPaths)
+            {
+                $SourceFull = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ZipPath)
+                [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($Archive, $SourceFull, [System.IO.Path]::GetFileName($SourceFull), [System.IO.Compression.CompressionLevel]::Fastest)
+            }
+        }
+        finally { $Archive.Dispose() }
+        [System.IO.File]::Move($ZipTemp, $ZipFull)
+    }
+    finally
+    {
+        if ([System.IO.File]::Exists($ZipTemp)) { [System.IO.File]::Delete($ZipTemp) }
+    }
 
     # -- Report what was done -------------------------------------------------
     return [PSCustomObject]@{

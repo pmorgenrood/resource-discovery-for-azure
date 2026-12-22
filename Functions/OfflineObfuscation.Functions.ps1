@@ -204,7 +204,6 @@ function Get-RdaOfflineFieldRule
         @{ Section = 'MachineLearning'; Field = 'ContainerRegistry'; Kind = 'NameRef'; Sections = @('REGISTRIES'); EmptyIs = 'obfuscated' }
         @{ Section = 'MachineLearning'; Field = 'FriendlyName'; Kind = 'FreeText' }
         @{ Section = 'MachineLearning'; Field = 'Description'; Kind = 'FreeText' }
-        @{ Section = 'Synapse'; Field = 'ManagedResourceGroup'; Kind = 'Value'; Value = 'obfuscated' }
         @{ Section = 'CONTAINER'; Field = 'ContainerName'; Kind = 'FreeText' }
         @{ Section = 'CONTAINER'; Field = 'ContainerImage'; Kind = 'FreeText' }
         @{ Section = 'CONTAINER'; Field = 'Command'; Kind = 'FreeText' }
@@ -1989,7 +1988,7 @@ function Test-RdaAzureWordCandidate([string]$Text)
 
 # Adds to $Exempt (Test-RdaMaskedOutputLeak) the values a plain report holds in fields
 # neither a run nor this script masks: every inventory field but the masked ones (ID,
-# Name, ResourceGroup, Subscription, Tags, a Databricks workspace's ManagedResourceGroup
+# Name, ResourceGroup, Subscription, Tags, a Databricks or Synapse workspace's ManagedResourceGroup
 # (the row masking gives it its group token), each rule's field and a list a rule masks
 # inside), and the metric fields that name Azure's own things.
 function Add-RdaExemptValue
@@ -2006,7 +2005,7 @@ function Add-RdaExemptValue
     foreach ($Section in @($Rows.Keys))
     {
         $RuleFields = @($Rules | Where-Object { $_.Section -eq $Section } | ForEach-Object { $_.Field; if ($_.Within) { $_.Within } })
-        if ($Section -eq 'Databricks') { $RuleFields += 'ManagedResourceGroup' }
+        if ($Section -in 'Databricks', 'Synapse') { $RuleFields += 'ManagedResourceGroup' }
         foreach ($Row in @($Rows[$Section])) { foreach ($K in @($Row.Keys)) { if ($Masked -notcontains $K -and $RuleFields -notcontains $K) { & $Add $Row[$K] } } }
     }
     foreach ($MObj in @($Metrics)) { foreach ($Rec in @($MObj['Metrics'])) { foreach ($K in 'Location', 'Service', 'Metric', 'MetricAggregate', 'MetricMeasure', 'MetricTimeGrain') { & $Add $Rec[$K] } } }

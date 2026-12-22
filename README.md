@@ -606,7 +606,7 @@ When using `-Obfuscate`, the following data is masked in all output files:
 | Resource Group | Resource group names (deterministic — same real RG always maps to the same value) | `prod_<guid>` or `nonprod_<guid>` |
 | Tags | Tag **keys** kept verbatim; tag **values** tokenized deterministically (same value maps to the same token) | `prod_<guid>` or `nonprod_<guid>` |
 | Cross-references | Fields that reference other resources by name or ID (e.g. DatabaseServer, ManagedInstance, HostId, StorageAccount, KeyVault, WAF policy) | Dictionary lookup or `obfuscated` |
-| Consumption IDs | ReservationId and ReservationOrderId in billing data | `obfuscated` |
+| Consumption IDs | ReservationId and ReservationOrderId in billing data: one token per reservation and per order, which `Reveal.ps1 -Fields FreeText` gives back | `prod_<guid>` or `nonprod_<guid>` |
 | Free-text / identity | Free-form fields that can carry PII (Description, FriendlyName, CreatedBy, RoleName, container image/name, IoT host/endpoint, automation account/runbook names) — tokenized deterministically, not dropped | `prod_<guid>` or `nonprod_<guid>` |
 
 Resources with names matching dev/test/qa patterns (including short prefixes like `d-`, `t-`, `s-`) get a `nonprod_` prefix; all others get `prod_`. This preserves environment classification without exposing real names.
