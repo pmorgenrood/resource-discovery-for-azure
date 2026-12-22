@@ -56,6 +56,13 @@ same resource, meter and day (the UTC day the usage starts), so the usage isn't
 counted twice; a bare row of a day with no Marketplace row is kept. Records without
 a meter, such as the monthly plan subscription, are skipped.
 
+The Marketplace rows are written after the last usage page. So a pull that stops
+before that (a usage page that still fails after its retries, the page limit, or a
+pull that Azure ended early, below) writes no Marketplace row, while the pages it
+wrote already leave out the bare rows those Marketplace rows cover: that usage is
+in the file in neither form. Such a pull reports the subscription's consumption
+INCOMPLETE, and the next run reads the subscription again whole.
+
 Each Marketplace page, and each read of a Foundry account, has the time limit,
 network wait and retries listed in
 [Time limits on Azure calls](network-resilience.md#time-limits-on-azure-calls):
