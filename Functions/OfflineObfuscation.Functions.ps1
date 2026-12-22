@@ -1925,10 +1925,16 @@ function Get-RdaUnknownInventoryShape
     return $null
 }
 
-# True when a metric record is the shape a run writes and the output contract
-# needs: every field of the run's record and no other, the four numbers numbers,
+# True when a metric record holds every field of the run's record and no other, its
+# ID a resource's ARM id, the four numbers numbers,
 # MetricError true or false, the series one number or a list of numbers, the
-# other fields text (or empty).
+# other fields text (or empty). Add-MetricRecord (Extension/Metrics.ps1) starts the
+# series as null and sets it only from an answer, so a call that failed is written
+# with MetricError true and a null series: this check takes a null series on a
+# record whose MetricError is true, and no other null series. A series that is text,
+# a list holding text or a null, or null with MetricError false is refused. The mask
+# changes the ID, Name, ResourceGroup and Subscription of each record
+# (Protect-RdaMetricRecord) and writes every other field as read.
 function Test-RdaMetricRecordShape
 {
     param($Record, $Shape)
@@ -1948,7 +1954,7 @@ function Test-RdaMetricRecordShape
         {
             { $_ -in 'MetricCount', 'MetricValue', 'MetricPercentile', 'MetricTotalCount' } { if (-not (& $IsNumber $V)) { return $false } }
             'MetricError' { if ($V -isnot [bool]) { return $false } }
-            'MetricSeries' { if (-not ((& $IsNumber $V) -or ($V -is [array] -and @($V | Where-Object { -not (& $IsNumber $_) }).Count -eq 0))) { return $false } }
+            'MetricSeries' { if (-not (($null -eq $V -and $Record['MetricError'] -is [bool] -and $Record['MetricError']) -or (& $IsNumber $V) -or ($V -is [array] -and @($V | Where-Object { -not (& $IsNumber $_) }).Count -eq 0))) { return $false } }
             default { if ($null -ne $V -and $V -isnot [string]) { return $false } }
         }
     }
