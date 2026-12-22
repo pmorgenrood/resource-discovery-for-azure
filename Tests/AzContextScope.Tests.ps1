@@ -37,6 +37,8 @@ BeforeAll {
     }
 
     . $script:CommonFunctions
+    # The Marketplace helpers the step calls for each subscription.
+    . (Join-Path $script:RepoRoot 'Functions/ResourceInventory.Functions.ps1')
 
     $Tokens = $null
     $ParseErrors = $null
@@ -117,6 +119,14 @@ Describe 'Consumption step context switch' {
         Mock -CommandName Set-AzContext -MockWith { $script:CurrentSubscription = $Subscription }
         Mock -CommandName Get-AzContext -MockWith { [pscustomobject]@{ Subscription = [pscustomobject]@{ Id = $script:CurrentSubscription } } }
         Mock -CommandName Get-UsageAggregates -MockWith { [pscustomobject]@{ UsageAggregations = @() } }
+        # The step reads Marketplace usage for each subscription. This file sets
+        # no consumption window, so the stand-in takes the times untyped.
+        function Get-MarketplaceConsumptionRows
+        {
+            param($SubscriptionId, $SubscriptionName, $Start, $End, $Outcome)
+            $null = $SubscriptionId, $SubscriptionName, $Start, $End, $Outcome
+            , [System.Collections.Generic.List[object]]::new()
+        }
     }
 
     BeforeEach {

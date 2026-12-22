@@ -537,16 +537,22 @@ try
         $CsvIn = Join-Path $In $Expected.Consumption
         $CsvOut = Join-Path $Out $Expected.Consumption
         $Header = Get-Content -LiteralPath $CsvIn -TotalCount 1
+        # The columns a run writes, and the 15 of a plain report of an older version: it
+        # has no Tags or DeploymentSku column, so no Marketplace row, and its rows are
+        # masked as they are, in its own columns.
+        $OlderColumns = @($Shape.ConsumptionColumns | Where-Object { $_ -cnotin 'Tags', 'DeploymentSku' }) -join ','
+        $KnownColumns = @(($Shape.ConsumptionColumns -join ','), $OlderColumns)
         if (@(Get-Content -LiteralPath $CsvIn -TotalCount 2).Count -lt 2)
         {
             # Header only: the run writes it as one plain line, which holds no value.
-            if (($Header.TrimStart([char]0xFEFF)) -cne ($Shape.ConsumptionColumns -join ',')) { Stop-RdaOfflineMask ("{0}: the consumption file's columns are not the ones a run writes. Nothing was written." -f $ReportZip.Name) }
+            if ($KnownColumns -cnotcontains ($Header.TrimStart([char]0xFEFF))) { Stop-RdaOfflineMask ("{0}: the consumption file's columns are not the ones a run writes. Nothing was written." -f $ReportZip.Name) }
             Copy-Item -LiteralPath $CsvIn -Destination $CsvOut
         }
         else
         {
             $Columns = @(($Header.TrimStart([char]0xFEFF) -replace '"', '') -split ',')
-            if (($Columns -join ',') -cne ($Shape.ConsumptionColumns -join ',')) { Stop-RdaOfflineMask ("{0}: the consumption file's columns are not the ones a run writes. Nothing was written." -f $ReportZip.Name) }
+            if ($KnownColumns -cnotcontains ($Columns -join ',')) { Stop-RdaOfflineMask ("{0}: the consumption file's columns are not the ones a run writes. Nothing was written." -f $ReportZip.Name) }
+            $OlderFile = ($Columns -join ',') -ceq $OlderColumns
             # Import-Csv drops a cell past the header's count, so each record's cells are counted first.
             Initialize-RdaOfflineType
             $BadRecord = [RdaCsvCheck]::FirstBadRecord($CsvIn, $Columns.Count)
@@ -573,9 +579,31 @@ try
                 # additionalInfo: main's 18 fields, in main's order, each text or a number.
                 $Info = if ($ResNames -contains 'additionalInfo' -and $Res.Value.additionalInfo -is [pscustomobject]) { @($Res.Value.additionalInfo.PSObject.Properties) } else { @() }
                 $InfoOk = (@($Info.Name) -join ',') -ceq ($Shape.InstanceInfo -join ',') -and @($Info | Where-Object { $_.Value -isnot [string] -and $_.Value -isnot [long] -and $_.Value -isnot [double] }).Count -eq 0
-                if (@($Instance.PSObject.Properties).Count -ne 1 -or ($ResNames -join ',') -cne 'ResourceUri,Location,additionalInfo' -or -not $InfoOk)
+                # A Marketplace row (ConvertTo-MarketplaceConsumptionRow) is a 'SaaS' row whose
+                # additionalInfo is empty, with a MeterId and no meter or reservation of its own.
+                # A file in the older 15 columns has none.
+                $IsMarketplace = -not $OlderFile -and [string]$UsageRow.MeterCategory -ceq 'SaaS' -and -not [string]::IsNullOrWhiteSpace([string]$UsageRow.MeterId) -and $Info.Count -eq 0 -and $ResNames -contains 'additionalInfo' -and $Res.Value.additionalInfo -is [pscustomobject] -and [string]$UsageRow.ConsumptionMeter -ceq '' -and [string]$UsageRow.ReservationId -ceq '' -and [string]$UsageRow.ReservationOrderId -ceq ''
+                if (@($Instance.PSObject.Properties).Count -ne 1 -or ($ResNames -join ',') -cne 'ResourceUri,Location,additionalInfo' -or -not ($InfoOk -or $IsMarketplace))
                 {
                     Stop-RdaOfflineMask ("{0}: consumption row {1} has an InstanceData value that is not the shape a run writes. Nothing was written." -f $ReportZip.Name, $RowIndex)
+                }
+                # Tags and DeploymentSku: only a Marketplace row has them. A -Obfuscate run keeps
+                # only its model and usage type tags, so they are taken from the plain tags by
+                # the run's own function, which writes them as the run does.
+                $TagsText = [string]$UsageRow.Tags
+                if (-not $IsMarketplace -and ($TagsText -ne '' -or [string]$UsageRow.DeploymentSku -ne ''))
+                {
+                    Stop-RdaOfflineMask ("{0}: consumption row {1} has tags or a deployment type, which only a Marketplace row has. Nothing was written." -f $ReportZip.Name, $RowIndex)
+                }
+                if ($TagsText -ne '')
+                {
+                    $TagObject = $null
+                    try { $TagObject = ConvertFrom-RdaJsonText -Text $TagsText -AsObject } catch { $TagObject = $null }
+                    if ($TagObject -isnot [System.Management.Automation.PSCustomObject] -or @($TagObject.PSObject.Properties | Where-Object { $_.Value -isnot [string] }).Count -gt 0)
+                    {
+                        Stop-RdaOfflineMask ("{0}: consumption row {1} has tags that are not the shape a run writes. Nothing was written." -f $ReportZip.Name, $RowIndex)
+                    }
+                    $UsageRow.Tags = (ConvertTo-MarketplaceConsumptionRow -Record ([pscustomobject]@{ tags = $TagObject; properties = [pscustomobject]@{ meterId = [string]$UsageRow.MeterId } }) -Obfuscate).Tags
                 }
                 # A run writes the row's id, location and meter from the same values as its
                 # InstanceData's; the masking reads the InstanceData's id, so they must agree.
@@ -626,7 +654,9 @@ try
                     elseif (-not $Exempt.Contains($V) -and (Test-RdaAzureWordCandidate $V)) { [void]$Exempt.Add($V) }
                 }
                 [void]$Exempt.Add([string]$Instance.'Microsoft.Resources'.Location)
-                Protect-RdaUsageRow -Row $UsageRow -InstanceObject $Instance
+                # A run masks the id of a Marketplace row only when it has one
+                # (Get-MarketplaceConsumptionRows): an empty one stays empty.
+                if (-not ($IsMarketplace -and $IsNoId)) { Protect-RdaUsageRow -Row $UsageRow -InstanceObject $Instance }
                 $UsageRow.InstanceData = $Instance | ConvertTo-Json -Compress
                 $Bare = if ($RowIndex -le $BareCells.Length) { $BareCells[$RowIndex - 1] } else { 0 }
                 if ($Bare -ne 0)
@@ -638,11 +668,16 @@ try
                         $Cell++
                     }
                 }
-                # Named by its masked id, or "no id" for a row that has none.
+                # Named by its masked id, or "no id" for a row that has none. A run counts
+                # and names only the usage rows of its pages, not its Marketplace rows
+                # (GetResorceConsumption), so neither does the mask.
                 $NamedId = if ($IsNoId) { 'no id' } else { [string]$UsageRow.ResourceId }
-                if ($IsNegative) { $NegativeRows.Add([pscustomobject]@{ Row = $RowIndex; Id = $NamedId }) }
-                if ($IsNoMeter) { $NoMeterRows.Add([pscustomobject]@{ Row = $RowIndex; Id = $NamedId }) }
-                if ($IsNoId) { $NoIdRows.Add([pscustomobject]@{ Row = $RowIndex; Id = $NamedId }) }
+                if (-not $IsMarketplace)
+                {
+                    if ($IsNegative) { $NegativeRows.Add([pscustomobject]@{ Row = $RowIndex; Id = $NamedId }) }
+                    if ($IsNoMeter) { $NoMeterRows.Add([pscustomobject]@{ Row = $RowIndex; Id = $NamedId }) }
+                    if ($IsNoId) { $NoIdRows.Add([pscustomobject]@{ Row = $RowIndex; Id = $NamedId }) }
+                }
                 $UsageRow
             } | Export-Csv -LiteralPath $CsvOut -Encoding utf8 -NoTypeInformation
             if (($NegativeRows.Count + $NoMeterRows.Count + $NoIdRows.Count) -gt 0) { $DroppedReport.Add([pscustomobject]@{ Zip = $ReportZip.Name; Negative = $NegativeRows.ToArray(); NoMeter = $NoMeterRows.ToArray(); NoId = $NoIdRows.ToArray() }) }

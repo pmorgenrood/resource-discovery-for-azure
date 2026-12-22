@@ -88,6 +88,8 @@ and the run goes on.
 |---|---|---|
 | Resource Graph page (resource discovery, resource counts) | 120 s | up to 5 |
 | Usage (consumption) page | 180 s | up to 5 |
+| Marketplace usage page | 180 s | up to 5 |
+| Foundry account and model deployment reads for Marketplace usage | 120 s | up to 5 |
 | Switch to a subscription before its usage is read | 120 s | up to 5 |
 | Up-front role and usage checks | 120 s | up to 5 |
 | Sign-in token checks, tenant lookup, tenant switches, subscription lists | 120 s | up to 5 |
@@ -201,8 +203,9 @@ A direct `ResourceInventory.ps1` run says instead:
 `Once Azure can be reached, run the same ResourceInventory.ps1 command again.`
 
 Once the network is marked down, the process sends no further up-front check,
-switch to a subscription, usage page, metric request, VM size lookup or AVD user
-count call, and it starts no new sign-in. The data those calls would have read is recorded as not
+switch to a subscription, usage page, Marketplace usage page, Foundry account
+read, metric request, VM size lookup or AVD user count call, and it starts no new
+sign-in. The data those calls would have read is recorded as not
 collected.
 
 ### During the checks before collection

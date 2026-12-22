@@ -58,7 +58,7 @@ Describe 'The network guide' {
     }
 
     It 'names the AVD user count calls among the calls that are not sent once the network is marked down' {
-        $script:Flat.Contains('Once the network is marked down, the process sends no further up-front check, switch to a subscription, usage page, metric request, VM size lookup or AVD user count call, and it starts no new sign-in.', [System.StringComparison]::Ordinal) | Should -BeTrue
+        $script:Flat.Contains('Once the network is marked down, the process sends no further up-front check, switch to a subscription, usage page, Marketplace usage page, Foundry account read, metric request, VM size lookup or AVD user count call, and it starts no new sign-in.', [System.StringComparison]::Ordinal) | Should -BeTrue
         # That the collector sends no call once the wait gave up is run in Tests/AVDUsers.Tests.ps1.
     }
 

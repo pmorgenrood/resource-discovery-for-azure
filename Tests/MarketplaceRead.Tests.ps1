@@ -1,0 +1,550 @@
+#Requires -Version 7.0
+# =============================================================================
+# MarketplaceRead.Tests.ps1
+#
+# The Marketplace usage read (Get-MarketplaceConsumptionRows and the GETs it
+# makes, Functions/ResourceInventory.Functions.ps1) and how the billing phase
+# (GetResorceConsumption in ResourceInventory.ps1) counts it:
+# - every GET has a time limit (Invoke-RdaBoundedCommand), waits for a lost
+#   network, waits out a Retry-After, follows only the path and query of a
+#   next-page link, stops on a link it has already read and at a page cap;
+# - a failed read leaves the subscription's consumption incomplete, as a
+#   failed usage page does; an offer without the Marketplace usage API does not;
+# - which records are kept (-ResourceGroup by its segment), which accounts are
+#   read (Foundry accounts only, after that filter), the filter's dates in any
+#   culture, and which bare usage rows are left out (same resource, meter and day);
+# - the consumption file: the header of an empty one, and the exact path.
+#
+# Offline: Azure is replaced by Pester mocks and by a stand-in
+# Invoke-AzRestMethod cmdlet built here (only a real cmdlet runs with a time
+# limit; a function or a mock runs inline). Placeholder ids only.
+#
+# Run with: Invoke-Pester ./Tests/MarketplaceRead.Tests.ps1 -Output Detailed
+# =============================================================================
+
+BeforeAll {
+    $script:RepoRoot = Split-Path $PSScriptRoot -Parent
+    . (Join-Path $script:RepoRoot 'Functions/Common.Functions.ps1')
+    . (Join-Path $script:RepoRoot 'Functions/ResourceInventory.Functions.ps1')
+
+    # The kill switch would run the stand-in inline; the time limit needs the pool.
+    $script:SavedBoundedCalls = $env:RDA_BOUNDED_CALLS
+    $env:RDA_BOUNDED_CALLS = $null
+
+    # A stand-in Invoke-AzRestMethod that blocks until the test opens its gate
+    # (at most 20 s), as a GET on a dead connection does. Each build gets its own
+    # namespace (a loaded type cannot be built twice), in its own temp folder.
+    $Namespace = 'RdaMarketplaceRead{0}' -f [guid]::NewGuid().ToString('N')
+    $Source = @'
+using System.Management.Automation;
+using System.Threading;
+namespace RDA_NAMESPACE
+{
+    [Cmdlet(VerbsLifecycle.Invoke, "AzRestMethod")]
+    public class InvokeAzRestMethodStandIn : PSCmdlet
+    {
+        public static readonly ManualResetEventSlim Gate = new ManualResetEventSlim(false);
+        public static readonly ManualResetEventSlim Entered = new ManualResetEventSlim(false);
+        [Parameter] public string Method { get; set; }
+        [Parameter] public string Path { get; set; }
+        [Parameter] public string Uri { get; set; }
+        [Parameter] public object DefaultProfile { get; set; }
+        protected override void ProcessRecord()
+        {
+            Entered.Set();
+            Gate.Wait(20000);
+            var Result = new PSObject();
+            Result.Properties.Add(new PSNoteProperty("StatusCode", 200));
+            Result.Properties.Add(new PSNoteProperty("Content", "{\"value\":[]}"));
+            WriteObject(Result);
+        }
+    }
+}
+'@
+    $script:StandInDirectory = Join-Path ([IO.Path]::GetTempPath()) ('rda-marketplace-read-{0}' -f [guid]::NewGuid().ToString('N'))
+    $null = New-Item -Path $script:StandInDirectory -ItemType Directory
+    $DllPath = Join-Path $script:StandInDirectory ('{0}.dll' -f $Namespace)
+    Add-Type -TypeDefinition $Source.Replace('RDA_NAMESPACE', $Namespace) -OutputAssembly $DllPath -OutputType Library
+    $script:StandInModule = Import-Module -Name $DllPath -PassThru -Force
+    $script:StandInType = (Get-Command -Name 'Invoke-AzRestMethod' -CommandType Cmdlet | Where-Object { $_.Module -eq $script:StandInModule }).ImplementingType
+
+    # The bounded helper hands the context to the cmdlet; a made-up one.
+    function Get-AzContext { [pscustomobject]@{ Name = 'made-up context'; Subscription = [pscustomobject]@{ Id = $script:SubId } } }
+
+    $script:SubId = '00000000-0000-0000-0000-000000000001'
+    $script:AccountId = '/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-ai/providers/Microsoft.CognitiveServices/accounts/foundry-1'
+    $script:MarketplacePath = '*Microsoft.Consumption/marketplaces*'
+
+    # One Marketplace usage record as the API writes it; $InstanceId '' asks no
+    # account, and $Deployment names the model deployment in its tags.
+    function script:New-RecordJson([string]$InstanceId = '', [string]$Deployment = '')
+    {
+        $DeploymentTag = if ($Deployment) { '"deployment":"' + $Deployment + '",' } else { '' }
+        '{"tags":{' + $DeploymentTag + '"model":"claude-sonnet-5","usage_type":"input-tokens"},"properties":{"meterId":"claude-consumption-units","offerName":"Claude in Microsoft Foundry (Anthropic hosted)","planName":"claude-ccu-anthropic-hosted-plan","unitOfMeasure":"per 1 ccu","consumedQuantity":12.5,"usageStart":"2026-11-21T00:00:00.0000000Z","usageEnd":"2026-11-21T23:59:59.0000000Z","instanceId":"' + $InstanceId + '"}}'
+    }
+    function script:New-Page([string[]]$Records, [string]$NextLink)
+    {
+        $Next = if ($NextLink) { ',"nextLink":"' + $NextLink + '"' } else { '' }
+        [pscustomobject]@{ StatusCode = 200; Content = ('{"value":[' + ($Records -join ',') + ']' + $Next + '}') }
+    }
+    # The rows of a read, one by one: the function returns its list as one
+    # object, which @() of a call would count as one.
+    function script:Read-Marketplace
+    {
+        $Rows = Get-MarketplaceConsumptionRows -SubscriptionId $script:SubId -SubscriptionName 'Test' -Start '2026-11-01' -End '2026-12-01'
+        $Rows
+    }
+
+    # The billing phase function, lifted out of ResourceInventory.ps1 (running the
+    # script would sign in and collect), with Get-ReportFolderName, which it calls.
+    $Tokens = $null
+    $ParseErrors = $null
+    $Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:RepoRoot 'ResourceInventory.ps1'), [ref]$Tokens, [ref]$ParseErrors)
+    $script:PhaseText = (@($Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $N.Name -in @('GetResorceConsumption', 'Get-ReportFolderName') }, $true)) | ForEach-Object { $_.Extent.Text }) -join "`n"
+    $script:ScriptAst = $Ast
+
+    # A usage row as Get-UsageAggregates gives Marketplace usage: a meter id and no
+    # category, name or unit, for the Foundry account, on usage day $Day.
+    function script:New-BareUsageRow([datetime]$Day)
+    {
+        [pscustomobject]@{ Properties = [pscustomobject]@{
+                InstanceData = ('{"Microsoft.Resources":{"resourceUri":"' + $script:AccountId + '","location":"westus3"}}')
+                MeterCategory = ''; MeterId = 'claude-consumption-units'; MeterName = ''; MeterRegion = ''; MeterSubCategory = ''
+                Quantity = 12.5; Unit = ''; UsageStartTime = $Day; UsageEndTime = $Day.AddDays(1)
+            }
+        }
+    }
+    # Answers for the Marketplace list ($Records) and, for every other path, an
+    # empty list or an account in westus3.
+    function script:Get-StandInAnswer([string]$Path, [string[]]$Records)
+    {
+        if ($Path -like $script:MarketplacePath) { return (New-Page -Records $Records) }
+        if ($Path -like '*/deployments?*') { return (New-Page -Records @()) }
+        [pscustomobject]@{ StatusCode = 200; Content = '{"location":"westus3"}' }
+    }
+}
+
+AfterAll {
+    if ($null -ne $script:StandInType) { $script:StandInType::Gate.Set() }
+    if ($null -ne $script:StandInModule) { Remove-Module -ModuleInfo $script:StandInModule -Force -ErrorAction SilentlyContinue }
+    # Windows keeps a loaded DLL until the process ends.
+    if (-not $IsWindows -and $null -ne $script:StandInDirectory) { Remove-Item -LiteralPath $script:StandInDirectory -Recurse -Force -ErrorAction SilentlyContinue }
+    $env:RDA_BOUNDED_CALLS = $script:SavedBoundedCalls
+    $Global:RdaNetworkDown = $false
+}
+
+Describe 'Marketplace usage read: limits on each GET' {
+    BeforeEach {
+        $script:ResourceIdDictionary = @{}
+        $Global:RdaNetworkDown = $false
+        $script:Calls = 0
+        Mock Write-Log { }
+        Mock Start-Sleep { }
+        Mock Wait-RdaNetworkRecovery { $false }
+    }
+
+    It 'gives up a page that does not answer within its time limit' {
+        (Get-Command -Name 'Invoke-AzRestMethod').CommandType | Should -Be 'Cmdlet' -Because 'only a cmdlet runs with a time limit'
+        Mock Get-RdaCallTimeoutSeconds { 1 }
+        $script:StandInType::Gate.Reset()
+        $script:StandInType::Entered.Reset()
+        try
+        {
+            $Clock = [System.Diagnostics.Stopwatch]::StartNew()
+            $Rows = Read-Marketplace
+            $Clock.Stop()
+        }
+        finally
+        {
+            $script:StandInType::Gate.Set()
+        }
+
+        $script:StandInType::Entered.IsSet | Should -BeTrue -Because 'the GET was sent and did not answer'
+        $Clock.Elapsed.TotalSeconds | Should -BeLessThan 15
+        @($Rows).Count | Should -Be 0
+        Should -Invoke Wait-RdaNetworkRecovery -ParameterFilter { Test-RdaBoundedTimeout -Exception $Exception }
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Warning' -and $Message -like '*could not read Marketplace usage for Test*did not answer within 1 s*' }
+    }
+
+    It 'sends the Marketplace, account and deployment GETs through the time limit' {
+        Mock Invoke-RdaBoundedCommand { & $CommandName @Parameters }
+        Mock Invoke-AzRestMethod -ParameterFilter { $Path -like $script:MarketplacePath } { New-Page -Records @(New-RecordJson $script:AccountId 'claude-sonnet-5') }
+        Mock Invoke-AzRestMethod -ParameterFilter { $Path -like '*/deployments?*' } { New-Page -Records @('{"name":"claude-sonnet-5","sku":{"name":"GlobalStandard"}}') }
+        Mock Invoke-AzRestMethod -ParameterFilter { $Path -like '*/accounts/foundry-1?api-version*' } { [pscustomobject]@{ StatusCode = 200; Content = '{"location":"westus3"}' } }
+
+        $Rows = Read-Marketplace
+
+        @($Rows).Count | Should -Be 1
+        $Rows[0].ResourceLocation | Should -Be 'westus3'
+        $Rows[0].DeploymentSku | Should -Be 'GlobalStandard'
+        Should -Invoke Invoke-AzRestMethod -Times 3 -Exactly
+        Should -Invoke Invoke-RdaBoundedCommand -Times 3 -Exactly -ParameterFilter { $CommandName -eq 'Invoke-AzRestMethod' -and $Parameters['Method'] -eq 'GET' -and $TimeoutSeconds -gt 0 }
+        Should -Invoke Invoke-RdaBoundedCommand -Times 1 -Exactly -ParameterFilter { $Parameters['Path'] -like $script:MarketplacePath -and $TimeoutSeconds -eq (Get-RdaCallTimeoutSeconds -Kind Consumption) }
+    }
+
+    It 'waits for a lost network and reads the same page again' {
+        Mock Wait-RdaNetworkRecovery { $true }
+        Mock Invoke-AzRestMethod {
+            $script:Calls++
+            if ($script:Calls -eq 1) { throw [System.Net.Http.HttpRequestException]::new('stand-in: connection lost', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::ConnectionReset)) }
+            New-Page -Records @(New-RecordJson)
+        }
+
+        $Rows = Read-Marketplace
+
+        @($Rows).Count | Should -Be 1
+        Should -Invoke Wait-RdaNetworkRecovery -Times 1 -Exactly
+        Should -Invoke Invoke-AzRestMethod -Times 2 -Exactly -ParameterFilter { $Path -like $script:MarketplacePath }
+        Should -Invoke Write-Log -Times 0 -Exactly -ParameterFilter { $Severity -eq 'Warning' }
+    }
+
+    It 'sends nothing once the network wait has given up in this run' {
+        $Global:RdaNetworkDown = $true
+        Mock Invoke-AzRestMethod { New-Page -Records @(New-RecordJson) }
+
+        @(Read-Marketplace).Count | Should -Be 0
+
+        Should -Invoke Invoke-AzRestMethod -Times 0 -Exactly
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Warning' -and $Message -like '*Not sent: Azure could not be reached for the whole network wait*' }
+    }
+
+    It 'waits out the Retry-After of a throttled page, then reads it' {
+        Mock Invoke-AzRestMethod {
+            $script:Calls++
+            if ($script:Calls -eq 1) { return [pscustomobject]@{ StatusCode = 429; Content = '{"error":{"code":"TooManyRequests","message":"stand-in"}}'; Headers = @{ 'Retry-After' = '7' } } }
+            New-Page -Records @(New-RecordJson)
+        }
+
+        $Rows = Read-Marketplace
+
+        @($Rows).Count | Should -Be 1
+        Should -Invoke Start-Sleep -Times 1 -Exactly -ParameterFilter { $Seconds -eq 7 }
+        Should -Invoke Invoke-AzRestMethod -Times 2 -Exactly
+    }
+
+    It 'stops at once when the Retry-After is more than the wait budget left' {
+        Mock Invoke-AzRestMethod { [pscustomobject]@{ StatusCode = 429; Content = '{"error":{"code":"TooManyRequests","message":"stand-in"}}'; Headers = @{ 'Retry-After' = '900' } } }
+
+        @(Read-Marketplace).Count | Should -Be 0
+
+        Should -Invoke Invoke-AzRestMethod -Times 1 -Exactly
+        Should -Invoke Start-Sleep -Times 0 -Exactly
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Warning' -and $Message -like '*returned HTTP 429*' }
+    }
+
+    It 'asks a server error again at most 4 times in all' {
+        Mock Invoke-AzRestMethod { [pscustomobject]@{ StatusCode = 503; Content = '{"error":{"code":"ServiceUnavailable","message":"stand-in"}}' } }
+
+        @(Read-Marketplace).Count | Should -Be 0
+
+        Should -Invoke Invoke-AzRestMethod -Times 4 -Exactly
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Warning' -and $Message -like '*returned HTTP 503*' }
+    }
+
+    It 'stops on a next-page link that names a page already read' {
+        # The 50th page ends the list, so a read that follows the link without end still stops.
+        $script:Loop = 'https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000001/providers/Microsoft.Consumption/marketplaces?api-version=2024-08-01&$skiptoken=same'
+        Mock Invoke-AzRestMethod {
+            $script:Calls++
+            if ($script:Calls -ge 50) { return (New-Page -Records @(New-RecordJson)) }
+            New-Page -Records @(New-RecordJson) -NextLink $script:Loop
+        }
+
+        $Rows = Read-Marketplace
+
+        @($Rows).Count | Should -Be 0
+        Should -Invoke Invoke-AzRestMethod -Times 2 -Exactly
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Warning' -and $Message -like '*names a page already read*' }
+    }
+
+    It 'follows only the path and query of a next-page link' {
+        Mock Invoke-AzRestMethod {
+            $script:Calls++
+            if ($script:Calls -ge 2) { return (New-Page -Records @(New-RecordJson)) }
+            New-Page -Records @(New-RecordJson) -NextLink 'https://other.example/subscriptions/00000000-0000-0000-0000-000000000001/providers/Microsoft.Consumption/marketplaces?api-version=2024-08-01&$skiptoken=b'
+        }
+
+        @(Read-Marketplace).Count | Should -Be 2
+
+        Should -Invoke Invoke-AzRestMethod -Times 1 -Exactly -ParameterFilter { $Path -ceq '/subscriptions/00000000-0000-0000-0000-000000000001/providers/Microsoft.Consumption/marketplaces?api-version=2024-08-01&$skiptoken=b' -and [string]::IsNullOrEmpty($Uri) }
+        Should -Invoke Invoke-AzRestMethod -Times 0 -Exactly -ParameterFilter { -not [string]::IsNullOrEmpty($Uri) }
+    }
+
+    It 'stops at the page cap when the list offers more pages' {
+        Mock Invoke-AzRestMethod {
+            $script:Calls++
+            New-Page -Records @(New-RecordJson) -NextLink ('https://management.azure.com/x/list?$skiptoken={0}' -f $script:Calls)
+        }
+
+        { Invoke-ArmGetAllPages -Path '/x/list' -MaxPages 3 } | Should -Throw '*more than 3 pages*'
+
+        Should -Invoke Invoke-AzRestMethod -Times 3 -Exactly
+    }
+
+    It 'reads a 204 answer as no Marketplace usage' {
+        Mock Invoke-AzRestMethod { [pscustomobject]@{ StatusCode = 204; Content = '' } }
+
+        @(Read-Marketplace).Count | Should -Be 0
+
+        Should -Invoke Invoke-AzRestMethod -Times 1 -Exactly
+        Should -Invoke Write-Log -Times 0 -Exactly -ParameterFilter { $Severity -eq 'Warning' }
+    }
+}
+
+Describe 'Marketplace usage read: records, accounts and the filter' {
+    BeforeEach {
+        $script:ResourceIdDictionary = @{}
+        $Global:RdaNetworkDown = $false
+        $script:ResourceGroup = $null
+        $script:Records = @(New-RecordJson $script:AccountId)
+        Mock Write-Log { }
+        Mock Start-Sleep { }
+        Mock Wait-RdaNetworkRecovery { $false }
+        Mock Invoke-AzRestMethod { Get-StandInAnswer -Path $Path -Records $script:Records }
+    }
+
+    AfterEach {
+        $script:ResourceGroup = $null
+    }
+
+    It 'keeps a record under -ResourceGroup <Group> by its resource group segment only: <Rows> row(s)' -ForEach @(
+        @{ Group = 'rg-ai'; Rows = 1 }
+        @{ Group = 'RG-AI'; Rows = 1 }
+        @{ Group = 'accounts'; Rows = 0 }
+        @{ Group = 'providers'; Rows = 0 }
+        @{ Group = 'Microsoft.CognitiveServices'; Rows = 0 }
+        @{ Group = '00000000-0000-0000-0000-000000000001'; Rows = 0 }
+    ) {
+        $script:ResourceGroup = $Group
+
+        @(Read-Marketplace).Count | Should -Be $Rows
+    }
+
+    It 'reads the region and deployments of a Foundry account only' {
+        $script:Records = @((New-RecordJson '/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-web/providers/Microsoft.Web/sites/site-1'), (New-RecordJson $script:AccountId))
+
+        $Rows = @(Read-Marketplace)
+
+        $Rows.Count | Should -Be 2
+        Should -Invoke Invoke-AzRestMethod -Times 0 -Exactly -ParameterFilter { $Path -like '*Microsoft.Web/sites*' }
+        Should -Invoke Invoke-AzRestMethod -Times 2 -Exactly -ParameterFilter { $Path -like '*/accounts/foundry-1*' }
+        @($Rows | Where-Object { $_.ResourceLocation -ceq 'westus3' }).Count | Should -Be 1
+    }
+
+    It 'reads no account whose records the -ResourceGroup leaves out' {
+        $script:ResourceGroup = 'rg-other'
+
+        @(Read-Marketplace).Count | Should -Be 0
+
+        Should -Invoke Invoke-AzRestMethod -Times 1 -Exactly -ParameterFilter { $Path -like $script:MarketplacePath }
+        Should -Invoke Invoke-AzRestMethod -Times 0 -Exactly -ParameterFilter { $Path -like '*/accounts/*' }
+    }
+
+    It 'writes the dates of the filter as Gregorian ones in culture <Culture>' -ForEach @(
+        @{ Culture = 'th-TH' }
+        @{ Culture = 'ar-SA' }
+        @{ Culture = 'fa-IR' }
+    ) {
+        $script:Records = @()
+        $Filter = [uri]::EscapeDataString("properties/usageStart ge '2026-11-01T00:00:00Z' and properties/usageEnd le '2026-12-01T00:00:00Z'")
+        $script:ExpectedPath = '/subscriptions/{0}/providers/Microsoft.Consumption/marketplaces?api-version=2024-08-01&$filter={1}' -f $script:SubId, $Filter
+        $Saved = [System.Threading.Thread]::CurrentThread.CurrentCulture
+        try
+        {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo($Culture)
+            $null = Read-Marketplace
+        }
+        finally
+        {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = $Saved
+        }
+
+        Should -Invoke Invoke-AzRestMethod -Times 1 -Exactly -ParameterFilter { $Path -ceq $script:ExpectedPath }
+    }
+}
+
+Describe 'Marketplace usage read: the consumption file' {
+    It 'writes the header of an empty consumption file with the columns of the rows' {
+        $If = @($script:ScriptAst.FindAll({ param($N) $N -is [System.Management.Automation.Language.IfStatementAst] -and $N.Clauses[0].Item1.Extent.Text -match '\$ConsumptionEmpty' }, $true))
+        $If.Count | Should -Be 1
+        $Saved = $Global:ConsumptionFileCsv
+        try
+        {
+            $Global:ConsumptionFileCsv = Join-Path $TestDrive 'EmptyConsumption.csv'
+            & ([scriptblock]::Create((@($If[0].Clauses[0].Item2.Statements | ForEach-Object { $_.Extent.Text }) -join "`n")))
+            (Get-Content -LiteralPath $Global:ConsumptionFileCsv -TotalCount 1).TrimStart([char]0xFEFF) |
+                Should -BeExactly 'InstanceData,MeterCategory,MeterId,MeterName,MeterRegion,MeterSubCategory,Quantity,Unit,UsageStartTime,UsageEndTime,ResourceId,ResourceLocation,ConsumptionMeter,ReservationId,ReservationOrderId,Tags,DeploymentSku'
+        }
+        finally
+        {
+            $Global:ConsumptionFileCsv = $Saved
+        }
+    }
+
+    It 'appends the Marketplace rows to the file at its exact path, wildcard characters and all' {
+        $Saved = $Global:ConsumptionFileCsv
+        try
+        {
+            $Folder = Join-Path $TestDrive 'brackets'
+            $null = New-Item -ItemType Directory -Path $Folder
+            # The file a wildcard path 'Consumption[1].csv' would name instead.
+            $Decoy = Join-Path $Folder 'Consumption1.csv'
+            [System.IO.File]::WriteAllText($Decoy, 'decoy')
+            $Global:ConsumptionFileCsv = Join-Path $Folder 'Consumption[1].csv'
+            $Row = ConvertTo-MarketplaceConsumptionRow -Record (New-RecordJson | ConvertFrom-Json)
+
+            Export-MarketplaceConsumption -Rows @($Row) | Should -Be 1
+
+            [System.IO.File]::ReadAllText($Decoy) | Should -BeExactly 'decoy'
+            @([System.IO.File]::ReadAllLines($Global:ConsumptionFileCsv)).Count | Should -Be 2
+        }
+        finally
+        {
+            $Global:ConsumptionFileCsv = $Saved
+        }
+    }
+}
+
+Describe 'Marketplace usage read: consumption complete or not' {
+    BeforeAll {
+        . ([scriptblock]::Create($script:PhaseText))
+        function Test-DataPlaneAuthReady { param([string]$Phase) $null = $Phase; $true }
+        function Set-AzContext { param($Subscription, $Context, $Scope) $null = $Subscription, $Context, $Scope }
+        function Get-UsageAggregates { param($ReportedStartTime, $ReportedEndTime, $AggregationGranularity, $ShowDetails, $ContinuationToken, $DefaultProfile) $null = $ReportedStartTime, $ReportedEndTime, $AggregationGranularity, $ShowDetails, $ContinuationToken, $DefaultProfile }
+    }
+
+    BeforeEach {
+        $script:SavedCulture = [System.Threading.Thread]::CurrentThread.CurrentCulture
+        $script:SavedUICulture = [System.Threading.Thread]::CurrentThread.CurrentUICulture
+        $Global:RdaNetworkDown = $false
+        $Global:Subscriptions = @([pscustomobject]@{ Id = $script:SubId; Name = 'Alpha' })
+        $Global:ConsumptionFileCsv = Join-Path $TestDrive ('consumption-{0}.csv' -f [guid]::NewGuid().ToString('N').Substring(0, 8))
+        $Global:ConsumptionRecordCount = $null
+        $Global:ConsumptionFailedSubs = $null
+        $script:SubscriptionID = $script:SubId
+        $script:ConsumptionWindow = [pscustomobject]@{ Start = [datetime]'2026-11-01'; End = [datetime]'2026-12-01' }
+        $script:ResourceGroup = $null
+        $script:Obfuscate = [switch]$false
+        $script:ResourceIdDictionary = @{}
+        Mock Write-Log { }
+        Mock Start-Sleep { }
+        Mock Wait-RdaNetworkRecovery { $false }
+        Mock Get-UsageAggregates { [pscustomobject]@{ UsageAggregations = @(); ContinuationToken = $null } }
+    }
+
+    AfterEach {
+        [System.Threading.Thread]::CurrentThread.CurrentCulture = $script:SavedCulture
+        [System.Threading.Thread]::CurrentThread.CurrentUICulture = $script:SavedUICulture
+    }
+
+    It 'marks the consumption incomplete when the read fails for <Case>' -ForEach @(
+        @{ Case = 'a server error after its retries'; Status = 503; Facts = 'exception=System.Net.Http.HttpRequestException status=503' }
+        @{ Case = 'a refused call'; Status = 403; Facts = 'exception=System.Net.Http.HttpRequestException status=403' }
+        @{ Case = 'a bad request with another error code'; Status = 400; Facts = 'exception=System.Net.Http.HttpRequestException status=400' }
+    ) {
+        $script:Status = $Status
+        Mock Invoke-AzRestMethod { [pscustomobject]@{ StatusCode = $script:Status; Content = '{"error":{"code":"BadRequest","message":"stand-in"}}' } }
+
+        GetResorceConsumption
+
+        $Entries = @($Global:ConsumptionFailedSubs | Where-Object { $null -ne $_ })
+        $Entries.Count | Should -Be 1
+        $Entries[0].Id | Should -Be $script:SubId
+        $Entries[0].Complete | Should -BeFalse
+        $Entries[0].Message | Should -BeLike "Marketplace usage could not be read: GET /subscriptions/*returned HTTP $Status*(this subscription's consumption is INCOMPLETE)"
+        $Entries[0].Facts | Should -BeExactly $Facts
+        # The list a direct run's exit code 3 and the wrapper's retry list are read from.
+        (@(Get-ConsumptionMissingEntries -Entries $Global:ConsumptionFailedSubs -RunSubscriptions $Global:Subscriptions) | ForEach-Object { [string]$_.Id }) -join ',' | Should -BeExactly $script:SubId
+    }
+
+    It 'marks the consumption incomplete when the sign-in is lost' {
+        Mock Invoke-AzRestMethod { throw [System.Management.Automation.PSInvalidOperationException]::new('Run Connect-AzAccount to login.') }
+
+        GetResorceConsumption
+
+        $Entries = @($Global:ConsumptionFailedSubs | Where-Object { $null -ne $_ })
+        $Entries.Count | Should -Be 1
+        $Entries[0].Message | Should -BeLike '*Run Connect-AzAccount to login.*INCOMPLETE*'
+        Should -Invoke Invoke-AzRestMethod -Times 1 -Exactly -Because 'a sign-in that cannot be used fails the same way again'
+    }
+
+    It 'keeps a failed usage page and a failed Marketplace read in one entry' {
+        Mock Get-UsageAggregates { throw [System.Net.Http.HttpRequestException]::new('stand-in: usage refused', $null, [System.Net.HttpStatusCode]::Forbidden) }
+        Mock Invoke-AzRestMethod { [pscustomobject]@{ StatusCode = 503; Content = '{"error":{"code":"ServiceUnavailable","message":"stand-in"}}' } }
+
+        GetResorceConsumption
+
+        $Entries = @($Global:ConsumptionFailedSubs | Where-Object { $null -ne $_ })
+        $Entries.Count | Should -Be 1
+        $Entries[0].Message | Should -BeLike 'stand-in: usage refused (stopped at consumption page 1*; Marketplace usage could not be read: *HTTP 503*'
+        $Entries[0].Facts | Should -BeExactly 'exception=System.Net.Http.HttpRequestException status=403'
+    }
+
+    It 'does not mark an offer without the Marketplace usage API incomplete (<Case>)' -ForEach @(
+        @{ Case = 'SubscriptionTypeNotSupported'; Content = '{"error":{"code":"SubscriptionTypeNotSupported","message":"stand-in"}}' }
+        @{ Case = 'DisallowedOperation in the details'; Content = '{"error":{"code":"BadRequest","message":"stand-in","details":[{"code":"DisallowedOperation","message":"stand-in"}]}}' }
+    ) {
+        $script:Content = $Content
+        Mock Invoke-AzRestMethod { [pscustomobject]@{ StatusCode = 400; Content = $script:Content } }
+
+        GetResorceConsumption
+
+        @($Global:ConsumptionFailedSubs | Where-Object { $null -ne $_ }).Count | Should -Be 0
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Info' -and $Message -like 'Marketplace consumption: the offer of Alpha has no Marketplace usage API (Azure answered HTTP 400)*' }
+        Should -Invoke Write-Log -Times 0 -Exactly -ParameterFilter { $Severity -eq 'Warning' }
+        Should -Invoke Invoke-AzRestMethod -Times 1 -Exactly
+    }
+
+    It 'writes the header and row bytes of a good read, and marks nothing incomplete' {
+        Mock Invoke-AzRestMethod { New-Page -Records @(New-RecordJson) }
+
+        GetResorceConsumption
+
+        @($Global:ConsumptionFailedSubs | Where-Object { $null -ne $_ }).Count | Should -Be 0
+        $Global:ConsumptionRecordCount | Should -Be 1
+        $Lines = @(Get-Content -LiteralPath $Global:ConsumptionFileCsv)
+        $Lines.Count | Should -Be 2
+        $Lines[0] | Should -BeExactly '"InstanceData","MeterCategory","MeterId","MeterName","MeterRegion","MeterSubCategory","Quantity","Unit","UsageStartTime","UsageEndTime","ResourceId","ResourceLocation","ConsumptionMeter","ReservationId","ReservationOrderId","Tags","DeploymentSku"'
+        $Lines[1] | Should -BeExactly '"{""Microsoft.Resources"":{""ResourceUri"":"""",""Location"":"""",""additionalInfo"":{}}}","SaaS","claude-consumption-units","Claude in Microsoft Foundry (Anthropic hosted) - claude-ccu-anthropic-hosted-plan - claude-consumption-units","","Claude in Microsoft Foundry (Anthropic hosted)","12.5","per 1 ccu","11/21/2026 12:00:00 AM","11/21/2026 11:59:59 PM","","","","","","{""model"":""claude-sonnet-5"",""usage_type"":""input-tokens""}",""'
+    }
+
+    It 'leaves out a bare usage row of the day a Marketplace row covers, and keeps one of a day it does not' {
+        Mock Invoke-AzRestMethod { Get-StandInAnswer -Path $Path -Records @(New-RecordJson $script:AccountId) }
+        Mock Get-UsageAggregates { [pscustomobject]@{ UsageAggregations = @((New-BareUsageRow ([datetime]'2026-11-20')), (New-BareUsageRow ([datetime]'2026-11-21'))); ContinuationToken = $null } }
+
+        GetResorceConsumption
+
+        @($Global:ConsumptionFailedSubs | Where-Object { $null -ne $_ }).Count | Should -Be 0
+        $Rows = @(Import-Csv -LiteralPath $Global:ConsumptionFileCsv)
+        $Rows.Count | Should -Be 2
+        $Bare = @($Rows | Where-Object { $_.MeterCategory -ceq '' })
+        $Bare.Count | Should -Be 1
+        $Bare[0].UsageStartTime | Should -BeExactly '11/20/2026 12:00:00 AM'
+        @($Rows | Where-Object { $_.MeterCategory -ceq 'SaaS' }).Count | Should -Be 1
+        $Global:ConsumptionRecordCount | Should -Be 2
+    }
+
+    It 'marks the consumption incomplete, and reads the usage pages, when a Marketplace row cannot be built' {
+        Mock Invoke-AzRestMethod { New-Page -Records @(New-RecordJson) }
+        Mock ConvertTo-MarketplaceConsumptionRow { throw 'stand-in: the row could not be built' }
+
+        GetResorceConsumption
+
+        $Entries = @($Global:ConsumptionFailedSubs | Where-Object { $null -ne $_ })
+        $Entries.Count | Should -Be 1
+        $Entries[0].Message | Should -BeLike "Marketplace usage could not be read: stand-in: the row could not be built (this subscription's consumption is INCOMPLETE)"
+        Should -Invoke Get-UsageAggregates -Times 1 -Exactly
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Warning' -and $Message -like '*could not read Marketplace usage for Alpha*' }
+    }
+
+    It 'marks the consumption incomplete when the Marketplace read itself stops' {
+        Mock Get-MarketplaceConsumptionRows { throw 'stand-in: the read stopped' }
+
+        GetResorceConsumption
+
+        $Entries = @($Global:ConsumptionFailedSubs | Where-Object { $null -ne $_ })
+        $Entries.Count | Should -Be 1
+        $Entries[0].Message | Should -BeLike "stand-in: the read stopped (stopped at consumption page 0, after 0 record(s); this subscription's consumption is INCOMPLETE)"
+        $Entries[0].Complete | Should -BeFalse
+    }
+}

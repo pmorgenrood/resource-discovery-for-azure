@@ -199,7 +199,10 @@ function New-RdaSyntheticReportZip
     # -DroppedRows: the first usage row has a negative quantity, the second an empty
     # MeterId, and a last one no InstanceData (so an empty ResourceId): rows whose
     # usage is not counted.
-    param([string]$RepoRoot, [string]$TestsRoot, [switch]$Plain, [switch]$DroppedRows)
+    # -Marketplace: the Marketplace usage API gives one Claude record of a Foundry account
+    # (and one record with no meter), and the usage pages give the same usage once more as
+    # a row with only a meter id.
+    param([string]$RepoRoot, [string]$TestsRoot, [switch]$Plain, [switch]$DroppedRows, [switch]$Marketplace)
 
     $WorkDir = Join-Path ([System.IO.Path]::GetTempPath()) ('RdaSyntheticReport_' + $PID + '_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
     $Tree = Join-Path $WorkDir 'tree'
@@ -232,7 +235,7 @@ Export-ModuleMember -Function Get-AzMetric
 
     $Harness = Join-Path $WorkDir 'run.ps1'
     @'
-param([string]$Tree, [string]$Out, [string]$Modules, [string]$StandIns, [switch]$Plain, [switch]$DroppedRows)
+param([string]$Tree, [string]$Out, [string]$Modules, [string]$StandIns, [switch]$Plain, [switch]$DroppedRows, [switch]$Marketplace)
 $PSStyle.OutputRendering = 'PlainText'
 $env:PSModulePath = $Modules + [System.IO.Path]::PathSeparator + $env:PSModulePath
 $Global:RdaSessionInitialized = $true
@@ -359,6 +362,16 @@ if ($DroppedRows)
     $NoId.InstanceData = $null
     $Global:StandInUsage += $NoId
 }
+$FoundryId = "$Base/Microsoft.CognitiveServices/accounts/foundry-demo"
+if ($Marketplace)
+{
+    # The Marketplace usage as Get-UsageAggregates gives it too: a meter id, no category,
+    # name or unit.
+    $Bare = $Global:StandInUsage[0].PSObject.Copy()
+    $Bare.InstanceData = (@{ 'Microsoft.Resources' = @{ resourceUri = $FoundryId; location = 'eastus'; additionalInfo = @{} } } | ConvertTo-Json -Depth 5 -Compress)
+    $Bare.MeterCategory = ''; $Bare.MeterId = 'claude-consumption-units'; $Bare.MeterName = ''; $Bare.MeterRegion = ''; $Bare.MeterSubCategory = ''; $Bare.Unit = ''
+    $Global:StandInUsage += $Bare
+}
 function global:Invoke-StandInGraph
 {
     $Joined = $args -join ' '
@@ -401,6 +414,19 @@ function global:Invoke-AzRestMethod
     if ($Target -match '/providers/Microsoft\.Authorization/permissions\?') { return (& $Json @{ value = @(@{ actions = @('*/read'); notActions = @() }) }) }
     if ($Target -match '/UsageAggregates\?') { return (& $Json @{ value = @(@{ properties = @{ quantity = 24; instanceData = $Global:StandInUsage[0].InstanceData } }) }) }
     if ($Target -match 'Microsoft\.ResourceGraph/resources') { return (& $Json @{ data = @(@{ subscriptionId = $SubId; ResourceCount = @($Global:StandInRows).Count }) }) }
+    if ($Marketplace -and $Target -match '/providers/Microsoft\.Consumption/marketplaces\?')
+    {
+        $Offer = 'Claude in Microsoft Foundry (Anthropic hosted)'
+        $Plan = 'claude-ccu-anthropic-hosted-plan'
+        return (& $Json @{ value = @(
+                    @{ tags = [ordered]@{ deployment = 'dep-claude-demo'; model = 'claude-sonnet-5'; usage_type = 'input-tokens'; owner = 'team-demo' }
+                        properties = @{ meterId = 'claude-consumption-units'; offerName = $Offer; planName = $Plan; unitOfMeasure = 'per 1 ccu'; consumedQuantity = 868.081; usageStart = '2026-10-01T00:00:00.0000000Z'; usageEnd = '2026-10-01T23:59:59.0000000Z'; instanceId = $FoundryId } }
+                    @{ tags = $null
+                        properties = @{ meterId = ''; offerName = $Offer; planName = $Plan; unitOfMeasure = ''; consumedQuantity = 1; usageStart = '2026-10-01T00:00:00.0000000Z'; usageEnd = '2026-10-31T23:59:59.0000000Z'; instanceId = $FoundryId } }
+                ) })
+    }
+    if ($Marketplace -and $Target -match '/accounts/foundry-demo/deployments\?') { return (& $Json @{ value = @(@{ name = 'dep-claude-demo'; sku = @{ name = 'GlobalStandard' } }) }) }
+    if ($Marketplace -and $Target -match '/accounts/foundry-demo\?') { return (& $Json @{ location = 'eastus' }) }
     throw ('no stand-in for {0} {1}' -f $Method, $Target)
 }
 
@@ -418,6 +444,7 @@ exit $LASTEXITCODE
     $ArgList = @('-NoProfile', '-NonInteractive', '-File', $Harness, '-Tree', $Tree, '-Out', $Out, '-Modules', (Join-Path $WorkDir 'modules'), '-StandIns', (Join-Path $TestsRoot 'Helpers/AzPsStandIns.ps1'))
     if ($Plain) { $ArgList += '-Plain' }
     if ($DroppedRows) { $ArgList += '-DroppedRows' }
+    if ($Marketplace) { $ArgList += '-Marketplace' }
     $Console = @(& $Pwsh @ArgList 2>&1 | ForEach-Object { [string]$_ })
     $Exit = $LASTEXITCODE
     $Zip = Get-ChildItem -Path $Out -Filter 'ResourcesReport_*.zip' -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
