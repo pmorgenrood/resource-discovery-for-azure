@@ -8,13 +8,18 @@ param()
 
 BeforeAll {
     $script:Collector = Join-Path $PSScriptRoot '../Services/Analytics/FabricCapacities.ps1'
+    # Only the stand-ins this file makes are removed in AfterAll, so a later test file in the same session
+    # reads the real command, not an empty stand-in.
+    $script:MadeStandIns = [System.Collections.Generic.List[string]]::new()
     if (-not (Get-Command -Name Invoke-AzRestMethod -ErrorAction SilentlyContinue))
     {
         function global:Invoke-AzRestMethod { param($Uri, $ResourceId, $Path, $Method) }
+        $script:MadeStandIns.Add('Invoke-AzRestMethod')
     }
     if (-not (Get-Command -Name Write-Log -ErrorAction SilentlyContinue))
     {
         function global:Write-Log { param([string]$Message, [string]$Severity, [switch]$NoConsole, [switch]$ToDebugLog) }
+        $script:MadeStandIns.Add('Write-Log')
     }
 
     $script:SubId = '00000000-1111-2222-3333-444444444444'
@@ -147,6 +152,7 @@ BeforeAll {
 
 AfterAll {
     Remove-Variable -Name FabricCapacitiesTest -Scope Global -ErrorAction SilentlyContinue
+    foreach ($Name in $script:MadeStandIns) { Remove-Item -LiteralPath "Function:\$Name" -ErrorAction SilentlyContinue }
 }
 
 Describe 'FabricCapacities collector' {

@@ -37,6 +37,26 @@ BeforeAll {
     # The kill switch would run the cmdlets inline, and they would then never end.
     $script:SavedBoundedCalls = $env:RDA_BOUNDED_CALLS
     $env:RDA_BOUNDED_CALLS = $null
+    # A global function of one of the four names, left in the session by an earlier test file, is
+    # found ahead of the compiled cmdlet of that name: the call then runs inline, and a stand-in with
+    # no body answers nothing (the role check reads that as 'HTTP 0'). Each is set aside here and
+    # put back in AfterAll.
+    $script:SetAside = [ordered]@{}
+    foreach ($Name in 'Invoke-AzRestMethod', 'Get-AzAccessToken', 'Set-AzContext', 'Get-AzSubscription')
+    {
+        $StandInPath = 'function:global:{0}' -f $Name
+        if (Test-Path -LiteralPath $StandInPath)
+        {
+            # Read and removed by its plain path, which reaches the nearest function of that
+            # name: with a scope word in the path, Get-Item reads nothing, and Remove-Item
+            # removes nothing and reports no error (see Tests/TestStandIns.Tests.ps1). A
+            # function that is still there fails this file here, not in a test that would
+            # then run it inline.
+            $script:SetAside[$Name] = (Get-Item -LiteralPath ('Function:\{0}' -f $Name)).ScriptBlock
+            Remove-Item -LiteralPath ('Function:\{0}' -f $Name)
+            if (Test-Path -LiteralPath $StandInPath) { throw ('The global function {0} could not be set aside.' -f $Name) }
+        }
+    }
     $Namespace = 'RdaTestStuckAz{0}' -f [string]([guid]::NewGuid().ToString('N'))
     $Source = @'
 using System.Management.Automation;
@@ -124,6 +144,7 @@ AfterAll {
     if (-not $IsWindows -and $null -ne $script:ModuleDirectory) { Remove-Item -LiteralPath $script:ModuleDirectory -Recurse -Force -ErrorAction SilentlyContinue }
     $env:RDA_BOUNDED_CALLS = $script:SavedBoundedCalls
     $Global:RdaNetworkDown = $false
+    if ($null -ne $script:SetAside) { foreach ($Name in @($script:SetAside.Keys)) { Set-Item -Path ('function:global:{0}' -f $Name) -Value $script:SetAside[$Name] } }
 }
 
 Describe 'An Azure call outside collection whose cmdlet never answers' {

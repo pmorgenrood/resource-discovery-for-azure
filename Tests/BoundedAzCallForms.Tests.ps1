@@ -81,7 +81,9 @@ BeforeAll {
     $script:RepoRoot = Split-Path $PSScriptRoot -Parent
     . (Join-Path (Split-Path $PSScriptRoot -Parent) 'Functions/Common.Functions.ps1')
     # No test runs the real wait: it asks Azure and takes up to 615 s. A test that reaches it with no stand-in of its
-    # own (Mock Wait-RdaNetworkRecovery) fails at once with this error.
+    # own (Mock Wait-RdaNetworkRecovery) fails at once with this error. The real one, read by its plain path, is put
+    # back in AfterAll, so a later test file in the same session does not run this stand-in.
+    $script:RealWait = (Get-Item -LiteralPath 'Function:\Wait-RdaNetworkRecovery').ScriptBlock
     function global:Wait-RdaNetworkRecovery { param([string]$Activity = 'an Azure call', [int[]]$ScheduleSeconds = @(15, 30, 60, 120), [int]$BudgetSeconds = 600, [object]$Exception) throw [System.InvalidOperationException]::new('stand-in: this test set no stand-in for Wait-RdaNetworkRecovery') }
     $Namespace = 'RdaTestStuckAz{0}' -f [string]([guid]::NewGuid().ToString('N'))
     $Source = @'
@@ -287,6 +289,7 @@ AfterAll {
     if ($null -ne $script:StuckModule) { Remove-Module -ModuleInfo $script:StuckModule -Force -ErrorAction SilentlyContinue }
     Remove-Item -Path 'Function:\Get-AzContext', 'Function:\Get-RdaAzShapedFn' -ErrorAction SilentlyContinue
     if (-not $IsWindows -and $null -ne $script:ModuleDirectory) { Remove-Item -LiteralPath $script:ModuleDirectory -Recurse -Force -ErrorAction SilentlyContinue }
+    if ($null -ne $script:RealWait) { Set-Item -Path 'function:global:Wait-RdaNetworkRecovery' -Value $script:RealWait }
     $Global:RdaNetworkDown = $false
 }
 
