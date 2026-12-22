@@ -58,7 +58,10 @@ BeforeAll {
     $script:ModuleRoot = Join-Path $TestDrive 'modules'
     $FakeModuleDir = Join-Path $script:ModuleRoot 'Az.Monitor'
     New-Item -ItemType Directory -Path $FakeModuleDir -Force | Out-Null
-    Set-Content -LiteralPath (Join-Path $FakeModuleDir 'Az.Monitor.psm1') -Encoding utf8 -Value @'
+    # The module runs in other runspaces, so it gets its own copy of the helper
+    # that keeps a status on PowerShell 7.0 too (Helpers/StatusHttpException.ps1).
+    $StatusHelper = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Helpers/StatusHttpException.ps1') -Raw
+    Set-Content -LiteralPath (Join-Path $FakeModuleDir 'Az.Monitor.psm1') -Encoding utf8 -Value ($StatusHelper + @'
 function Get-AzMetric
 {
     [CmdletBinding()]
@@ -100,10 +103,10 @@ function Get-AzMetric
     switch ($(if ($Names.Count -gt 1) { $env:RDA_TEST_METRIC_MULTI_ERROR } else { '' }))
     {
         'BadRequest' { throw "Operation returned an invalid status code 'BadRequest'" }
-        'Status400' { throw [System.Net.Http.HttpRequestException]::new('The request was rejected.', $null, [System.Net.HttpStatusCode]::BadRequest) }
-        'Status400With429' { throw [System.Net.Http.HttpRequestException]::new('Metric is not supported for resource 7f3a4290-1c2d-4e5f-8a9b-0c1d2e3f4a5b.', $null, [System.Net.HttpStatusCode]::BadRequest) }
-        'Status500Wrapping400' { throw [System.Net.Http.HttpRequestException]::new('The server failed.', [System.Net.Http.HttpRequestException]::new('The request was rejected.', $null, [System.Net.HttpStatusCode]::BadRequest), [System.Net.HttpStatusCode]::InternalServerError) }
-        'Status500Wrapping503' { throw [System.Net.Http.HttpRequestException]::new('The server failed.', [System.Net.Http.HttpRequestException]::new('The service is unavailable.', $null, [System.Net.HttpStatusCode]::ServiceUnavailable), [System.Net.HttpStatusCode]::InternalServerError) }
+        'Status400' { throw (New-TestStatusHttpException -Message 'The request was rejected.' -Status BadRequest) }
+        'Status400With429' { throw (New-TestStatusHttpException -Message 'Metric is not supported for resource 7f3a4290-1c2d-4e5f-8a9b-0c1d2e3f4a5b.' -Status BadRequest) }
+        'Status500Wrapping400' { throw (New-TestStatusHttpException -Message 'The server failed.' -Status InternalServerError -Inner (New-TestStatusHttpException -Message 'The request was rejected.' -Status BadRequest)) }
+        'Status500Wrapping503' { throw (New-TestStatusHttpException -Message 'The server failed.' -Status InternalServerError -Inner (New-TestStatusHttpException -Message 'The service is unavailable.' -Status ServiceUnavailable)) }
         'ServerError' { throw "Operation returned an invalid status code 'InternalServerError'" }
         'Throttled' { throw "Operation returned an invalid status code 'TooManyRequests'" }
         'NotFound' { throw "Operation returned an invalid status code 'NotFound'" }
@@ -117,12 +120,12 @@ function Get-AzMetric
         # A 404 as Get-AzMetric reports it, with the status phrase only in the message.
         'NotFound' { throw "Operation returned an invalid status code 'NotFound'" }
         # A 404 that carries the status code but names no status in its message.
-        'Status404' { throw [System.Net.Http.HttpRequestException]::new('The resource was not found.', $null, [System.Net.HttpStatusCode]::NotFound) }
+        'Status404' { throw (New-TestStatusHttpException -Message 'The resource was not found.' -Status NotFound) }
         # A 404 whose message also holds text the loose throttle match would meet ('429').
         'NotFoundWith429Text' { throw "Operation returned an invalid status code 'NotFound' for request 4291" }
         # A 5xx that quotes a 404, and a 5xx that wraps one: the status code decides, so both keep their retries.
-        'Status503WithNotFoundText' { throw [System.Net.Http.HttpRequestException]::new("upstream: Operation returned an invalid status code 'NotFound'", $null, [System.Net.HttpStatusCode]::ServiceUnavailable) }
-        'Status500Wrapping404' { throw [System.Net.Http.HttpRequestException]::new('The server failed.', [System.Net.Http.HttpRequestException]::new('gone', $null, [System.Net.HttpStatusCode]::NotFound), [System.Net.HttpStatusCode]::InternalServerError) }
+        'Status503WithNotFoundText' { throw (New-TestStatusHttpException -Message "upstream: Operation returned an invalid status code 'NotFound'" -Status ServiceUnavailable) }
+        'Status500Wrapping404' { throw (New-TestStatusHttpException -Message 'The server failed.' -Status InternalServerError -Inner (New-TestStatusHttpException -Message 'gone' -Status NotFound)) }
     }
 
     $Omitted = @($env:RDA_TEST_METRIC_OMIT -split ';' | Where-Object { $_ })
@@ -179,7 +182,7 @@ function Get-AzMetric
     }
 }
 Export-ModuleMember -Function Get-AzMetric
-'@
+'@)
 
     $script:OriginalModulePath = $env:PSModulePath
     $script:OriginalDebugLogFile = $Global:DebugLogFile

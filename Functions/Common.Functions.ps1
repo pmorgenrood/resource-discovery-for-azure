@@ -508,7 +508,7 @@ function Invoke-RoleCheckGet
             $Status = [int]$Response.StatusCode
             if ($Status -eq 408 -or $Status -eq 429 -or $Status -ge 500)
             {
-                throw [System.Net.Http.HttpRequestException]::new(('HTTP {0}' -f $Status), $null, [System.Net.HttpStatusCode]$Status)
+                throw (New-ConsumptionHttpException -Message ('HTTP {0}' -f $Status) -Status $Status)
             }
             $Response
         }
@@ -1364,9 +1364,34 @@ function Test-ConsumptionRowsHavePositiveQuantity
     return $false
 }
 
+# An HttpRequestException that carries an HTTP status on every PowerShell the
+# scripts accept (#Requires -Version 7.0). The constructor that takes a status
+# exists on .NET 5 and later only
+# (https://learn.microsoft.com/en-us/dotnet/api/system.net.http.httprequestexception.-ctor),
+# and so does the StatusCode property
+# (https://learn.microsoft.com/en-us/dotnet/api/system.net.http.httprequestexception.statuscode);
+# PowerShell 7.0 runs on .NET Core 3.1
+# (https://learn.microsoft.com/en-us/powershell/scripting/install/powershell-support-lifecycle).
+# There the message-only constructor is used, and the status is added as a
+# StatusCode note property of the same type (HttpStatusCode), so a reader of
+# StatusCode (PSObject.Properties['StatusCode']) finds it as on later versions.
+# Either way the status also goes into Data['RdaHttpStatus'], which
+# Get-ConsumptionErrorStatusCode reads.
+function New-ConsumptionHttpException
+{
+    param([string]$Message, [int]$Status)
+    $WithStatus = [System.Net.Http.HttpRequestException].GetConstructor([type[]]@([string], [System.Exception], [System.Nullable[System.Net.HttpStatusCode]]))
+    $Failure = if ($null -ne $WithStatus) { $WithStatus.Invoke(@($Message, $null, [System.Enum]::ToObject([System.Net.HttpStatusCode], $Status))) } else { [System.Net.Http.HttpRequestException]::new($Message) }
+    if ($null -eq $WithStatus) { $Failure | Add-Member -NotePropertyName StatusCode -NotePropertyValue ([System.Enum]::ToObject([System.Net.HttpStatusCode], $Status)) }
+    $Failure.Data['RdaHttpStatus'] = $Status
+    return $Failure
+}
+
 # Pure: the HTTP status carried by an exception or any inner exception
 # (Hyak/Rest exceptions expose .Response.StatusCode, HttpRequestException
-# exposes .StatusCode). Returns an [int] or $null when none is present.
+# exposes .StatusCode on .NET 5 and later, and New-ConsumptionHttpException
+# also puts it in Data['RdaHttpStatus']). Returns an [int] or $null when none is
+# present.
 function Global:Get-ConsumptionErrorStatusCode
 {
     param([object]$Exception)
@@ -1381,6 +1406,7 @@ function Global:Get-ConsumptionErrorStatusCode
         $Candidates = @(
             $(if ($null -ne $Response -and $null -ne $Response.PSObject.Properties['StatusCode']) { $Response.StatusCode })
             $(if ($null -ne $Props['StatusCode']) { $Current.StatusCode })
+            $(if ($Current -is [System.Exception] -and $null -ne $Current.Data -and $Current.Data.Contains('RdaHttpStatus')) { $Current.Data['RdaHttpStatus'] })
         )
         foreach ($Candidate in $Candidates)
         {
@@ -1646,7 +1672,7 @@ function Get-SubscriptionResourceCounts
             $Status = [int]$Response.StatusCode
             if ($Status -lt 200 -or $Status -ge 300)
             {
-                throw [System.Net.Http.HttpRequestException]::new(('Resource Graph returned HTTP {0}' -f $Status), $null, [System.Net.HttpStatusCode]$Status)
+                throw (New-ConsumptionHttpException -Message ('Resource Graph returned HTTP {0}' -f $Status) -Status $Status)
             }
             $Response.Content | ConvertFrom-Json
         }
@@ -1744,7 +1770,7 @@ function Get-UsageAggregatesPage
         {
             Write-Verbose 'The usage API error answer was not JSON.'
         }
-        throw [System.Net.Http.HttpRequestException]::new($Reason, $null, [System.Net.HttpStatusCode]$Status)
+        throw (New-ConsumptionHttpException -Message $Reason -Status $Status)
     }
     $Body = [string]$Response.Content | ConvertFrom-Json -ErrorAction Stop
 

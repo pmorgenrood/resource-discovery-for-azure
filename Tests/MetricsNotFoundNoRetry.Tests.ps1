@@ -6,6 +6,7 @@
 
 BeforeAll {
     $Repo = Split-Path $PSScriptRoot -Parent
+    . (Join-Path $PSScriptRoot 'Helpers/StatusHttpException.ps1')
     $script:MetricsSrc = Get-Content -LiteralPath (Join-Path $Repo 'Extension/Metrics.ps1') -Raw
     $Tokens = $null; $Errors = $null
     $Ast = [System.Management.Automation.Language.Parser]::ParseInput($script:MetricsSrc, [ref]$Tokens, [ref]$Errors)
@@ -27,7 +28,7 @@ Describe 'Test-MetricNotFound' {
     }
 
     It 'matches a 404 status code with no status in the message' {
-        Test-MetricNotFound -Exception ([System.Net.Http.HttpRequestException]::new('gone', $null, [System.Net.HttpStatusCode]::NotFound)) | Should -BeTrue
+        Test-MetricNotFound -Exception (New-TestStatusHttpException -Message 'gone' -Status NotFound) | Should -BeTrue
     }
 
     It 'matches a 404 wrapped in another exception' {
@@ -48,20 +49,20 @@ Describe 'Test-MetricNotFound' {
     }
 
     It 'does not match a 5xx status code' {
-        Test-MetricNotFound -Exception ([System.Net.Http.HttpRequestException]::new('busy', $null, [System.Net.HttpStatusCode]::ServiceUnavailable)) | Should -BeFalse
+        Test-MetricNotFound -Exception (New-TestStatusHttpException -Message 'busy' -Status ServiceUnavailable) | Should -BeFalse
     }
 
     It 'lets a status code decide over 404 text: a 503 that quotes a 404 is not permanent' {
-        Test-MetricNotFound -Exception ([System.Net.Http.HttpRequestException]::new("upstream said: Operation returned an invalid status code 'NotFound'", $null, [System.Net.HttpStatusCode]::ServiceUnavailable)) | Should -BeFalse
+        Test-MetricNotFound -Exception (New-TestStatusHttpException -Message "upstream said: Operation returned an invalid status code 'NotFound'" -Status ServiceUnavailable) | Should -BeFalse
     }
 
     It 'reads the outermost status: a 500 that wraps a 404 is not permanent' {
-        $Inner = [System.Net.Http.HttpRequestException]::new('gone', $null, [System.Net.HttpStatusCode]::NotFound)
-        Test-MetricNotFound -Exception ([System.Net.Http.HttpRequestException]::new('The server failed.', $Inner, [System.Net.HttpStatusCode]::InternalServerError)) | Should -BeFalse
+        $Inner = New-TestStatusHttpException -Message 'gone' -Status NotFound
+        Test-MetricNotFound -Exception (New-TestStatusHttpException -Message 'The server failed.' -Status InternalServerError -Inner $Inner) | Should -BeFalse
     }
 
     It 'reads the status of a wrapped exception when the outer one carries none' {
-        $Inner = [System.Net.Http.HttpRequestException]::new('gone', $null, [System.Net.HttpStatusCode]::NotFound)
+        $Inner = New-TestStatusHttpException -Message 'gone' -Status NotFound
         Test-MetricNotFound -Exception ([System.Exception]::new('The request failed.', $Inner)) | Should -BeTrue
     }
 
@@ -72,7 +73,7 @@ Describe 'Test-MetricNotFound' {
     }
 
     It 'reads the exception''s own status when its response has no status value (<Code>)' -ForEach @(@{ Code = 'NotFound'; Message = 'The request failed.'; Want = $true }, @{ Code = 'ServiceUnavailable'; Message = "upstream: Operation returned an invalid status code 'NotFound'"; Want = $false }) {
-        $Ex = [System.Net.Http.HttpRequestException]::new($Message, $null, [System.Net.HttpStatusCode]$Code)
+        $Ex = New-TestStatusHttpException -Message $Message -Status $Code
         $Ex | Add-Member -NotePropertyName Response -NotePropertyValue ([PSCustomObject]@{ StatusCode = $null })
         Test-MetricNotFound -Exception $Ex | Should -Be $Want
     }
@@ -100,12 +101,12 @@ Describe 'Test-MetricNotFound' {
     It 'reads the newer SDK form only when no exception carries a status: a 503 with it keeps its retries (<Label>)' -ForEach @(@{ Label = 'error code in the body'; Body = $true }, @{ Label = 'error code in the message'; Body = $false }) {
         if ($Body)
         {
-            $Ex = [System.Net.Http.HttpRequestException]::new('busy', $null, [System.Net.HttpStatusCode]::ServiceUnavailable)
+            $Ex = New-TestStatusHttpException -Message 'busy' -Status ServiceUnavailable
             $Ex | Add-Member -NotePropertyName Body -NotePropertyValue ([PSCustomObject]@{ Code = 'ResourceNotFound' })
         }
         else
         {
-            $Ex = [System.Net.Http.HttpRequestException]::new("[ResourceNotFound] : The Resource 'x' was not found.", $null, [System.Net.HttpStatusCode]::ServiceUnavailable)
+            $Ex = New-TestStatusHttpException -Message "[ResourceNotFound] : The Resource 'x' was not found." -Status ServiceUnavailable
         }
         Test-MetricNotFound -Exception $Ex | Should -BeFalse
     }
@@ -113,7 +114,7 @@ Describe 'Test-MetricNotFound' {
 
 Describe 'Test-MetricBadRequest on the shared status helper' {
     It 'reads the exception''s own status when its response has no status value (<Code>)' -ForEach @(@{ Code = 'BadRequest'; Want = $true }, @{ Code = 'ServiceUnavailable'; Want = $false }) {
-        $Ex = [System.Net.Http.HttpRequestException]::new('The request failed.', $null, [System.Net.HttpStatusCode]$Code)
+        $Ex = New-TestStatusHttpException -Message 'The request failed.' -Status $Code
         $Ex | Add-Member -NotePropertyName Response -NotePropertyValue ([PSCustomObject]@{ StatusCode = $null })
         Test-MetricBadRequest -Exception $Ex | Should -Be $Want
     }
