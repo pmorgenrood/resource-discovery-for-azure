@@ -58,7 +58,7 @@ BeforeDiscovery {
         }
     }
     # Every text of the scripts that says how to change "the same command" and puts -Resume in.
-    $Lines = @(foreach ($Relative in 'Run-AllSubscriptions.ps1', 'Functions/RunAllSubscriptions.Functions.ps1', 'Services/Compute/AVDUsers.ps1')
+    $Lines = @(foreach ($Relative in 'Run-AllSubscriptions.ps1', 'Functions/RunAllSubscriptions.Functions.ps1', 'Functions/Common.Functions.ps1', 'Services/Compute/AVDUsers.ps1')
         {
             $Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root $Relative), [ref]$null, [ref]$null)
             foreach ($Node in $Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.StringConstantExpressionAst] -or $N -is [System.Management.Automation.Language.ExpandableStringExpressionAst] }, $true))
@@ -223,8 +223,8 @@ AfterAll {
 }
 
 Describe 'The lines of the scripts that tell a run to go on with -Resume' {
-    It 'are the twenty-one the scripts hold (a line added or taken away is added or taken away here)' -ForEach @(@{ Found = $script:LineCount }) {
-        $Found | Should -Be 21
+    It 'are the twenty-six the scripts hold (a line added or taken away is added or taken away here)' -ForEach @(@{ Found = $script:LineCount }) {
+        $Found | Should -Be 26
     }
 
     It 'types to a command with -Resume once, in a run started with <Mode>: <Where>' -ForEach $script:Cases {
