@@ -5203,7 +5203,7 @@ if ($null -ne $OuterZipFile -and (Test-Path -LiteralPath $OuterZipFile))
             -Concurrency $ConcurrencyLimit -ConcurrencySource $ConcurrencySrc `
             -CommandSettings $RetryCommandSettings `
             -WorkLeft:(($FailedSubscriptions.Count -gt 0) -or ($NotAttemptedSubscriptions.Count -gt 0) -or ($SignInStopSubscriptions.Count -gt 0) -or ($RetryOwedCount -gt 0) -or ($NotCollected.Count -gt 0) -or ($ZipOwedIds.Count -gt 0) -or ($MissingReportCount -gt 0)) `
-            -NotListedOnly:((@($RetryNotListed).Count -gt 0) -and (@($RetryNotListed).Count -eq $RetryOwedCount) -and ($FailedSubscriptions.Count -eq 0) -and ($NotAttemptedSubscriptions.Count -eq 0) -and ($NotCollected.Count -eq 0) -and ($ZipOwedIds.Count -eq 0) -and ($MissingReportCount -eq 0)) `
+            -NotListedOnly:((@($RetryNotListed).Count -gt 0) -and (@($RetryNotListed).Count -eq $RetryOwedCount) -and ($FailedSubscriptions.Count -eq 0) -and ($NotAttemptedSubscriptions.Count -eq 0) -and ($SignInStopSubscriptions.Count -eq 0) -and ($NotCollected.Count -eq 0) -and ($ZipOwedIds.Count -eq 0) -and ($MissingReportCount -eq 0)) `
             -ExitCodeLines $ExitCodeLines `
             -FreshOnly:$ContinueUnsafe `
             -Obfuscated:$Obfuscate
