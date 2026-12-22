@@ -507,6 +507,26 @@ function Get-AzAccessToken
         $Second.ExitCode | Should -Be 0 -Because $Second.Why
     }
 
+    # A host where .NET runs in globalization-invariant mode (some slim containers) can make no culture but the
+    # invariant one: a sort given -Culture 'en-US' throws.
+    # https://learn.microsoft.com/en-us/dotnet/core/runtime-config/globalization#invariant-mode
+    It 'names the subscription it did not start under Sign-In Ran Out on a host in .NET globalization-invariant mode, with no error' {
+        $CaseHome = New-CaseHome
+        $Subs = New-Subs 3
+        $Ids = @($Subs | ForEach-Object { $_.Id })
+        $Saved = $env:DOTNET_SYSTEM_GLOBALIZATION_INVARIANT
+        try
+        {
+            $env:DOTNET_SYSTEM_GLOBALIZATION_INVARIANT = '1'
+            $Run = Invoke-Step -CaseHome $CaseHome -Subs $Subs -LostIds @($Ids[1])
+        }
+        finally { $env:DOTNET_SYSTEM_GLOBALIZATION_INVARIANT = $Saved }
+        @($Run.Text | Where-Object { $_ -like 'Sign-In Ran Out:*1 (Sub 3)*' }) | Should -HaveCount 1 -Because $Run.Why
+        $Run.ExitCode | Should -Be 2 -Because $Run.Why
+        # The text of the error .NET gives for a culture it cannot make.
+        $Run.Why | Should -Not -Match 'is an invalid culture identifier' -Because 'no sort may fail for want of a culture'
+    }
+
     It 'says at the end what fixes the sign-in also when the last subscription met it, for the cause it names' {
         $CaseHome = New-CaseHome
         $Subs = New-Subs 2
