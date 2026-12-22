@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 7.2
 <#
 .SYNOPSIS
     Gather the logs of a Run-AllSubscriptions.ps1 run, finished or stopped

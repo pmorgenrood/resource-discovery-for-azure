@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 7.2
 # =============================================================================
 # OfflineObfuscation.Functions.ps1
 #

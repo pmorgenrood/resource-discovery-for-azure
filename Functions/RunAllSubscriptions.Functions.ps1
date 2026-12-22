@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 7.2
 # =============================================================================
 # RunAllSubscriptions.Functions.ps1
 #
@@ -4281,7 +4281,7 @@ function Get-WrapperExitCodeSummary
 # resume state; a lock whose key clashes stops the other tenant's run, as any
 # lock does.
 # SHA256.Create() and ComputeHash, with the hex written byte by byte, run on
-# every PowerShell the scripts accept (#Requires -Version 7.0); SHA256.HashData
+# every PowerShell the scripts accept (#Requires -Version 7.2); SHA256.HashData
 # and Convert.ToHexString need .NET 5, which PowerShell 7.0 does not have.
 function Get-TenantFileKey
 {

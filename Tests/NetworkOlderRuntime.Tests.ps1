@@ -7,7 +7,7 @@
 #
 # WHY THIS TEST EXISTS
 # --------------------
-# The tool accepts PowerShell 7.0 and later (#Requires -Version 7.0). On .NET 8
+# The tool accepts PowerShell 7.2 and later (#Requires -Version 7.2). On .NET 8
 # (PowerShell 7.4) an answer cut off by a VPN reconnect carries
 # HttpRequestError.ResponseEnded, which waits for the network. .NET Core 3.1 to
 # .NET 7 (PowerShell 7.0 to 7.3) have no such code: the same cut is a plain

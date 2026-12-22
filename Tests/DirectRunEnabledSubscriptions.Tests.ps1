@@ -176,31 +176,34 @@ Describe 'A direct run with wrong arguments' {
     It 'checks PowerShell 7 first, before any other statement of the script' {
         $First = $script:RiAst.EndBlock.Statements[0]
         $First | Should -BeOfType ([System.Management.Automation.Language.IfStatementAst])
-        $First.Extent.Text | Should -BeLike '*$PSVersionTable.PSVersion.Major -lt 7*You must use PowerShell 7*exit 1*'
+        $First.Extent.Text | Should -BeLike '*$PSVersionTable.PSVersion.Major -lt 7*This tool needs PowerShell 7.2 or later*exit 1*'
     }
 
     It 'requires PowerShell 7, and stops with exit 1 before it (<Version>)' -ForEach @(
         @{ Version = '6.2'; Stops = $true }
         @{ Version = '5.1'; Stops = $true }
         @{ Version = '7.4'; Stops = $false }
+        @{ Version = '7.0'; Stops = $true }
+        @{ Version = '7.1'; Stops = $true }
+        @{ Version = '7.2'; Stops = $false }
     ) {
         # $PSVersionTable cannot be set, so the check reads a stand-in.
         $Body = $script:RiAst.EndBlock.Statements[0].Extent.Text
         $Body.Contains('$PSVersionTable.PSVersion.Major') | Should -BeTrue
-        $Body = $Body.Replace('$PSVersionTable.PSVersion.Major', '$FakeVersion.Major')
+        $Body = $Body.Replace('$PSVersionTable', '$FakeTable')
         $Script = Join-Path $TestDrive 'ps.ps1'
-        Set-Content -LiteralPath $Script -Value ("`$FakeVersion = [version]'$Version'`n" + $Body + "`n'NOT STOPPED'")
+        Set-Content -LiteralPath $Script -Value ("`$FakeTable = @{ PSVersion = [version]'$Version'; Platform = 'Unix'; OS = 'Linux' }`n" + $Body + "`n'NOT STOPPED'")
         $Pwsh = (Get-Process -Id $PID).Path
         $Out = @(& $Pwsh -NoProfile -NonInteractive -File $Script 6>&1 | ForEach-Object { [string]$_ })
         if ($Stops)
         {
             $LASTEXITCODE | Should -Be 1
-            $Out | Should -Contain 'You must use PowerShell 7 to run the inventory script.'
+            $Out | Should -Contain ('ERROR: This tool needs PowerShell 7.2 or later. This is PowerShell {0}. The run stopped before creating or writing any file (exit 1).' -f $Version)
             $Out | Should -Not -Contain 'NOT STOPPED'
         }
         else
         {
-            $Out | Should -Not -Contain 'You must use PowerShell 7 to run the inventory script.'
+            @($Out | Where-Object { $_ -like '*This tool needs PowerShell*' }).Count | Should -Be 0
             $Out | Should -Contain 'NOT STOPPED'
         }
     }

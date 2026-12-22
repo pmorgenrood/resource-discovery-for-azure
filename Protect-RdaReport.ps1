@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 7.2
 <#
 .SYNOPSIS
     Mask a finished plain (not -Obfuscate) report offline, the way a live

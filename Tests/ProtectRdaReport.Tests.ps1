@@ -1980,7 +1980,7 @@ Describe 'Protect-RdaReport.ps1 takes a consolidated zip, an unzipped one, and a
         $Wrapper = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:RepoRoot 'Run-AllSubscriptions.ps1'), [ref]$null, [ref]$null)
         $Body = @($Wrapper.EndBlock.Statements)
         $From = @(0..($Body.Count - 1) | Where-Object { $Body[$_].Extent.Text.StartsWith('$EarlyServiceNamed = ', [System.StringComparison]::Ordinal) })
-        $To = @(0..($Body.Count - 1) | Where-Object { $Body[$_] -is [System.Management.Automation.Language.IfStatementAst] -and $Body[$_].Clauses[0].Item1.Extent.Text -match 'PSVersion\.Major -lt 7' })
+        $To = @(0..($Body.Count - 1) | Where-Object { $Body[$_] -is [System.Management.Automation.Language.IfStatementAst] -and $Body[$_].Clauses[0].Item1.Extent.Text -ceq '$PSVersionTable.PSVersion.Major -lt 7' })
         $From.Count | Should -Be 1
         $To.Count | Should -Be 1
         $Checks = @($Body[$From[0]..($To[0] - 1)] | ForEach-Object { $_.Extent.Text }) -join "`n"
