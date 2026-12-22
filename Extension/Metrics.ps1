@@ -523,6 +523,17 @@ if ($Task -eq 'Processing' -or $Task -eq 'Estimate')
         {
             $Subscription = $SubLookup[$sqlDb.subscriptionId]
 
+            # The SKU fields of the row. Each is read only when the row has it, so
+            # that a caller's Set-StrictMode allows a row without it (the row of a
+            # database in an elastic pool can have an SKU and no
+            # properties.currentSku).
+            $Sku = if ($null -ne $sqlDb.PSObject.Properties['sku']) { $sqlDb.sku } else { $null }
+            $SkuTier = if ($null -ne $Sku -and $null -ne $Sku.PSObject.Properties['tier']) { [string]$Sku.tier } else { '' }
+            $SkuName = if ($null -ne $Sku -and $null -ne $Sku.PSObject.Properties['name']) { [string]$Sku.name } else { '' }
+            $DbProperties = if ($null -ne $sqlDb.PSObject.Properties['properties']) { $sqlDb.properties } else { $null }
+            $CurrentSku = if ($null -ne $DbProperties -and $null -ne $DbProperties.PSObject.Properties['currentSku']) { $DbProperties.currentSku } else { $null }
+            $CurrentTier = if ($null -ne $CurrentSku -and $null -ne $CurrentSku.PSObject.Properties['tier']) { [string]$CurrentSku.tier } else { '' }
+
             # A dedicated SQL pool (formerly SQL DW) is a database of the DataWarehouse
             # SKU tier, whose kind holds 'datawarehouse'. It has DWU metrics, and Azure
             # rejects the DTU, storage and log IO ones for it (BadRequest): the
@@ -559,7 +570,17 @@ if ($Task -eq 'Processing' -or $Task -eq 'Estimate')
             $MetricDefs.Add([RdaMetricDefinition]@{ MetricIndex = $MetricCountId++; MetricName = 'allocated_data_storage'; StartTime = $MetricTimeOneDay; EndTime = $MetricEndTime; Interval = '1.00:00:00'; Aggregation = 'Average'; Measure = 'Largest'; Id = $sqlDb.Id; SubName = $Subscription.Name; ResourceGroup = $sqlDb.ResourceGroup; Name = $sqlDb.Name; Location = $sqlDb.Location; Service = 'SQL Database'; Series = 'false' })
 
             $MetricDefs.Add([RdaMetricDefinition]@{ MetricIndex = $MetricCountId++; MetricName = 'storage'; StartTime = $MetricTimeOneDay; EndTime = $MetricEndTime; Interval = '1.00:00:00'; Aggregation = 'Maximum'; Measure = 'Largest'; Id = $sqlDb.Id; SubName = $Subscription.Name; ResourceGroup = $sqlDb.ResourceGroup; Name = $sqlDb.Name; Location = $sqlDb.Location; Service = 'SQL Database'; Series = 'false' })
-            $MetricDefs.Add([RdaMetricDefinition]@{ MetricIndex = $MetricCountId++; MetricName = 'storage_percent'; StartTime = $MetricTimeOneDay; EndTime = $MetricEndTime; Interval = '1.00:00:00'; Aggregation = 'Maximum'; Measure = 'Largest'; Id = $sqlDb.Id; SubName = $Subscription.Name; ResourceGroup = $sqlDb.ResourceGroup; Name = $sqlDb.Name; Location = $sqlDb.Location; Service = 'SQL Database'; Series = 'false' })
+
+            # A Hyperscale database has no storage_percent: the list cited above marks
+            # it "Not applicable to data warehouses or hyperscale databases", and Azure
+            # rejects it (BadRequest). Such a database is known by its SKU tier (its
+            # sku or its properties.currentSku) or by an SKU name that starts with HS_.
+            # Its storage and allocated_data_storage are asked as for any database.
+            $IsHyperscale = $SkuTier -eq 'Hyperscale' -or $CurrentTier -eq 'Hyperscale' -or $SkuName -like 'HS_*'
+            if (-not $IsHyperscale)
+            {
+                $MetricDefs.Add([RdaMetricDefinition]@{ MetricIndex = $MetricCountId++; MetricName = 'storage_percent'; StartTime = $MetricTimeOneDay; EndTime = $MetricEndTime; Interval = '1.00:00:00'; Aggregation = 'Maximum'; Measure = 'Largest'; Id = $sqlDb.Id; SubName = $Subscription.Name; ResourceGroup = $sqlDb.ResourceGroup; Name = $sqlDb.Name; Location = $sqlDb.Location; Service = 'SQL Database'; Series = 'false' })
+            }
 
             $MetricDefs.Add([RdaMetricDefinition]@{ MetricIndex = $MetricCountId++; MetricName = 'physical_data_read_percent'; StartTime = $MetricStartTime; EndTime = $MetricEndTime; Interval = '01:00:00'; Aggregation = 'Average'; Measure = 'Largest'; Id = $sqlDb.Id; SubName = $Subscription.Name; ResourceGroup = $sqlDb.ResourceGroup; Name = $sqlDb.Name; Location = $sqlDb.Location; Service = 'SQL Database'; Series = 'false' })
             $MetricDefs.Add([RdaMetricDefinition]@{ MetricIndex = $MetricCountId++; MetricName = 'log_write_percent'; StartTime = $MetricStartTime; EndTime = $MetricEndTime; Interval = '01:00:00'; Aggregation = 'Average'; Measure = 'Largest'; Id = $sqlDb.Id; SubName = $Subscription.Name; ResourceGroup = $sqlDb.ResourceGroup; Name = $sqlDb.Name; Location = $sqlDb.Location; Service = 'SQL Database'; Series = 'false' })
