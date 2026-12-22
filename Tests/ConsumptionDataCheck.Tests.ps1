@@ -1110,7 +1110,7 @@ Describe 'Resource group runs (-ResourceGroup)' {
         $Probe.PagesRead | Should -Be 2
         $Verdict = Get-ConsumptionCheckVerdict -Probe $Probe -ResourceCount 2 -ResourceGroup 'RG-ONE'
         $Verdict.Outcome | Should -Be 'Pass'
-        $Verdict.Detail | Should -Be "usage values found for resource group 'RG-ONE' (2 row(s) read over 2 page(s))"
+        $Verdict.Detail | Should -Be "usage values found for resource group 'RG-ONE' (2 row(s) read over 2 page(s): the check stops at its first page with usage; the consumption phase reads every page)"
     }
 
     It 'counts the resource group''s resources only, and exempts it when Resource Graph has none there' {
