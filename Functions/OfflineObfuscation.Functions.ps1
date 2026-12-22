@@ -1351,8 +1351,12 @@ function ConvertFrom-RdaDiagnosticsText
     return $Out
 }
 
-# Every line Get-WrapperExitCodeSummary writes, but a stream's (which holds numbers; the
-# reader matches it by its form): each cause on or off, with no other reason and with
+# Every line Get-WrapperExitCodeSummary writes, but the five that hold a number (a stream's,
+# the count of subscriptions a -ResumeFailedOnly run did not collect, the count of retry-list
+# subscriptions whose role check could not finish, the count of those the listing does not
+# show, and the count of subscriptions the role check skipped as not readable in a run that
+# ends 0; the reader matches those by their form): each cause on or off (a per-stream state file
+# the merge could not move aside too), with no other reason and with
 # every reason the wrapper gives ($ExitTwoReasons in Run-AllSubscriptions.ps1, read from
 # its code). A reason's line does not depend on the others, so this is every line.
 function Get-RdaExitCodeLineSet
@@ -1368,14 +1372,14 @@ function Get-RdaExitCodeLineSet
     $MetricsKind = [pscustomobject]@{ Name = 'entry'; Id = 'm'; Complete = $false }
     $SizesKind = [pscustomobject]@{ Name = 'entry'; Id = 's'; Complete = $false; Source = 'VmSizes' }
     $EntryKinds = @(, @($MetricsKind)) + @(, @($SizesKind)) + @(, @($MetricsKind, $SizesKind))
-    for ($Bits = 0; $Bits -lt 512; $Bits++)
+    for ($Bits = 0; $Bits -lt 1024; $Bits++)
     {
-        $On = @(for ($Bit = 0; $Bit -lt 9; $Bit++) { ($Bits -band (1 -shl $Bit)) -ne 0 })
+        $On = @(for ($Bit = 0; $Bit -lt 10; $Bit++) { ($Bits -band (1 -shl $Bit)) -ne 0 })
         $Other = if ($On[7]) { $Reasons } else { @() }
         # The metrics cause names its banner by the kinds of entry: metrics, VM sizes or both.
         foreach ($Kinds in $EntryKinds)
         {
-            foreach ($L in @(Get-WrapperExitCodeSummary -AuthSkipped $On[0] -CollectorsFailed $On[1] -SubscriptionsFailed $On[2] -VerificationGap $On[3] -ReportMade $On[4] -ConsumptionFailed $On[5] -MetricsIncomplete $On[6] -OtherReasons $Other -MetricsEntries $Kinds -NetworkStopped $On[8])) { [void]$Set.Add([string]$L) }
+            foreach ($L in @(Get-WrapperExitCodeSummary -AuthSkipped $On[0] -CollectorsFailed $On[1] -SubscriptionsFailed $On[2] -VerificationGap $On[3] -ReportMade $On[4] -ConsumptionFailed $On[5] -MetricsIncomplete $On[6] -OtherReasons $Other -MetricsEntries $Kinds -NetworkStopped $On[8] -StateFileNotMoved $On[9])) { [void]$Set.Add([string]$L) }
         }
     }
     $script:RdaExitCodeLineSet = $Set
@@ -1427,6 +1431,7 @@ function ConvertFrom-RdaRunSummaryText
         'Metrics incomplete subscriptions (detail):'                                                                     = 'Health Metrics incomplete subs'
         'VM sizes incomplete subscriptions (detail):'                                                                    = 'Health VM sizes incomplete subs'
         'Consumption failed subscriptions (detail):'                                                                     = 'Health Consumption failed subs'
+        'Not Listed (detail):'                                                                                           = 'Not Listed'
     }
     # The heads an earlier build wrote for the same lists (case for case), read as the heads above, so the
     # bundle of a run of that build can still be masked.
@@ -1650,6 +1655,7 @@ function ConvertFrom-RdaRunSummaryText
         $N = [int]$Counts[$Detail[$H]]
         if ($N -gt 0 -and (-not $DetailListed.ContainsKey($H) -or $DetailListed[$H] -lt $N)) { throw 'the run summary is cut off: a detail list holds fewer entries than its count' }
     }
+    if ($DetailListed.ContainsKey('Not Listed (detail):') -and [int]$Counts['Not Listed'] -eq 0) { throw 'the run summary is cut off: a detail list has no count line' }
     if ($Coverage.Count -gt 1)
     {
         $Stated = [int]($Coverage[1] -replace '^(\d+) .*$', '$1')
@@ -1673,7 +1679,14 @@ function ConvertFrom-RdaRunSummaryText
         while ($HealthEnd -lt @($Lines).Count -and $Lines[$HealthEnd] -ne '') { $HealthEnd++ }
         if ($HealthEnd + 1 -lt @($Lines).Count -and $Lines[$HealthEnd + 1] -ceq $GuideHead) { $GuideAt = $HealthEnd + 1 }
     }
-    if ($GuideAt -ge 0)
+    # The guide of a run whose only open item is a Not Listed entry names no command (Get-RunSummaryLogContent
+    # -NotListedOnly); its line is written again from that switch below and must read the same.
+    if ($GuideAt -ge 0 -and $GuideAt + 1 -lt @($Lines).Count -and ([string]$Lines[$GuideAt + 1]).StartsWith('  Not Listed only: ', [System.StringComparison]::Ordinal))
+    {
+        $A.NotListedOnly = [switch]::Present
+        $A.WorkLeft = [switch]::Present
+    }
+    elseif ($GuideAt -ge 0)
     {
         if ($GuideAt -lt 1 -or $Lines[$GuideAt - 1] -ne '' -or $GuideAt + 1 -ge @($Lines).Count) { throw 'the guide of the run summary is not as the run writes it' }
         # A -Service run's commands carry its collector names, each quoted (Get-WrapperRunCommand); a collector
@@ -1724,7 +1737,11 @@ function ConvertFrom-RdaRunSummaryText
             while ($At -lt @($Lines).Count -and $Lines[$At] -ne '')
             {
                 $Text = [string]$Lines[$At]
-                if (-not $Text.StartsWith('  ') -or -not ($Known.Contains($Text.Substring(2)) -or $Text.Substring(2) -cmatch '^Exit code 2: the summary of stream \d+ (?:is missing|could not be read); its \d+ subscription\(s\) are not confirmed; (?:check the consolidated zip for their reports|no consolidated zip was made)\.\z'))
+                # Five lines hold a number and are matched by their form: a stream's, the count of
+                # subscriptions a -ResumeFailedOnly run did not collect, the count whose role check
+                # gave no clear answer, the count the listing does not show, and the count skipped
+                # as not readable in a run that ends 0.
+                if (-not $Text.StartsWith('  ') -or -not ($Known.Contains($Text.Substring(2)) -or $Text.Substring(2) -cmatch '^Exit code 2: the summary of stream \d+ (?:is missing|could not be read); its \d+ subscription\(s\) are not confirmed; (?:check the consolidated zip for their reports|no consolidated zip was made)\.\z' -or $Text.Substring(2) -cmatch '^Exit code 2: [1-9]\d* subscription\(s\) are not collected yet \(see Not Collected above\); this mode retries only the retry list\.\z' -or $Text.Substring(2) -cmatch '^Exit code 2: [1-9]\d* subscription\(s\) were not collected because their role check gave no clear answer \(see Pending Retries above\)\.\z' -or $Text.Substring(2) -cmatch '^Exit code 2: [1-9]\d* subscription\(s\) on the retry list are not in this run''s subscription listing \(see Not Listed above\)\.\z' -or $Text.Substring(2) -cmatch '^Exit code 0: completed; [1-9]\d* subscription\(s\) skipped as not readable \(listed above\)\.\z'))
                 {
                     throw 'the exit code section of the run summary is not as the run writes it'
                 }
@@ -1750,6 +1767,7 @@ function ConvertFrom-RdaRunSummaryText
     $A.RetryLimited = @(& $Count $Counts['Retry limit reached'] { param($i) [pscustomobject]@{ Name = 'entry'; Id = ('limit-{0}' -f $i); Attempts = 3; Reason = '' } })
     $A.MissingReports = @(& $Count $AtLimitMissing { param($i) [pscustomobject]@{ Name = 'entry'; Id = ('limit-{0}' -f $i) } })
     $A.MissingReportCount = [int]$Counts['Report missing'] + $AtLimitMissing
+    $A.RetryNotListed = @(& $Count $Counts['Not Listed'] $Plain)
     $A.ConsumptionRecordCount = [int]$Counts['Health Consumption records collected']
     $A.CollectorFailures = & $Count $Counts['Health Collector failures'] $Plain
     # The VM sizes count is written only when above 0 (a log without it has none).

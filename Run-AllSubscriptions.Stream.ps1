@@ -561,7 +561,7 @@ for ($i = 0; $i -lt $PairCount; $i++)
             # without some of its metrics or consumption, so the sub goes into
             # the retry list instead of the completed list. The write-ahead step
             # counted this run; only the reason is set.
-            Write-Stream ("{0} It stays in the retry list, so -Resume or -ResumeFailedOnly collects '{1}' again (after 3 failed runs in a row, only with -RetryLimitReached)." -f $IncompleteReason, $SubName) 'Yellow'
+            Write-Stream ("{0} It stays in the retry list, so the command this run names at its end collects '{1}' again (after 3 failed runs in a row, only with -RetryLimitReached)." -f $IncompleteReason, $SubName) 'Yellow'
             $IncompleteSubs += [pscustomobject]@{ Id = $SubId; Name = $SubName; Reason = $IncompleteReason }
             $Reports = @($Reports | Where-Object { $null -ne $_ -and [string]$_.Id -ne $SubId })
             $FailedAttempts = Set-FailedAttemptReason -Existing $FailedAttempts -Id $SubId -Name $SubName -Reason $IncompleteReason

@@ -341,9 +341,10 @@ sys.stdout.write('\nPTY-EXIT %s\n' % code)
     }
 
     function script:Get-InterruptedLine { param([string[]]$Text) @($Text | Where-Object { $_ -like ($script:Line + '*') }) }
+    # The line names -Resume, and the days of -ResumeMaxAgeDays (7, as these runs leave it).
     function script:Format-InterruptedLine
     {
-        'Interrupted (Ctrl+C) before all subscriptions were processed. The resume state is kept in {0}; to continue, run the same command again (without -Fresh), or with -Resume.' -f $script:Root
+        'Interrupted (Ctrl+C) before all subscriptions were processed. The resume state is kept in {0}; to continue, run the same command without -Fresh or -ResumeFailedOnly, with -Resume. A run with none of -Resume, -ResumeFailedOnly or -Fresh continues it only within {1} day(s) of when the unfinished run first started (-ResumeMaxAgeDays); after that it starts a new run, which collects everything this run covers again.' -f $script:Root, 7
     }
 
     # The next two runs after an interrupt: -Resume collects only Sub B and
@@ -415,6 +416,75 @@ Describe 'A run stopped by Ctrl+C before every subscription was processed' -Skip
         $Result.ExitCode | Should -Be 130 -Because ('a Ctrl+C while Sub B was collected. Output: {0}' -f ($Result.Text -join ' | '))
         script:Assert-Interrupted -Text $Result.Text -Because 'pwsh -File'
         script:Assert-NextTwoRuns -Streams $Streams
+    }
+
+    It 'a Ctrl+C on the first subscription, then -ResumeFailedOnly: it retries that one, names the other as not collected and ends with exit 2, and -Resume then collects the rest' {
+        # Sub A is held while it is collected, so Sub B is not reached and is on no retry list.
+        $Run1 = script:Start-Wrapper -Streams 1 -Hold 'sub-a'
+        $Deadline = (Get-Date).AddSeconds(120)
+        while ((Get-Date) -lt $Deadline -and -not $Run1.Process.HasExited -and (script:Get-Called -Prefix 'collecting') -notcontains 'sub-a') { Start-Sleep -Milliseconds 200 }
+        (script:Get-Called -Prefix 'collecting') | Should -Contain 'sub-a' -Because 'the stand-in is holding Sub A'
+        Start-Sleep -Seconds 1
+        & kill -s INT $Run1.Process.Id
+        $First = script:Wait-Run -Started $Run1 -TimeoutSeconds 120
+        $First.ExitCode | Should -Be 130 -Because ($First.Text -join ' | ')
+        script:Clear-Called
+
+        # The retry of the list: Sub A is collected, Sub B is on no list.
+        $Retry = script:Wait-Run -Started (script:Start-Run -Command @($script:Pwsh, '-NoLogo', '-NoProfile', '-NonInteractive', '-File', $script:Wrapper, '-TenantID', $script:Tenant, '-ParallelStreams', '1', '-SkipMetrics', '-SkipConsumption', '-ResumeFailedOnly')) -TimeoutSeconds 150
+        script:Get-Called -Prefix 'collected' | Should -Be @('sub-a') -Because ($Retry.Text -join ' | ')
+        $Retry.Text | Should -Contain 'Not Collected:           1 (Sub B) - no run has completed these and -ResumeFailedOnly retries only the retry list' -Because ($Retry.Text -join ' | ')
+        $Retry.ExitCode | Should -Be 2 -Because ($Retry.Text -join ' | ')
+        $Retry.Text | Should -Contain 'Exit code 2: 1 subscription(s) are not collected yet (see Not Collected above); this mode retries only the retry list.' -Because ($Retry.Text -join ' | ')
+        @($Retry.Text | Where-Object { $_ -match 'clean run' }) | Should -BeNullOrEmpty -Because ($Retry.Text -join ' | ')
+
+        # The run it names collects Sub B, carries the report of Sub A and ends clean.
+        script:Clear-Called
+        $Next = script:Invoke-Wrapper -Streams 1 -Resume
+        $Next.ExitCode | Should -Be 0 -Because ($Next.Text -join ' | ')
+        script:Get-Called -Prefix 'collected' | Should -Be @('sub-b') -Because 'Sub A was collected by the retry'
+    }
+
+    It 'a -ResumeFailedOnly run stopped by Ctrl+C, then the same -ResumeFailedOnly command again: it ends with exit 2 and names -Resume, which collects the rest' {
+        $FailedOnly = @($script:Pwsh, '-NoLogo', '-NoProfile', '-NonInteractive', '-File', $script:Wrapper, '-TenantID', $script:Tenant, '-ParallelStreams', '1', '-SkipMetrics', '-SkipConsumption', '-ResumeFailedOnly')
+        # Run 1 is stopped while Sub A is collected: Sub A is on the retry list, Sub B is on no list.
+        $Run1 = script:Start-Wrapper -Streams 1 -Hold 'sub-a'
+        $Deadline = (Get-Date).AddSeconds(120)
+        while ((Get-Date) -lt $Deadline -and -not $Run1.Process.HasExited -and (script:Get-Called -Prefix 'collecting') -notcontains 'sub-a') { Start-Sleep -Milliseconds 200 }
+        (script:Get-Called -Prefix 'collecting') | Should -Contain 'sub-a' -Because 'the stand-in is holding Sub A'
+        Start-Sleep -Seconds 1
+        & kill -s INT $Run1.Process.Id
+        $First = script:Wait-Run -Started $Run1 -TimeoutSeconds 120
+        $First.ExitCode | Should -Be 130 -Because ($First.Text -join ' | ')
+        script:Clear-Called
+
+        # The retry of the list is stopped the same way, on Sub A. Its line names the same command without
+        # -ResumeFailedOnly, with -Resume.
+        $Run2 = script:Start-Run -Hold 'sub-a' -Command $FailedOnly
+        $Deadline = (Get-Date).AddSeconds(120)
+        while ((Get-Date) -lt $Deadline -and -not $Run2.Process.HasExited -and (script:Get-Called -Prefix 'collecting') -notcontains 'sub-a') { Start-Sleep -Milliseconds 200 }
+        (script:Get-Called -Prefix 'collecting') | Should -Contain 'sub-a' -Because 'the stand-in is holding Sub A again'
+        Start-Sleep -Seconds 1
+        & kill -s INT $Run2.Process.Id
+        $Second = script:Wait-Run -Started $Run2 -TimeoutSeconds 120
+        $Second.ExitCode | Should -Be 130 -Because ($Second.Text -join ' | ')
+        script:Get-InterruptedLine -Text $Second.Text | Should -Be @(script:Format-InterruptedLine) -Because ($Second.Text -join ' | ')
+        script:Clear-Called
+
+        # The same -ResumeFailedOnly command again collects Sub A. Sub B is still on no list, so it is not a clean run, and it names -Resume.
+        $Again = script:Wait-Run -Started (script:Start-Run -Command $FailedOnly) -TimeoutSeconds 150
+        script:Get-Called -Prefix 'collected' | Should -Be @('sub-a') -Because ($Again.Text -join ' | ')
+        $Again.ExitCode | Should -Be 2 -Because ($Again.Text -join ' | ')
+        $Again.Text | Should -Contain 'Not Collected:           1 (Sub B) - no run has completed these and -ResumeFailedOnly retries only the retry list' -Because ($Again.Text -join ' | ')
+        $Again.Text | Should -Contain 'Run the same command without -ResumeFailedOnly, with -Resume, to collect them; it skips the subscriptions already completed, and one that is still without a read role is named and not collected.' -Because ($Again.Text -join ' | ')
+        $Again.Text | Should -Contain 'Exit code 2: 1 subscription(s) are not collected yet (see Not Collected above); this mode retries only the retry list.' -Because ($Again.Text -join ' | ')
+        @($Again.Text | Where-Object { $_ -match 'clean run' }) | Should -BeNullOrEmpty -Because ($Again.Text -join ' | ')
+
+        # The run it names collects Sub B and ends clean.
+        script:Clear-Called
+        $Next = script:Invoke-Wrapper -Streams 1 -Resume
+        $Next.ExitCode | Should -Be 0 -Because ($Next.Text -join ' | ')
+        script:Get-Called -Prefix 'collected' | Should -Be @('sub-b') -Because 'Sub A was collected by the retry'
     }
 
     It 'a second Ctrl+C, on a -Resume run with 2 streams, keeps what that run collected: the next -Resume collects only the rest' {

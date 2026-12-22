@@ -197,7 +197,7 @@ Describe '-ResumeFailedOnly after an interrupted run' {
         @($S.Failed) | Should -BeNullOrEmpty
         @($R.Text | Where-Object { $_ -like 'Resume state cleared*' }).Count | Should -Be 0
         @($R.Text | Where-Object { $_ -eq 'Not Collected:           1 (Sub C) - no run has completed these and -ResumeFailedOnly retries only the retry list' }).Count | Should -Be 1
-        @($R.Text | Where-Object { $_ -eq 'Re-run with -Resume to collect them; it skips the subscriptions already completed.' }).Count | Should -Be 1
+        @($R.Text | Where-Object { $_ -eq 'Run the same command without -ResumeFailedOnly, with -Resume, to collect them; it skips the subscriptions already completed, and one that is still without a read role is named and not collected.' }).Count | Should -Be 1
     }
 
     It 'the -Resume run after it skips the completed subscriptions, collects only the missing one, and clears the state' {
@@ -220,6 +220,17 @@ Describe '-ResumeFailedOnly after an interrupted run' {
         @($R.Text | Where-Object { $_ -like 'Subscriptions Failed:*Sub B*' }).Count | Should -Be 1
         @($R.Text | Where-Object { $_ -eq 'Run the same command again (without -Fresh), or with -Resume, to retry failed and any unprocessed subscriptions (without -Resume only before -ResumeMaxAgeDays; those past the retry limit only with -RetryLimitReached).' }).Count | Should -Be 1
         @($R.Text | Where-Object { $_ -like 'Re-run with -Resume to retry failed*' }).Count | Should -Be 0
+    }
+
+    It 'a failed subscription that is on the retry list, with none left out, still names -ResumeFailedOnly as a way on' {
+        $Global:RdaRfoFailIds = @('sub-b')
+        $R = script:Invoke-Run -Subs @($script:A, $script:B)
+        $S = script:Read-State -Path $script:State
+
+        @($S.Failed | ForEach-Object Id) | Should -Be @('sub-b')
+        @($R.Text | Where-Object { $_ -like 'Subscriptions Failed:*Sub B*' }).Count | Should -Be 1
+        @($R.Text | Where-Object { $_ -like 'Or re-run with -ResumeFailedOnly to retry ONLY the subscriptions on the retry list*' }).Count | Should -Be 1
+        @($R.Text | Where-Object { $_ -like 'Not -ResumeFailedOnly: *' }).Count | Should -Be 0
     }
 
     It 'a subscription still on the retry list is reported as failed, not as not collected' {
@@ -263,7 +274,7 @@ Describe '-ResumeFailedOnly with nothing on the retry list' {
         @($R.Text | Where-Object { $_ -eq 'ResumeFailedOnly: no failed subscriptions in resume state. Nothing to retry.' }).Count | Should -Be 1
         @($R.Text | Where-Object { $_ -eq 'Not Collected:           2 (Sub B, Sub C) - no run has completed these and -ResumeFailedOnly retries only the retry list' }).Count | Should -Be 1
         @($R.Text | Where-Object { $_ -eq ('Resume State:            {0} (kept)' -f $script:State) }).Count | Should -Be 1
-        @($R.Text | Where-Object { $_ -eq 'Re-run with -Resume to collect them; it skips the subscriptions already completed.' }).Count | Should -Be 1
+        @($R.Text | Where-Object { $_ -eq 'Run the same command without -ResumeFailedOnly, with -Resume, to collect them; it skips the subscriptions already completed, and one that is still without a read role is named and not collected.' }).Count | Should -Be 1
         @($S.Completed) | Should -Be @('sub-a')
     }
 

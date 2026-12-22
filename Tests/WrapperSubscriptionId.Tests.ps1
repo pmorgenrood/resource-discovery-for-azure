@@ -1093,7 +1093,7 @@ Describe 'Run-AllSubscriptions.ps1 -PreflightOnly reads the state a run would re
         $Run = script:Invoke-Wrapper -Arguments @('-ResumeFailedOnly', '-RetryLimitReached')
         $Run.ExitCode | Should -Be 2
         script:Get-Calls | Should -BeNullOrEmpty
-        @($Run.Text | Where-Object { $_ -like 'Re-run with -Resume to collect them*' }).Count | Should -Be 1 -Because 'the run names the run to go on with'
+        @($Run.Text | Where-Object { $_ -like 'Run the same command without -ResumeFailedOnly, with -Resume, to collect them*' }).Count | Should -Be 1 -Because 'the run names the run to go on with'
     }
 
     It 'says -RetryLimitReached changes nothing on a new -SubscriptionID run, for that one subscription' {
@@ -1130,7 +1130,7 @@ Describe 'Run-AllSubscriptions.ps1 -PreflightOnly reads the state a run would re
         $R.Text | Should -Contain 'Every check passed.'
         script:Get-RootSnapshot | Should -Be $Before
         $Run = script:Invoke-Wrapper -Arguments @('-ResumeFailedOnly') -Streams 2
-        $Run.ExitCode | Should -Be 0 -Because 'the file is moved aside, so the run goes on (#38); exit 1 only when it cannot be moved'
+        $Run.ExitCode | Should -Be 2 -Because 'the file is moved aside, so the run goes on (#38), and Sub A and Sub C are not collected yet; exit 1 only when it cannot be moved'
         @($Run.Text | Where-Object { $_ -like ('Resume state kept, but not a clean run: the per-stream state file {0} could not be read and was moved aside to *; its records were not used.' -f $Stream.Name) }).Count | Should -Be 1
         @($Run.Text | Where-Object { $_ -like 'Not Collected:*2 (Sub A, Sub C)*' }).Count | Should -Be 1 -Because 'what the moved-aside file listed is not used'
         Test-Path -LiteralPath $Stream.FullName | Should -BeFalse

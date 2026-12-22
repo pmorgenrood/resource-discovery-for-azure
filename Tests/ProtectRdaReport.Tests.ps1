@@ -1229,6 +1229,56 @@ Describe 'The run summary and the diagnostics log read back write what a -Obfusc
         { ConvertFrom-RdaRunSummaryText -Lines @($Plain -replace '^  Consumption sign-in skipped   : 2 subscription\(s\)$', '  Consumption sign-in skipped   : 2') } | Should -Throw '*not as the run writes it*'
     }
 
+    It 'Get-RunSummaryLogContent: reads back the exit 0 line of a run that skipped subscriptions as not readable, and refuses one that is not as the wrapper writes it' {
+        $Line = 'Exit code 0: completed; 2 subscription(s) skipped as not readable (listed above).'
+        $RunArgs = @{
+            InvocationParameters = [ordered]@{}
+            Version = '3.2.3'; StartTime = [datetime]'2026-11-13 08:00:00'; EndTime = [datetime]'2026-11-13 09:00:00'
+            Visible = 3; Eligible = 3; Processed = 3
+            ExitCodeLines = @(Get-WrapperExitCodeSummary -AuthSkipped $false -CollectorsFailed $false -NotReadableSkipped 2)
+        }
+        $Plain = @(Get-RunSummaryLogContent @RunArgs)
+        $ExitAt = [array]::IndexOf([string[]]$Plain, 'Exit code:')
+        $ExitAt | Should -BeGreaterThan 0
+        $Plain[$ExitAt + 1] | Should -BeExactly ('  ' + $Line)
+        $RunArgs.InvocationParameters['Obfuscate'] = [switch]::Present
+        $RunArgs.CommandSettings = Get-RetryCommandSettings -Settings (Get-RunDataSettings -Obfuscate $false -SkipMetrics $false -SkipConsumption $false -IncludeDisabled $false -IncludeNetworkResources $false) -DeviceLogin $false -SubscriptionID ''
+        $Expected = Get-RunSummaryLogContent @RunArgs -Obfuscated
+        $Back = (ConvertFrom-RdaRunSummaryText -Lines $Plain).Arguments
+        @($Back.ExitCodeLines).Count | Should -Be 1
+        $Back.ExitCodeLines[0] | Should -BeExactly $Line
+        $Again = Get-RunSummaryLogContent @Back -Obfuscated
+        @($Again | Where-Object { $_ -notlike 'Generated (UTC)*' }) | Should -Be @($Expected | Where-Object { $_ -notlike 'Generated (UTC)*' })
+        @($Again | Where-Object { $_ -ceq ('  ' + $Line) }).Count | Should -Be 1
+        # A count of 0 (the wrapper says clean run then), no count, or other words are refused.
+        foreach ($Odd in 'Exit code 0: completed; 0 subscription(s) skipped as not readable (listed above).', 'Exit code 0: completed; subscription(s) skipped as not readable (listed above).', 'Exit code 0: completed; 2 subscription(s) skipped as not readable (Sub A, Sub B).')
+        {
+            { ConvertFrom-RdaRunSummaryText -Lines @($Plain -creplace '^  Exit code 0: completed; .*$', ('  ' + $Odd)) } | Should -Throw '*exit code section*'
+        }
+    }
+
+    It 'Get-RunSummaryLogContent: reads back the exit 1 lines of a run whose per-stream state file could not be moved aside' {
+        $Lines = @(
+            'Exit code 1: a per-stream state file could not be moved aside (see the ERROR above); the rest of the run went as usual.'
+            'Exit code 1 takes priority over exit code 3, which this run also has: Metrics and/or Consumption were skipped for a sign-in problem.'
+        )
+        $RunArgs = @{
+            InvocationParameters = [ordered]@{}
+            Version = '3.2.3'; StartTime = [datetime]'2026-11-13 08:00:00'; EndTime = [datetime]'2026-11-13 09:00:00'
+            Visible = 3; Eligible = 3; Processed = 3
+            ExitCodeLines = @(Get-WrapperExitCodeSummary -AuthSkipped $true -CollectorsFailed $false -StateFileNotMoved $true)
+        }
+        @($RunArgs.ExitCodeLines) | Should -Be $Lines
+        $Plain = @(Get-RunSummaryLogContent @RunArgs)
+        $RunArgs.InvocationParameters['Obfuscate'] = [switch]::Present
+        $RunArgs.CommandSettings = Get-RetryCommandSettings -Settings (Get-RunDataSettings -Obfuscate $false -SkipMetrics $false -SkipConsumption $false -IncludeDisabled $false -IncludeNetworkResources $false) -DeviceLogin $false -SubscriptionID ''
+        $Expected = Get-RunSummaryLogContent @RunArgs -Obfuscated
+        $Back = (ConvertFrom-RdaRunSummaryText -Lines $Plain).Arguments
+        @($Back.ExitCodeLines) | Should -Be $Lines
+        $Again = Get-RunSummaryLogContent @Back -Obfuscated
+        @($Again | Where-Object { $_ -notlike 'Generated (UTC)*' }) | Should -Be @($Expected | Where-Object { $_ -notlike 'Generated (UTC)*' })
+    }
+
     It 'Get-RunSummaryLogContent: the plain log read back gives the -Obfuscated log of the same run' {
         $Without = @(
             [pscustomobject]@{ Name = 'Sub L'; Id = '00000000-0000-0000-0000-000000000002'; Kind = 'retry limit reached'; Reason = 'retry limit reached (failed 3 runs in a row; to try it again, start a new run with -Fresh)' }

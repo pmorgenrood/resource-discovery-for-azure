@@ -327,7 +327,7 @@ Describe 'A subscription whose report zip is missing' -Skip:$IsWindows {
             $Entries[0].Attempts | Should -Be $N -Because ('run {0}: one more failed run each time the zip is gone' -f $N)
         }
         $R4 = script:Invoke-Wrapper
-        $R4.Text | Should -Contain ('Not retried: {0} ({1}) failed 3 runs in a row; last reason: its report zip was written and was gone before the consolidated zip was built. A run that continues this one, with or without -Resume, does not collect it without -RetryLimitReached; to try it again, run the same command with -Resume -RetryLimitReached in place of -Fresh or -ResumeFailedOnly (it keeps what the unfinished run completed), or start a new run with -Fresh (it collects everything this run covers again).' -f $A.Name, $A.Id) -Because ($R4.Text -join "`n")
+        $R4.Text | Should -Contain ('Not retried: {0} ({1}) failed 3 runs in a row; last reason: its report zip was written and was gone before the consolidated zip was built. A run that continues this one, with or without -Resume, does not collect it without -RetryLimitReached; to try it again, run the same command without -Fresh or -ResumeFailedOnly, with -Resume and -RetryLimitReached (it keeps what the unfinished run completed), or start a new run with -Fresh (it collects everything this run covers again).' -f $A.Name, $A.Id) -Because ($R4.Text -join "`n")
         @($R4.Text | Where-Object { $_ -like 'Retry Limit Reached:*' }).Count | Should -Be 1 -Because ($R4.Text -join "`n")
         $R4.Text | Should -Not -Contain 'ERROR: Per-subscription output verification failed.' -Because ($R4.Text -join "`n")
         $R4.ExitCode | Should -Be 2 -Because ($R4.Text -join "`n")

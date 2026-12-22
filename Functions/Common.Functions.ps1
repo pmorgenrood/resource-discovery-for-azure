@@ -1112,7 +1112,8 @@ function Write-AccessPreflightReport
         [Parameter(Mandatory = $true)]$Decision,
         [Parameter(Mandatory = $true)][int]$ScopeCount,
         [string]$ResourceGroup,
-        [switch]$Resume
+        [switch]$Resume,
+        [switch]$ResumeFailedOnly
     )
     $ForResourceGroup = -not [string]::IsNullOrEmpty($ResourceGroup)
     $Inaccessible = @($Decision.Inaccessible)
@@ -1145,7 +1146,7 @@ function Write-AccessPreflightReport
 
     # The fix depends on why each subscription failed (Write-AccessRemedyLines).
     $Stopping = [bool]$Decision.ShouldBlock
-    $ReRun = if ($Resume -and $Stopping) { 'run -Resume again' } else { 're-run' }
+    $ReRun = if ($Resume -and $Stopping) { 'run -Resume again' } elseif ($ResumeFailedOnly -and -not $Stopping) { 'run the same command without -Fresh or -ResumeFailedOnly, with -Resume' } else { 're-run' }
     if ($Stopping)
     {
         $Lead = '  No subscription is readable. Stopping before any work.'
@@ -1187,9 +1188,11 @@ function Write-AccessPreflightReport
 # runs of ResourceInventory.ps1. Prints nothing when none was skipped.
 # -FreshCommand: a run that continues this one is not safe (the wrapper's
 # Get-ContinueUnsafe, with -Reason its reason), so the way named is that new run.
+# Else -ReRun: the way on, which the wrapper picks so the end of a run names
+# one command for a subscription (the one its other lines name for it).
 function Write-SkippedSubscriptionSummary
 {
-    param($Decision, [string]$FreshCommand = '', [string]$Reason = '')
+    param($Decision, [string]$FreshCommand = '', [string]$Reason = '', [string]$ReRun = 're-run')
     $Skipped = @(if ($null -ne $Decision) { @($Decision.Inaccessible) | Where-Object { $null -ne $_ } })
     if ($Skipped.Count -eq 0) { return }
     Write-Host ''
@@ -1199,8 +1202,8 @@ function Write-SkippedSubscriptionSummary
         $Label = if (-not [string]::IsNullOrEmpty([string]$Sub.Reason)) { [string]$Sub.Reason } else { 'not readable' }
         Write-Host ('  - {0} ({1}) - {2}' -f $Sub.Name, $Sub.Id, $Label) -ForegroundColor Yellow
     }
-    if ($FreshCommand) { Write-Host ('  To include them, fix the access as the start of the run says, then start a new run: {0}. It collects every subscription: {1}.' -f $FreshCommand, $Reason) -ForegroundColor Yellow }
-    else { Write-Host '  To include them, fix the access as the start of the run says, then re-run.' -ForegroundColor Yellow }
+    if ($FreshCommand) { Write-Host ('  To include them, fix the access as the start of the run says, then start a new run (not the run the start names): {0}. It collects every subscription: {1}.' -f $FreshCommand, $Reason) -ForegroundColor Yellow }
+    else { Write-Host ('  To include them, fix the access as the start of the run says, then {0}.' -f $ReRun) -ForegroundColor Yellow }
 }
 
 # Under the end-of-run "Pending Retries" line: the subscriptions on the retry
@@ -2066,13 +2069,14 @@ function Invoke-ConsumptionDataCheck
 # that has written its state, a run whose end is not known yet, or an early
 # stop with a state file on disk), the next run would continue that run and stop
 # on the changed setting, so it is a new run with -Fresh, which
-# -ResumeFailedOnly does not take. With no state file left, the setting alone.
+# -ResumeFailedOnly and -Resume do not take. With no state file left, the setting alone.
 # Every 'how to go on' line about a setting uses this, so each command it names
 # runs as stated.
 function Get-RunGoOnCommand
 {
     param([string]$Switches = '', [bool]$StateKept = $true, [bool]$ResumeFailedOnly)
     $With = if ($StateKept) { ('-Fresh ' + $Switches).Trim() } else { $Switches.Trim() }
+    if ($ResumeFailedOnly -and $StateKept) { return ('run the same command without -ResumeFailedOnly or -Resume, with {0}' -f $With) }
     if ($ResumeFailedOnly) { return ('run the same command without -ResumeFailedOnly, with {0}' -f $With) }
     if ($StateKept) { return ('start a new run with {0}' -f $With) }
     return ('re-run with {0}' -f $With)

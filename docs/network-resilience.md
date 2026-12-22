@@ -353,7 +353,20 @@ collects the whole scope again, since a direct run keeps no resume state:
 Do not use these after a network stop:
 
 - `-ResumeFailedOnly`: it retries only the retry list, so the `Not Collected`
-  subscriptions the run never reached are left out.
+  subscriptions the run never reached are left out. Such a run names them
+  under `Not Collected` again, keeps the resume state and ends with exit code
+  `2`; the same command without `-ResumeFailedOnly`, with `-Resume`, then collects them, and names and does not collect one that still has no read role. On its console the stopped
+  run does not name `-ResumeFailedOnly` as a way on while a subscription is
+  on no retry list: its `Pending Retries` lines say to run the same command
+  without `-Fresh` or `-ResumeFailedOnly`, with `-Resume`, and its
+  `Subscriptions Failed` lines say to run the same command again (without
+  `-Fresh`), or with `-Resume`, and not `-ResumeFailedOnly`. That includes a
+  subscription listed under `Subscriptions Failed` that its stream could not
+  save, so it is not on the retry list either. The `Which flag to use` guide
+  in `RunSummary.log` of the consolidated zip still lists the
+  `-ResumeFailedOnly` command for the retry list: after a network stop that
+  run leaves out the subscriptions the stopped run never reached and ends
+  with exit code `2`, as above.
 - `-Fresh`: it starts a new run and collects every subscription again, the
   completed ones included. The one exception: the run printed the `-Fresh`
   command itself, because a run that continues it is not safe, or because a

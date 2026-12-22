@@ -56,6 +56,25 @@ BeforeAll {
             "'NO EXIT CHANGE'")
     }
 
+    # The last lines of the run and its exit: the exit code and its lines, worked out where the
+    # wrapper works them out, then the stop, the lines and the exit rule above, in the wrapper's order.
+    $CodeAt = @($Top | Where-Object { $_.Extent.Text.StartsWith('$WrapperExitCode = Get-WrapperExitCode ') })
+    $LinesAt = @($Top | Where-Object { $_.Extent.Text.StartsWith('$ExitCodeLines = @(Get-WrapperExitCodeSummary ') })
+    $PrintAt = @($Top | Where-Object { $_ -is [System.Management.Automation.Language.ForEachStatementAst] -and $_.Condition.Extent.Text -eq '$ExitCodeLines' })
+    $script:LastLinesBlock = { throw 'Expected the exit code, its lines and the loop that prints them at the end of the wrapper.' }
+    if ($CodeAt.Count -eq 1 -and $LinesAt.Count -eq 1 -and $PrintAt.Count -eq 1 -and $Stop.Count -eq 1 -and $ExitRule.Count -eq 1)
+    {
+        $script:LastLinesBlock = [scriptblock]::Create(
+            "param(`$StreamStateNotMoved, `$AuthSkipped, `$ExitTwoReasons, `$OuterZipFile)`n" +
+            "`$CollectorsFailed = `$false; `$SubscriptionsFailed = `$false; `$UnreadableStreamSummaries = @(); `$ConsumptionIncomplete = `$false; `$MetricsIncompleteRun = `$false; `$NetworkStopKept = @(); `$NotReadableSkippedCount = 0; `$ResumeFailedOnly = `$false; `$ContinueUnsafe = `$false; `$FreshCommand = ''`n" +
+            $CodeAt[0].Extent.Text + "`n" +
+            $LinesAt[0].Extent.Text + "`n" +
+            $Stop[0].Extent.Text + "`n" +
+            $PrintAt[0].Extent.Text + "`n" +
+            ($ExitRule[0].Extent.Text -replace '\bexit 1\b', "throw 'EXIT 1'") + "`n" +
+            "'NO EXIT CHANGE'")
+    }
+
     # The end-of-run clean-up of the resume state.
     # Its condition is read from $ClearStateDue, which the wrapper sets above the clear, so that is lifted with it.
     $ClearDue = @($Top | Where-Object { $_.Extent.Text.StartsWith('$ClearStateDue = ') } | ForEach-Object { $_.Extent.Text }) -join "`n"
@@ -245,6 +264,43 @@ Describe 'The end of a run whose merge could not move a per-stream file aside' {
         $script:Lines.Clear()
         & $script:EndBlock @() 0 $false | Should -Be 'NO EXIT CHANGE'
         $script:Lines.Count | Should -Be 0
+    }
+}
+
+Describe 'The last exit code line of a run whose merge could not move a per-stream file aside' {
+    BeforeEach {
+        $script:Printed = [System.Collections.Generic.List[object]]::new()
+        Mock Write-Host { $script:Printed.Add([pscustomobject]@{ Text = [string]$Object; Color = [string]$ForegroundColor }) }
+        $script:NotMoved = @([pscustomobject]@{ Kind = 'Stream'; Name = '.resume-state-e3b98a4da31a-stream-2.json'; MovedTo = $null; Path = '/x/.resume-state-e3b98a4da31a-stream-2.json'; Problem = $null; Reason = 'denied'; NotMoved = $true; Unreadable = $true })
+        $script:Zip = Join-Path $TestDrive 'AllSubscriptions_ResourcesReport_x.zip'
+        Set-Content -LiteralPath $script:Zip -Value 'zip'
+        function script:Get-ExitLines { @($script:Printed | Where-Object { $_.Text -like 'Exit code *' }) }
+    }
+
+    It 'names exit 1, the code the run ends with, in its last line, not exit 0' {
+        { & $script:LastLinesBlock $script:NotMoved $false @() $script:Zip } | Should -Throw 'EXIT 1'
+        @($script:Printed)[-1].Text | Should -BeExactly 'Exit code 1: a per-stream state file could not be moved aside (see the ERROR above); the rest of the run went as usual.'
+        @($script:Printed)[-1].Color | Should -Be 'Yellow'
+        @(script:Get-ExitLines).Count | Should -Be 1
+    }
+
+    It 'names exit 1 first and then the exit 3 it hides' {
+        { & $script:LastLinesBlock $script:NotMoved $true @() $script:Zip } | Should -Throw 'EXIT 1'
+        @(script:Get-ExitLines | ForEach-Object Text) | Should -Be @(
+            'Exit code 1: a per-stream state file could not be moved aside (see the ERROR above); the rest of the run went as usual.'
+            'Exit code 1 takes priority over exit code 3, which this run also has: Metrics and/or Consumption were skipped for a sign-in problem.'
+        )
+    }
+
+    It 'keeps the lines of exit 2 when that is the code of the run' {
+        & $script:LastLinesBlock $script:NotMoved $false @('a per-stream resume state file is kept (named above)') $script:Zip | Should -Be 'NO EXIT CHANGE'
+        @(script:Get-ExitLines | ForEach-Object Text) | Should -Be @('Exit code 2: a per-stream resume state file is kept (named above).')
+    }
+
+    It 'says clean run in green, with no exit change, when every file was moved aside' {
+        & $script:LastLinesBlock @() $false @() $script:Zip | Should -Be 'NO EXIT CHANGE'
+        @($script:Printed)[-1].Text | Should -BeExactly 'Exit code 0: clean run, no failures of any kind.'
+        @($script:Printed)[-1].Color | Should -Be 'Green'
     }
 }
 

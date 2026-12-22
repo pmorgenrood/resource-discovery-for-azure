@@ -596,7 +596,8 @@ Describe 'The run''s exit code and stream summaries around a resume state that w
     }
 
     It 'ends with exit 2 while a resume state that could not be saved is still on disk' {
-        $script:Src | Should -Match ([regex]::Escape('if ((Test-Path -LiteralPath $ResumeStateFile -PathType Leaf) -and $ResumeStateSaveFailed) { $ExitTwoReasons += '))
+        $script:Src | Should -Match ([regex]::Escape('if ((Test-Path -LiteralPath $ResumeStateFile -PathType Leaf) -and $ResumeStateSaveFailed -and -not (& $ClearStateDue)) { $ExitTwoReasons += '))
+        $script:Src | Should -Match ([regex]::Escape('elseif ($ResumeStateSaveFailed)'))
         $script:Src | Should -Match ([regex]::Escape('if (& $ClearStateDue)'))
         $script:Src | Should -Match ([regex]::Escape('-ReportsMissing ($ExitTwoReasons.Count -gt 0)'))
     }
@@ -629,7 +630,8 @@ Describe 'The run''s exit code and stream summaries around a resume state that w
 
     It 'says the state was cleared at the end of a clean run only when its removal worked' {
         $script:Src | Should -Match ([regex]::Escape('$StateFilesLeft = @(Remove-ResumeStateFiles -StreamFiles $StreamFilesToRemove -StateFile $ResumeStateFile)'))
-        $script:Src | Should -Match ('if \(\$StateFilesLeft\.Count -eq 0 [^\r\n]*\)\r?\n\s*\{\r?\n\s*' + [regex]::Escape('Write-Host "Resume state cleared (clean run)." -ForegroundColor Green'))
+        # Both lines of a cleared state, the one of a run that skipped subscriptions as not readable first.
+        $script:Src | Should -Match ('if \(\$StateFilesLeft\.Count -eq 0 [^\r\n]*\)\r?\n\s*\{\r?\n\s*' + [regex]::Escape('if ($NotReadableSkippedCount -gt 0) { Write-Host (''Resume state cleared (completed; {0} subscription(s) skipped as not readable).'' -f $NotReadableSkippedCount) -ForegroundColor Green }') + '\r?\n\s*' + [regex]::Escape('else { Write-Host "Resume state cleared (clean run)." -ForegroundColor Green }'))
     }
 
     It 'removes the stream summaries by literal path' {
@@ -649,7 +651,27 @@ Describe '-ResumeFailedOnly with an empty retry list and a per-stream file it co
         $UnreadableStreamFiles = @('/x/.resume-state-e3b98a4da31a-stream-0.json')
         $ResumeStateFile = '/x/.resume-state-t.json'
         $null = $ResumeFailedOnly, $FailedAttempts, $UnreadableStreamFiles, $ResumeStateFile
-        { . ([scriptblock]::Create($Block[0].Extent.Text)) 6>$null } | Should -Throw 'Exit-Wrapper 2'
+        $script:Out = @()
+        { . ([scriptblock]::Create($Block[0].Extent.Text)) 6>&1 | ForEach-Object { $script:Out += [string]$_ } } | Should -Throw 'Exit-Wrapper 2'
+        # The last line these statements print says why the code is 2. (The exit of a run, which a stand-in
+        # replaces here, prints one more line after it: which file was moved aside.)
+        @($script:Out | Where-Object { $_ -like 'Exit code*' }) | Should -Be @('Exit code 2: 1 per-stream resume state file(s) could not be read, so the records they hold were not used.')
+        $script:Out[-1] | Should -Be 'Exit code 2: 1 per-stream resume state file(s) could not be read, so the records they hold were not used.'
+    }
+
+    It 'counts every file it could not read in its exit line' {
+        $Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path (Split-Path $PSScriptRoot -Parent) 'Run-AllSubscriptions.ps1'), [ref]$null, [ref]$null)
+        $Block = @($Ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -eq '$ResumeFailedOnly' -and $_.Extent.Text.Contains('Nothing to retry') })
+        $Block.Count | Should -Be 1
+        function Exit-Wrapper { param([int]$Code) throw ('Exit-Wrapper ' + $Code) }
+        $ResumeFailedOnly = $true
+        $FailedAttempts = @()
+        $UnreadableStreamFiles = @('/x/.resume-state-e3b98a4da31a-stream-0.json', '/x/.resume-state-e3b98a4da31a-stream-1.json')
+        $ResumeStateFile = '/x/.resume-state-t.json'
+        $null = $ResumeFailedOnly, $FailedAttempts, $UnreadableStreamFiles, $ResumeStateFile
+        $script:Out = @()
+        { . ([scriptblock]::Create($Block[0].Extent.Text)) 6>&1 | ForEach-Object { $script:Out += [string]$_ } } | Should -Throw 'Exit-Wrapper 2'
+        @($script:Out | Where-Object { $_ -like 'Exit code*' }) | Should -Be @('Exit code 2: 2 per-stream resume state file(s) could not be read, so the records they hold were not used.')
     }
 }
 

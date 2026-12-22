@@ -167,6 +167,10 @@ Describe 'The commands of the retry-limit summary' {
         $Lines += @(Get-RunReportCoverageLines -Coverage (Get-RunReportCoverage -Visible @($Limited) -RunIds @('sub-a') -InZipIds @() -RetryLimited $Limited))
         $Lines += @(Get-ConsumptionFailedAdvice -Entries @($script:Entry) -FailedAttempts @(& $script:Attempt 3) -TenantID $script:Tenant -Settings $One)
         $Lines += @(script:Get-HostLines { Write-MissingReportBanner -MissingReports @([pscustomobject]@{ Id = 'sub-a'; Name = 'Sub A' }) -MissingReportCount 1 -RetryLimited @(& $script:Attempt 3) -TenantID $script:Tenant -Settings $One })
+        # The banner's line for a missing report not past the limit, with the days after which a run without -Resume starts a new run.
+        $Kept = @(script:Get-HostLines { Write-MissingReportBanner -MissingReports @([pscustomobject]@{ Id = 'sub-a'; Name = 'Sub A' }) -MissingReportCount 1 -TenantID $script:Tenant -Settings $One -MaxAgeDays 7 })
+        @($Kept | Where-Object { $_ -like 'The resume state is kept. Run the same command without -Fresh or -ResumeFailedOnly, with -Resume: *' }).Count | Should -Be 1 -Because 'the line is among the texts checked'
+        $Lines += $Kept
         $Lines += @(Get-RunSummaryLogContent -RetryLimited $Limited -MissingReports @([pscustomobject]@{ Id = 'sub-a'; Name = 'Sub A' }) -MissingReportCount 1 -CommandSettings $One)
         @($Lines | Where-Object { $_ -match 'retry limit reached \(failed' }) | Should -Not -BeNullOrEmpty -Because 'the coverage reason is among the texts checked'
         @($Lines | Where-Object { $_ -match 'every subscription|completed subscriptions|some subscriptions|tenants' }) | Should -BeNullOrEmpty
@@ -387,7 +391,7 @@ Describe 'The ways on at the end of a run when a run that continues it is not sa
         $script:FreshSettings = script:New-Settings -On 'SkipMetrics'
         # A line names a way on that continues the run; the reason a new run is named (Get-FreshOnlyReason) names
         # -ResumeFailedOnly too, so it is taken out first.
-        $script:Wayless = { param([string[]]$Lines) @($Lines | Where-Object { $_.Replace((Get-FreshOnlyReason), '') -match '\./Run-AllSubscriptions\.ps1[^\n]* -Resume' -or $_ -match 'Run the same command again|run the same command again|-ResumeFailedOnly to retry|Re-run with -Resume' }) }
+        $script:Wayless = { param([string[]]$Lines) @($Lines | Where-Object { $_.Replace((Get-FreshOnlyReason), '') -match '\./Run-AllSubscriptions\.ps1[^\n]* -Resume' -or $_ -match 'Run the same command again|run the same command again|run the same command without -Fresh or -ResumeFailedOnly, with -Resume|-ResumeFailedOnly to retry|Re-run with -Resume' }) }
     }
 
     It 'is not safe when the records only stream summaries hold are in no file, or when the last save of a resume state file that is there failed' {
@@ -486,13 +490,14 @@ Describe 'The ways on at the end of a run when a run that continues it is not sa
         @([regex]::Matches($Wrapper, [regex]::Escape($Fresh))).Count | Should -Be 2 -Because 'Subscriptions Failed and Pending Retries each name it'
         $Wrapper | Should -Match ([regex]::Escape('if ($ContinueUnsafe)') + '\r?\n\s*\{\r?\n\s*' + [regex]::Escape($Fresh))
         $Wrapper | Should -Match ([regex]::Escape('if ($RoleCheckPending.Count -gt 0 -and -not $ContinueUnsafe)'))
-        $Wrapper | Should -Match ([regex]::Escape("-ReRun `$(if (`$ContinueUnsafe) { 'start a new run with -Fresh (below)' } else { 'run -ResumeFailedOnly' })"))
+        $Wrapper | Should -Match ([regex]::Escape("-ReRun `$(if (`$ContinueUnsafe) { 'start a new run with -Fresh (below)' } else { 'run the same command without -Fresh or -ResumeFailedOnly, with -Resume (below)' })"))
+        # Pending Retries names one of three ways: the new run, the run that continues this one while a subscription is on no retry list, else the retry of the list.
+        $Wrapper | Should -Match ([regex]::Escape(('if ($ContinueUnsafe) {{ {0} }}' -f $Fresh)) + '\r?\n(\s*#[^\n]*\n)*\s*' + [regex]::Escape('elseif ($OnNoRetryList) { Write-Host "Run the same command without -Fresh or -ResumeFailedOnly, with -Resume, to retry them and to collect the subscriptions under Not Collected below that are on no retry list; one that is still without a read role is named and not collected." -ForegroundColor Yellow }') + '\r?\n\s*' + [regex]::Escape('elseif ($RoleCheckPending.Count -gt 0) { Write-Host "Run the same command without -Fresh or -ResumeFailedOnly, with -Resume, to retry them."') + '[^\r\n]*\r?\n\s*' + [regex]::Escape('else { Write-Host "Re-run with -ResumeFailedOnly to retry them." -ForegroundColor Yellow }'))
         $Wrapper | Should -Match ([regex]::Escape('if ($ContinueUnsafe)') + '\r?\n\s*\{\r?\n\s*' + [regex]::Escape('Write-Host ("Not finished: -ResumeFailedOnly puts only the reports it collected into its consolidated zip, so the reports of {0} subscription(s) completed earlier in this run are not in it, and the resume state is kept. To get every report into one consolidated zip, start a new run ({1}):" -f $ZipOwedIds.Count, (Get-FreshOnlyReason)) -ForegroundColor Yellow') + '\r?\n\s*' + [regex]::Escape("Write-Host ('  ' + `$FreshCommand) -ForegroundColor Yellow"))
         foreach ($Pair in @(
                 , @('Write-Host ''  Re-authenticate (Connect-AzAccount) or pass -appid/-secret/-tenant, then start a new run with -Fresh.'' -ForegroundColor Yellow', 'Write-Host "  Re-authenticate (Connect-AzAccount) or pass -appid/-secret/-tenant, then re-run." -ForegroundColor Yellow')
                 , @('Write-Host ''  To retry, start a new run with -Fresh; investigate the error(s) above if they repeat.'' -ForegroundColor Yellow', 'Write-Host "  Re-run to retry, or investigate the error(s) above if they repeat." -ForegroundColor Yellow')
                 , @('Write-Host ("  Fix that, then start a new run: {0}. It collects every subscription: {1}." -f $FreshCommand, (Get-FreshOnlyReason)) -ForegroundColor Yellow', 'Write-Host ("  Fix that and run again, or delete the resume state files {0} in the inventory folder to start over with an empty retry list." -f (Get-ResumeStateFileNames -Scope $ResumeScope)) -ForegroundColor Yellow')
-                , @($Fresh, 'Write-Host "Re-run with -ResumeFailedOnly to retry them." -ForegroundColor Yellow')
                 , @('Write-Host ("Start a new run to collect them: {0}. It collects every subscription: {1}." -f $FreshCommand, (Get-FreshOnlyReason)) -ForegroundColor Yellow', 'Write-Host "Re-run with -Resume to collect any subscription of that stream that did not complete." -ForegroundColor Yellow')
                 , @('Write-Host ''Fix: run Connect-AzAccount (or pass -appid/-secret/-tenant), then start a new run with -Fresh.'' -ForegroundColor Red', 'Write-Host "Fix: run Connect-AzAccount (or pass -appid/-secret/-tenant), then re-run." -ForegroundColor Red')
                 , @('Write-Host ''To retry, start a new run with -Fresh; investigate the error(s) above if they repeat.'' -ForegroundColor Red', 'Write-Host "Re-run to retry, or investigate the error(s) above if they repeat." -ForegroundColor Red')
@@ -595,7 +600,7 @@ Describe 'The ways on at the end of a run when a run that continues it is not sa
         ($Fresh | Where-Object Id -EQ $Id['c']).Reason | Should -BeExactly 'completed earlier in the run; -ResumeFailedOnly does not carry its report, and a run that continues this one is not safe, so a new run with -Fresh collects it again'
         ($Fresh | Where-Object Id -EQ $Id['d']).Reason | Should -BeExactly 'not collected by this run (for example an interrupted run; a new run with -Fresh collects it)'
         foreach ($F in $Fresh) { $F.Reason | Should -Not -Match '-Resume\b|run the same command|puts it into a new consolidated zip|the next run' -Because $F.Reason }
-        ($Safe | Where-Object Id -EQ $Id['a']).Reason | Should -BeLike '*run the same command with -Resume -RetryLimitReached*'
+        ($Safe | Where-Object Id -EQ $Id['a']).Reason | Should -BeLike '*run the same command without -Fresh or -ResumeFailedOnly, with -Resume and -RetryLimitReached*'
         # The offline mask reads each kind back by its first words.
         . (Join-Path $script:RepoRoot 'Functions/OfflineObfuscation.Functions.ps1')
         $Lines = @(Get-RunSummaryLogContent -InvocationParameters ([ordered]@{ Fresh = [switch]::Present; SkipMetrics = [switch]::Present }) -Version '1.2.3' -Visible 4 -Eligible 4 -Processed 4 -CoverageLines @(Get-RunReportCoverageLines -Coverage (Get-RunReportCoverage @Args1 -FreshOnly)) -RetryLimited $Limited -MissingReports $Args1.MissingReports -MissingReportCount 1 -CommandSettings $script:FreshSettings -WorkLeft -FreshOnly)
@@ -605,7 +610,7 @@ Describe 'The ways on at the end of a run when a run that continues it is not sa
     It 'the role-check skip summary names the -Fresh command when given one, and re-run otherwise' {
         $Decision = [pscustomobject]@{ Inaccessible = @([pscustomobject]@{ Id = 'sub-a'; Name = 'Sub A'; State = 'NoAccess'; Reason = 'no read role' }) }
         $Lines = @(script:Get-HostLines { Write-SkippedSubscriptionSummary -Decision $Decision -FreshCommand $script:FreshCmd -Reason (Get-FreshOnlyReason) })
-        $Lines[-1] | Should -Be ('  To include them, fix the access as the start of the run says, then start a new run: {0}. It collects every subscription: {1}.' -f $script:FreshCmd, (Get-FreshOnlyReason))
+        $Lines[-1] | Should -Be ('  To include them, fix the access as the start of the run says, then start a new run (not the run the start names): {0}. It collects every subscription: {1}.' -f $script:FreshCmd, (Get-FreshOnlyReason))
         @(script:Get-HostLines { Write-SkippedSubscriptionSummary -Decision $Decision })[-1] | Should -Be '  To include them, fix the access as the start of the run says, then re-run.'
     }
 
