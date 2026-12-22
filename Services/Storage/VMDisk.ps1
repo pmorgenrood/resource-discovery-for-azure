@@ -19,13 +19,15 @@ if ($Task -eq 'Processing')
             $Timecreated = try { if ($null -ne $Timecreated) { [datetime]::Parse($Timecreated, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal').ToString("yyyy-MM-dd HH:mm") } else { 'Unknown' } } catch { 'Unknown' }
             $SKU = $disk.SKU
 
+            # The disk's owner (a VM, or a scale set's VM) by its whole id: the masked
+            # report writes that id's masked form, so both reports join a disk to its VM by id.
             $Obj = @{
                 'ID'                    = $disk.id;
                 'Subscription'          = $Sub1.Name;
                 'ResourceGroup'         = $disk.RESOURCEGROUP;
                 'Name'                  = $disk.NAME;
                 'State'                 = $Data.diskState;
-                'AssociatedResource'    = if (![string]::IsNullOrEmpty($disk.MANAGEDBY) -and $null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0) { if ($ResourceIdDictionary.ContainsKey($disk.MANAGEDBY)) { $ResourceIdDictionary[$disk.MANAGEDBY] } else { 'obfuscated' } } else { if (![string]::IsNullOrEmpty($disk.MANAGEDBY)) { $disk.MANAGEDBY.split('/')[8] } else { $null } };
+                'AssociatedResource'    = if (![string]::IsNullOrEmpty($disk.MANAGEDBY) -and $null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0) { if ($ResourceIdDictionary.ContainsKey($disk.MANAGEDBY)) { $ResourceIdDictionary[$disk.MANAGEDBY] } else { 'obfuscated' } } else { if (![string]::IsNullOrEmpty($disk.MANAGEDBY)) { $disk.MANAGEDBY } else { $null } };
                 'Location'              = $disk.LOCATION;
                 'SKU'                   = $SKU.Name;
                 'Tier'                  = $Data.Tier;

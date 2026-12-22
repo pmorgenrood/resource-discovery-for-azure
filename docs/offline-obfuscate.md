@@ -91,9 +91,13 @@ holds plain copies of the report, so delete it.
   written `obfuscated`, the value a `-Obfuscate` run writes for a resource it does not know. Where the
   run's Azure pull held that resource, the run would have written its token instead. The cases:
   - a field that names a resource by its name only, when the report holds no row of that name, or
-    several (a disk's VM, an availability set's VMs, a Machine Learning workspace's storage account,
-    key vault, insights or registry, a scale set's container cluster). One of these is read:
-    a disk's `AssociatedResource`, matched to its VM's id, so such a disk is not linked to its VM;
+    several (a Machine Learning workspace's storage account, key vault, insights or registry, a scale
+    set's container cluster; and a disk's VM and an availability set's VMs in a report of a build that
+    wrote their names). One of these is read: a disk's `AssociatedResource`, matched to its VM's id, so
+    such a disk is not linked to its VM;
+  - a disk's `AssociatedResource`, an availability set's `VirtualMachines` and a public IP's
+    `AssociatedResource`, which hold the linked resource's whole id: when the report holds no row of
+    that id (a scale set's VM, a NIC's IP configuration, a VM whose collector failed);
   - a Front Door's WAF policies, always (no report section holds them; the field is a label);
   - an id field that points at a resource the report holds no row of (a deleted disk, a resource of a
     type no collector reports). When the page of the plain report names the collector of that
