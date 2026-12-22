@@ -2978,12 +2978,15 @@ function ExecuteInventoryProcessing()
             # day means the pull ended early, and the subscription is recorded
             # INCOMPLETE below. A whole pull already holds every row reported in that
             # range, none of a day after $LastUsageDay, so the check never flags it.
+            # $CheckDone: the check read its last page and found no later usage, so
+            # a failure after it (the write of the Marketplace rows) is not the check's.
             $LastUsageDay = $null
             $LastDayText = $null
             $LastPageFull = $false
             $CheckFrom = $null
             $CheckPages = 0
             $LaterUsageFound = $false
+            $CheckDone = $false
 
             # How the Marketplace read ended (Get-MarketplaceConsumptionRows): a failed
             # read leaves this subscription's consumption incomplete, below. It is read
@@ -3091,6 +3094,7 @@ function ExecuteInventoryProcessing()
                         }
                         if (-not $MorePages)
                         {
+                            $CheckDone = $true
                             Write-Log -Message ("Consumption for {0}: the last usage page was full and had no next-page marker; the check of the days from {1} to {2} ({3} page(s)) found no usage after {4}, the last usage day read, so the pull is complete." -f $sub.Name, $CheckFrom.ToString('yyyy-MM-dd', $InvariantCulture), $ReportedEndTime.ToString('yyyy-MM-dd', $InvariantCulture), $CheckPages, $LastDayText) -Severity 'Info' -NoConsole -ToDebugLog
                         }
                         continue
@@ -3268,12 +3272,15 @@ function ExecuteInventoryProcessing()
             {
                 $ConsumptionFailedThisSub = $true
                 $StopReason = $_.Exception.Message
-                if ($null -ne $CheckFrom -and -not $LaterUsageFound)
+                # The check and $CutAdvice are named only when the check failed or found a
+                # cut; a failure after a check that found no later usage is named as it is.
+                $CheckFailed = $null -ne $CheckFrom -and -not $CheckDone
+                if ($CheckFailed -and -not $LaterUsageFound)
                 {
                     $StopReason = ("The usage pages may have ended early: a full page of {0} rows came with no next-page marker, and the check for usage after {1}, the last usage day read, failed: {2}" -f $FullPageRows, $LastDayText, $StopReason)
                 }
                 $ConsumptionFailureMessage = ("{0} (stopped at consumption page {1}, after {2} record(s); this subscription's consumption is INCOMPLETE)" -f $StopReason, $ConsumptionPageIndex, $ConsumptionRecordsThisSub)
-                if ($null -ne $CheckFrom) { $ConsumptionFailureMessage += ' ' + $CutAdvice }
+                if ($CheckFailed) { $ConsumptionFailureMessage += ' ' + $CutAdvice }
                 $ConsumptionFailureFacts = (Get-RdaErrorFacts $_)
                 Write-Log -Message ("Consumption query failed for {0}: {1}" -f $sub.Name, $ConsumptionFailureMessage) -Severity 'Warning'
             }

@@ -731,6 +731,40 @@ Describe 'Consumption phase (GetResorceConsumption in ResourceInventory.ps1)' {
         $Global:ConsumptionFailedSubs[0].RecordsCollected | Should -Be 1000
     }
 
+    It 'names the failed write of the Marketplace rows, not the check, when the check after a full page with Marketplace usage found no later usage' {
+        $script:ConsumptionWindow = Get-ConsumptionWindow -Now ([datetime]'2026-10-27T10:00:00')
+        # A full page whose first two rows are bare usage (no category) that a
+        # Marketplace row covers: they are left out of the page written.
+        $script:FullPage = New-DatedUsagePage -Count 1000 -FirstDay ([datetime]'2026-10-01') -LastDay ([datetime]'2026-10-03')
+        foreach ($Row in $script:FullPage.UsageAggregations[0, 1]) { $Row.Properties.MeterCategory = '' }
+        $script:CheckPage = New-DatedUsagePage -Count 3 -FirstDay ([datetime]'2026-10-02') -LastDay ([datetime]'2026-10-03')
+        Mock Get-MarketplaceConsumptionRows {
+            $Rows = [System.Collections.Generic.List[object]]::new()
+            foreach ($Index in 0, 1)
+            {
+                $Rows.Add([pscustomobject]@{ RawResourceId = ('/subscriptions/sub-a/resourceGroups/rg-one/providers/Microsoft.Network/networkSecurityGroups/nsg-{0}' -f $Index); MeterId = 'meter-1'; UsageDay = '2026-10-01' })
+            }
+            , $Rows
+        }
+        Mock Export-MarketplaceConsumption { throw 'stand-in: the consumption file could not be written (disk full)' }
+        Mock Get-UsageAggregates {
+            if ($ReportedStartTime -eq $script:ConsumptionWindow.Start) { return $script:FullPage }
+            $script:CheckPage
+        }
+        GetResorceConsumption
+        Should -Invoke Get-UsageAggregates -Times 2 -Exactly
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $NoConsole -and $ToDebugLog -and $Message -match 'found no usage after 2026-10-03, the last usage day read' }
+        Should -Invoke Export-MarketplaceConsumption -Times 1 -Exactly
+        @(Import-Csv -Path $Global:ConsumptionFileCsv).Count | Should -Be 998
+        @($Global:ConsumptionFailedSubs).Count | Should -Be 1
+        $Entry = $Global:ConsumptionFailedSubs[0]
+        $Entry.Complete | Should -BeFalse
+        $Entry.Message | Should -Match 'stand-in: the consumption file could not be written \(disk full\) \(stopped at consumption page 2, after 998 record\(s\); this subscription''s consumption is INCOMPLETE\)'
+        $Entry.Message | Should -Not -Match 'the check for usage after'
+        $Entry.Message | Should -Not -Match 'ended early'
+        $Entry.Message | Should -Not -Match 'fails 3 runs in a row'
+    }
+
     It 'collects a subscription whose last page is full when Azure has no usage after the last usage day read, with one check of the days after it' {
         $script:ConsumptionWindow = Get-ConsumptionWindow -Now ([datetime]'2026-10-27T10:00:00')
         $script:FullPage = New-DatedUsagePage -Count 1000 -FirstDay ([datetime]'2026-10-01') -LastDay ([datetime]'2026-10-03')
