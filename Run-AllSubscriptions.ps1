@@ -128,14 +128,14 @@ param (
     [string]$SubscriptionID,
 
     # Run only the checks a run makes before it collects, then stop: PowerShell
-    # 7 and the Az modules (with the same install offers), the Az.Accounts
-    # version, that Az.Accounts loads, the sign-in, that the tenant lists the
+    # 7.2 or later and the Az modules (with the same install offers), the
+    # Az.Accounts version, that Az.Accounts loads, the sign-in, that the tenant lists the
     # subscriptions (with -SubscriptionID: that one, and that it is Enabled
     # unless -IncludeDisabled), that no other run holds the tenant's run lock
     # and that the run could start from its resume state, and that the
     # signed-in identity can read them (with usage access unless
     # -SkipConsumption). Exits 0 after 'Every check passed', or 1 naming the
-    # check that failed (a setup check, PowerShell 7 to the Az.Accounts load,
+    # check that failed (a setup check, PowerShell 7.2 to the Az.Accounts load,
     # stops with its own message, as in a run). It writes no report, zip,
     # transcript, resume state or run lock, and creates nothing in the
     # inventory folder. After -SubscriptionID, so the positions of the

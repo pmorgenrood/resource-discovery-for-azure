@@ -11,7 +11,9 @@
 # line: PowerShell applies one before any line of the script runs, so that
 # message would never print, and Windows PowerShell 5.1 could not re-launch
 # the wrapper under PowerShell 7. Every other script and functions file states
-# the same minimum in its #Requires line, as the README does.
+# the same minimum in its #Requires line, as the README does, and so does each
+# sentence of the README and of the two scripts that says what PowerShell the
+# tool needs.
 #
 # $PSVersionTable cannot be replaced, so the cases lift each script's REAL
 # check from its parsed source, read the version from a stand-in table in its
@@ -76,6 +78,27 @@ Describe 'The PowerShell minimum' {
         $Lines.Count | Should -BeGreaterThan 0
         $Wrong = @($Lines | Where-Object { $_.Matches[0].Groups[1].Value -ne $script:Minimum } | ForEach-Object { '{0}: {1}' -f $_.Path, $_.Line })
         $Wrong | Should -BeNullOrEmpty
+    }
+
+    It 'is the version wherever the README or a script that starts a run says what PowerShell the tool needs' {
+        # "PowerShell 7 or later", "PowerShell 7 and the Az modules", "PowerShell
+        # 7 to the Az.Accounts load" and "needs PowerShell 7" each state the
+        # minimum. A script comment that runs on to the next line is read as one.
+        $Pattern = '(?i)PowerShell (7(?:\.\d+)?)(?= or later| or newer| or higher| and the | to the )|(?:requires|needs|need) PowerShell (7(?:\.\d+)?)'
+        $Said = @(
+            foreach ($Name in 'README.md', 'Run-AllSubscriptions.ps1', 'ResourceInventory.ps1')
+            {
+                $Text = [System.IO.File]::ReadAllText((Join-Path $script:Root $Name))
+                if ($Name -like '*.ps1') { $Text = $Text -replace '\r?\n[ \t]*#[ \t]*', ' ' }
+                foreach ($Match in [regex]::Matches($Text, $Pattern))
+                {
+                    $Version = if ($Match.Groups[1].Success) { $Match.Groups[1].Value } else { $Match.Groups[2].Value }
+                    [pscustomobject]@{ Said = ('{0}: {1}' -f $Name, $Text.Substring($Match.Index, [Math]::Min(60, $Text.Length - $Match.Index))); Version = $Version }
+                }
+            }
+        )
+        $Said.Count | Should -BeGreaterThan 0
+        @($Said | Where-Object { $_.Version -ne $script:Minimum } | ForEach-Object { $_.Said }) | Should -BeNullOrEmpty
     }
 
     It 'is checked by <_> with no #Requires line that would stop it first' -ForEach @('Run-AllSubscriptions.ps1', 'ResourceInventory.ps1') {
