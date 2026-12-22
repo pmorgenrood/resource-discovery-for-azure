@@ -179,6 +179,69 @@ param (
     [string]$ObfuscationDictionary
 )
 
+# This script runs with its own error preference, the PowerShell default. A
+# session, a profile or a calling script that sets $ErrorActionPreference to
+# 'Stop' would otherwise turn an error this script only shows into the end of
+# the script, before its own exit: no exit code of the run, and a process that
+# stays open when an Azure call given up earlier still waits. An -ErrorAction
+# typed on this script's own command line sets the same preference, so it has
+# no effect on this script's own errors either: the run's exit code says how
+# the run went.
+# shortcut: a script that dot-sources this one keeps this setting afterwards
+# (as with ResourceInventory.ps1); upgrade to setting the caller's value back
+# at each end of this script if a caller that dot-sources it needs its own.
+$ErrorActionPreference = 'Continue'
+# The same for a session whose $InformationPreference is 'Stop' or 'Inquire':
+# each line this script prints is an information record, so the first one
+# would end the script, or the session would ask before each line. Those two
+# values become 'Continue' here; any other value stays.
+if ($InformationPreference -in 'Stop', 'Inquire') { $InformationPreference = 'Continue' }
+# The progress bar of each subscription is a Write-Progress call: under a
+# session whose $ProgressPreference is 'Stop' the first one would end the
+# script before its own exit, and a call given up earlier would keep the
+# process open. Those two values become 'Continue' here too; any other value
+# stays. This sets the script's own value, which is the session's value when
+# the script is started with pwsh -File or dot-sourced in the session itself.
+# For this preference the step that builds the consolidated zip still meets
+# the session's value, as Compress-Archive is a function of a module. So:
+# started as ./Run-AllSubscriptions.ps1 at a prompt, with & or with
+# pwsh -Command, from a session that itself holds the setting, the run
+# collects every subscription, but under 'Stop', and under 'Inquire' in a
+# session that cannot ask, the consolidated zip is not built and the run ends
+# with exit code 2 (with pwsh -Command the pwsh process itself, when it ends,
+# can end with another code, such as 1 or 0, unless the command ends with
+# exit $LASTEXITCODE);
+# under 'Inquire' at a prompt the session asks at that step. Under 'Stop' the
+# error names ProgressPreference. The way out: start it with
+# pwsh -NoProfile -File, or take the setting out of the session.
+if ($ProgressPreference -in 'Stop', 'Inquire') { $ProgressPreference = 'Continue' }
+# And for a session's defaults ($PSDefaultParameterValues) of the four common
+# parameters that ForEach-Object -Parallel refuses (-ErrorAction,
+# -WarningAction, -InformationAction, -PipelineVariable): such a default ends
+# the access check with an error, and one for -ErrorAction also reaches each
+# command here that is not given -ErrorAction itself. This script takes its own
+# copy of the session's defaults without the entries for those four; the other
+# defaults stay. Which entries are for one of them: what follows the last
+# colon of an entry's key, without the spaces and quote marks around it, is
+# taken as a pattern for a parameter's name or short name, in any letter case
+# and for any command. An entry whose pattern fits one of the four is left out
+# whole, also when it fits other parameters too. A caller that runs this
+# script with & keeps its own table; a script that dot-sources this one keeps
+# the copy, as above.
+if ($PSDefaultParameterValues -is [System.Collections.IDictionary])
+{
+    $OwnDefaults = @{}
+    foreach ($DefaultKey in @($PSDefaultParameterValues.Keys))
+    {
+        $DefaultName = ([string]$DefaultKey) -replace '(?s)^.*:' -replace '^[\s''"\u2018-\u201E]+|[\s''"\u2018-\u201E]+$'
+        if (-not (@('ErrorAction', 'ea', 'WarningAction', 'wa', 'InformationAction', 'infa', 'PipelineVariable', 'pv') -like $DefaultName))
+        {
+            $OwnDefaults[$DefaultKey] = $PSDefaultParameterValues[$DefaultKey]
+        }
+    }
+    $PSDefaultParameterValues = $OwnDefaults
+}
+
 # ---------------------------------------------------------------------------
 # PowerShell 7 bootstrap. This MUST run before the dot-source below: the helper
 # files this script loads declare "#requires -Version 7.0", which Windows
@@ -870,8 +933,9 @@ if ($PreflightOnly)
         # errors are read as -WarningVariable and -ErrorVariable read them.
         $PfWarnings = [System.Collections.Generic.List[object]]::new()
         $PfErrors = [System.Collections.Generic.List[object]]::new()
+        $PfListFailed = $false
         $PfAll = try { @(Invoke-RdaBoundedAzCall -CommandName 'Get-AzSubscription' -Parameters @{ TenantId = $TenantID } -Warnings $PfWarnings -Errors $PfErrors -Activity 'the subscription list' | Where-Object { $null -ne $_ }) }
-        catch { $PfErrors.Add($_); @() }
+        catch { $PfListFailed = $true; $PfErrors.Add($_); @() }
         if (Test-RdaNetworkDown)
         {
             Write-Host (Get-RdaUpFrontNetworkStopLine) -ForegroundColor Red
@@ -880,7 +944,7 @@ if ($PreflightOnly)
         $PfProblems = @(@($PfWarnings) + @($PfErrors) | Where-Object { $_ } | ForEach-Object { [string]$_ })
         if ($PfAll.Count -eq 0)
         {
-            Write-Host ("ERROR: Get-AzSubscription returned no subscriptions for tenant {0}." -f $TenantID) -ForegroundColor Red
+            Write-Host ("ERROR: Get-AzSubscription {1} for tenant {0}." -f $TenantID, $(if ($PfListFailed) { 'failed' } else { 'returned no subscriptions' })) -ForegroundColor Red
             foreach ($Problem in $PfProblems) { Write-Host ("  - {0}" -f $Problem) -ForegroundColor Red }
             & $PreflightFailed 'the subscription list'
         }
@@ -1252,21 +1316,20 @@ catch
 # loud failure instead of a silent one.
 # Bounded, with the network wait (Invoke-RdaBoundedAzCall); its warnings and
 # errors are read as -WarningVariable and -ErrorVariable read them. An error that
-# ends the call ends the script; the errors the call went on past are written
-# with Write-Error.
+# ends the call stops the run through Exit-Wrapper, which ends a process that is
+# the tool's own even when a call given up earlier still waits (in a caller's
+# process the script ends and the process stays the caller's); the errors the
+# call went on past are written with Write-Error.
 $SubWarnings = [System.Collections.Generic.List[object]]::new()
 $SubErrors = [System.Collections.Generic.List[object]]::new()
 $AllSubscriptions = try { Invoke-RdaBoundedAzCall -CommandName 'Get-AzSubscription' -Parameters @{ TenantId = $TenantID } -Warnings $SubWarnings -Errors $SubErrors -Activity 'the subscription list' }
 catch
 {
     # The network wait gave up while the list was read: the run stops as at an
-    # up-front check. Any other error ends the script.
-    if (Test-RdaNetworkDown)
-    {
-        Write-Host (Get-RdaUpFrontNetworkStopLine) -ForegroundColor Red
-        Exit-Wrapper -Code 1
-    }
-    throw
+    # up-front check. Any other error stops the run with its cause.
+    if (Test-RdaNetworkDown) { Write-Host (Get-RdaUpFrontNetworkStopLine) -ForegroundColor Red }
+    else { Write-Host ("ERROR: Get-AzSubscription failed for tenant {0}: {1}" -f $TenantID, $_.Exception.Message) -ForegroundColor Red }
+    Exit-Wrapper -Code 1
 }
 foreach ($ListError in $SubErrors)
 {
@@ -3630,8 +3693,8 @@ else
         }
         catch
         {
+            # Kept; the run stops after the cleanup below, through Exit-Wrapper.
             $OrchestrationError = $_
-            throw
         }
         finally
         {
@@ -3691,6 +3754,19 @@ else
                 $FoldedRecordIds = @()
                 Exit-WrapperInterrupted -InventoryRoot $InventoryRoot -OwnsProcessExit $WrapperOwnsProcessExit
             }
+        }
+        # An error inside the orchestration stops the run with its cause, through
+        # Exit-Wrapper: an error left to end the script would leave the process
+        # open when a call given up earlier still waits.
+        if ($null -ne $OrchestrationError)
+        {
+            # As at a Ctrl+C (step 3 above): once the streams have started, the
+            # per-stream state files this run folded in at startup are not
+            # deleted on the way out, since the streams write what they collect
+            # into those same files.
+            if ($StreamsStarted) { $FoldedStreamFiles = @(); $FoldedRecordIds = @() }
+            Write-Host ("ERROR: The run stopped: {0}" -f $OrchestrationError.Exception.Message) -ForegroundColor Red
+            Exit-Wrapper -Code 1
         }
     }
 }
