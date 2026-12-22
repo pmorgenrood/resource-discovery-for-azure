@@ -297,6 +297,8 @@ Describe 'LoginSession on a direct run' {
         LoginSession 6>$null
 
         Should -Invoke -CommandName Read-Host -Times 1 -Exactly
+        # The line above the numbered tenant list.
+        @($script:LogLines | Where-Object { $_ -ceq 'Warning: Select the Azure Tenant ID that you want to connect: ' }).Count | Should -Be 1
         Should -Invoke -CommandName Connect-AzAccount -Times 1 -Exactly -Because 'never a second prompt in one run'
         @($Global:Subscriptions).Count | Should -Be 1
         $Global:Subscriptions[0].tenantId | Should -Be $Sorted[1]

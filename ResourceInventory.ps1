@@ -1263,7 +1263,7 @@ Function RunInventorySetup()
                 }
                 else
                 {
-                    Write-Log -Message ('Select the the Azure Tenant ID that you want to connect: ') -Severity 'Warning'
+                    Write-Log -Message ('Select the Azure Tenant ID that you want to connect: ') -Severity 'Warning'
 
                     $SequenceID = 1
                     foreach ($ListedTenant in $Tenants)
