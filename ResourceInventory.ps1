@@ -2690,8 +2690,22 @@ function ExecuteInventoryProcessing()
             # there, so each subscription starts with none.
             $UsageData = $null
 
+            # How the Marketplace read ended (Get-MarketplaceConsumptionRows): a failed
+            # read leaves this subscription's consumption incomplete, below. It is read
+            # before the usage pages, so a bare usage row of the same usage can be left
+            # out, and written after them.
+            $MarketplaceRead = @{}
+            $MarketplaceRows = @()
+            $MarketplaceUsageKeys = [System.Collections.Generic.HashSet[string]]::new()
+
             try
             {
+                $MarketplaceRows = Get-MarketplaceConsumptionRows -SubscriptionId $sub.Id -SubscriptionName $sub.Name -Start $ReportedStartTime -End $ReportedEndTime -Outcome $MarketplaceRead
+                foreach ($MarketplaceRow in $MarketplaceRows)
+                {
+                    $null = $MarketplaceUsageKeys.Add((Get-MarketplaceUsageKey -ResourceId $MarketplaceRow.RawResourceId -MeterId $MarketplaceRow.MeterId -Day $MarketplaceRow.UsageDay))
+                }
+
                 do
                 {
                     $ConsumptionPageIndex++
@@ -2802,6 +2816,12 @@ function ExecuteInventoryProcessing()
                             }
                         }
 
+                        if ($MarketplaceUsageKeys.Count -gt 0 -and [string]::IsNullOrEmpty($UsageDataExport[$Item].MeterCategory) -and
+                            $MarketplaceUsageKeys.Contains((Get-MarketplaceUsageKey -ResourceId $InstanceInfo.'Microsoft.Resources'.resourceUri -MeterId $UsageDataExport[$Item].MeterId -Day (Get-ConsumptionUsageDay -Value $UsageDataExport[$Item].UsageStartTime))))
+                        {
+                            continue
+                        }
+
                         # The clock value as Get-UsageAggregates returned it, no time-zone conversion.
                         $UsageRecord = $UsageDataExport[$Item]
                         # A row is written as Azure gave it, but the usage of a row with a
@@ -2875,7 +2895,7 @@ function ExecuteInventoryProcessing()
                         $NewUsageDataExport.Add($UsageDataExport[$Item]) | Out-Null
                     }
 
-                    $NewUsageDataExport | Select-Object InstanceData, MeterCategory, MeterId, MeterName, MeterRegion, MeterSubCategory, Quantity, Unit, UsageStartTime, UsageEndTime, ResourceId, ResourceLocation, ConsumptionMeter, ReservationId, ReservationOrderId | Export-Csv -LiteralPath $Global:ConsumptionFileCsv -Encoding utf8 -Append -NoTypeInformation
+                    $NewUsageDataExport | Select-Object InstanceData, MeterCategory, MeterId, MeterName, MeterRegion, MeterSubCategory, Quantity, Unit, UsageStartTime, UsageEndTime, ResourceId, ResourceLocation, ConsumptionMeter, ReservationId, ReservationOrderId, Tags, DeploymentSku | Export-Csv -LiteralPath $Global:ConsumptionFileCsv -Encoding utf8 -Append -NoTypeInformation
                     # Rows written to the consumption file: a -ResourceGroup run leaves out the
                     # other resource groups' rows, and a page that fails part-way writes none.
                     $ConsumptionRecordsThisSub += $NewUsageDataExport.Count
@@ -2890,6 +2910,8 @@ function ExecuteInventoryProcessing()
                         throw ("Read the limit of {0:N0} usage pages for one subscription; the usage API offered more, which were not read" -f $MaxPages)
                     }
                 } while ($MorePages)
+
+                $ConsumptionRecordsThisSub += Export-MarketplaceConsumption -Rows $MarketplaceRows
             }
             catch
             {
@@ -2897,6 +2919,16 @@ function ExecuteInventoryProcessing()
                 $ConsumptionFailureMessage = ("{0} (stopped at consumption page {1}, after {2} record(s); this subscription's consumption is INCOMPLETE)" -f $_.Exception.Message, $ConsumptionPageIndex, $ConsumptionRecordsThisSub)
                 $ConsumptionFailureFacts = (Get-RdaErrorFacts $_)
                 Write-Log -Message ("Consumption query failed for {0}: {1}" -f $sub.Name, $ConsumptionFailureMessage) -Severity 'Warning'
+            }
+            # The Marketplace usage of a failed read is missing from the file, so the
+            # subscription's consumption is incomplete, as after a failed usage page. A
+            # subscription whose offer has no Marketplace usage API ('Unsupported') is not.
+            if ($MarketplaceRead['Read'] -eq 'Failed')
+            {
+                $ConsumptionFailedThisSub = $true
+                $MarketplaceFailureMessage = ("Marketplace usage could not be read: {0} (this subscription's consumption is INCOMPLETE)" -f $MarketplaceRead['Message'])
+                $ConsumptionFailureMessage = if ([string]::IsNullOrEmpty($ConsumptionFailureMessage)) { $MarketplaceFailureMessage } else { '{0}; {1}' -f $ConsumptionFailureMessage, $MarketplaceFailureMessage }
+                if ([string]::IsNullOrEmpty($ConsumptionFailureFacts)) { $ConsumptionFailureFacts = [string]$MarketplaceRead['Facts'] }
             }
             # Named, not changed: the rows stay as Azure gave them (the offline mask writes them
             # the same way and names them too).
@@ -3333,7 +3365,7 @@ if ($ConsumptionCreated)
 
 if ($SkipConsumption.IsPresent -or !$ConsumptionCreated -or $ConsumptionEmpty)
 {
-    "InstanceData,MeterCategory,MeterId,MeterName,MeterRegion,MeterSubCategory,Quantity,Unit,UsageStartTime,UsageEndTime,ResourceId,ResourceLocation,ConsumptionMeter,ReservationId,ReservationOrderId" | Out-File -LiteralPath $Global:ConsumptionFileCsv -Encoding utf8
+    "InstanceData,MeterCategory,MeterId,MeterName,MeterRegion,MeterSubCategory,Quantity,Unit,UsageStartTime,UsageEndTime,ResourceId,ResourceLocation,ConsumptionMeter,ReservationId,ReservationOrderId,Tags,DeploymentSku" | Out-File -LiteralPath $Global:ConsumptionFileCsv -Encoding utf8
 }
 
 # Only JSON files named with this run's stamp go into the zip. With -OutputDirectory

@@ -78,6 +78,9 @@ Describe 'The consumption phase of a direct run over every subscription after ne
         Mock Get-AzContext { [pscustomobject]@{ Subscription = [pscustomobject]@{ Id = $script:LastContext } } }
         Mock Test-RdaAzureEndpoint { [pscustomobject]@{ Ok = $false; Status = $null; Failure = 'DNS failed' } }
         Mock Get-UsageAggregates { throw [System.Net.Http.HttpRequestException]::new('Name or service not known (management.azure.com:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound)) }
+        # No Marketplace usage: these cases are about the usage pages
+        # (MarketplaceRead.Tests.ps1 covers the Marketplace read).
+        Mock Get-MarketplaceConsumptionRows { , [System.Collections.Generic.List[object]]::new() }
     }
 
     AfterEach {
@@ -195,6 +198,8 @@ Describe 'A -RunAllSubs run whose subscription list does not hold its subscripti
         Mock Set-AzContext { [pscustomobject]@{ Subscription = [pscustomobject]@{ Id = $Subscription } } }
         Mock Get-AzContext { [pscustomobject]@{ Account = [pscustomobject]@{ Id = 'user' }; Tenant = [pscustomobject]@{ Id = 'tenant-a' }; Subscription = [pscustomobject]@{ Id = 'sub-x' } } }
         Mock Get-UsageAggregates { [pscustomobject]@{ UsageAggregations = @(); ContinuationToken = $null } }
+        # No Marketplace usage (MarketplaceRead.Tests.ps1 covers the Marketplace read).
+        Mock Get-MarketplaceConsumptionRows { , [System.Collections.Generic.List[object]]::new() }
         # The list times out, as a bounded Get-AzSubscription given up on its limit does.
         Mock Get-RdaTenantSubscriptions { if ($null -ne $Problems) { $Problems.Add('Get-AzSubscription did not answer within 120 s') }; @() }
     }

@@ -17,6 +17,10 @@
 # The hash is of the raw file bytes, with the platform's line end (Export-Csv
 # writes [Environment]::NewLine) made LF so one value fits every platform; a
 # line end other than the platform's fails the test.
+# The current function writes two more columns, Tags and DeploymentSku, which
+# only Marketplace rows fill (Get-MarketplaceConsumptionRows, mocked here to
+# return none). Each test checks that they end every line, empty on each usage
+# row, and takes them off before the compare and the hash.
 #
 # Offline: Azure is replaced by Pester mocks and made-up pages
 # (Helpers/ConsumptionTestPages.ps1). Placeholder ids and generic names only.
@@ -25,6 +29,8 @@
 BeforeAll {
     $script:RepoRoot = Split-Path $PSScriptRoot -Parent
     . (Join-Path $script:RepoRoot 'Functions/Common.Functions.ps1')
+    # The Marketplace helpers the loop calls for each subscription.
+    . (Join-Path $script:RepoRoot 'Functions/ResourceInventory.Functions.ps1')
     . (Join-Path $PSScriptRoot 'Helpers/ConsumptionTestPages.ps1')
     . (Join-Path $PSScriptRoot 'Helpers/ConsumptionRowLoop.Base.ps1')
 
@@ -104,6 +110,25 @@ BeforeAll {
         if ($Written) { $Bytes = [System.IO.File]::ReadAllBytes($Global:ConsumptionFileCsv) }
         $Text = [System.Text.Encoding]::UTF8.GetString($Bytes)
         $NewLine = [Environment]::NewLine
+        # Every line end is the platform's: no lone CR or LF of another kind.
+        $LineEndsOk = ($NewLine -eq "`n" -and -not $Text.Contains("`r")) -or ($NewLine -eq "`r`n" -and -not ($Text -replace "`r`n", '').Contains("`n") -and -not ($Text -replace "`r`n", '').Contains("`r"))
+        # The two Marketplace columns: the header names them last and every usage row
+        # ends with them empty (two bare cells). They are taken off, so the bytes
+        # left are the 15 columns the frozen loop wrote.
+        $NewColumnsOk = $true
+        if (-not $Base -and $Text.Length -gt 0)
+        {
+            $Lines = @($Text -split [regex]::Escape($NewLine))
+            for ($i = 0; $i -lt $Lines.Count; $i++)
+            {
+                if ($i -eq $Lines.Count - 1 -and $Lines[$i] -eq '') { continue }
+                $Suffix = if ($i -eq 0) { ',"Tags","DeploymentSku"' } else { ',,' }
+                if (-not $Lines[$i].EndsWith($Suffix, [System.StringComparison]::Ordinal)) { $NewColumnsOk = $false; continue }
+                $Lines[$i] = $Lines[$i].Substring(0, $Lines[$i].Length - $Suffix.Length)
+            }
+            $Text = $Lines -join $NewLine
+            $Bytes = [System.Text.Encoding]::UTF8.GetBytes($Text)
+        }
         $Lf = if ($NewLine -eq "`n") { $Text } else { $Text.Replace($NewLine, "`n") }
         $Hasher = [System.Security.Cryptography.SHA256]::Create()
         $Hash = [System.BitConverter]::ToString($Hasher.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Lf))).Replace('-', '')
@@ -114,8 +139,8 @@ BeforeAll {
             Text        = $Lf
             Hash        = $Hash
             Rows        = [math]::Max(0, $Lines.Count - 1)
-            # Every line end is the platform's: no lone CR or LF of another kind.
-            LineEndsOk  = ($NewLine -eq "`n" -and -not $Text.Contains("`r")) -or ($NewLine -eq "`r`n" -and -not ($Text -replace "`r`n", '').Contains("`n") -and -not ($Text -replace "`r`n", '').Contains("`r"))
+            LineEndsOk  = $LineEndsOk
+            NewColumnsOk = $NewColumnsOk
             Bom         = ($Bytes.Count -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF)
             Written     = $Written
             FailedSubs  = @($Global:ConsumptionFailedSubs).Count
@@ -136,6 +161,8 @@ Describe 'Billing row loop: the Consumption CSV byte for byte' {
             $script:Pages[$Index]
         }
         Mock Get-ObfuscatedResourceId { if ([string]::IsNullOrEmpty($ResourceId)) { '' } else { '/subscriptions/prod_s2/resourcegroups/prod_r2/providers/masked/prod_' + $ResourceId.Length } }
+        # No Marketplace usage: the pages are the only rows.
+        Mock Get-MarketplaceConsumptionRows { , [System.Collections.Generic.List[object]]::new() }
     }
 
     AfterEach {
@@ -154,6 +181,8 @@ Describe 'Billing row loop: the Consumption CSV byte for byte' {
         $Run.Rows | Should -Be $Rows
         $Run.Hash | Should -Be $Hash
         $Run.LineEndsOk | Should -BeTrue
+        # A source that the values are taken from again has no Marketplace columns.
+        if (-not $env:RDA_CONSUMPTION_TEST_SOURCE) { $Run.NewColumnsOk | Should -BeTrue }
     }
 
     It 'writes the same bytes as the frozen Add-Member loop, <Mode>, <Case>' -ForEach @(
@@ -180,6 +209,7 @@ Describe 'Billing row loop: the Consumption CSV byte for byte' {
         $Rows = if ($null -ne $Pick) { @(& $Pick) } else { @($script:Rows | Select-Object -First $Count) }
         $Old = Invoke-Phase -Mode $Mode -Base -Rows $Rows -PageSize $PageSize -Shape $Shape
         $New = Invoke-Phase -Mode $Mode -Rows $Rows -PageSize $PageSize -Shape $Shape
+        $New.NewColumnsOk | Should -BeTrue
         [System.Convert]::ToBase64String($New.Bytes) | Should -BeExactly ([System.Convert]::ToBase64String($Old.Bytes))
         $New.RecordCount | Should -Be $Old.RecordCount
         $New.FailedSubs | Should -Be $Old.FailedSubs
@@ -197,6 +227,7 @@ Describe 'Billing row loop: the Consumption CSV byte for byte' {
         @($Rows | Where-Object { $_.InstanceData -like ('*{0}*' -f $script:MissUri) }).Count | Should -Be 1
         $Old = Invoke-Phase -Mode Obfuscate -Base -Rows $Rows
         $New = Invoke-Phase -Mode Obfuscate -Rows $Rows
+        $New.NewColumnsOk | Should -BeTrue
         [System.Convert]::ToBase64String($New.Bytes) | Should -BeExactly ([System.Convert]::ToBase64String($Old.Bytes))
         Should -Invoke Get-ObfuscatedResourceId -ParameterFilter { $ResourceId -eq $script:MissUri.ToLowerInvariant() } -Times 2 -Exactly
         $Masked = '/subscriptions/prod_s2/resourcegroups/prod_r2/providers/masked/prod_' + $script:MissUri.Length

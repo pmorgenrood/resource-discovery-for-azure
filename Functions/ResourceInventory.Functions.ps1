@@ -1240,3 +1240,419 @@ function Compress-RdaReportArchive
         }
     }
 }
+
+# Get-UsageAggregates gives Marketplace usage at most as bare rows, with a meter ID
+# and no category, offer, plan or tags, so Claude and other partner models come
+# from the Microsoft.Consumption/marketplaces API. Claude consumption-unit records
+# name their model and token type only in their tags.
+function ConvertTo-MarketplaceConsumptionRow
+{
+    param(
+        [Parameter(Mandatory)] $Record,
+        [hashtable] $DeploymentSkus = @{},
+        [switch] $Obfuscate
+    )
+
+    $Properties = $Record.properties
+    if ([string]::IsNullOrWhiteSpace($Properties.meterId)) { return $null }
+
+    $Tags = [ordered]@{}
+    if ($null -ne $Record.tags)
+    {
+        foreach ($Tag in $Record.tags.psobject.Properties)
+        {
+            if (-not $Obfuscate.IsPresent -or $Tag.Name -in @('model', 'usage_type'))
+            {
+                $Tags[$Tag.Name] = [string]$Tag.Value
+            }
+        }
+    }
+
+    $ResourceId = [string]$Properties.instanceId
+    $DeploymentSku = ''
+    $Deployment = if ($null -ne $Record.tags) { $Record.tags.deployment } else { $null }
+    if (-not [string]::IsNullOrEmpty($ResourceId) -and -not [string]::IsNullOrEmpty($Deployment))
+    {
+        $Key = ('{0}/deployments/{1}' -f $ResourceId, $Deployment).ToLowerInvariant()
+        if ($DeploymentSkus.ContainsKey($Key)) { $DeploymentSku = $DeploymentSkus[$Key] }
+    }
+
+    $OfferName = [string]$Properties.offerName
+    $InstanceData = [PSCustomObject]@{
+        'Microsoft.Resources' = [PSCustomObject]@{
+            ResourceUri    = $ResourceId
+            Location       = ''
+            additionalInfo = [PSCustomObject]@{}
+        }
+    }
+
+    [PSCustomObject]@{
+        InstanceData       = $InstanceData | ConvertTo-Json -Compress -Depth 5
+        MeterCategory      = 'SaaS'
+        MeterId            = [string]$Properties.meterId
+        MeterName          = ('{0} - {1} - {2}' -f $OfferName, $Properties.planName, $Properties.meterId)
+        MeterRegion        = ''
+        MeterSubCategory   = $OfferName
+        Quantity           = $Properties.consumedQuantity
+        Unit               = [string]$Properties.unitOfMeasure
+        UsageStartTime     = $Properties.usageStart
+        UsageEndTime       = $Properties.usageEnd
+        ResourceId         = $ResourceId
+        ResourceLocation   = ''
+        ConsumptionMeter   = ''
+        ReservationId      = ''
+        ReservationOrderId = ''
+        Tags               = if ($Tags.Count -gt 0) { $Tags | ConvertTo-Json -Compress } else { '' }
+        DeploymentSku      = $DeploymentSku
+    }
+}
+
+# One GET of $Path through Invoke-AzRestMethod, on the Resource Manager endpoint
+# of the Azure context, with the time limit of its $TimeoutKind
+# (Invoke-RdaBoundedCommand). A network failure waits for Azure
+# (Wait-RdaNetworkRecovery) and sends the same GET again, at most 5 times and
+# without using an attempt; a GET that only ran out of its time limit waits so
+# once. An answer of 408, 429 or 5xx, and a failure with no answer that a retry
+# can change (Get-ConsumptionErrorKind), is asked again, at most $MaxAttempts
+# times in all: after the Retry-After Azure gives, waited in full from one
+# budget of $MaxRetryAfterSeconds, else after 2, 4, 8 s. Returns the last
+# answer, whatever its status: one outside 2xx once a retry cannot change it,
+# its retries are spent, or its Retry-After is more than the budget has left.
+# Throws a failure that brought no answer once it is not retried. Once the
+# network wait has given up in this run (Test-RdaNetworkDown), nothing is sent.
+function Invoke-ArmBoundedGet
+{
+    param(
+        [Parameter(Mandatory)] [string] $Path,
+        [ValidateSet('Graph', 'Consumption')] [string] $TimeoutKind = 'Graph',
+        [string] $Activity = 'an Azure call',
+        [int] $MaxAttempts = 4,
+        [int] $MaxRetryAfterSeconds = 600
+    )
+
+    $Attempt = 0
+    $NetworkWaits = 0
+    $TimeoutWaits = 0
+    $RetryAfterWaited = 0
+    while ($true)
+    {
+        if (Test-RdaNetworkDown) { throw [System.InvalidOperationException]::new('Not sent: Azure could not be reached for the whole network wait earlier in this run.') }
+        $Attempt++
+        $Response = $null
+        try
+        {
+            $Response = Invoke-RdaBoundedCommand -CommandName 'Invoke-AzRestMethod' -Parameters @{ Method = 'GET'; Path = $Path } -TimeoutSeconds (Get-RdaCallTimeoutSeconds -Kind $TimeoutKind)
+        }
+        catch
+        {
+            $Failure = $_.Exception
+            if (Test-RdaNetworkFailure -Exception $Failure)
+            {
+                $OwnTimeout = Test-RdaBoundedTimeout -Exception $Failure
+                if ($NetworkWaits -lt 5 -and -not ($OwnTimeout -and $TimeoutWaits -ge 1) -and (Wait-RdaNetworkRecovery -Activity $Activity -Exception $Failure))
+                {
+                    $NetworkWaits++
+                    if ($OwnTimeout) { $TimeoutWaits++ }
+                    $Attempt--
+                    continue
+                }
+                # Azure was not reachable for the whole wait: another try would wait out
+                # its time limit on the same lost network.
+                if (Test-RdaNetworkDown) { throw $Failure }
+            }
+            if ($Attempt -ge $MaxAttempts -or (Get-ConsumptionErrorKind -Exception $Failure) -ne 'Transient') { throw $Failure }
+            Start-Sleep -Seconds ([int][math]::Pow(2, $Attempt))
+            continue
+        }
+
+        $Status = [int]$Response.StatusCode
+        if (-not ($Status -eq 408 -or $Status -eq 429 -or $Status -ge 500) -or $Attempt -ge $MaxAttempts) { return $Response }
+        # Read only when there, so Set-StrictMode allows an answer without headers.
+        $RetryAfter = Get-AzGraphRetryAfterSeconds -Headers $(if ($null -ne $Response.PSObject.Properties['Headers']) { $Response.Headers })
+        if ($null -ne $RetryAfter)
+        {
+            # Azure does not serve a request sent before its Retry-After ends.
+            $Wait = [int][math]::Max([math]::Ceiling($RetryAfter), 1)
+            if ($RetryAfterWaited + $Wait -gt $MaxRetryAfterSeconds) { return $Response }
+            $RetryAfterWaited += $Wait
+        }
+        else
+        {
+            $Wait = [int][math]::Pow(2, $Attempt)
+        }
+        Start-Sleep -Seconds $Wait
+    }
+}
+
+# Every page of the Azure list at $Path ({ value; nextLink }), each one read by
+# Invoke-ArmBoundedGet. A 204 answer (no content) is a list with no items. Any
+# other answer than 200 or 204 throws an HttpRequestException that carries its
+# HTTP status, with the Azure error codes of its body in Data['RdaArmErrorCodes']
+# (Get-AzGraphErrorInfo). Only the path and query of nextLink are followed, on
+# the Resource Manager endpoint of the Azure context like every other call
+# here, so the token never goes to a host named in the answer. It throws on a
+# nextLink that is not an absolute http(s) URL with a path (one starting with
+# '//' names a host), on one that names a page already read (the list would
+# never end), and when the list offers more than $MaxPages pages.
+function Invoke-ArmGetAllPages
+{
+    param(
+        [Parameter(Mandatory)] [string] $Path,
+        [ValidateSet('Graph', 'Consumption')] [string] $TimeoutKind = 'Graph',
+        [string] $Activity = 'an Azure list',
+        [int] $MaxPages = 10000
+    )
+
+    $Records = [System.Collections.Generic.List[object]]::new()
+    $Asked = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $null = $Asked.Add($Path)
+    $Target = $Path
+    for ($Page = 1; $true; $Page++)
+    {
+        $Response = Invoke-ArmBoundedGet -Path $Target -TimeoutKind $TimeoutKind -Activity $Activity
+        $Status = [int]$Response.StatusCode
+        if ($Status -eq 204) { break }
+        if ($Status -ne 200)
+        {
+            $Failure = [System.Net.Http.HttpRequestException]::new(("GET {0} returned HTTP {1}: {2}" -f $Target, $Response.StatusCode, $Response.Content), $null, [System.Net.HttpStatusCode]$Status)
+            $Failure.Data['RdaArmErrorCodes'] = @((Get-AzGraphErrorInfo -Content ([string]$Response.Content)).Codes)
+            throw $Failure
+        }
+
+        $Body = $Response.Content | ConvertFrom-Json -Depth 50
+        foreach ($Item in @($Body.value)) { if ($null -ne $Item) { $Records.Add($Item) } }
+        # A last page has no nextLink; read it so Set-StrictMode allows that.
+        $Next = if ($null -ne $Body -and $null -ne $Body.PSObject.Properties['nextLink']) { [string]$Body.nextLink } else { '' }
+        if ([string]::IsNullOrEmpty($Next)) { break }
+        $NextUri = $null
+        if (-not [uri]::TryCreate($Next, [System.UriKind]::Absolute, [ref]$NextUri) -or $NextUri.Scheme -notin @('https', 'http') -or $NextUri.AbsolutePath -notmatch '^/[^/]')
+        {
+            throw ("GET {0}: the answer's next-page link is not a valid URL, so the rest of the list was not read" -f $Target)
+        }
+        if ($Page -ge $MaxPages)
+        {
+            throw ("GET {0}: the list has more than {1:N0} pages; the pages after them were not read" -f $Path, $MaxPages)
+        }
+        $Target = $NextUri.PathAndQuery
+        if (-not $Asked.Add($Target))
+        {
+            throw ("GET {0}: the answer's next-page link names a page already read, so the list would never end; the rest of it was not read" -f $Path)
+        }
+    }
+
+    return , $Records
+}
+
+# True for the resource ID of a Foundry account,
+# /subscriptions/<id>/resourceGroups/<group>/providers/Microsoft.CognitiveServices/accounts/<name>,
+# compared without case. Only such a resource has the region and model
+# deployments Get-FoundryAccountDetails reads; the instanceId of a Marketplace
+# record can name any resource.
+function Test-FoundryAccountId
+{
+    param([string] $ResourceId)
+
+    return $ResourceId -match '^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.CognitiveServices/accounts/[^/]+$'
+}
+
+function Get-FoundryAccountDetails
+{
+    param([string[]] $AccountIds)
+
+    $Details = @{ DeploymentSkus = @{}; Locations = @{} }
+    foreach ($AccountId in @($AccountIds | Where-Object { -not [string]::IsNullOrEmpty($_) } | Sort-Object -Unique))
+    {
+        try
+        {
+            $Account = Invoke-ArmBoundedGet -Path ('{0}?api-version=2024-10-01' -f $AccountId) -Activity 'the read of a Foundry account for Marketplace usage'
+            if ($Account.StatusCode -eq 200)
+            {
+                $Details.Locations[$AccountId.ToLowerInvariant()] = [string]($Account.Content | ConvertFrom-Json -Depth 20).location
+            }
+
+            foreach ($Deployment in (Invoke-ArmGetAllPages -Path ('{0}/deployments?api-version=2024-10-01' -f $AccountId) -Activity 'the read of a Foundry account for Marketplace usage'))
+            {
+                $Details.DeploymentSkus[('{0}/deployments/{1}' -f $AccountId, $Deployment.name).ToLowerInvariant()] = [string]$Deployment.sku.name
+            }
+        }
+        catch
+        {
+            Write-Log -Message ("Marketplace consumption: could not read the Foundry account {0}, so its region or deployment types are left blank: {1}" -f $AccountId, $_.Exception.Message) -Severity 'Warning'
+        }
+    }
+
+    return $Details
+}
+
+# True when a failed Marketplace read ($Exception, from Invoke-ArmGetAllPages)
+# is the answer Azure gives for a subscription whose offer the
+# Microsoft.Consumption/marketplaces API does not serve. The API serves EA and
+# WebDirect subscriptions
+# (https://learn.microsoft.com/en-us/azure/role-based-access-control/permissions/management-and-governance)
+# and, of the others, Enterprise Agreement, MSDN, pay-as-you-go and Visual
+# Studio ones
+# (https://learn.microsoft.com/en-us/azure/cost-management-billing/automate/migrate-consumption-marketplaces-api),
+# so not, for example, a Microsoft Customer Agreement or CSP subscription.
+# Microsoft shows no answer the API gives such a subscription. Its Cost
+# Management error codes for an offer it does not support are
+# SubscriptionTypeNotSupported and DisallowedOperation
+# (https://learn.microsoft.com/en-us/azure/cost-management-billing/costs/cost-management-error-codes),
+# so only an HTTP 4xx answer (not 408 or 429) whose error code, or the code of
+# one of its details, is one of those counts. Every other failure is a failed
+# read.
+function Test-MarketplaceOfferUnsupported
+{
+    param([object] $Exception)
+
+    $Status = Get-ConsumptionErrorStatusCode -Exception $Exception
+    if ($null -eq $Status -or $Status -lt 400 -or $Status -ge 500 -or $Status -eq 408 -or $Status -eq 429) { return $false }
+    if ($Exception -isnot [System.Exception] -or -not $Exception.Data.Contains('RdaArmErrorCodes')) { return $false }
+    foreach ($Code in @($Exception.Data['RdaArmErrorCodes']))
+    {
+        if ([string]$Code -in @('SubscriptionTypeNotSupported', 'DisallowedOperation')) { return $true }
+    }
+    return $false
+}
+
+# The Marketplace usage of one subscription for the window $Start to $End, as
+# consumption rows. $Outcome, when given, is filled with how the read ended:
+# Read is 'Ok'; 'Unsupported' for a subscription whose offer has no
+# Marketplace usage API (Test-MarketplaceOfferUnsupported), with one Info line;
+# or 'Failed' with the failure's Message and its Facts (Get-RdaErrorFacts), with
+# one Warning line. Either of the last two returns no rows; so does a failure
+# while the rows are built. A -ResourceGroup run keeps a record by the test the
+# usage rows are kept by (Test-ConsumptionResourceUriInResourceGroup), and only
+# the Foundry accounts of the records kept are read (Test-FoundryAccountId).
+# Each row also carries RawResourceId and UsageDay (Get-ConsumptionUsageDay),
+# which are not written to the file.
+function Get-MarketplaceConsumptionRows
+{
+    param(
+        [Parameter(Mandatory)] [string] $SubscriptionId,
+        [string] $SubscriptionName,
+        [Parameter(Mandatory)] [datetime] $Start,
+        [Parameter(Mandatory)] [datetime] $End,
+        [hashtable] $Outcome = @{}
+    )
+
+    $Outcome['Read'] = 'Ok'
+    try
+    {
+        # In the invariant culture, so the dates are the Gregorian ones the API
+        # takes whatever the culture of the host.
+        $Filter = [uri]::EscapeDataString([string]::Format([cultureinfo]::InvariantCulture, "properties/usageStart ge '{0:yyyy-MM-ddTHH:mm:ssZ}' and properties/usageEnd le '{1:yyyy-MM-ddTHH:mm:ssZ}'", $Start, $End))
+        $Records = Invoke-ArmGetAllPages -Path ("/subscriptions/{0}/providers/Microsoft.Consumption/marketplaces?api-version=2024-08-01&`$filter={1}" -f $SubscriptionId, $Filter) -TimeoutKind 'Consumption' -Activity ('the Marketplace usage read of {0}' -f $SubscriptionName)
+
+        $Kept = [System.Collections.Generic.List[object]]::new()
+        foreach ($Record in $Records)
+        {
+            if (-not [string]::IsNullOrEmpty($ResourceGroup) -and -not (Test-ConsumptionResourceUriInResourceGroup -ResourceUri ([string]$Record.properties.instanceId) -ResourceGroup $ResourceGroup))
+            {
+                continue
+            }
+            $Kept.Add($Record)
+        }
+
+        $Accounts = Get-FoundryAccountDetails -AccountIds @($Kept | ForEach-Object { [string]$_.properties.instanceId } | Where-Object { Test-FoundryAccountId -ResourceId $_ })
+        $Rows = [System.Collections.Generic.List[object]]::new()
+        foreach ($Record in $Kept)
+        {
+            $Row = ConvertTo-MarketplaceConsumptionRow -Record $Record -DeploymentSkus $Accounts.DeploymentSkus -Obfuscate:$Obfuscate.IsPresent
+            if ($null -eq $Row) { continue }
+
+            $Row | Add-Member -MemberType NoteProperty -Name RawResourceId -Value $Row.ResourceId
+            $Row | Add-Member -MemberType NoteProperty -Name UsageDay -Value (Get-ConsumptionUsageDay -Value $Record.properties.usageStart)
+            $Location = $Accounts.Locations[[string]$Row.ResourceId.ToLowerInvariant()]
+            if (-not [string]::IsNullOrEmpty($Location))
+            {
+                $Row.ResourceLocation = $Location
+                $Instance = $Row.InstanceData | ConvertFrom-Json
+                $Instance.'Microsoft.Resources'.Location = $Location
+                $Row.InstanceData = $Instance | ConvertTo-Json -Compress -Depth 5
+            }
+
+            if ($Obfuscate.IsPresent -and -not [string]::IsNullOrEmpty($Row.ResourceId))
+            {
+                $RawUri = $Row.ResourceId
+                if (-not $ResourceIdDictionary.ContainsKey($RawUri))
+                {
+                    $ResourceIdDictionary[$RawUri] = Get-ObfuscatedResourceId -ResourceId $RawUri
+                }
+                $Row.ResourceId = $ResourceIdDictionary[$RawUri]
+                $Instance = $Row.InstanceData | ConvertFrom-Json
+                $Instance.'Microsoft.Resources'.ResourceUri = $Row.ResourceId
+                $Row.InstanceData = $Instance | ConvertTo-Json -Compress -Depth 5
+            }
+
+            $Rows.Add($Row)
+        }
+    }
+    catch
+    {
+        if (Test-MarketplaceOfferUnsupported -Exception $_.Exception)
+        {
+            $Outcome['Read'] = 'Unsupported'
+            Write-Log -Message ("Marketplace consumption: the offer of {0} has no Marketplace usage API (Azure answered HTTP {1}), so it has no Marketplace rows; this is not a failed read." -f $SubscriptionName, (Get-ConsumptionErrorStatusCode -Exception $_.Exception)) -Severity 'Info'
+            return , [System.Collections.Generic.List[object]]::new()
+        }
+        $Outcome['Read'] = 'Failed'
+        $Outcome['Message'] = [string]$_.Exception.Message
+        $Outcome['Facts'] = Get-RdaErrorFacts $_
+        Write-Log -Message ("Marketplace consumption: could not read Marketplace usage for {0}, so Claude and other Marketplace models are missing from its consumption: {1}" -f $SubscriptionName, $_.Exception.Message) -Severity 'Warning'
+        return , [System.Collections.Generic.List[object]]::new()
+    }
+
+    Write-Log -Message ("Marketplace records found: {0}..." -f $Rows.Count) -Severity 'Info'
+    return , $Rows
+}
+
+# The UTC day, as yyyy-MM-dd, that the usage time $Value starts on: a
+# [datetime] of kind Local is turned to UTC first, and one of kind Utc or
+# Unspecified is taken as it is. Text is read in the invariant culture, as UTC
+# unless it names its offset. '' when $Value is not a time.
+function Get-ConsumptionUsageDay
+{
+    param($Value)
+
+    $Time = $null
+    if ($Value -is [datetime])
+    {
+        $Time = $Value
+    }
+    elseif ($Value -is [string] -and -not [string]::IsNullOrWhiteSpace($Value))
+    {
+        $Parsed = [datetime]::MinValue
+        $Styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+        if ([datetime]::TryParse($Value, [cultureinfo]::InvariantCulture, $Styles, [ref]$Parsed)) { $Time = $Parsed }
+    }
+    if ($null -eq $Time) { return '' }
+    if ($Time.Kind -eq [System.DateTimeKind]::Local) { $Time = $Time.ToUniversalTime() }
+    return $Time.ToString('yyyy-MM-dd', [cultureinfo]::InvariantCulture)
+}
+
+# The key that ties a bare usage row (no MeterCategory) to the Marketplace row
+# of the same resource, meter and usage day (Get-ConsumptionUsageDay), so the
+# usage is not counted twice; a bare row of a day the Marketplace answer has no
+# row for is kept.
+function Get-MarketplaceUsageKey
+{
+    param([string] $ResourceId, [string] $MeterId, [string] $Day = '')
+
+    return ('{0}|{1}|{2}' -f $ResourceId, $MeterId, $Day).ToLowerInvariant()
+}
+
+function Export-MarketplaceConsumption
+{
+    param([object[]] $Rows)
+
+    $Rows = @($Rows)
+    if ($Rows.Count -gt 0)
+    {
+        # No -NoTypeInformation: no #TYPE line is the default from PowerShell 6.0 on.
+        # https://learn.microsoft.com/powershell/module/microsoft.powershell.utility/export-csv
+        $Rows | Select-Object InstanceData, MeterCategory, MeterId, MeterName, MeterRegion, MeterSubCategory, Quantity, Unit, UsageStartTime, UsageEndTime, ResourceId, ResourceLocation, ConsumptionMeter, ReservationId, ReservationOrderId, Tags, DeploymentSku |
+            Export-Csv -LiteralPath $Global:ConsumptionFileCsv -Encoding utf8 -Append
+    }
+
+    return $Rows.Count
+}

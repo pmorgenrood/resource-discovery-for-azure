@@ -26,6 +26,61 @@ Per subscription, the collector:
 - Writes each page to the CSV as it goes (`Export-Csv -Append`), so rows are
   flushed incrementally rather than held in memory to the end.
 
+### Marketplace usage
+
+`Get-UsageAggregates` gives Azure Marketplace usage at most as bare rows with only
+a meter ID, and no category, name, unit, offer, plan or tags, so models sold
+through Marketplace, such as Anthropic Claude in Microsoft Foundry, can't be told
+apart there. Before the usage pages of a subscription, RDA reads the same window
+from the **`Microsoft.Consumption/marketplaces`** API; after the usage pages, it
+appends one row per Marketplace usage record:
+
+- `MeterCategory` is `SaaS`, `MeterSubCategory` is the offer name, and `MeterName`
+  is `<offer> - <plan> - <meter>`.
+- `MeterId` is the Marketplace meter ID, such as `claude-consumption-units`.
+- `ResourceId` is the resource the usage belongs to (for Claude, the Foundry
+  account). `ResourceLocation` is the region of a Foundry account, and is empty for
+  any other resource.
+- `Tags` holds the record's tags as JSON. Claude consumption-unit records name the
+  model and token type only there, for example
+  `{"model":"claude-sonnet-5","usage_type":"input-tokens"}`.
+- `DeploymentSku` is the type of the model deployment the `deployment` tag names,
+  such as `GlobalStandard` or `DataZoneStandard`, read from the Foundry account.
+
+RDA reads the region and model deployments only of a Foundry account
+(`Microsoft.CognitiveServices/accounts`) that a kept record names. With
+`-ResourceGroup`, a Marketplace record is kept by the same test as a usage row: the
+resource group in its resource ID must be the one given. While it writes the usage
+pages, RDA skips a bare usage row (no category) when a Marketplace row covers the
+same resource, meter and day (the UTC day the usage starts), so the usage isn't
+counted twice; a bare row of a day with no Marketplace row is kept. Records without
+a meter, such as the monthly plan subscription, are skipped.
+
+Each Marketplace page, and each read of a Foundry account, has the time limit,
+network wait and retries listed in
+[Time limits on Azure calls](network-resilience.md#time-limits-on-azure-calls):
+throttling (429), a timeout (408) and a server error (5xx) are asked again up to
+4 times in all, after the `Retry-After` Azure gives (from a budget of 600
+seconds for the page), else after 2, 4 and 8 seconds. RDA follows only the path
+and query of the API's next-page link, reads at most 10,000 pages, and stops on a
+link that names a page it has already read.
+
+If the Marketplace usage can't be read after that (no answer, a network loss,
+throttling or a server error after the retries, access refused, or a sign-in
+that can't be used), RDA logs a warning, keeps the rest of the consumption, and
+reports that subscription's consumption INCOMPLETE, as for a failed usage page:
+the run ends with exit code 3. The Marketplace API serves only Enterprise
+Agreement and Web Direct (pay-as-you-go, MSDN, Visual Studio) subscriptions
+([permissions](https://learn.microsoft.com/en-us/azure/role-based-access-control/permissions/management-and-governance),
+[API scope](https://learn.microsoft.com/en-us/azure/cost-management-billing/automate/migrate-consumption-marketplaces-api)).
+When Azure answers a Marketplace read with the error code
+`SubscriptionTypeNotSupported` or `DisallowedOperation`, which Microsoft lists
+for an offer it does not support
+([error codes](https://learn.microsoft.com/en-us/azure/cost-management-billing/costs/cost-management-error-codes)),
+RDA logs one info line and the subscription's consumption is not marked
+incomplete. Microsoft does not show which answer a Microsoft Customer Agreement
+or CSP subscription gets; any other answer counts as a failed read.
+
 ### Up-front consumption data check
 
 Before any inventory or metrics work, both entry points check that every
@@ -84,12 +139,15 @@ One subscription's pull reads at most 10,000 pages (about 10 million rows at the
 usage API's page size of up to 1,000 rows). If the API still offers more, the
 pull stops there, keeps the rows written so far, and reports that subscription's
 consumption INCOMPLETE with a message naming the limit, so a paging token that
-never runs out cannot keep a run going without end.
+never runs out cannot keep a run going without end. The Marketplace read of a
+subscription has the same limit of 10,000 pages (see
+[Marketplace usage](#marketplace-usage)).
 
 ## The columns
 
-The CSV has 15 columns. Ten come straight from each usage-aggregation record;
-five are derived from the `InstanceData` JSON on each record. A record whose
+The CSV has 17 columns. Ten come straight from each usage-aggregation record;
+five are derived from the `InstanceData` JSON on each record; the last two are set
+only on Marketplace rows. A record whose
 `InstanceData` is missing or is not JSON is kept: its other columns are as
 returned and these five are empty.
 
@@ -110,6 +168,8 @@ returned and these five are empty.
 | `ConsumptionMeter` | `InstanceData.Microsoft.Resources.additionalInfo.ConsumptionMeter` | Meter identifier from the resource's additional info (may be empty). |
 | `ReservationId` | `additionalInfo.ReservationId` | Reservation the usage was applied to, if any. Masked to `obfuscated` under `-Obfuscate`. |
 | `ReservationOrderId` | `additionalInfo.ReservationOrderId` | Reservation order, if any. Masked to `obfuscated` under `-Obfuscate`. |
+| `Tags` | Marketplace record tags | JSON of the record's tags. Under `-Obfuscate` only `model` and `usage_type` are kept. Empty on other rows. |
+| `DeploymentSku` | Foundry model deployment | Deployment type of the Marketplace usage, such as `GlobalStandard`. Empty on other rows or when the deployment can't be read. |
 
 ## What is NOT included
 

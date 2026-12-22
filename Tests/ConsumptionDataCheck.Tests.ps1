@@ -285,6 +285,9 @@ Describe 'Consumption phase (GetResorceConsumption in ResourceInventory.ps1)' {
         Mock Write-Log { }
         Mock Set-AzContext { [pscustomobject]@{ Subscription = [pscustomobject]@{ Id = $Subscription } } }
         Mock Get-AzContext { [pscustomobject]@{ Subscription = [pscustomobject]@{ Id = 'sub-a' } } }
+        # No Marketplace usage: these cases are about the usage pages
+        # (MarketplaceRead.Tests.ps1 covers the Marketplace read).
+        Mock Get-MarketplaceConsumptionRows { , [System.Collections.Generic.List[object]]::new() }
     }
 
     AfterEach {

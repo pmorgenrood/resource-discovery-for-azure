@@ -13,7 +13,8 @@
 #     $global:LASTEXITCODE to a non-zero value, and returns the error text, to
 #     fail the request.
 #   - Get-AzContext, Get-AzAccessToken and Invoke-AzRestMethod (optional): kept;
-#     this file wraps them.
+#     this file wraps them. The Marketplace usage list has no rows unless the
+#     harness's Invoke-AzRestMethod answers it.
 #   - $Global:StandInSubs: the subscriptions Get-AzSubscription lists (or, when
 #     unset, the JSON Invoke-StandInGraph answers for 'account list').
 #
@@ -130,13 +131,33 @@ function global:Invoke-AzRestMethod
         }
         return [pscustomobject]@{ StatusCode = 200; Content = $Text }
     }
+    # The Marketplace usage list of a subscription (Get-MarketplaceConsumptionRows)
+    # is empty unless the harness's own stand-in answers it: a harness with no
+    # stand-in for it, or one that answers nothing or 'no stand-in for ...', has
+    # no Marketplace usage. A failed read is the harness's to give, as an answer
+    # with its HTTP status.
+    $IsMarketplaceList = $Target -match '/providers/Microsoft\.Consumption/marketplaces\?'
+    $NoMarketplaceUsage = [pscustomobject]@{ StatusCode = 200; Content = '{"value":[]}' }
     $Inner = $Global:StandInInnerRest
-    if ($null -eq $Inner) { throw ('no stand-in for {0} {1}' -f $Method, $Target) }
+    if ($null -eq $Inner)
+    {
+        if ($IsMarketplaceList) { return $NoMarketplaceUsage }
+        throw ('no stand-in for {0} {1}' -f $Method, $Target)
+    }
     $Call = @{ Method = $Method }
     if ($Path) { $Call.Path = $Path }
     if ($Uri) { $Call.Uri = $Uri }
     if ($Payload) { $Call.Payload = $Payload }
-    return (& $Inner @Call)
+    if (-not $IsMarketplaceList) { return (& $Inner @Call) }
+    $Answer = $null
+    try { $Answer = & $Inner @Call }
+    catch
+    {
+        if ($_.Exception.Message -like 'no stand-in for *') { return $NoMarketplaceUsage }
+        throw
+    }
+    if ($null -eq $Answer) { return $NoMarketplaceUsage }
+    return $Answer
 }
 
 # The direct run checks that Az.Accounts, Az.Compute, Az.Monitor and Az.Billing
