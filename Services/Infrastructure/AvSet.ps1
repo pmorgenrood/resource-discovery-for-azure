@@ -17,7 +17,8 @@ if ($Task -eq 'Processing')
             {
                 foreach ($vmid in $Data.virtualMachines.id)
                 {
-                    $VmIds = if ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0) { if ($ResourceIdDictionary.ContainsKey($vmid)) { $ResourceIdDictionary[$vmid] } else { 'obfuscated' } } else { $vmid.split('/')[8] }
+                    # The VM's whole id: the masked report writes that id's masked form.
+                    $VmIds = if ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0) { if ($ResourceIdDictionary.ContainsKey($vmid)) { $ResourceIdDictionary[$vmid] } else { 'obfuscated' } } else { $vmid }
 
                     $Obj = @{
                         'ID'               = $1.id;

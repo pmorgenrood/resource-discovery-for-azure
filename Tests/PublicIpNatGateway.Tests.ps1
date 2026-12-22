@@ -6,8 +6,9 @@
 # gateway IP has no ipConfiguration, and Services/Networking/PublicIP.ps1 read
 # only ipConfiguration, so it wrote such an IP as 'Utilized' but attached to
 # 'None'. The NAT gateway is now read, and obfuscated the way an
-# ipConfiguration id is. The REAL collector runs on synthetic records shaped as
-# Resource Graph returns them; no live Azure.
+# ipConfiguration id is. The plain report writes the linked resource's whole id,
+# whose masked form the masked report writes. The REAL collector runs on
+# synthetic records shaped as Resource Graph returns them; no live Azure.
 
 BeforeAll {
     $script:Root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -60,11 +61,11 @@ BeforeAll {
 }
 
 Describe 'Public IP on a NAT gateway' {
-    It 'names the NAT gateway and its type' {
+    It 'writes the NAT gateway''s whole id and its type' {
         $Rows = Invoke-Collector @(New-PublicIp -NoIpConfiguration -NatGateway ([pscustomobject]@{ id = $script:NatId }))
         $Rows.Count | Should -Be 1
         $Rows[0].Use | Should -BeExactly 'Utilized'
-        $Rows[0].AssociatedResource | Should -BeExactly 'nat-a'
+        $Rows[0].AssociatedResource | Should -BeExactly '/subscriptions/12345678-1234-1234-1234-123456789012/resourceGroups/rg-a/providers/Microsoft.Network/natGateways/nat-a'
         $Rows[0].AssociatedResourceType | Should -BeExactly 'natGateways'
     }
 
@@ -87,9 +88,9 @@ Describe 'Public IP on a NAT gateway' {
         $Row.AssociatedResource | Should -BeExactly 'obfuscated'
     }
 
-    It 'prefers ipConfiguration when both are set, as before' {
+    It 'prefers ipConfiguration when both are set' {
         $Row = (Invoke-Collector @(New-PublicIp -IpConfiguration ([pscustomobject]@{ id = $script:NicCfgId }) -NatGateway ([pscustomobject]@{ id = $script:NatId })))[0]
-        $Row.AssociatedResource | Should -BeExactly 'nic-a'
+        $Row.AssociatedResource | Should -BeExactly '/subscriptions/12345678-1234-1234-1234-123456789012/resourceGroups/rg-a/providers/Microsoft.Network/networkInterfaces/nic-a/ipConfigurations/ipconfig1'
         $Row.AssociatedResourceType | Should -BeExactly 'networkInterfaces'
     }
 
@@ -107,18 +108,18 @@ Describe 'Public IP on a NAT gateway' {
         $Rows[0].AssociatedResourceType | Should -BeExactly 'None'
     }
 
-    It 'writes empty name and type for a NAT gateway id too short to hold them' {
+    It 'writes a NAT gateway id too short to hold a type as given, and an empty type' {
         $Row = (Invoke-Collector @(New-PublicIp -NoIpConfiguration -NatGateway ([pscustomobject]@{ id = 'not-an-arm-id' })))[0]
-        $Row.AssociatedResource | Should -BeNullOrEmpty
+        $Row.AssociatedResource | Should -BeExactly 'not-an-arm-id'
         $Row.AssociatedResourceType | Should -BeNullOrEmpty
     }
 }
 
 Describe 'Public IP rows that do not involve a NAT gateway' {
-    It 'keeps a NIC-attached IP as before' {
+    It 'writes a NIC-attached IP''s whole ipConfiguration id and the NIC type' {
         $Row = (Invoke-Collector @(New-PublicIp -IpConfiguration ([pscustomobject]@{ id = $script:NicCfgId }) -NoNatGateway))[0]
         $Row.Use | Should -BeExactly 'Utilized'
-        $Row.AssociatedResource | Should -BeExactly 'nic-a'
+        $Row.AssociatedResource | Should -BeExactly '/subscriptions/12345678-1234-1234-1234-123456789012/resourceGroups/rg-a/providers/Microsoft.Network/networkInterfaces/nic-a/ipConfigurations/ipconfig1'
         $Row.AssociatedResourceType | Should -BeExactly 'networkInterfaces'
     }
 

@@ -5,8 +5,10 @@
 # ResourceInventory.ps1 (CreateResourceJobs). Under the output contract every
 # masked id is an ARM-shaped path whose parts are prod_/nonprod_ tokens, and
 # a row's Subscription, ResourceGroup and Name are the tokens of its own id
-# path. A row whose id the token loop did not mask, and a row with no id at
-# all, must get such a path too: never a flat token, never an empty ID.
+# path. A row whose id the token loop did not mask, and a row whose ID is
+# empty, must get such a path too: never a flat token, never an empty ID.
+# The step adds no field a row lacks: a row with no ID, Name, Subscription
+# or ResourceGroup field keeps none, as its plain row does.
 #
 # The step is taken from ResourceInventory.ps1 with the PowerShell AST and run
 # against the run's dictionaries set up here. Generic names and the
@@ -227,6 +229,163 @@ Describe 'Masking the collector rows under -Obfuscate' {
         {
             $Row.ID | Should -Match $script:Contract
             foreach ($F in @('Name', 'Subscription', 'ResourceGroup')) { $Row.$F | Should -Match $script:Token }
+        }
+    }
+}
+
+# A masked row has the same fields as the same row unmasked: the step masks
+# the ID, Name, Subscription and ResourceGroup a row has, and adds none of
+# them to a row that has no such field (the Azure Red Hat OpenShift, NetApp
+# volume and Automation rows have no Name).
+Describe 'Masking the collector rows keeps each row''s fields' {
+    BeforeAll {
+        $script:Root = Split-Path $PSScriptRoot -Parent
+        $FunctionsFile = Join-Path $script:Root 'Functions/ResourceInventory.Functions.ps1'
+        . $FunctionsFile
+        # The id shape, matched with case: every id these tests make is lower case.
+        $script:ContractExact = (Get-RdaContractIdPattern).Replace('(?i)', '')
+        function Assert-ContractId { param([string]$Id) $Id | Should -MatchExactly $script:ContractExact }
+        function Assert-Token { param([string]$Value) $Value | Should -MatchExactly $script:Token }
+
+        function Get-KeyList
+        {
+            param($Row)
+            $Keys = [string[]]@($Row.Keys | ForEach-Object { [string]$_ })
+            [Array]::Sort($Keys, [System.StringComparer]::Ordinal)
+            $List = ''
+            foreach ($K in $Keys) { $List = $List + ',' + $K }
+            return $List.TrimStart(',')
+        }
+
+        # Every row literal of every collector: a hashtable with an 'ID' key,
+        # read with the PowerShell AST, as file, line and its keys.
+        $script:RowShapes = foreach ($File in Get-ChildItem -LiteralPath (Join-Path $script:Root 'Services') -Recurse -File | Where-Object { $_.Extension -ceq '.ps1' })
+        {
+            $FileAst = [System.Management.Automation.Language.Parser]::ParseFile($File.FullName, [ref]$null, [ref]$null)
+            foreach ($Ht in $FileAst.FindAll({ param($N) $N -is [System.Management.Automation.Language.HashtableAst] }, $true))
+            {
+                $Keys = @($Ht.KeyValuePairs | ForEach-Object { $_.Item1.Extent.Text.Trim("'", '"') })
+                if ($Keys -contains 'ID') { [pscustomobject]@{ File = $File.Name; Where = $File.Name + ':' + $Ht.Extent.StartLineNumber; Keys = $Keys } }
+            }
+        }
+
+        # The real collector, as CreateResourceJobs calls it: plain with no
+        # dictionary, masked with the run's id dictionary.
+        function Invoke-Collector
+        {
+            param([string]$Path, $Records, [switch]$Masked)
+            $Global:FreeTextDictionary = if ($Masked) { New-Object 'System.Collections.Generic.Dictionary[string,string]' } else { $null }
+            $Dict = if ($Masked) { $Global:ResourceIdDictionary } else { $null }
+            return , @(& (Join-Path $script:Root $Path) -Sub $Global:Subscriptions -Resources @($Records) -Task 'Processing' -ResourceIdDictionary $Dict)
+        }
+
+        function New-Record
+        {
+            param([string]$Type, [string]$Name, [string]$Path, $Properties)
+            [pscustomobject]@{
+                TYPE           = $Type
+                id             = "/subscriptions/$script:Sub/resourcegroups/rg-demo/providers/$Path"
+                NAME           = $Name
+                RESOURCEGROUP  = 'rg-demo'
+                LOCATION       = 'eastus'
+                subscriptionId = $script:Sub
+                PROPERTIES     = $Properties
+            }
+        }
+    }
+
+    AfterAll { Remove-Variable -Name 'FreeTextDictionary' -Scope Global -ErrorAction SilentlyContinue }
+
+    BeforeEach { Reset-ObfuscationState }
+
+    It 'finds the collector rows that have no Name field' {
+        # The rows the cases below cover; a new one must be added to them.
+        $NoName = [string[]]@($script:RowShapes | Where-Object { $_.Keys -notcontains 'Name' } | ForEach-Object { $_.File })
+        [Array]::Sort($NoName, [System.StringComparer]::Ordinal)
+        $NoName | Should -Be @('ARO.ps1', 'AutomationAcc.ps1', 'AutomationAcc.ps1', 'NetApp.ps1')
+    }
+
+    It 'adds no field to a row of any collector shape (<Kind> id)' -ForEach @(
+        @{ Kind = 'masked' }
+        @{ Kind = 'new' }
+        @{ Kind = 'no' }
+    ) {
+        $Shapes = @($script:RowShapes)
+        $Shapes.Count | Should -BeGreaterThan 50
+        $Gained = [System.Collections.Generic.List[string]]::new()
+        foreach ($Shape in $Shapes)
+        {
+            Reset-ObfuscationState
+            $Id = "/subscriptions/$script:Sub/resourcegroups/rg-demo/providers/microsoft.test/things/row-a"
+            if ($Kind -eq 'masked') { $Global:ResourceIdDictionary[$Id] = Get-ObfuscatedResourceId -ResourceId $Id }
+            $Row = @{}
+            foreach ($K in $Shape.Keys) { $Row[$K] = 'value-a' }
+            $Row.ID = if ($Kind -eq 'no') { '' } else { $Id }
+            if ($Row.ContainsKey('Subscription')) { $Row.Subscription = $script:SubName }
+            $Before = Get-KeyList $Row
+            $Out = @(Invoke-RowMasking -Result @($Row) -ModName 'Things')[0]
+            if ((Get-KeyList $Out) -cne $Before) { $Gained.Add($Shape.Where) }
+            Assert-ContractId $Out.ID
+        }
+        $Gained | Should -BeNullOrEmpty -Because 'a masked row has the fields of its plain row'
+    }
+
+    It 'masks the fields a row has and adds none it lacks, for a row with no <Missing> (<Kind> id)' -ForEach @(
+        foreach ($Missing in @('Name', 'Subscription', 'ResourceGroup'))
+        {
+            foreach ($Kind in @('masked', 'new', 'no')) { @{ Missing = $Missing; Kind = $Kind } }
+        }
+    ) {
+        $Id = "/subscriptions/$script:Sub/resourcegroups/rg-demo/providers/microsoft.test/things/row-a"
+        if ($Kind -eq 'masked') { $Global:ResourceIdDictionary[$Id] = Get-ObfuscatedResourceId -ResourceId $Id }
+        $Row = New-Row -Id $(if ($Kind -eq 'no') { '' } else { $Id }) -Name 'row-a'
+        $Row.Remove($Missing)
+        $Before = Get-KeyList $Row
+        $Out = @(Invoke-RowMasking -Result @($Row) -ModName 'Things')[0]
+        Get-KeyList $Out | Should -BeExactly $Before
+        Assert-ContractId $Out.ID
+        $Parts = $Out.ID -split '/'
+        if ($Out.ContainsKey('Subscription')) { $Out.Subscription | Should -BeExactly $Parts[2] }
+        if ($Out.ContainsKey('ResourceGroup')) { $Out.ResourceGroup | Should -BeExactly $Parts[4] }
+        if ($Out.ContainsKey('Name')) { $Out.Name | Should -BeExactly $Parts[-1] -Because 'a row that has a Name keeps its name token' }
+    }
+
+    It 'adds no ID to a row that has none, and masks its other fields' {
+        $Row = New-Row -Id '' -Name 'row-a'
+        $Row.Remove('ID')
+        $Out = @(Invoke-RowMasking -Result @($Row) -ModName 'Things')[0]
+        Get-KeyList $Out | Should -BeExactly 'Name,ResourceGroup,Subscription,Tags'
+        Assert-Token $Out.Name
+        Assert-Token $Out.Subscription
+        Assert-Token $Out.ResourceGroup
+        $Out.Tags | Should -BeNullOrEmpty
+    }
+
+    It 'gives the <Collector> row under -Obfuscate the fields of its plain row' -ForEach @(
+        @{ Collector = 'ARO'; Path = 'Services/Compute/ARO.ps1'; Records = { @(New-Record -Type 'microsoft.redhatopenshift/openshiftclusters' -Name 'aro-a' -Path 'microsoft.redhatopenshift/openshiftclusters/aro-a' -Properties ([pscustomobject]@{ clusterProfile = @{ version = '4.14' }; networkProfile = @{ outboundType = 'Loadbalancer' }; masterProfile = @{ vmSize = 'Standard_D8s_v3' }; workerProfiles = @(@{ vmSize = 'Standard_D4s_v3'; diskSizeGB = 128; count = 3 }) })) } }
+        @{ Collector = 'NetApp'; Path = 'Services/Storage/NetApp.ps1'; Records = { @(New-Record -Type 'Microsoft.NetApp/netAppAccounts/capacityPools/volumes' -Name 'na-a/cp-a/vol-a' -Path 'microsoft.netapp/netappaccounts/na-a/capacitypools/cp-a/volumes/vol-a' -Properties ([pscustomobject]@{ usageThreshold = 1099511627776; serviceLevel = 'Premium'; protocolTypes = @('NFSv3'); throughputMibps = 64; ldapEnabled = $false })) } }
+        @{ Collector = 'AutomationAcc'; Path = 'Services/Infrastructure/AutomationAcc.ps1'; Records = {
+                @(
+                    (New-Record -Type 'microsoft.automation/automationaccounts' -Name 'aa-a' -Path 'microsoft.automation/automationaccounts/aa-a' -Properties ([pscustomobject]@{ creationTime = '2026-01-01T00:00:00'; State = 'Ok'; sku = [pscustomobject]@{ name = 'Basic' } })),
+                    (New-Record -Type 'microsoft.automation/automationaccounts/runbooks' -Name 'aa-a/rb-a' -Path 'microsoft.automation/automationaccounts/aa-a/runbooks/rb-a' -Properties ([pscustomobject]@{ lastModifiedTime = '2026-01-02T00:00:00'; state = 'Published'; runbookType = 'PowerShell' })),
+                    (New-Record -Type 'microsoft.automation/automationaccounts' -Name 'aa-b' -Path 'microsoft.automation/automationaccounts/aa-b' -Properties ([pscustomobject]@{ creationTime = '2026-01-01T00:00:00'; State = 'Ok'; sku = [pscustomobject]@{ name = 'Basic' } }))
+                )
+            }
+        }
+    ) {
+        $Records = & $Records
+        $Plain = Invoke-Collector -Path $Path -Records $Records
+        foreach ($R in $Records) { $Global:ResourceIdDictionary[$R.id] = Get-ObfuscatedResourceId -ResourceId $R.id }
+        $Masked = @(Invoke-RowMasking -Result (Invoke-Collector -Path $Path -Records $Records -Masked) -ModName $Collector)
+        $Plain.Count | Should -BeGreaterThan 0
+        $Masked.Count | Should -Be $Plain.Count
+        for ($i = 0; $i -lt $Plain.Count; $i++)
+        {
+            $Plain[$i].ContainsKey('Name') | Should -BeFalse -Because 'this collector writes no Name'
+            Get-KeyList $Masked[$i] | Should -BeExactly (Get-KeyList $Plain[$i])
+            Assert-ContractId $Masked[$i].ID
+            $Masked[$i].Subscription | Should -BeExactly ($Masked[$i].ID -split '/')[2]
+            $Masked[$i].ResourceGroup | Should -BeExactly ($Masked[$i].ID -split '/')[4]
         }
     }
 }

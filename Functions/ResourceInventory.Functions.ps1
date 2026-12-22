@@ -64,7 +64,7 @@ Function Global:Protect-FreeTextValue([string]$Value)
     if ($null -eq $Global:FreeTextDictionary) { return $Value }
     if (-not $Global:FreeTextDictionary.ContainsKey($Value))
     {
-        $TfPrefix = if ($Value -match '\b(dev|test|qa|tst|development|non-prod|uat|nonprod)\b' -or $Value -match '(^|-)([dts])-') { 'nonprod_' } else { 'prod_' }
+        $TfPrefix = if ($Value -match '(?<![^\W_])(dev|test|qa|tst|development|non-prod|uat|nonprod|np|stg|staging|sandbox|sbx|demo|perf)(?![^\W_])' -or $Value -match '(^|[-_])([dts])[-_]') { 'nonprod_' } else { 'prod_' }
         $Global:FreeTextDictionary[$Value] = $TfPrefix + [guid]::NewGuid().ToString()
     }
     return $Global:FreeTextDictionary[$Value]

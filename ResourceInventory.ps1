@@ -170,11 +170,15 @@ function Variables
     $Global:TableStyle = "Medium15"
 }
 
-# 'nonprod_' when a name looks like a non-production one, else 'prod_'.
+# 'nonprod_' when a name looks like a non-production one, else 'prod_'. A word
+# ends at any character that is not a letter or a digit ('(?<![^\W_])' and
+# '(?![^\W_])'; '\b' counts '_' as part of a word), so '_' splits words as '-'
+# does. The token loop, the tag step and Protect-FreeTextValue hold copies of
+# these two patterns.
 function Get-ObfuscationPrefix
 {
     param([string]$Value)
-    if ($Value -match '\b(dev|test|qa|tst|development|non-prod|uat|nonprod)\b' -or $Value -match '(^|-)([dts])-') { return 'nonprod_' }
+    if ($Value -match '(?<![^\W_])(dev|test|qa|tst|development|non-prod|uat|nonprod|np|stg|staging|sandbox|sbx|demo|perf)(?![^\W_])' -or $Value -match '(^|[-_])([dts])[-_]') { return 'nonprod_' }
     return 'prod_'
 }
 
@@ -293,7 +297,8 @@ function Get-ObfuscatedResourceId
         $Masked.Add($Segment)
         if ($i + 1 -ge $Parts.Count) { break }
         $Next = $Parts[$i + 1]
-        if ($i -eq 3 -and $Segment -ieq 'resourcegroups')
+        # An empty group stays empty (the branch below), as the shape check reads it.
+        if ($i -eq 3 -and $Segment -ieq 'resourcegroups' -and $Next -ne '')
         {
             if (-not $Global:ObfuscationResourceGroupTokens.ContainsKey($Next)) { $Global:ObfuscationResourceGroupTokens[$Next] = (Get-ObfuscationPrefix $Next) + [guid]::NewGuid().ToString() }
             $Masked.Add($Global:ObfuscationResourceGroupTokens[$Next])
@@ -476,7 +481,7 @@ function Add-RdaObfuscationToken
         $TokenId = [string]$resourceItem.id
         $TokenName = [string]$resourceItem.name
         $Hint = if ($TokenId -match 'databricks') { 'databricks_' } elseif ($TokenId -match '/resourcegroups/mc_') { 'aks_' } elseif ($TokenId -match 'virtualmachinescalesets') { 'vmss_' } else { '' }
-        $Prefix = if ($TokenName -match '\b(dev|test|qa|tst|development|non-prod|uat|nonprod)\b' -or $TokenName -match '(^|-)([dts])-') { 'nonprod_' } else { 'prod_' }
+        $Prefix = if ($TokenName -match '(?<![^\W_])(dev|test|qa|tst|development|non-prod|uat|nonprod|np|stg|staging|sandbox|sbx|demo|perf)(?![^\W_])' -or $TokenName -match '(^|[-_])([dts])[-_]') { 'nonprod_' } else { 'prod_' }
         $ObfuscatedName = $Prefix + $Hint + [guid]::NewGuid().ToString()
 
         # The subscription is read from the id's own /subscriptions/<id>/
@@ -495,7 +500,7 @@ function Add-RdaObfuscationToken
         $SubKey = if ($null -ne $SubIdOfRow) { $SubIdOfRow } elseif (-not [string]::IsNullOrEmpty($RealSub)) { $RealSub } else { '~nosub' }
         if (-not $SubLookup.ContainsKey($SubKey))
         {
-            $SubPrefix = if ($RealSub -match '\b(dev|test|qa|tst|development|non-prod|uat|nonprod)\b' -or $RealSub -match '(^|-)([dts])-') { "nonprod_" } else { "prod_" }
+            $SubPrefix = if ($RealSub -match '(?<![^\W_])(dev|test|qa|tst|development|non-prod|uat|nonprod|np|stg|staging|sandbox|sbx|demo|perf)(?![^\W_])' -or $RealSub -match '(^|[-_])([dts])[-_]') { "nonprod_" } else { "prod_" }
             $SubLookup[$SubKey] = $SubPrefix + [guid]::NewGuid().ToString()
         }
         $ObfuscatedSubscription = $SubLookup[$SubKey]
@@ -504,7 +509,7 @@ function Add-RdaObfuscationToken
         if ([string]::IsNullOrEmpty($RealRG)) { $RealRG = '__none__' }
         if (-not $RgLookup.ContainsKey($RealRG))
         {
-            $RgPrefix = if ($RealRG -match '\b(dev|test|qa|tst|development|non-prod|uat|nonprod)\b' -or $RealRG -match '(^|-)([dts])-') { "nonprod_" } else { "prod_" }
+            $RgPrefix = if ($RealRG -match '(?<![^\W_])(dev|test|qa|tst|development|non-prod|uat|nonprod|np|stg|staging|sandbox|sbx|demo|perf)(?![^\W_])' -or $RealRG -match '(^|[-_])([dts])[-_]') { "nonprod_" } else { "prod_" }
             $RgLookup[$RealRG] = $RgPrefix + [guid]::NewGuid().ToString()
         }
         $ObfuscatedResourceGroup = $RgLookup[$RealRG]
@@ -562,6 +567,8 @@ function Add-RdaObfuscationToken
 # token loop did not mask gets its masked ARM path; a row with no id gets the
 # masked stand-in path of New-ObfuscatedRowIdWithoutId, typed by $Collector, the
 # collector's name and its inventory section), and each tag value its tag token.
+# Only the fields a row has are set: setting a key a hashtable lacks adds it, and a
+# masked row has the fields of its plain row (some collectors write no Name).
 # Rows are hashtables, as the collectors write them; they are changed in place. Run by
 # ExecuteInventoryProcessing on each collector's rows, and by Protect-RdaReport.ps1
 # on the rows of a finished plain report, so both mask a row the same way.
@@ -590,10 +597,10 @@ function Protect-RdaCollectorRow
             # No id to mask: a masked ARM path from the row's own
             # subscription, resource group and name (never empty).
             $NoId = New-ObfuscatedRowIdWithoutId -Subscription ([string]$resourceItem.Subscription) -ResourceGroup ([string]$resourceItem.ResourceGroup) -Name ([string]$resourceItem.Name) -Collector $Collector
-            $resourceItem.ID = $NoId.Id
-            $resourceItem.Name = $NoId.Name
-            $resourceItem.Subscription = $NoId.Subscription
-            $resourceItem.ResourceGroup = $NoId.ResourceGroup
+            if ($resourceItem.ContainsKey('ID')) { $resourceItem.ID = $NoId.Id }
+            if ($resourceItem.ContainsKey('Name')) { $resourceItem.Name = $NoId.Name }
+            if ($resourceItem.ContainsKey('Subscription')) { $resourceItem.Subscription = $NoId.Subscription }
+            if ($resourceItem.ContainsKey('ResourceGroup')) { $resourceItem.ResourceGroup = $NoId.ResourceGroup }
             if ($resourceItem.ContainsKey('tags')) { $resourceItem.tags = $null }
             if ($resourceItem.ContainsKey('Tags')) { $resourceItem.Tags = $null }
             continue
@@ -616,19 +623,19 @@ function Protect-RdaCollectorRow
         {
             $ResourceNameDictionary[$OrigID] = $Prefix + [guid]::NewGuid().ToString()
         }
-        $resourceItem.Name = $ResourceNameDictionary[$OrigID]
+        if ($resourceItem.ContainsKey('Name')) { $resourceItem.Name = $ResourceNameDictionary[$OrigID] }
 
         if (-not $ResourceSubscriptionDictionary.ContainsKey($OrigID) -or [string]::IsNullOrEmpty($ResourceSubscriptionDictionary[$OrigID]))
         {
             $ResourceSubscriptionDictionary[$OrigID] = $Prefix + [guid]::NewGuid().ToString()
         }
-        $resourceItem.Subscription = $ResourceSubscriptionDictionary[$OrigID]
+        if ($resourceItem.ContainsKey('Subscription')) { $resourceItem.Subscription = $ResourceSubscriptionDictionary[$OrigID] }
 
         if (-not $ResourceResourceGroupDictionary.ContainsKey($OrigID) -or [string]::IsNullOrEmpty($ResourceResourceGroupDictionary[$OrigID]))
         {
             $ResourceResourceGroupDictionary[$OrigID] = $Prefix + [guid]::NewGuid().ToString()
         }
-        $resourceItem.ResourceGroup = $ResourceResourceGroupDictionary[$OrigID]
+        if ($resourceItem.ContainsKey('ResourceGroup')) { $resourceItem.ResourceGroup = $ResourceResourceGroupDictionary[$OrigID] }
 
         if ($resourceItem.ContainsKey('Tags') -and $null -ne $resourceItem.Tags)
         {
@@ -639,7 +646,7 @@ function Protect-RdaCollectorRow
                     $RealTagValue = [string]$Tag.Value
                     if (-not $Global:TagValueDictionary.ContainsKey($RealTagValue))
                     {
-                        $TagPrefix = if ($RealTagValue -match '\b(dev|test|qa|tst|development|non-prod|uat|nonprod)\b' -or $RealTagValue -match '(^|-)([dts])-') { 'nonprod_' } else { 'prod_' }
+                        $TagPrefix = if ($RealTagValue -match '(?<![^\W_])(dev|test|qa|tst|development|non-prod|uat|nonprod|np|stg|staging|sandbox|sbx|demo|perf)(?![^\W_])' -or $RealTagValue -match '(^|[-_])([dts])[-_]') { 'nonprod_' } else { 'prod_' }
                         $Global:TagValueDictionary[$RealTagValue] = $TagPrefix + [guid]::NewGuid().ToString()
                     }
                     $Tag.Value = $Global:TagValueDictionary[$RealTagValue]
@@ -2078,7 +2085,7 @@ Function RunInventorySetup()
                 while ($i + 1 -lt $RealParts.Count)
                 {
                     $Next = $RealParts[$i + 1]
-                    if ($i -eq 3 -and $RealParts[1] -ieq 'subscriptions' -and $RealParts[$i] -ieq 'resourcegroups') { $Slots.Add([pscustomobject]@{ Kind = 'rg'; Real = $Next; Token = $MaskedParts[$i + 1] }) }
+                    if ($i -eq 3 -and $RealParts[1] -ieq 'subscriptions' -and $RealParts[$i] -ieq 'resourcegroups' -and $Next -ne '') { $Slots.Add([pscustomobject]@{ Kind = 'rg'; Real = $Next; Token = $MaskedParts[$i + 1] }) }
                     elseif (-not ($RealParts[$i] -ieq 'providers' -or [string]::IsNullOrEmpty($Next) -or $Next -eq '$system')) { $Slots.Add([pscustomobject]@{ Kind = 'name'; Real = ($RealParts[0..($i + 1)] -join '/'); Token = $MaskedParts[$i + 1] }) }
                     $i += 2
                 }

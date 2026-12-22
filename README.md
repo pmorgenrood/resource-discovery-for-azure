@@ -537,7 +537,7 @@ Inside each subscription's report folder, the inner script also writes a consoli
 
 Obfuscated runs (`-Obfuscate`) additionally produce a **shareable diagnostics log**, `Diagnostics_<ReportName>_<timestamp>.log`, which **is** included in the report ZIP. It is human-readable and holds no failure message text (an error's text can name anything, so it stays in the local debug log) — subscriptions appear as their obfuscated tokens, and a failure line keeps only its collector, the exception type, an HTTP status and a listed Azure error code — and it summarises phase timings plus one-line health entries for any collector failures, metrics auth-skips, and consumption failures (including exactly where a consumption pull stopped, so a truncated billing sheet is obvious rather than something you have to infer). Because it is safe to share, it can go to the AWS team alongside the report to explain any gaps without exposing real names. It is a plain `.log` on purpose so it is read as an attachment, not as report data.
 
-When reporting an issue, attach the wrapper transcript and the failure log (and, for obfuscated runs, the in-ZIP diagnostics log). The local `DebugLog_*.log` carries the most detail — share it too if you've confirmed it doesn't expose sensitive names. Together they contain enough context to diagnose most failures without a follow-up round trip.
+When reporting an issue from a run without `-Obfuscate`, attach the wrapper transcript and the failure log. From an obfuscated run, attach the in-ZIP diagnostics log instead: `-Obfuscate` masks the report files only, and the screen, the wrapper transcript and the failure log show real subscription names and ids, so do not send a copy of the console or either file (the run says so in a `WARNING:` line when it starts). The local `DebugLog_*.log` carries the most detail — share it too if you've confirmed it doesn't expose sensitive names. Together they contain enough context to diagnose most failures without a follow-up round trip.
 
 ## Output Files
 
@@ -609,7 +609,7 @@ When using `-Obfuscate`, the following data is masked in all output files:
 | Consumption IDs | ReservationId and ReservationOrderId in billing data: one token per reservation and per order, which `Reveal.ps1 -Fields FreeText` gives back | `prod_<guid>` or `nonprod_<guid>` |
 | Free-text / identity | Free-form fields that can carry PII (Description, FriendlyName, CreatedBy, RoleName, container image/name, IoT host/endpoint, automation account/runbook names) — tokenized deterministically, not dropped | `prod_<guid>` or `nonprod_<guid>` |
 
-Resources with names matching dev/test/qa patterns (including short prefixes like `d-`, `t-`, `s-`) get a `nonprod_` prefix; all others get `prod_`. This preserves environment classification without exposing real names.
+Resources whose names hold a test word (such as `dev`, `test`, `qa`, `uat`, `stg`, `staging`, `sandbox`, `demo` or `perf`; `_` splits words as `-` does; the full list is in [docs/obfuscation-and-unmask.md](docs/obfuscation-and-unmask.md)) or a short prefix like `d-`, `t-`, `s-` get a `nonprod_` prefix; all others get `prod_`. This preserves environment classification without exposing real names.
 
 **Deterministic mapping:** The same real subscription or resource group always maps to the same obfuscated value within a run. This means pivot tables, grouping, and cross-referencing all work correctly in the obfuscated output.
 

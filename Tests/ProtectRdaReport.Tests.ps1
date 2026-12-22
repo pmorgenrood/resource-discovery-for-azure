@@ -1131,6 +1131,20 @@ Describe 'Protect-RdaOfflineField masks a collector field from its plain value' 
         (& $script:Mask 'VMDisk' @{ ID = '/subscriptions/s1/resourcegroups/rg-a/providers/microsoft.compute/disks/d1'; Subscription = 'Sub One'; ResourceGroup = 'rg-a'; AssociatedResource = $null }).AssociatedResource | Should -BeNullOrEmpty
     }
 
+    It 'masks a disk''s, an availability set''s and a public IP''s link that holds the whole id, as the run masks that id' {
+        $Disk = '/subscriptions/s1/resourcegroups/rg-c/providers/microsoft.compute/disks/d1'
+        # The id names one VM, though two VMs share its name.
+        (& $script:Mask 'VMDisk' @{ ID = $Disk; Subscription = 'Sub One'; ResourceGroup = 'rg-c'; AssociatedResource = $script:Vm1b }).AssociatedResource | Should -BeExactly 'masked-vm1-b'
+        (& $script:Mask 'VMDisk' @{ ID = $Disk; Subscription = 'Sub One'; ResourceGroup = 'rg-c'; AssociatedResource = '/subscriptions/s1/resourcegroups/rg-a/providers/microsoft.compute/virtualmachines/gone' }).AssociatedResource | Should -BeExactly 'obfuscated'
+        (& $script:Mask 'VMDisk' @{ ID = $Disk; Subscription = 'Sub One'; ResourceGroup = 'rg-c'; AssociatedResource = '/subscriptions/s1/resourcegroups/rg-a/providers/microsoft.compute/virtualmachinescalesets/set1/virtualmachines/0' }).AssociatedResource | Should -BeExactly 'obfuscated'
+        (& $script:Mask 'AvSet' @{ ID = '/subscriptions/s1/resourcegroups/rg-a/providers/microsoft.compute/availabilitysets/as1'; Subscription = 'Sub One'; ResourceGroup = 'rg-a'; VirtualMachines = $script:Vm1 }).VirtualMachines | Should -BeExactly 'masked-vm1-a'
+        $Nat = '/subscriptions/s1/resourcegroups/rg-a/providers/microsoft.network/natgateways/nat1'
+        $Global:ResourceIdDictionary[$Nat] = 'masked-nat1'
+        (& $script:Mask 'PublicIP' @{ ID = 'x'; Subscription = 'Sub One'; ResourceGroup = 'rg-a'; AssociatedResource = $Nat; AssociatedResourceType = 'natGateways' }).AssociatedResource | Should -BeExactly 'masked-nat1'
+        (& $script:Mask 'PublicIP' @{ ID = 'x'; Subscription = 'Sub One'; ResourceGroup = 'rg-a'; AssociatedResource = '/subscriptions/s1/resourcegroups/rg-a/providers/microsoft.network/natgateways/nat9'; AssociatedResourceType = 'natGateways' }).AssociatedResource | Should -BeExactly 'obfuscated'
+        (& $script:Mask 'PublicIP' @{ ID = 'x'; Subscription = 'Sub One'; ResourceGroup = 'rg-a'; AssociatedResource = '/subscriptions/s1/resourcegroups/rg-a/providers/microsoft.network/networkinterfaces/nic-1/ipconfigurations/ipconfig1'; AssociatedResourceType = 'networkInterfaces' }).AssociatedResource | Should -BeExactly 'obfuscated'
+    }
+
     It 'masks a full id it knows and writes obfuscated for one it does not; an empty one stays' {
         (& $script:Mask 'VirtualMachines' @{ ID = 'x'; Set = $script:Vm1 }).Set | Should -Be 'masked-vm1-a'
         (& $script:Mask 'VirtualMachines' @{ ID = 'x'; Set = '/subscriptions/s1/resourcegroups/rg-a/providers/microsoft.compute/virtualmachinescalesets/gone' }).Set | Should -Be 'obfuscated'

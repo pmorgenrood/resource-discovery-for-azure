@@ -152,6 +152,9 @@ function Get-RdaLiveMaskFunction
 #              masked id of the one row of that name in the subscription (SameGroup:
 #              in the resource group), else 'obfuscated' (Resolve-RdaNameRef).
 #              Null/empty: EmptyIs, or kept when EmptyIs is not given.
+#              WholeId: the collector writes the resource's whole id (a report of
+#              a build that wrote its name holds the name): a value that is an id
+#              is masked as IdRef masks it.
 #   PublicIpRef / WafList  the two fields whose plain value needs one more step (below).
 # Within: the field is one of the records the row holds in that list field.
 # Target: the section whose rows the id points at. When the plain run's collector of
@@ -162,7 +165,7 @@ function Get-RdaOfflineFieldRule
 {
     @(
         @{ Section = 'DataExplorerCluster'; Field = 'StateReason'; Kind = 'Value'; Value = $null }
-        @{ Section = 'VMDisk'; Field = 'AssociatedResource'; Kind = 'NameRef'; Sections = @('VirtualMachines'); Also = @('VMSS') }
+        @{ Section = 'VMDisk'; Field = 'AssociatedResource'; Kind = 'NameRef'; Sections = @('VirtualMachines'); Also = @('VMSS'); WholeId = $true }
         @{ Section = 'ComputeSnapshots'; Field = 'SourceResourceId'; Kind = 'IdRef'; Target = 'VMDisk' }
         @{ Section = 'NetApp'; Field = 'NetAppAccount'; Kind = 'Value'; Value = 'obfuscated' }
         @{ Section = 'NetApp'; Field = 'CapacityPool'; Kind = 'Value'; Value = 'obfuscated' }
@@ -176,7 +179,7 @@ function Get-RdaOfflineFieldRule
         @{ Section = 'AutomationAcc'; Field = 'RunbookName'; Kind = 'FreeText' }
         @{ Section = 'AutomationAcc'; Field = 'RunbookDescription'; Kind = 'FreeText' }
         @{ Section = 'Frontdoor'; Field = 'WebApplicationFirewall'; Kind = 'WafList' }
-        @{ Section = 'AvSet'; Field = 'VirtualMachines'; Kind = 'NameRef'; Sections = @('VirtualMachines'); SameGroup = $true }
+        @{ Section = 'AvSet'; Field = 'VirtualMachines'; Kind = 'NameRef'; Sections = @('VirtualMachines'); SameGroup = $true; WholeId = $true }
         @{ Section = 'AVD'; Field = 'HostId'; Kind = 'IdRef'; Target = 'VirtualMachines' }
         @{ Section = 'AVD'; Field = 'Hostname'; Kind = 'NameOfId'; IdField = 'HostId' }
         @{ Section = 'AVDUsers'; Field = 'HostId'; Kind = 'IdRef'; Target = 'VirtualMachines' }
@@ -345,6 +348,7 @@ function Protect-RdaOfflineField
             'NameRef'
             {
                 if ([string]::IsNullOrEmpty($Text)) { if ($Rule.ContainsKey('EmptyIs')) { $Rule.EmptyIs } else { $Value } }
+                elseif ($Rule.WholeId -and $Text.StartsWith('/')) { Get-RdaKnownIdToken -Id $Text }
                 elseif ($Rule.GroupPrefix -and -not $RowScope.ResourceGroup.StartsWith($Rule.GroupPrefix)) { 'obfuscated' }
                 else
                 {
@@ -357,9 +361,12 @@ function Protect-RdaOfflineField
                 # PublicIP.ps1: an ipConfiguration id (a NIC's, a load balancer's and
                 # the like) is a child id no run's dictionary holds, so it is always
                 # 'obfuscated'; a NAT gateway id is the gateway's own; 'None' stays.
+                # The collector writes the whole id, masked as IdRef masks it; a
+                # report of a build that wrote the name holds the name.
                 $Type = [string]$Plain['AssociatedResourceType']
                 if ($null -eq $Value) { $null }
                 elseif ($Text -eq 'None' -and $Type -eq 'None') { 'None' }
+                elseif ($Text.StartsWith('/')) { Get-RdaKnownIdToken -Id $Text }
                 elseif ($Type -eq 'natgateways')
                 {
                     $Id = Resolve-RdaNameRef -NameIndex $NameIndexes['PublicIP.AssociatedResource'] -Name $Text -Subscription $RowScope.Subscription -ResourceGroup $RowScope.ResourceGroup

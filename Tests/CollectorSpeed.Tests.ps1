@@ -245,7 +245,7 @@ Describe 'Collector output shape for zero, one and many rows' {
         It 'emits the bare record for one disk' {
             $Disk = New-TestDisk -Id "$($script:RgPath)/Microsoft.Compute/disks/data1" -Name 'data1' -ManagedBy "$($script:RgPath)/Microsoft.Compute/virtualMachines/vm-owner"
             $Result = Invoke-TestCollector -RelPath 'Storage/VMDisk.ps1' -Resources @($Disk)
-            Assert-TestRecord -Actual $Result -Expected (Get-ExpectedDiskRecord -Disk $Disk -AssociatedResource 'vm-owner')
+            Assert-TestRecord -Actual $Result -Expected (Get-ExpectedDiskRecord -Disk $Disk -AssociatedResource "$($script:RgPath)/Microsoft.Compute/virtualMachines/vm-owner")
         }
 
         It 'emits one record per disk in input order' {
@@ -355,7 +355,8 @@ Describe 'Collector output shape for zero, one and many rows' {
                     Location        = 'eastus'
                     FaultDomains    = '2'
                     UpdateDomains   = '5'
-                    VirtualMachines = $VmName
+                    # The member VM's whole id; empty for a set without members.
+                    VirtualMachines = if ($VmName) { "$($script:RgPath)/Microsoft.Compute/virtualMachines/$VmName" } else { '' }
                 }
             }
         }

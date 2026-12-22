@@ -1146,6 +1146,9 @@ catch
     # The name this run reserved holds no transcript: nothing is left under it.
     if ($WrapperTranscriptReserved) { Remove-Item -LiteralPath $WrapperTranscriptFile -Force -ErrorAction SilentlyContinue }
 }
+# -Obfuscate masks the report files, not what the wrapper prints: many lines
+# below name each subscription and its id, and the transcript keeps them.
+if ($Obfuscate) { Write-Host 'WARNING: -Obfuscate masks the report files only. This screen and the wrapper transcript (RunAllSubscriptions_transcript_*.txt) show real subscription names and ids: do not share them.' -ForegroundColor Yellow }
 
 
 
