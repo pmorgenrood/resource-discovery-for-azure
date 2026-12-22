@@ -115,6 +115,8 @@ BeforeAll {
     {
         $Problems = [System.Collections.Generic.List[string]]::new()
         $IsCount = { param($V, [switch]$Nullable) if ($null -eq $V) { return [bool]$Nullable } ($V -is [long] -or $V -is [int]) -and $V -ge 0 }
+        # Run hours: null, or a JSON number of 0 or more with at most two decimals.
+        $IsHours = { param($V) if ($null -eq $V) { return $true } ($V -is [long] -or $V -is [int] -or $V -is [double] -or $V -is [decimal]) -and $V -ge 0 -and [decimal]$V -eq [math]::Round([decimal]$V, 2) }
         foreach ($Row in @($Rows))
         {
             if ($Row.ID -isnot [string]) { $Problems.Add('ID not a string') }
@@ -129,7 +131,7 @@ BeforeAll {
                 $Ok = if ($V -is [datetime]) { $V.TimeOfDay -eq [timespan]::Zero } else { [string]$V -match '^\d{4}-\d{2}-\d{2}T00:00:00Z$' }
                 if (-not $Ok) { $Problems.Add("$W not a UTC ISO 8601 midnight") }
             }
-            if (-not (& $IsCount $Row.ActiveHours -Nullable)) { $Problems.Add('ActiveHours not null or a whole number') }
+            if (-not (& $IsHours $Row.ActiveHours)) { $Problems.Add('ActiveHours not null or a number of hours with at most two decimals') }
             foreach ($Job in @($Row.AirflowJobs))
             {
                 if ((@($Job.PSObject.Properties.Name) -join ',') -ne 'NodeSize,ShutdownPolicy,MinNodeCount,MaxNodeCount') { $Problems.Add('AirflowJobs keys') }
@@ -556,7 +558,8 @@ Describe 'FabricCapacities collector' {
 
     It 'shape check (negative control): fails <Field> = <Shown>' -TestCases @(
         @{ Field = 'ActiveHours'; Shown = '"696"'; Json = '"696"' },
-        @{ Field = 'ActiveHours'; Shown = '3.5'; Json = '3.5' },
+        @{ Field = 'ActiveHours'; Shown = '3.555'; Json = '3.555' },
+        @{ Field = 'ActiveHours'; Shown = '-0.5'; Json = '-0.5' },
         @{ Field = 'MaxNodeCount'; Shown = '"5"'; Json = '"5"' },
         @{ Field = 'MaxNodeCount'; Shown = '-1'; Json = '-1' },
         @{ Field = 'MinNodeCount'; Shown = '"5"'; Json = '"5"' },
@@ -568,6 +571,11 @@ Describe 'FabricCapacities collector' {
         else { $Job = $Job -replace ('"' + $Field + '":[^,}]+'), ('"' + $Field + '":' + $Json) }
         $Parsed = ($Row -creplace '@@JOB@@', $Job) | ConvertFrom-Json
         @(Test-FabricCapacityShape @($Parsed)).Count | Should -BeGreaterThan 0
+    }
+
+    It 'shape check: passes ActiveHours = <Json>' -TestCases @(@{ Json = '0.52' }, @{ Json = '0' }, @{ Json = '696' }, @{ Json = 'null' }) {
+        $Row = '{"ID":"/subscriptions/s/resourcegroups/g/providers/microsoft.fabric/capacities/c","AirflowStatus":"Collected","ActiveHoursSource":"ActivityLog","WindowHours":720,"ActiveHours":' + $Json + ',"AirflowJobs":[]}'
+        Test-FabricCapacityShape @($Row | ConvertFrom-Json) | Should -BeNullOrEmpty
     }
 
     It 'writes Gregorian dates with : in the activity-log filter whatever the host culture (<Culture>)' -TestCases @(
@@ -762,6 +770,80 @@ Describe 'FabricCapacities collector' {
         Use-TestRoute $Routes
         $Row = @(Invoke-Collector @((Get-TestCapacityRow -State 'Paused')))[0]
         $Row.ActiveHours | Should -Be 48
+    }
+
+    # The hours keep two decimals instead of being rounded to whole hours.
+    It 'writes <Shown> as <Hours> hours, with two decimals' -TestCases @(
+        @{ Shown = 'a 31-minute run'; Runs = @(1860); Hours = 0.52 },
+        @{ Shown = 'a 29-minute run'; Runs = @(1740); Hours = 0.48 },
+        @{ Shown = 'a 10-second run (one-minute minimum)'; Runs = @(10); Hours = 0.02 },
+        @{ Shown = 'two 10-second runs (one minute each)'; Runs = @(10, 10); Hours = 0.03 },
+        @{ Shown = 'a run of 1 hour 1 minute'; Runs = @(3660); Hours = 1.02 },
+        @{ Shown = 'a 522-second run (0.145 hours, rounded away from zero)'; Runs = @(522); Hours = 0.15 },
+        @{ Shown = 'a 3618-second run (1.005 hours, rounded away from zero)'; Runs = @(3618); Hours = 1.01 },
+        @{ Shown = 'a run of 1 hour 30 minutes and half a second (JSON 1.5)'; Runs = @(5400.5); Hours = 1.5 }
+    ) {
+        $Start = Get-TestWindowStart
+        $Events = [System.Collections.Generic.List[object]]::new()
+        $At = $Start.AddHours(10)
+        foreach ($Run in $Runs)
+        {
+            $Events.Add(@{ eventTimestamp = $At.ToString('o'); operationName = @{ value = 'Microsoft.Fabric/capacities/resume/action' }; status = @{ value = 'Succeeded' } })
+            $Events.Add(@{ eventTimestamp = $At.AddSeconds($Run).ToString('o'); operationName = @{ value = 'Microsoft.Fabric/capacities/suspend/action' }; status = @{ value = 'Succeeded' } })
+            $At = $At.AddHours(2)
+        }
+        $Routes = Get-TestDefaultRoute
+        $Routes['eventtypes/management/values'] = Get-TestResponse 200 @{ value = @($Events) }
+        Use-TestRoute $Routes
+        $Row = @(Invoke-Collector @((Get-TestCapacityRow -State 'Paused')))[0]
+        $Row.ActiveHoursSource | Should -Be 'ActivityLog'
+        $Row.ActiveHours | Should -Be $Hours
+        ($Row | ConvertTo-Json -Depth 20 -Compress) | Should -Match ('"ActiveHours":' + [regex]::Escape($Hours.ToString([System.Globalization.CultureInfo]::InvariantCulture)) + '[,}]')
+    }
+
+    It 'never writes 0 hours for a capacity that ran one second in the window' {
+        $Start = Get-TestWindowStart
+        $Routes = Get-TestDefaultRoute
+        $Routes['eventtypes/management/values'] = Get-TestResponse 200 @{ value = @(
+                @{ eventTimestamp = $Start.AddHours(720).AddSeconds(-1).ToString('o'); operationName = @{ value = 'Microsoft.Fabric/capacities/resume/action' }; status = @{ value = 'Succeeded' } }
+            )
+        }
+        Use-TestRoute $Routes
+        $Row = @(Invoke-Collector @((Get-TestCapacityRow)))[0]
+        $Row.ActiveHours | Should -Be 0.01 -Because 'the run goes on past the window end, so only its one second in the window is counted, and that is not 0'
+    }
+
+    It 'writes a run cut by the window start to 450 seconds (0.125 hours) as 0.13 hours, rounded away from zero' {
+        $Start = Get-TestWindowStart
+        $Routes = Get-TestDefaultRoute
+        $Routes['eventtypes/management/values'] = Get-TestResponse 200 @{ value = @(
+                @{ eventTimestamp = $Start.AddSeconds(450).ToString('o'); operationName = @{ value = 'Microsoft.Fabric/capacities/suspend/action' }; status = @{ value = 'Succeeded' } }
+            )
+        }
+        Use-TestRoute $Routes
+        $Row = @(Invoke-Collector @((Get-TestCapacityRow -State 'Paused')))[0]
+        $Row.ActiveHours | Should -Be 0.13 -Because 'the run began before the window, so only its 450 seconds inside are counted, with no one-minute minimum'
+    }
+
+    It 'writes the hours with two decimals whatever the host culture (<Culture>)' -TestCases @(
+        @{ Culture = 'de-DE' }, @{ Culture = 'fr-FR' }, @{ Culture = 'tr-TR' }
+    ) {
+        $Start = Get-TestWindowStart
+        $Routes = Get-TestDefaultRoute
+        $Routes['eventtypes/management/values'] = Get-TestResponse 200 @{ value = @(
+                @{ eventTimestamp = $Start.AddHours(10).ToString('o'); operationName = @{ value = 'Microsoft.Fabric/capacities/resume/action' }; status = @{ value = 'Succeeded' } },
+                @{ eventTimestamp = $Start.AddHours(10).AddMinutes(31).ToString('o'); operationName = @{ value = 'Microsoft.Fabric/capacities/suspend/action' }; status = @{ value = 'Succeeded' } }
+            )
+        }
+        Use-TestRoute $Routes
+        $Old = [System.Threading.Thread]::CurrentThread.CurrentCulture
+        try
+        {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::new($Culture)
+            $Json = @(Invoke-Collector @((Get-TestCapacityRow -State 'Paused')))[0] | ConvertTo-Json -Depth 20 -Compress
+        }
+        finally { [System.Threading.Thread]::CurrentThread.CurrentCulture = $Old }
+        $Json | Should -Match '"ActiveHours":0\.52[,}]'
     }
 
     It 'gives ActiveHoursSource Unavailable and null hours when the activity log cannot be read' {

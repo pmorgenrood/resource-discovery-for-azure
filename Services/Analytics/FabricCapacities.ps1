@@ -255,17 +255,34 @@ if ($Task -eq 'Processing')
 
                     if ($null -ne $Running)
                     {
+                        # A run that both starts (resume or creation) and ends (suspend) inside the window counts at
+                        # least one minute; a run cut by a window edge counts its seconds inside the window.
                         $Seconds = 0.0
                         $Cursor = $From
+                        $RunStart = if ($Running -and $null -ne $Created -and $Created -ge $WindowStart) { $From } else { $null }
                         foreach ($LogEvent in $Sorted)
                         {
                             $At = if ($LogEvent.Time -lt $From) { $From } elseif ($LogEvent.Time -gt $To) { $To } else { $LogEvent.Time }
+                            $Inside = ($LogEvent.Time -ge $From -and $LogEvent.Time -le $To)
+                            $IsResume = ($LogEvent.Kind -eq 'Resume')
                             if ($Running) { $Seconds += ($At - $Cursor).TotalSeconds }
+                            if ($Running -and -not $IsResume -and $Inside -and $null -ne $RunStart)
+                            {
+                                $Short = 60 - ($At - $RunStart).TotalSeconds
+                                if ($Short -gt 0) { $Seconds += $Short }
+                            }
+                            if (-not $Running -and $IsResume) { $RunStart = if ($Inside) { $At } else { $null } }
+                            elseif (-not $IsResume) { $RunStart = $null }
                             $Cursor = $At
-                            $Running = ($LogEvent.Kind -eq 'Resume')
+                            $Running = $IsResume
                         }
                         if ($Running) { $Seconds += ($To - $Cursor).TotalSeconds }
-                        $ActiveHours = [int][math]::Round($Seconds / 3600, [System.MidpointRounding]::AwayFromZero)
+                        # Hours with two decimals, as a JSON number. A capacity that ran at all never shows 0.
+                        # The hours are divided and rounded as a decimal, so an exact half rounds away from zero
+                        # (522 seconds are 0.145 hours and give 0.15); as a double, 0.145 is 0.14499... and gives
+                        # 0.14. The result is a double again, so the JSON number keeps its short form (1.5, not 1.50).
+                        $ActiveHours = [double][math]::Round([decimal]$Seconds / 3600, 2, [System.MidpointRounding]::AwayFromZero)
+                        if ($Seconds -gt 0 -and $ActiveHours -eq 0) { $ActiveHours = 0.01 }
                         $ActiveHoursSource = 'ActivityLog'
                     }
                 }
