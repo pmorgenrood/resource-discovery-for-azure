@@ -552,6 +552,8 @@ function Add-RdaObfuscationToken
 # token loop did not mask gets its masked ARM path; a row with no id gets the
 # masked stand-in path of New-ObfuscatedRowIdWithoutId, typed by $Collector, the
 # collector's name and its inventory section), and each tag value its tag token.
+# Only the fields a row has are set: setting a key a hashtable lacks adds it, and a
+# masked row has the fields of its plain row (some collectors write no Name).
 # Rows are hashtables, as the collectors write them; they are changed in place. Run by
 # ExecuteInventoryProcessing on each collector's rows, and by Protect-RdaReport.ps1
 # on the rows of a finished plain report, so both mask a row the same way.
@@ -580,10 +582,10 @@ function Protect-RdaCollectorRow
             # No id to mask: a masked ARM path from the row's own
             # subscription, resource group and name (never empty).
             $NoId = New-ObfuscatedRowIdWithoutId -Subscription ([string]$resourceItem.Subscription) -ResourceGroup ([string]$resourceItem.ResourceGroup) -Name ([string]$resourceItem.Name) -Collector $Collector
-            $resourceItem.ID = $NoId.Id
-            $resourceItem.Name = $NoId.Name
-            $resourceItem.Subscription = $NoId.Subscription
-            $resourceItem.ResourceGroup = $NoId.ResourceGroup
+            if ($resourceItem.ContainsKey('ID')) { $resourceItem.ID = $NoId.Id }
+            if ($resourceItem.ContainsKey('Name')) { $resourceItem.Name = $NoId.Name }
+            if ($resourceItem.ContainsKey('Subscription')) { $resourceItem.Subscription = $NoId.Subscription }
+            if ($resourceItem.ContainsKey('ResourceGroup')) { $resourceItem.ResourceGroup = $NoId.ResourceGroup }
             if ($resourceItem.ContainsKey('tags')) { $resourceItem.tags = $null }
             if ($resourceItem.ContainsKey('Tags')) { $resourceItem.Tags = $null }
             continue
@@ -606,19 +608,19 @@ function Protect-RdaCollectorRow
         {
             $ResourceNameDictionary[$OrigID] = $Prefix + [guid]::NewGuid().ToString()
         }
-        $resourceItem.Name = $ResourceNameDictionary[$OrigID]
+        if ($resourceItem.ContainsKey('Name')) { $resourceItem.Name = $ResourceNameDictionary[$OrigID] }
 
         if (-not $ResourceSubscriptionDictionary.ContainsKey($OrigID) -or [string]::IsNullOrEmpty($ResourceSubscriptionDictionary[$OrigID]))
         {
             $ResourceSubscriptionDictionary[$OrigID] = $Prefix + [guid]::NewGuid().ToString()
         }
-        $resourceItem.Subscription = $ResourceSubscriptionDictionary[$OrigID]
+        if ($resourceItem.ContainsKey('Subscription')) { $resourceItem.Subscription = $ResourceSubscriptionDictionary[$OrigID] }
 
         if (-not $ResourceResourceGroupDictionary.ContainsKey($OrigID) -or [string]::IsNullOrEmpty($ResourceResourceGroupDictionary[$OrigID]))
         {
             $ResourceResourceGroupDictionary[$OrigID] = $Prefix + [guid]::NewGuid().ToString()
         }
-        $resourceItem.ResourceGroup = $ResourceResourceGroupDictionary[$OrigID]
+        if ($resourceItem.ContainsKey('ResourceGroup')) { $resourceItem.ResourceGroup = $ResourceResourceGroupDictionary[$OrigID] }
 
         if ($resourceItem.ContainsKey('Tags') -and $null -ne $resourceItem.Tags)
         {
