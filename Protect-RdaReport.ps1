@@ -167,7 +167,8 @@ try
     # name someone gave it can hold real text, and the name is shared with the zip.
     if ($null -ne $OuterName -and $OuterName -cnotmatch '^AllSubscriptions_ResourcesReport_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}\.zip$')
     {
-        $OuterName = 'AllSubscriptions_ResourcesReport_{0}.zip' -f (Get-Date -Format 'yyyy-MM-dd_HH-mm-ss')
+        # The Gregorian date on every host (the invariant culture), as a run names it.
+        $OuterName = 'AllSubscriptions_ResourcesReport_{0}.zip' -f (Get-Date).ToString('yyyy-MM-dd_HH-mm-ss', [cultureinfo]::InvariantCulture)
     }
     $ReportZips = @(Get-ChildItem -LiteralPath $InStage -Filter 'ResourcesReport_*.zip' -File | Sort-Object Name)
     if ($ReportZips.Count -eq 0) { Stop-RdaOfflineMask 'No ResourcesReport_*.zip report was found in -Path.' }
@@ -620,7 +621,7 @@ try
                 foreach ($V in $Unmasked)
                 {
                     # A full id in any form (with or without its first '/', URL-encoded): its parts are real values.
-                    $CellIds = if ($V.IndexOf('%') -ge 0 -or $V.IndexOf('subscriptions', [StringComparison]::OrdinalIgnoreCase) -ge 0) { @(Get-RdaFullIdInValue -Value $V) } else { @() }
+                    $CellIds = if ($V.IndexOf([char]'%') -ge 0 -or $V.IndexOf('subscriptions', [StringComparison]::OrdinalIgnoreCase) -ge 0) { @(Get-RdaFullIdInValue -Value $V) } else { @() }
                     if ($CellIds.Count -gt 0) { $ExtraReal.AddRange([string[]]$CellIds) }
                     elseif (-not $Exempt.Contains($V) -and (Test-RdaAzureWordCandidate $V)) { [void]$Exempt.Add($V) }
                 }

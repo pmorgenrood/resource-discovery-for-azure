@@ -355,6 +355,28 @@ Describe 'A network stop on the first subscription, after a collector read only 
     }
 }
 
+# A host where .NET runs in globalization-invariant mode (some slim containers)
+# can make no culture but the invariant one: a sort given -Culture 'en-US' throws.
+# https://learn.microsoft.com/en-us/dotnet/core/runtime-config/globalization#invariant-mode
+Describe 'A network stop on a host in .NET globalization-invariant mode' -Skip:$IsWindows {
+    It 'names the stopped subscription under Stopped By Network, with no error' {
+        $CaseHome = script:New-CaseHome
+        $Saved = $env:DOTNET_SYSTEM_GLOBALIZATION_INVARIANT
+        try
+        {
+            $env:DOTNET_SYSTEM_GLOBALIZATION_INVARIANT = '1'
+            $R = script:Invoke-Step -CaseHome $CaseHome -Scenario @{ NetDownAfterZipIds = @('sub-a'); NoGapIds = @('sub-a') }
+        }
+        finally { $env:DOTNET_SYSTEM_GLOBALIZATION_INVARIANT = $Saved }
+        $R.ExitCode | Should -Be 2 -Because $R.Why
+        $StopLines = @($R.Text | Where-Object { $_.StartsWith('Stopped By Network:', [System.StringComparison]::Ordinal) })
+        $StopLines.Count | Should -Be 1 -Because $R.Why
+        $StopLines[0] | Should -BeLike 'Stopped By Network:      1 (Sub A) - *'
+        # The text of the error .NET gives for a culture it cannot make.
+        $R.Why | Should -Not -Match 'is an invalid culture identifier' -Because 'no sort may fail for want of a culture'
+    }
+}
+
 Describe 'The way on the log line of the AVD user counts sends its reader to, run from the run''s own end' -Skip:$IsWindows {
     # The stand-in leaves the collector's entry on Sub A (the AVD user counts not read). The collector's log line
     # gives one advice, whatever comes after: go on with the run as its end says. Each test gives the runs of a

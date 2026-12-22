@@ -15,7 +15,8 @@
 # over an inventory root: clean; with -OutputZip in a folder that does not
 # exist (only the outer zip fails); with a second folder whose zip is not a
 # zip (only that folder fails); and with both. Reveal runs under en-US and
-# tr-TR. Placeholder ids only; no live Azure.
+# tr-TR, and under th-TH for the name of the staging folder. Placeholder ids
+# only; no live Azure.
 #
 # Not run on Windows: the harness's stand-ins are written for the Unix paths.
 
@@ -102,5 +103,21 @@ Describe 'Reveal -RemoveStaging under <Culture>: <Name>' -ForEach $script:Cases 
     It 'blames the outer zip only when it could not be built' {
         $Lines = @($script:Run.Console | Where-Object { $_ -like '-RemoveStaging skipped: the outer zip could not be built*' })
         $Lines.Count | Should -Be $(if ($BadZip) { 1 } else { 0 })
+    }
+}
+
+# th-TH writes dates in the Thai Buddhist calendar (2026 is 2569). The staging
+# folder (kept here, as the outer zip fails) is named with the Gregorian date.
+Describe 'Reveal under th-TH' -Skip:$IsWindows {
+    BeforeAll {
+        $script:Thai = Invoke-RemoveStagingRun -Culture 'th-TH' -BadFolder $false -BadZip $true
+    }
+
+    It 'names the staging folder with the Gregorian year' {
+        @($script:Thai.Staging).Count | Should -Be 1 -Because $script:Thai.Text
+        $Name = $script:Thai.Staging[0].Name
+        $Name | Should -Match '^RevealedStaging_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$'
+        # DateTime.Year is the Gregorian year.
+        $Name.Substring('RevealedStaging_'.Length, 4) | Should -BeIn @([string](Get-Date).Year, [string]((Get-Date).Year - 1)) -Because $Name
     }
 }

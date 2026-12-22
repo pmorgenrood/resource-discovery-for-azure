@@ -1155,6 +1155,22 @@ Describe 'New-RdaSupportBundle.ps1' {
             $Texts | Should -Be @('colon', 'lower', 'underscore', 'upper')
         }
 
+        It 'puts the number of a name that differs only in case before its extension on a host set to Thai (th-TH), whose text rules skip marks such as . and /' -Skip:($IsWindows) {
+            $Root = New-StoppedRunRoot $script:TestRoot
+            New-TestFile (Join-Path $Root 'DebugLog_Case.log') 'upper'
+            New-TestFile (Join-Path $Root 'debuglog_case.log') 'lower'
+            $Saved = [cultureinfo]::CurrentCulture
+            try
+            {
+                [cultureinfo]::CurrentCulture = [cultureinfo]::new('th-TH')
+                $Result = Invoke-Bundle -InventoryRoot $Root -OutputPath (New-OutputFolder)
+            }
+            finally { [cultureinfo]::CurrentCulture = $Saved }
+            $Names = @(Get-ZipEntryNames $Result.Path | Where-Object { $_ -match '(?i)^logs/debuglog_case' })
+            $Names.Count | Should -Be 2
+            @($Names | Where-Object { $_ -notmatch '(?i)^logs/debuglog_case(~2)?\.log$' }) | Should -BeNullOrEmpty
+        }
+
         It 'does not overwrite a bundle already in -OutputPath' {
             $Root = New-StoppedRunRoot $script:TestRoot
             $Out = New-OutputFolder

@@ -182,6 +182,19 @@ function Get-ObfuscationPrefix
     return 'prod_'
 }
 
+# The -Culture argument, for splatting, of a Sort-Object that follows the rules
+# of culture $Name: @{ Culture = $Name }. In .NET globalization-invariant mode
+# (DOTNET_SYSTEM_GLOBALIZATION_INVARIANT, some slim containers) no culture can be
+# made by name and such a sort throws; there the host's own culture is the
+# invariant one, so no argument is given.
+# https://learn.microsoft.com/en-us/dotnet/core/runtime-config/globalization#invariant-mode
+function Get-RdaSortCulture
+{
+    param([string]$Name)
+    try { $null = [System.Globalization.CultureInfo]::GetCultureInfo($Name); return @{ Culture = $Name } }
+    catch { return @{} }
+}
+
 # A new token for the resource name $Name of resource $ResourceId, with the type
 # hint the report uses for Databricks, AKS-managed and scale set resources. This
 # defines the name token format; the per-resource loop of RunInventorySetup builds
@@ -1012,7 +1025,10 @@ Function RunInventorySetup()
         }
 
         $ProcDiscriminator = ('{0:x4}' -f ($PID -band 0xffff))
-        $Global:CurrentDateTime = ((get-date -Format "yyyyMMddHHmmssfff") + $ProcDiscriminator)
+        # The stamp in the name of every report file and zip of this run, in the
+        # invariant culture: the Gregorian date on every host (th-TH would write
+        # the Buddhist year, ar-SA a Hijri date).
+        $Global:CurrentDateTime = ((Get-Date).ToString('yyyyMMddHHmmssfff', [cultureinfo]::InvariantCulture) + $ProcDiscriminator)
         $Global:FolderName = $Global:ReportName + $CurrentDateTime
 
         if ($Global:PlatformOS -eq 'Azure CloudShell' -or $Global:PlatformOS -eq 'PowerShell Unix')
@@ -1372,7 +1388,8 @@ Function RunInventorySetup()
                 # sign-in is on.
                 $Listed = try { @(Invoke-RdaBoundedAzCall -CommandName 'Get-AzSubscription' -Parameters @{ WarningAction = 'SilentlyContinue' } -Activity 'the subscription list') }
                 catch { Write-Log -Message ('Could not list the subscriptions: {0}' -f $_.Exception.Message) -Severity 'Error'; @() }
-                $Tenants = @(@(@($Listed).TenantId) + @(Get-AzPsSignedInTenant) | Where-Object { $_ } | Sort-Object -Unique -Culture 'en-US')
+                $SortCulture = Get-RdaSortCulture -Name 'en-US'
+                $Tenants = @(@(@($Listed).TenantId) + @(Get-AzPsSignedInTenant) | Where-Object { $_ } | Sort-Object -Unique @SortCulture)
 
                 Write-Log -Message ('Checking number of Tenants') -Severity 'Info'
 
@@ -1494,7 +1511,8 @@ Function RunInventorySetup()
             Write-Log -Message ('Tenant ID not specified. Use -TenantID parameter if you want to specify directly.') -Severity 'Warning'
             $Listed = try { @(Invoke-RdaBoundedAzCall -CommandName 'Get-AzSubscription' -Parameters @{ WarningAction = 'SilentlyContinue' } -Activity 'the subscription list') }
             catch { Write-Log -Message ('Could not list the subscriptions: {0}' -f $_.Exception.Message) -Severity 'Error'; @() }
-            $Tenants = @(@($Listed).HomeTenantId | Where-Object { $_ } | Sort-Object -Unique -Culture 'en-US')
+            $SortCulture = Get-RdaSortCulture -Name 'en-US'
+            $Tenants = @(@($Listed).HomeTenantId | Where-Object { $_ } | Sort-Object -Unique @SortCulture)
             if ($Tenants.Count -gt 0)
             {
                 $TargetTenant = $Tenants[0]
@@ -2745,8 +2763,24 @@ function ExecuteInventoryProcessing()
         # a row with its empty defaults instead of stopping the subscription's pull.
         Set-StrictMode -Off
 
-        [System.Threading.Thread]::CurrentThread.CurrentUICulture = "en-US";
-        [System.Threading.Thread]::CurrentThread.CurrentCulture = "en-US";
+        # Usage rows are read and written with en-US rules. In .NET
+        # globalization-invariant mode (DOTNET_SYSTEM_GLOBALIZATION_INVARIANT,
+        # some slim containers) no culture but the invariant one can be made:
+        # setting en-US throws, and the step would stop with the Consumption CSV
+        # holding its header only. There the step keeps the invariant culture,
+        # whose numbers read as en-US writes them; the usage dates are written
+        # below with the invariant culture on every host.
+        # https://learn.microsoft.com/en-us/dotnet/core/runtime-config/globalization#invariant-mode
+        try
+        {
+            [System.Threading.Thread]::CurrentThread.CurrentUICulture = "en-US";
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = "en-US";
+        }
+        catch
+        {
+            [System.Threading.Thread]::CurrentThread.CurrentUICulture = [System.Globalization.CultureInfo]::InvariantCulture
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::InvariantCulture
+        }
 
         # UsageStartTime / UsageEndTime are written in this format with the
         # invariant culture, so the text is the same on every host. The en-US

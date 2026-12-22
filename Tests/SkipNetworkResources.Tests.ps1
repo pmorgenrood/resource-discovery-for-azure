@@ -749,6 +749,17 @@ Describe 'Under -Obfuscate the skipped rows keep their masked ids (id-only query
         Get-RdaResourceTypeFromId -Id '' | Should -BeNullOrEmpty
     }
 
+    It 'reads the resource type from an ARM id the same on a host set to Thai (th-TH), whose text rules skip marks such as /' {
+        $Saved = [cultureinfo]::CurrentCulture
+        try
+        {
+            [cultureinfo]::CurrentCulture = [cultureinfo]::new('th-TH')
+            Get-RdaResourceTypeFromId -Id '/subscriptions/s/resourceGroups/r/providers/Microsoft.Network/privateDnsZones/z.example/virtualNetworkLinks/l1' | Should -Be 'microsoft.network/privatednszones/virtualnetworklinks'
+            Get-RdaResourceTypeFromId -Id '/subscriptions/s/resourcegroups/r/providersx/a/b/c' | Should -BeNullOrEmpty
+        }
+        finally { [cultureinfo]::CurrentCulture = $Saved }
+    }
+
     It 'leaves the subscriptions the access check skipped out of the id rows too' {
         $After = script:Invoke-Discovery -Obfuscate -AccessSkippedIds @($script:SubB)
         @($After.Ids.Keys | Where-Object { $_ -like "/subscriptions/$($script:SubB)/*" }) | Should -BeNullOrEmpty

@@ -37,6 +37,12 @@ if ($Task -eq 'Processing')
         $VmRows = $Resources | Where-Object { $_.TYPE -eq 'microsoft.compute/virtualmachines' }
         $Hosts = @($Resources | Where-Object { $_.TYPE -eq 'microsoft.desktopvirtualization/hostpools/sessionhosts' })
         $Masked = ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0)
+        # The sorts below follow the invariant culture ('iv'), so the order is the same under every host culture.
+        # In .NET globalization-invariant mode (some slim containers) no culture can be made by name and such a
+        # sort throws; there the host's own culture is the invariant one, so the sorts are given no -Culture.
+        # https://learn.microsoft.com/en-us/dotnet/core/runtime-config/globalization#invariant-mode
+        $SortCulture = @{ Culture = 'iv' }
+        try { $null = [System.Globalization.CultureInfo]::GetCultureInfo('iv') } catch { $SortCulture = @{} }
 
         # The run's own consumption window, the one the bill read uses: ResourceInventory.ps1 sets
         # $script:ConsumptionWindow (from -ConsumptionWindowStart/-ConsumptionWindowEnd, or UTC day -31 to day -1)
@@ -362,7 +368,7 @@ if ($Task -eq 'Processing')
                 if ($KeptDays -lt $WindowAgeDays) { $ShortRetention.Add([System.Tuple]::Create([string]$Pool.id, (Get-AvdUsersLabel $Pool), [long]$KeptDays)) }
             }
 
-            $Key = ($Customers | Sort-Object -Unique -Culture iv) -join ','
+            $Key = ($Customers | Sort-Object -Unique @SortCulture) -join ','
             if (-not $Groups.Contains($Key)) { $Groups[$Key] = [System.Collections.Generic.List[object]]::new() }
             $Groups[$Key].Add($Pool)
             # Days before the window start the group's query reads (one set of workspaces, one value).
@@ -543,7 +549,7 @@ union PoolRows, HostRows
                     # (sort key, row) pairs: the key orders the rows and is not written.
                     [System.Tuple]::Create($(if ($null -ne $Vm) { [string]$Vm.Id } else { '~' }), $Obj)
                 }
-                foreach ($Item in @($HostRows | Sort-Object -Property Item1 -Culture iv)) { $Tmp.Add($Item.Item2) }
+                foreach ($Item in @($HostRows | Sort-Object -Property Item1 @SortCulture)) { $Tmp.Add($Item.Item2) }
             }
         }
 

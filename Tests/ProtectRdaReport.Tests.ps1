@@ -18,9 +18,14 @@ BeforeAll {
     . (Join-Path $script:RepoRoot 'Functions/OfflineObfuscation.Functions.ps1')
     foreach ($Block in (Get-RdaLiveMaskFunction -RepoRoot $script:RepoRoot)) { . $Block }
 
-    function script:Invoke-Protect([string]$Path, [string]$Out)
+    # -Environment: variables the child pwsh gets beside this process's own (LANG
+    # and LC_ALL set the culture .NET starts with on Linux).
+    function script:Invoke-Protect([string]$Path, [string]$Out, [hashtable]$Environment = @{})
     {
-        $Text = & $script:Pwsh -NoProfile -NonInteractive -File (Join-Path $script:RepoRoot 'Protect-RdaReport.ps1') -Path $Path -OutputDirectory $Out 2>&1 | ForEach-Object { [string]$_ }
+        $Saved = @{}
+        foreach ($Name in $Environment.Keys) { $Saved[$Name] = [Environment]::GetEnvironmentVariable($Name); [Environment]::SetEnvironmentVariable($Name, $Environment[$Name]) }
+        try { $Text = & $script:Pwsh -NoProfile -NonInteractive -File (Join-Path $script:RepoRoot 'Protect-RdaReport.ps1') -Path $Path -OutputDirectory $Out 2>&1 | ForEach-Object { [string]$_ } }
+        finally { foreach ($Name in $Saved.Keys) { [Environment]::SetEnvironmentVariable($Name, $Saved[$Name]) } }
         [pscustomobject]@{ ExitCode = $LASTEXITCODE; Text = @($Text) }
     }
 
@@ -724,6 +729,25 @@ Describe 'Protect-SitePropertiesValue masks the real parts and keeps the shape' 
             Protect-SitePropertiesValue 'DOTNET-ISOLATED|8.0' | Should -Be 'DOTNET-ISOLATED|8.0'
         }
         finally { $Global:FreeTextDictionary = $Saved }
+    }
+
+    It 'masks an image the same on a host set to Thai (th-TH), whose text rules skip marks such as / and :' {
+        $Saved = $Global:FreeTextDictionary
+        $SavedCulture = [cultureinfo]::CurrentCulture
+        try
+        {
+            $Global:FreeTextDictionary = New-Object 'System.Collections.Generic.Dictionary[string,string]'
+            $Values = @('DOCKER|myreg.azurecr.io/web:2', 'DOCKER|r.azurecr.io:5000/team2/web:42')
+            $Default = @($Values | ForEach-Object { Protect-SitePropertiesValue $_ })
+            $Default[0] | Should -Be ('DOCKER|{0}.azurecr.io/{1}:2' -f $Global:FreeTextDictionary['myreg'], $Global:FreeTextDictionary['web'])
+            [cultureinfo]::CurrentCulture = [cultureinfo]::new('th-TH')
+            @($Values | ForEach-Object { Protect-SitePropertiesValue $_ }) | Should -Be $Default
+        }
+        finally
+        {
+            [cultureinfo]::CurrentCulture = $SavedCulture
+            $Global:FreeTextDictionary = $Saved
+        }
     }
 }
 
@@ -1870,6 +1894,17 @@ Describe 'Protect-RdaReport.ps1 takes a consolidated zip, an unzipped one, and a
         $Members['RunSummary.log'] | Should -Match '  -Obfuscate'
         $Members['MainSummary.html'] | Should -Match 'Metrics auth-skipped: 1 subscription'
         ($Members.Values -join "`n") | Should -Not -Match 'Demo Subscription|rg-demo'
+    }
+
+    It 'on a Linux host set to Thai (th_TH.UTF-8) names a renamed consolidated zip with the Gregorian date' -Skip:$IsWindows {
+        # th-TH writes dates in the Thai Buddhist calendar (2026 is 2569). DateTime.Year is the Gregorian year.
+        $Out = Join-Path $script:Work 'out-thai-name'
+        $R = script:Invoke-Protect -Path $script:Outer -Out $Out -Environment @{ LANG = 'th_TH.UTF-8'; LC_ALL = 'th_TH.UTF-8' }
+        $R.ExitCode | Should -Be 0 -Because ($R.Text -join "`n")
+        $Zips = @(Get-ChildItem -LiteralPath $Out -Filter '*.zip' -File)
+        $Zips.Count | Should -Be 1
+        $Zips[0].Name | Should -Match '^AllSubscriptions_ResourcesReport_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}\.zip$'
+        $Zips[0].Name.Substring('AllSubscriptions_ResourcesReport_'.Length, 4) | Should -BeIn @([string](Get-Date).Year, [string]((Get-Date).Year - 1)) -Because $Zips[0].Name
     }
 
     It 'leaves nothing in -OutputDirectory when it is killed part-way' {

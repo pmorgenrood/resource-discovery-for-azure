@@ -696,8 +696,8 @@ $null = $Used.Add('README.txt'); $null = $Used.Add('manifest.csv')
 $GetUniqueEntry = {
     param([string]$Entry)
     $Try = $Entry; $K = 1
-    $Dot = $Entry.LastIndexOf('.')
-    if ($Dot -le $Entry.LastIndexOf('/') + 1) { $Dot = $Entry.Length }
+    $Dot = $Entry.LastIndexOf([char]'.')
+    if ($Dot -le $Entry.LastIndexOf([char]'/') + 1) { $Dot = $Entry.Length }
     while (-not $Used.Add($Try)) { $K++; $Try = '{0}~{1}{2}' -f $Entry.Substring(0, $Dot), $K, $Entry.Substring($Dot) }
     return $Try
 }

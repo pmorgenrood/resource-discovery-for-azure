@@ -492,7 +492,7 @@ function Get-RdaRealValueSet
 # $Text with its URL escapes decoded until nothing changes (at most 32 levels, as the leak scan).
 function ConvertFrom-RdaUrlEscape([string]$Text)
 {
-    for ($i = 0; $i -lt 32 -and $Text.IndexOf('%') -ge 0; $i++) { $Next = [uri]::UnescapeDataString($Text); if ($Next -ceq $Text) { break }; $Text = $Next }
+    for ($i = 0; $i -lt 32 -and $Text.IndexOf([char]'%') -ge 0; $i++) { $Next = [uri]::UnescapeDataString($Text); if ($Next -ceq $Text) { break }; $Text = $Next }
     return $Text
 }
 
@@ -512,12 +512,12 @@ function Get-RdaFullIdInValue
         $V = $Stack.Pop()
         if ($V -is [string])
         {
-            if ($V.IndexOf('subscriptions', [StringComparison]::OrdinalIgnoreCase) -lt 0 -and $V.IndexOf('%') -lt 0) { continue }
+            if ($V.IndexOf('subscriptions', [StringComparison]::OrdinalIgnoreCase) -lt 0 -and $V.IndexOf([char]'%') -lt 0) { continue }
             # The text as is, and each level of it decoded until nothing changes (at most 32, as the leak scan).
             $Texts = [System.Collections.Generic.List[string]]::new()
             $Texts.Add($V)
             $D = $V
-            for ($i = 0; $i -lt 32 -and $D.IndexOf('%') -ge 0; $i++) { $Next = [uri]::UnescapeDataString($D); if ($Next -ceq $D) { break }; $D = $Next; $Texts.Add($D) }
+            for ($i = 0; $i -lt 32 -and $D.IndexOf([char]'%') -ge 0; $i++) { $Next = [uri]::UnescapeDataString($D); if ($Next -ceq $D) { break }; $D = $Next; $Texts.Add($D) }
             foreach ($Text in $Texts)
             {
                 foreach ($M in [regex]::Matches($Text, '(?i)(?<![A-Za-z0-9_])/?subscriptions/[^\s"''<>,;|\[\]{}?#&=]+'))
@@ -1629,7 +1629,7 @@ function ConvertFrom-RdaRunSummaryText
                 if ($null -eq $Kind)
                 {
                     $At = -1
-                    foreach ($Start in $Kinds.Keys) { $I = $Line.LastIndexOf(': ' + $Start); if ($I -gt $At) { $At = $I; $Kind = $Kinds[$Start] } }
+                    foreach ($Start in $Kinds.Keys) { $I = $Line.LastIndexOf(': ' + $Start, [StringComparison]::Ordinal); if ($I -gt $At) { $At = $I; $Kind = $Kinds[$Start] } }
                 }
                 if ($null -eq $Kind) { throw 'a coverage line of the run summary is not understood' }
                 $Without.Add($Kind)

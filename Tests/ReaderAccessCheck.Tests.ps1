@@ -221,6 +221,19 @@ Describe 'Read access that leaves out some resource types' {
         Get-RoleReadExclusion -NotActions $script:BuiltIn['Contributor'].NotActions | Should -BeNullOrEmpty
     }
 
+    It 'reads the notActions the same on a host set to Thai (th-TH), whose text rules skip marks such as * and /' {
+        $Saved = [cultureinfo]::CurrentCulture
+        try
+        {
+            [cultureinfo]::CurrentCulture = [cultureinfo]::new('th-TH')
+            Get-RoleReadExclusion -NotActions @('Microsoft.Compute/virtualMachines/write', 'Microsoft.Compute/*/read') | Should -Be 'Microsoft.Compute/*/read'
+            Get-RoleReadExclusion -NotActions @('Microsoft.Compute/virtualMachines/read') | Should -Be 'Microsoft.Compute/virtualMachines/read'
+            Get-RoleReadExclusion -NotActions $script:BuiltIn['Contributor'].NotActions | Should -BeNullOrEmpty
+            Get-RoleReadExclusion -NotActions @('Microsoft.Authorization/*') | Should -BeNullOrEmpty
+        }
+        finally { [cultureinfo]::CurrentCulture = $Saved }
+    }
+
     It 'Reader beside a role that leaves out some types still reads everything (each role counts on its own)' {
         Test-Allows -Grants @((New-Grant 'NoComputeRead'), (New-Grant 'Reader')) -Kind Resources | Should -BeTrue
         Test-Allows -Grants @(New-Grant 'NoComputeRead') -Kind Usage | Should -BeTrue

@@ -225,7 +225,9 @@ if (-not (Test-Path -LiteralPath $InventoryRoot -PathType Container))
 # below is airtight even when the caller passes a relative -InventoryRoot.
 $InventoryRoot = (Resolve-Path -LiteralPath $InventoryRoot).Path
 
-$Timestamp = Get-Date -Format 'yyyy-MM-dd_HH-mm-ss'
+# The time in the staging folder and zip names, in the invariant culture: the
+# Gregorian date on every host (th-TH would write the Buddhist year).
+$Timestamp = (Get-Date).ToString('yyyy-MM-dd_HH-mm-ss', [cultureinfo]::InvariantCulture)
 if ([string]::IsNullOrEmpty($StagingDirectory))
 {
     if ($Resume)

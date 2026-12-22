@@ -153,8 +153,8 @@ Describe 'Run-AllSubscriptions.ps1: building the consolidated zip' {
     It 'a consolidated zip of another run with the same second''s name is never written over: this run takes the next free name' {
         $Root = Join-Path $TestDrive 'same-second'
         $null = New-SubReport -Root $Root -Stamp 'X1'
-        # What Get-Date -Format returns: the formatted text.
-        Mock Get-Date { '2026-11-02_15-04-05' } -ParameterFilter { $Format -eq 'yyyy-MM-dd_HH-mm-ss' }
+        # What Get-Date returns: the time the name is made from.
+        Mock Get-Date { [datetime]::new(2026, 11, 2, 15, 4, 5) }
         $Other = Join-Path $Root 'AllSubscriptions_ResourcesReport_2026-11-02_15-04-05.zip'
         Set-Content -LiteralPath $Other -Value 'another run' -NoNewline
         $R = Invoke-BundleBlock -Root $Root
@@ -168,7 +168,7 @@ Describe 'Run-AllSubscriptions.ps1: building the consolidated zip' {
         $Root = Join-Path $TestDrive 'reserved-kept'
         $null = New-SubReport -Root $Root -Stamp 'R1'
         $null = New-SubReport -Root $Root -Stamp 'R2'
-        Mock Get-Date { '2026-11-02_15-04-05' } -ParameterFilter { $Format -eq 'yyyy-MM-dd_HH-mm-ss' }
+        Mock Get-Date { [datetime]::new(2026, 11, 2, 15, 4, 5) }
         $script:ReservedName = Join-Path $Root 'AllSubscriptions_ResourcesReport_2026-11-02_15-04-05.zip'
         $script:Builds = @()
         # Notes where it writes and whether the name taken is still there, then
@@ -279,8 +279,8 @@ Describe 'Run-AllSubscriptions.ps1: building the consolidated zip' {
     It 'a consolidated zip of another run with the same second''s name is never written over: this run takes the next free name' {
         $Root = Join-Path $TestDrive 'same-second-carry'
         $null = New-SubReport -Root $Root -Stamp 'X1'
-        # What Get-Date -Format returns: the formatted text.
-        Mock Get-Date { '2026-11-02_15-04-05' } -ParameterFilter { $Format -eq 'yyyy-MM-dd_HH-mm-ss' }
+        # What Get-Date returns: the time the name is made from.
+        Mock Get-Date { [datetime]::new(2026, 11, 2, 15, 4, 5) }
         $Other = Join-Path $Root 'AllSubscriptions_ResourcesReport_2026-11-02_15-04-05.zip'
         Set-Content -LiteralPath $Other -Value 'another run' -NoNewline
         $R = Invoke-BundleBlock -Root $Root
@@ -373,6 +373,23 @@ Describe 'Run-AllSubscriptions.ps1: building the consolidated zip' {
         @(Get-ChildItem -LiteralPath $Root -Filter 'AllSubscriptions_ResourcesReport_*.zip' -File) | Should -BeNullOrEmpty
         @($R.Printed | Where-Object { $_ -like 'Reporting Data File:*' -or $_ -like 'Consolidated Report:*' }).Count | Should -Be 0
         (Get-ZipEntryNames -Path $R.OuterZipFile | Sort-Object) | Should -Be (@($R.SubZips.Name) | Sort-Object)
+    }
+
+    It 'on a th-TH host the consolidated zip is named with the Gregorian date' {
+        # th-TH writes dates in the Thai Buddhist calendar (2026 is 2569). DateTime.Year is the Gregorian year.
+        $Root = Join-Path $TestDrive 'thai-name'
+        $null = New-SubReport -Root $Root -Stamp 'T1'
+        $Was = [System.Globalization.CultureInfo]::CurrentCulture
+        try
+        {
+            [System.Globalization.CultureInfo]::CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('th-TH')
+            $R = Invoke-BundleBlock -Root $Root
+        }
+        finally { [System.Globalization.CultureInfo]::CurrentCulture = $Was }
+        $R.BundleBuildError | Should -BeNullOrEmpty
+        $Name = Split-Path $R.OuterZipFile -Leaf
+        $Name | Should -Match '^AllSubscriptions_ResourcesReport_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}\.zip$'
+        $Name.Substring('AllSubscriptions_ResourcesReport_'.Length, 4) | Should -BeIn @([string](Get-Date).Year, [string]((Get-Date).Year - 1)) -Because $Name
     }
 }
 
@@ -848,7 +865,7 @@ Describe 'Run-AllSubscriptions.ps1: the transcript and the main summary of the s
         $Try.Count | Should -Be 1
         $Root = Join-Path $TestDrive 'transcript'
         $null = New-Item -ItemType Directory -Path $Root
-        Mock Get-Date { '2026-11-02_15-04-05' } -ParameterFilter { $Format -eq 'yyyy-MM-dd_HH-mm-ss' }
+        Mock Get-Date { [datetime]::new(2026, 11, 2, 15, 4, 5) }
         Set-Content -LiteralPath (Join-Path $Root 'RunAllSubscriptions_transcript_2026-11-02_15-04-05.txt') -Value 'another run' -NoNewline
         Mock Start-Transcript { }
         Set-Variable -Name InventoryRoot -Value $Root
@@ -858,6 +875,36 @@ Describe 'Run-AllSubscriptions.ps1: the transcript and the main summary of the s
         $null = @(. ([scriptblock]::Create($Stem[0].Extent.Text + "`n" + $Try[0].Extent.Text)) 6>&1)
         $WrapperTranscriptFile | Should -Be (Join-Path $Root 'RunAllSubscriptions_transcript_2026-11-02_15-04-05-2.txt')
         Get-Content -LiteralPath (Join-Path $Root 'RunAllSubscriptions_transcript_2026-11-02_15-04-05.txt') -Raw | Should -Be 'another run'
+    }
+
+    It 'on a th-TH host the wrapper transcript is named with the Gregorian date' {
+        # th-TH writes dates in the Thai Buddhist calendar (2026 is 2569). DateTime.Year is the Gregorian year.
+        $Stem = @($script:WrapperAst.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -eq '$WrapperTranscriptStem' })
+        $Stem.Count | Should -Be 1
+        $WrapperTranscriptStem = $null
+        $Was = [System.Globalization.CultureInfo]::CurrentCulture
+        try
+        {
+            [System.Globalization.CultureInfo]::CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('th-TH')
+            . ([scriptblock]::Create($Stem[0].Extent.Text))
+        }
+        finally { [System.Globalization.CultureInfo]::CurrentCulture = $Was }
+        $WrapperTranscriptStem | Should -Match '^RunAllSubscriptions_transcript_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$'
+        $WrapperTranscriptStem.Substring('RunAllSubscriptions_transcript_'.Length, 4) | Should -BeIn @([string](Get-Date).Year, [string]((Get-Date).Year - 1)) -Because $WrapperTranscriptStem
+    }
+
+    It 'the wrapper makes no time in a file name with Get-Date -Format, which follows the host''s calendar' {
+        # The main summary, the failure and diagnostics logs and the per-stream failure logs
+        # are named as the transcript is. -Format 'o' (in log lines only) "always uses the
+        # invariant culture and the Gregorian calendar".
+        # https://learn.microsoft.com/en-us/dotnet/standard/base-types/standard-date-and-time-format-strings
+        $Uses = @($script:WrapperAst.FindAll({
+                    $args[0] -is [System.Management.Automation.Language.CommandAst] -and
+                    $args[0].GetCommandName() -eq 'Get-Date' -and
+                    $args[0].Extent.Text -match '-Format' -and
+                    $args[0].Extent.Text -notmatch "-Format 'o'$"
+                }, $true) | ForEach-Object { $_.Extent.Text })
+        $Uses | Should -BeNullOrEmpty
     }
 
     It 'a transcript that cannot start leaves no file under the name it took' {

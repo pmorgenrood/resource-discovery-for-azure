@@ -771,7 +771,9 @@ function Move-WrongShapeResumeStateFile
 
     $Name = Split-Path -Path $Path -Leaf
     $What = if ($Kind -eq 'Main') { 'resume state file' } else { 'per-stream state file' }
-    $Base = '{0}.unreadable-{1}' -f $Name, $Now.ToString('yyyyMMdd-HHmmss')
+    # The time in the invariant culture: the Gregorian date on every host (th-TH
+    # would write the Buddhist year, ar-SA a Hijri date).
+    $Base = '{0}.unreadable-{1}' -f $Name, $Now.ToString('yyyyMMdd-HHmmss', [cultureinfo]::InvariantCulture)
     # A second move in the same second, or a name an earlier run left, must not
     # make the rename fail. Up to 100 names are tried.
     $Folder = Split-Path -Path $Path -Parent
@@ -2740,7 +2742,8 @@ function Move-UnreadableStreamStateFile
         # Found by the end-of-run merge of a parallel run, after collection.
         [switch]$AtRunEnd
     )
-    $Base = '{0}.unreadable-{1}' -f $File.Name, $Now.ToString('yyyyMMdd-HHmmss')
+    # The time in the invariant culture: the Gregorian date on every host.
+    $Base = '{0}.unreadable-{1}' -f $File.Name, $Now.ToString('yyyyMMdd-HHmmss', [cultureinfo]::InvariantCulture)
     # A second move in the same second, or a name an earlier run left, must not
     # make the rename fail. Up to 100 names are tried.
     $MovedTo = $Base
@@ -3046,7 +3049,8 @@ function Move-UntrackedStreamStateFiles
         $Lists = @(Get-StreamStateUntrackedLists -State (Read-StreamResumeStateFile -Path $Path))
         if ($Lists.Count -eq 0) { $Left += $Path; continue }
         $Name = Split-Path -Path $Path -Leaf
-        $Base = '{0}.unused-{1}' -f $Name, $Now.ToString('yyyyMMdd-HHmmss')
+        # The time in the invariant culture: the Gregorian date on every host.
+        $Base = '{0}.unused-{1}' -f $Name, $Now.ToString('yyyyMMdd-HHmmss', [cultureinfo]::InvariantCulture)
         # A second move in the same second, or a name an earlier run left, must
         # not make the rename fail: up to 100 names are tried, as
         # Move-UnreadableStreamStateFile does.
@@ -4852,7 +4856,7 @@ function Get-RunLockLinuxStart
     if (-not $IsLinux) { return $null }
     try { $Text = [System.IO.File]::ReadAllText(('/proc/{0}/stat' -f $ProcessId)) }
     catch { return $null }
-    $End = $Text.LastIndexOf(')')
+    $End = $Text.LastIndexOf([char]')')
     if ($End -lt 0) { return $null }
     $Fields = $Text.Substring($End + 1).Trim().Split(' ')
     # $Fields[0] is field 3 (the state), so field 22 is $Fields[19].

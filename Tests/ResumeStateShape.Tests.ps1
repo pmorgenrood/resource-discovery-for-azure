@@ -853,6 +853,39 @@ Describe 'Move-WrongShapeResumeStateFile' {
     }
 }
 
+# th-TH writes dates in the Thai Buddhist calendar (2026 is 2569). A moved-aside
+# state file is named with the Gregorian date on every host.
+Describe 'Moved-aside state file names on a th-TH host' {
+    BeforeEach {
+        $script:Dir = Join-Path $script:UnitDir ([guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory -Path $script:Dir -Force | Out-Null
+        $script:Now = [datetime]::new(2026, 1, 2, 3, 4, 5, [System.DateTimeKind]::Utc)
+        $script:WasCulture = [System.Globalization.CultureInfo]::CurrentCulture
+        [System.Globalization.CultureInfo]::CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('th-TH')
+    }
+    AfterEach { [System.Globalization.CultureInfo]::CurrentCulture = $script:WasCulture }
+
+    It 'Move-WrongShapeResumeStateFile names the file with the Gregorian date' {
+        $Path = Join-Path $script:Dir '.resume-state-e3b98a4da31a.json'
+        Set-Content -LiteralPath $Path -Value ('{"TenantID":"t","CompletedSubscriptionIds":[],"FailedAttempts":"' + $script:Marker + '"}') -NoNewline
+        (Move-WrongShapeResumeStateFile -Path $Path -Kind Main -Now $script:Now 6>$null).MovedTo | Should -Be '.resume-state-e3b98a4da31a.json.unreadable-20260102-030405'
+    }
+
+    It 'Move-UnreadableStreamStateFile names the file with the Gregorian date' {
+        $Path = Join-Path $script:Dir '.resume-state-e3b98a4da31a-stream-3.json'
+        Set-Content -LiteralPath $Path -Value '{' -Encoding utf8
+        $Out = @(Move-UnreadableStreamStateFile -File (Get-Item -Force -LiteralPath $Path) -Now $script:Now 6>$null)
+        $Out[0].MovedTo | Should -Be '.resume-state-e3b98a4da31a-stream-3.json.unreadable-20260102-030405'
+    }
+
+    It 'Move-UntrackedStreamStateFiles names the file with the Gregorian date' {
+        $Path = Join-Path $script:Dir '.resume-state-e3b98a4da31a-stream-0.json'
+        Set-Content -LiteralPath $Path -Value '{"Tenant":"t","StreamId":"0","Completed":["sub-a"],"FailedAttempts":[],"Notes":[{"Id":"sub-a"}]}' -Encoding utf8
+        $Out = @(Move-UntrackedStreamStateFiles -Files @($Path) -Now $script:Now 6>$null)
+        $Out[0].Moved[0].MovedTo | Should -Be '.resume-state-e3b98a4da31a-stream-0.json.unused-20260102-030405'
+    }
+}
+
 Describe 'Readers' {
     BeforeEach {
         $script:Dir = Join-Path $script:UnitDir ([guid]::NewGuid().ToString('N').Substring(0, 8))

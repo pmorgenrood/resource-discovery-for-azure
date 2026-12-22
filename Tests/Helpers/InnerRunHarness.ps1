@@ -3,7 +3,8 @@
 #
 #   pwsh -NoProfile -NonInteractive -File InnerRunHarness.ps1 -Tree <copy of the scripts> [options]
 #
-#   -Culture         the culture the run uses (CurrentCulture and CurrentUICulture), e.g. tr-TR.
+#   -Culture         the culture the run uses (CurrentCulture and CurrentUICulture), e.g. tr-TR;
+#                    Invariant for the invariant culture, which globalization-invariant mode always has.
 #   -Out             -OutputDirectory for the run; left out when empty.
 #
 # -Tree and -Out default to $env:RDA_INNER_HARNESS_TREE and
@@ -65,6 +66,7 @@ $Global:StandInBatch = [bool]$UseBatchMetrics
 $Global:StandInCloud = $CloudName
 $Global:StandInInsightsReads = 0
 $PSStyle.OutputRendering = 'PlainText'
+if ($Culture -eq 'Invariant') { $Culture = [System.Globalization.CultureInfo]::InvariantCulture }
 [System.Globalization.CultureInfo]::CurrentCulture = $Culture
 [System.Globalization.CultureInfo]::CurrentUICulture = $Culture
 $Global:RdaSessionInitialized = $true
