@@ -123,19 +123,6 @@ BeforeAll {
         $Written = Test-Path -LiteralPath $Global:ConsumptionFileCsv
         if ($Written) { $Bytes = [System.IO.File]::ReadAllBytes($Global:ConsumptionFileCsv) }
         $Text = [System.Text.Encoding]::UTF8.GetString($Bytes)
-        # A reservation cell of a -Obfuscate run holds the run's free-text token,
-        # where the frozen loop wrote 'obfuscated'. The Frozen values put that
-        # word back in those cells only, so every other byte is held to the
-        # frozen loop's; the tests check the tokens on their own.
-        $FreeText = @{}
-        $FrozenText = $Text
-        if ($null -ne $Global:FreeTextDictionary)
-        {
-            foreach ($Real in $Global:FreeTextDictionary.Keys) { $FreeText[$Real] = $Global:FreeTextDictionary[$Real] }
-            foreach ($Token in $FreeText.Values) { $FrozenText = $FrozenText.Replace(('"{0}"' -f $Token), '"obfuscated"') }
-        }
-        # The comma keeps an empty array an array (an answer with no rows writes no bytes).
-        $FrozenBytes = if ($Bytes.Count -eq 0) { , $Bytes } else { , [System.Text.Encoding]::UTF8.GetBytes($FrozenText) }
         $NewLine = [Environment]::NewLine
         # Every line end is the platform's: no lone CR or LF of another kind.
         $LineEndsOk = ($NewLine -eq "`n" -and -not $Text.Contains("`r")) -or ($NewLine -eq "`r`n" -and -not ($Text -replace "`r`n", '').Contains("`n") -and -not ($Text -replace "`r`n", '').Contains("`r"))
@@ -156,6 +143,20 @@ BeforeAll {
             $Text = $Lines -join $NewLine
             $Bytes = [System.Text.Encoding]::UTF8.GetBytes($Text)
         }
+        # A reservation cell of a -Obfuscate run holds the run's free-text token,
+        # where the frozen loop wrote 'obfuscated'. The Frozen values put that
+        # word back in those cells only, so every other byte is held to the
+        # frozen loop's; the tests check the tokens on their own. They are taken
+        # from the 15 columns, so the frozen bytes and the hash are the frozen loop's.
+        $FreeText = @{}
+        $FrozenText = $Text
+        if ($null -ne $Global:FreeTextDictionary)
+        {
+            foreach ($Real in $Global:FreeTextDictionary.Keys) { $FreeText[$Real] = $Global:FreeTextDictionary[$Real] }
+            foreach ($Token in $FreeText.Values) { $FrozenText = $FrozenText.Replace(('"{0}"' -f $Token), '"obfuscated"') }
+        }
+        # The comma keeps an empty array an array (an answer with no rows writes no bytes).
+        $FrozenBytes = if ($Bytes.Count -eq 0) { , $Bytes } else { , [System.Text.Encoding]::UTF8.GetBytes($FrozenText) }
         $Lf = if ($NewLine -eq "`n") { $Text } else { $Text.Replace($NewLine, "`n") }
         $FrozenLf = if ($NewLine -eq "`n") { $FrozenText } else { $FrozenText.Replace($NewLine, "`n") }
         $Hasher = [System.Security.Cryptography.SHA256]::Create()
