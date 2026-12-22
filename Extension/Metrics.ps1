@@ -526,7 +526,7 @@ if ($Task -eq 'Processing' -or $Task -eq 'Estimate')
             # The SKU fields of the row. Each is read only when the row has it, so
             # that a caller's Set-StrictMode allows a row without it (the row of a
             # database in an elastic pool can have an SKU and no
-            # properties.currentSku).
+            # properties.currentSku; a stand-in row of the request estimate has no SKU).
             $Sku = if ($null -ne $sqlDb.PSObject.Properties['sku']) { $sqlDb.sku } else { $null }
             $SkuTier = if ($null -ne $Sku -and $null -ne $Sku.PSObject.Properties['tier']) { [string]$Sku.tier } else { '' }
             $SkuName = if ($null -ne $Sku -and $null -ne $Sku.PSObject.Properties['name']) { [string]$Sku.name } else { '' }
@@ -541,7 +541,7 @@ if ($Task -eq 'Processing' -or $Task -eq 'Estimate')
             # warehouses", and dwu_limit and dwu_used "Applies only to data warehouses":
             # https://learn.microsoft.com/en-us/azure/azure-monitor/reference/supported-metrics/microsoft-sql-servers-databases-metrics
             # Its limit and use are asked like dtu_limit and dtu_used below.
-            if ([string]$sqlDb.kind -match 'datawarehouse' -or [string]$sqlDb.sku.tier -eq 'DataWarehouse')
+            if ([string]$sqlDb.kind -match 'datawarehouse' -or $SkuTier -eq 'DataWarehouse')
             {
                 $MetricDefs.Add([RdaMetricDefinition]@{ MetricIndex = $MetricCountId++; MetricName = 'dwu_limit'; StartTime = $MetricTimeOneDay; EndTime = $MetricEndTime; Interval = '1.00:00:00'; Aggregation = 'Maximum'; Measure = 'Largest'; Id = $sqlDb.Id; SubName = $Subscription.Name; ResourceGroup = $sqlDb.ResourceGroup; Name = $sqlDb.Name; Location = $sqlDb.Location; Service = 'SQL Database'; Series = 'false' })
                 $MetricDefs.Add([RdaMetricDefinition]@{ MetricIndex = $MetricCountId++; MetricName = 'dwu_used'; StartTime = $MetricStartTime; EndTime = $MetricEndTime; Interval = '1:00:00'; Aggregation = 'Maximum'; Measure = 'Average'; Id = $sqlDb.Id; SubName = $Subscription.Name; ResourceGroup = $sqlDb.ResourceGroup; Name = $sqlDb.Name; Location = $sqlDb.Location; Service = 'SQL Database'; Series = 'true' })
