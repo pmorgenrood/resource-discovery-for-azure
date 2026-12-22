@@ -163,7 +163,9 @@ function Variables
         $Global:ObfuscationResourceGroupTokens = @{}
     }
 
-    $Global:RawRepo = 'https://raw.githubusercontent.com/awslabs/resource-discovery-for-azure/main'
+    # The update check reads Version.json from the main branch of the copy of the tool its
+    # users get, and its advice names that copy's page.
+    $Global:RawRepo = 'https://raw.githubusercontent.com/pmorgenrood/resource-discovery-for-azure/main'
     $Global:TableStyle = "Medium15"
 }
 
@@ -756,6 +758,64 @@ function Get-RdaObfuscationDictionary
     return $Dictionary
 }
 
+# The build of this copy of the tool, for the version line: the first 12 characters of the
+# commit its folder is checked out at, read from the files of the git clone it runs from (a
+# clone, or a worktree whose .git is a file naming its own folder). No git program is run. A
+# copy that is not a git clone (a zip download, say) has no commit, and the text says so; it
+# says so too when the git files are there but cannot be read.
+function Get-RdaLocalBuild
+{
+    param([string]$Root)
+    $NotAClone = 'not known: this folder is not a git clone'
+    try
+    {
+        $GitPath = Join-Path $Root '.git'
+        if (Test-Path -LiteralPath $GitPath -PathType Leaf)
+        {
+            $Pointer = [System.IO.File]::ReadAllText($GitPath).Trim()
+            if ($Pointer -notmatch '^gitdir:\s*(.+)$') { return $NotAClone }
+            $GitDir = $Matches[1].Trim()
+            if (-not [System.IO.Path]::IsPathRooted($GitDir)) { $GitDir = Join-Path $Root $GitDir }
+        }
+        elseif (Test-Path -LiteralPath $GitPath -PathType Container) { $GitDir = $GitPath }
+        else { return $NotAClone }
+
+        # A worktree keeps its own HEAD and shares the branches of the clone it belongs to.
+        $CommonDir = $GitDir
+        $CommonFile = Join-Path $GitDir 'commondir'
+        if (Test-Path -LiteralPath $CommonFile -PathType Leaf)
+        {
+            $CommonDir = [System.IO.File]::ReadAllText($CommonFile).Trim()
+            if (-not [System.IO.Path]::IsPathRooted($CommonDir)) { $CommonDir = Join-Path $GitDir $CommonDir }
+        }
+
+        $Head = [System.IO.File]::ReadAllText((Join-Path $GitDir 'HEAD')).Trim()
+        $Id = $null
+        if ($Head -cmatch '^ref:\s*(refs/\S+)$')
+        {
+            $Ref = $Matches[1]
+            foreach ($Dir in @($GitDir, $CommonDir))
+            {
+                $RefFile = Join-Path $Dir $Ref
+                if (Test-Path -LiteralPath $RefFile -PathType Leaf) { $Id = [System.IO.File]::ReadAllText($RefFile).Trim(); break }
+            }
+            $Packed = Join-Path $CommonDir 'packed-refs'
+            if ($null -eq $Id -and (Test-Path -LiteralPath $Packed -PathType Leaf))
+            {
+                foreach ($Line in [System.IO.File]::ReadAllLines($Packed))
+                {
+                    if ($Line -cmatch '^([0-9a-f]+) (\S+)$' -and $Matches[2] -ceq $Ref) { $Id = $Matches[1]; break }
+                }
+            }
+        }
+        else { $Id = $Head }
+
+        if ($Id -cmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$') { return $Id.Substring(0, 12) }
+        return 'not known: the git clone of this folder names no commit'
+    }
+    catch { return 'not known: the git files of this folder could not be read' }
+}
+
 Function RunInventorySetup()
 {
     function CheckVersion()
@@ -766,7 +826,8 @@ Function RunInventorySetup()
         }
 
         Write-Log -Message ('Checking Version') -Severity 'Info'
-        Write-Log -Message ('Version: {0}' -f $Global:Version) -Severity 'Info'
+        $Build = Get-RdaLocalBuild -Root $PSScriptRoot
+        Write-Log -Message ('Version: {0} (build {1})' -f $Global:Version, $Build) -Severity 'Info'
 
         try
         {
@@ -790,7 +851,7 @@ Function RunInventorySetup()
 
             if ($HaveSemver -and $LocalParsed -lt $UpstreamParsed)
             {
-                Write-Log -Message ('A newer version ({0}) is available; you are running {1}. Consider updating: https://github.com/awslabs/resource-discovery-for-azure' -f $VersionNumber, $Global:Version) -Severity 'Warning'
+                Write-Log -Message ('A newer version ({0}) is available; you are running {1}. Consider updating: https://github.com/pmorgenrood/resource-discovery-for-azure' -f $VersionNumber, $Global:Version) -Severity 'Warning'
             }
             elseif ($HaveSemver -and $LocalParsed -gt $UpstreamParsed)
             {

@@ -24,7 +24,7 @@ The tool needs Az PowerShell only: PowerShell 7 and the four Az submodules `Az.A
 **2. Download the script:**
 
 ```powershell
-git clone https://github.com/awslabs/resource-discovery-for-azure.git
+git clone https://github.com/pmorgenrood/resource-discovery-for-azure.git
 cd resource-discovery-for-azure
 ```
 
@@ -174,7 +174,7 @@ Install-Module -Name Az.Accounts,Az.Compute,Az.Monitor,Az.Billing -Repository PS
 **Recommended — Git clone.** This is the smoothest path and sidesteps Windows' security friction entirely. Files created by `git clone` are written locally, so Windows does **not** tag them with the "Mark of the Web," and the scripts run under the default execution policy with **no unblocking and no execution-policy changes**.
 
 ```bash
-git clone https://github.com/awslabs/resource-discovery-for-azure.git
+git clone https://github.com/pmorgenrood/resource-discovery-for-azure.git
 ```
 
 > **Fresh Windows box without Git?** Install Git for Windows first, then clone. Downloading the installer with BITS is much faster than `Invoke-WebRequest`:
