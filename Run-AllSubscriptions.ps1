@@ -2439,7 +2439,7 @@ if ($ParallelStreams -le 1)
             # current truth.
             $StateChanged = $false
             # Record the zip this run wrote, replacing any earlier record for the sub.
-            $NewReport = New-CompletedReportRecord -InventoryRoot $InventoryRoot -Id $Sub.Id -Name $Sub.Name -ZipPath $Global:ZipOutputFile -Obfuscated ([bool]$Obfuscate)
+            $NewReport = New-CompletedReportRecord -InventoryRoot $InventoryRoot -Id $Sub.Id -Name $Sub.Name -ZipPath $Global:ZipOutputFile -Obfuscated ([bool]$Obfuscate) -NoMetrics ([bool]$SkipMetrics)
             if ($null -ne $NewReport) { $RunReports = @(@($RunReports) + $NewReport) }
             $IncompleteReason = Get-IncompleteDataReason -MetricsEntries $Global:MetricsFailedSubs -MetricsBefore $MetricsGapsBefore -ConsumptionEntries $Global:ConsumptionFailedSubs -ConsumptionBefore $ConsumptionGapsBefore -CollectorEntries $Global:CollectorFailures -CollectorBefore $CollectorGapsBefore
             # A run whose network wait gave up while it was collected, and that still wrote its
@@ -2778,7 +2778,7 @@ else
                     try { Write-Verbose ("Could not write the completion line: {0}" -f $NarrationError) }
                     catch { $null = $_ }
                 }
-                $NewReport = New-CompletedReportRecord -InventoryRoot $InventoryRoot -Id $Sub.Id -Name $Sub.Name -ZipPath $Global:ZipOutputFile -Obfuscated ([bool]$Obfuscate)
+                $NewReport = New-CompletedReportRecord -InventoryRoot $InventoryRoot -Id $Sub.Id -Name $Sub.Name -ZipPath $Global:ZipOutputFile -Obfuscated ([bool]$Obfuscate) -NoMetrics ([bool]$SkipMetrics)
                 $IncompleteReason = Get-IncompleteDataReason -MetricsEntries $Global:MetricsFailedSubs -MetricsBefore $MetricsGapsBefore -ConsumptionEntries $Global:ConsumptionFailedSubs -ConsumptionBefore $ConsumptionGapsBefore -CollectorEntries $Global:CollectorFailures -CollectorBefore $CollectorGapsBefore
                 # The same rule for a run the network stopped as the sequential branch.
                 $IncompleteReason = Get-NetworkStopIncompleteReason -IncompleteReason $IncompleteReason -ReportWritten ($null -ne $NewReport)
@@ -4300,6 +4300,19 @@ $MainSummaryFile = $null
 # copies and RunSummary.log are built from these).
 $ZipReportFolders = @()
 $CoverageLines = @()
+# A run turned the metrics off part way (Resolve-RunStart, MetricsOffSince in
+# the run's record): the subscriptions whose report has no metrics, for the end
+# of the run, RunSummary.log and MainSummary.html. Each one this run collected
+# with -SkipMetrics whose report is not missing, and each report it carries that
+# was collected so (Get-MetricsOffSubscriptions). None when the run collected
+# with one setting throughout.
+$MetricsOffAt = Get-RunMetricsOff -Values $RunRecord.Info
+$MetricsOffSubs = @()
+if ($null -ne $MetricsOffAt)
+{
+    $OffMissingIds = @($MissingReports | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.Id })
+    $MetricsOffSubs = @(Get-MetricsOffSubscriptions -Collected @($SubResourceCounts | Where-Object { $null -ne $_ -and $OffMissingIds -notcontains [string]$_.Id }) -Carried $CarriedReports -Reports $CompletedReports -SkipMetrics ([bool]$SkipMetrics))
+}
 if ($null -ne $OuterZipFile)
 {
     $ZipReportFolders = @($SubZips | ForEach-Object { $_.Directory.Name } | Sort-Object -Unique)
@@ -4347,6 +4360,7 @@ if ($null -ne $OuterZipFile)
             -FailedSubscriptions $FailedSubscriptions `
             -ConsumptionFailedSubs $Global:ConsumptionFailedSubs `
             -MetricsFailedSubs $Global:MetricsFailedSubs `
+            -MetricsOffSubs $MetricsOffSubs `
             -CollectorFailures $Global:CollectorFailures `
             -UnreadableStreams $UnreadableStreamSummaries `
             -TenantId $TenantID -Version $MainVer -PlatOS $PSVersionTable.OS `
@@ -4646,6 +4660,15 @@ if ($SizesIncompleteList.Count -gt 0)
     Write-Host "  Note: their virtual machines and scale sets have blank CPU and memory in the output report." -ForegroundColor Yellow
     Write-Host ""
 }
+# The subscriptions without metrics because a run turned them off part way
+# ($MetricsOffSubs above), by name and id.
+if ($MetricsOffSubs.Count -gt 0)
+{
+    Write-Host ""
+    Write-Host ("Metrics Turned Off:      {0} subscription(s) - -SkipMetrics turned the metrics off part way through this run ({1}), so their reports have no metrics; the subscriptions collected earlier in the run keep theirs" -f $MetricsOffSubs.Count, $MetricsOffAt.Text) -ForegroundColor Yellow
+    foreach ($m in $MetricsOffSubs) { Write-Host ("  - {0} ({1})" -f $m.Name, $m.Id) -ForegroundColor Yellow }
+    Write-Host ""
+}
 
 # Surface collector failures (#22). A Services/*/*.ps1 collector threw for a
 # specific subscription and was caught by ResourceInventory.ps1's circuit
@@ -4921,6 +4944,7 @@ if ($null -ne $OuterZipFile -and (Test-Path -LiteralPath $OuterZipFile))
             -RetryLimited $RetryLimited `
             -MissingReportCount $MissingReportCount -MissingReports $MissingReports `
             -CoverageLines $CoverageLines `
+            -MetricsOffSubs $MetricsOffSubs `
             -ConsumptionRecordCount $ConsumptionRecordTotal `
             -HostVCpu $AutoTune.VCpu -HostRamGB $AutoTune.RamGB `
             -Streams $ParallelStreams -StreamsSource $StreamsSrc `

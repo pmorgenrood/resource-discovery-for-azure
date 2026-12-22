@@ -732,6 +732,84 @@ Describe 'A run whose settings differ from the unfinished run''s stops before it
         script:Get-Calls | Should -BeNullOrEmpty
     }
 
+    # A run that continues may turn the metrics off with -SkipMetrics: the
+    # subscriptions collected earlier keep their metrics, the rest have none, and
+    # the end of the run, RunSummary.log and MainSummary.html name the ones
+    # without. The record keeps the start settings and when the metrics went
+    # off, so a later run must keep -SkipMetrics: one without it stops.
+    It 'a run that continues may turn the metrics off with -SkipMetrics, never on again, and the run lists the subscriptions without metrics (-ParallelStreams <Streams>)' -ForEach @(@{ Streams = 1 }, @{ Streams = 2 }) {
+        # Run 1 collects metrics: A and B complete, then the run is ended.
+        script:Invoke-InterruptedRun -Streams $Streams
+        $Started = script:Get-StateStartText
+        # Run 2 adds -SkipMetrics: it collects C, then D hangs and the run is ended.
+        script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -Hang 'D'
+        script:Clear-Calls
+        $script:OffStreams = $Streams
+        $R2 = script:Invoke-Wrapper -Arguments '-SkipMetrics' -Streams $Streams -EndWhen {
+            $Done = if ($script:OffStreams -gt 1) { @(script:Get-StreamCompletedIds) } else { @(script:Get-StateCompleted) }
+            (script:Test-Hanging 'D') -and ($Done -contains 'sub-c')
+        }
+        $R2.Text | Should -Contain ('Metrics off: the unfinished run started {0} collected metrics, and this run continues it with -SkipMetrics, so the subscriptions it collects have none; those collected earlier in the run keep theirs. The end of this run, its RunSummary.log and its MainSummary.html list the subscriptions without metrics. To go on after this run, run the same command without -Fresh or -ResumeFailedOnly, with -Resume, and keep -SkipMetrics (the commands this run prints carry it); for metrics on every subscription, run the same command without -Resume or -SkipMetrics, with -Fresh, to start a new run that collects every subscription again.' -f $Started)
+        script:Get-StartLines $R2 | Should -Be @(('Continuing the run started {0} (2 of 4 subscriptions done). Settings: -SkipMetrics. Pass -Fresh to start over.' -f $Started))
+        @(script:Get-Calls | Where-Object { $_ -notlike '*|SkipMetrics=True|*' }) | Should -BeNullOrEmpty
+        script:Set-Scenario -Subs 'A', 'B', 'C', 'D'
+        $Raw = script:Read-StateFile
+        $Raw.RunSettings.SkipMetrics | Should -BeFalse -Because 'the record keeps the settings the run started with'
+        $Raw.PSObject.Properties['MetricsOffSince'] | Should -Not -BeNullOrEmpty
+        $OffAt = $Raw.MetricsOffSince
+        if ($OffAt -isnot [datetime]) { $OffAt = [datetime]::Parse([string]$OffAt, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AdjustToUniversal) }
+        $Off = $OffAt.ToUniversalTime().ToString('d MMM yyyy HH:mm', [cultureinfo]::InvariantCulture) + ' UTC'
+
+        # Run 3 without -SkipMetrics: turning the metrics on again stops the run, and the state is kept as it was.
+        $Before = Get-Content -LiteralPath $script:State -Raw
+        script:Clear-Calls
+        $R3 = script:Invoke-Wrapper -Streams $Streams
+        $R3.ExitCode | Should -Be 1
+        @($R3.Text | Where-Object { $_ -like 'ERROR: This run stops here*' -or $_ -like '  -SkipMetrics: *' -or $_ -like '  Next: run the same command with*' }) | Should -Be @(
+            ('ERROR: This run stops here (exit 1), before it signs in, collects anything or writes the resume state: the unfinished run started {0} used other settings than this run, and one consolidated zip must not mix them.' -f $Started)
+            ('  -SkipMetrics: on in the unfinished run since {0}, when a run that continued it turned the metrics off; off in this run. A run that continues it cannot turn them on again.' -f $Off)
+            '  Next: run the same command with the unfinished run''s settings (-SkipMetrics) to continue it, or pass -Fresh to start a new run that collects every subscription again.'
+        )
+        script:Get-Calls | Should -BeNullOrEmpty
+        Get-Content -LiteralPath $script:State -Raw | Should -Be $Before
+
+        # Run 4 with -SkipMetrics: continues, collects D without metrics, and lists C and D.
+        $R4 = script:Invoke-Wrapper -Arguments '-SkipMetrics' -Streams $Streams
+        $R4.ExitCode | Should -Be 0
+        script:Get-StartLines $R4 | Should -Be @(('Continuing the run started {0} (3 of 4 subscriptions done). Settings: -SkipMetrics. Pass -Fresh to start over.' -f $Started))
+        @($R4.Text | Where-Object { $_ -like 'Metrics off:*' }) | Should -BeNullOrEmpty -Because 'this run changes no setting'
+        script:Get-Collected $R4 | Should -Be (script:Get-Ids 'D')
+        @(script:Get-Calls | Where-Object { $_ -notlike '*|SkipMetrics=True|*' }) | Should -BeNullOrEmpty
+        $At = [array]::IndexOf([string[]]$R4.Text, ('Metrics Turned Off:      2 subscription(s) - -SkipMetrics turned the metrics off part way through this run ({0}), so their reports have no metrics; the subscriptions collected earlier in the run keep theirs' -f $Off))
+        $At | Should -BeGreaterThan -1
+        @($R4.Text[($At + 1)..($At + 2)]) | Should -Be @('  - Sub C (sub-c)', '  - Sub D (sub-d)')
+        script:Get-NewestBundleReportIds | Should -Be (script:Get-Ids 'A', 'B', 'C', 'D')
+        $Bundle = @(script:Get-ZipEntries | Where-Object { $_.Zip -like 'AllSubscriptions_*' -and $_.Zip -notlike '*!*' })
+        $Log = @(@($Bundle | Where-Object { $_.Name -eq 'RunSummary.log' })[0].Text -split "`r?`n")
+        $Log | Should -Contain '  Metrics turned off subs       : 2'
+        $Head = [array]::IndexOf([string[]]$Log, 'Metrics turned off subscriptions (detail; -SkipMetrics part way through the run, so their reports have no metrics; the others keep theirs):')
+        $Head | Should -BeGreaterThan -1
+        @($Log[($Head + 1)..($Head + 2)]) | Should -Be @('  - Sub C (sub-c)', '  - Sub D (sub-d)')
+        $Main = @($Bundle | Where-Object { $_.Name -eq 'MainSummary.html' })[0].Text
+        $Main | Should -BeLike '*<b>Metrics turned off: 2 subscription(s).</b> -SkipMetrics turned the metrics off part way through the run, so the reports of these subscriptions have no metrics; the others keep theirs: Sub C, Sub D</div>*'
+        script:Read-State | Should -BeNullOrEmpty
+
+        # Run 5: nothing is unfinished, so a run without -SkipMetrics starts a new run with metrics.
+        $R5 = script:Invoke-Wrapper -Streams $Streams
+        $R5.ExitCode | Should -Be 0
+        script:Get-StartLines $R5 | Should -Be @('Starting a new run.')
+        @($R5.Text | Where-Object { $_ -like 'Metrics Turned Off:*' }) | Should -BeNullOrEmpty
+    }
+
+    It 'a run that starts with -SkipMetrics names no subscription without metrics' {
+        script:Invoke-InterruptedRun -Streams 1 -Arguments '-SkipMetrics'
+        $R = script:Invoke-Wrapper -Arguments '-SkipMetrics' -Streams 1
+        $R.ExitCode | Should -Be 0
+        @($R.Text | Where-Object { $_ -like 'Metrics off:*' -or $_ -like 'Metrics Turned Off:*' }) | Should -BeNullOrEmpty
+        $Log = @(script:Get-ZipEntries | Where-Object { $_.Zip -like 'AllSubscriptions_*' -and $_.Zip -notlike '*!*' -and $_.Name -eq 'RunSummary.log' })[0].Text
+        $Log | Should -Not -BeLike '*Metrics turned off*'
+    }
+
     It 'with -Fresh starts a new unmasked run whose zip holds only its own reports, and the next run starts a new run' {
         script:Invoke-InterruptedRun -Streams 1 -Arguments '-Obfuscate'
         script:Clear-Calls
@@ -1082,9 +1160,13 @@ Describe 'Resolve-RunStart and its readers' {
         $script:Default = Get-RunDataSettings
         function script:New-Info
         {
-            param($StartedAt = $script:Now.AddDays(-1), $Settings = $script:Default, [switch]$Legacy, [switch]$Missing, $SettingsProblem)
-            [pscustomobject]@{ Exists = -not $Missing; Legacy = [bool]$Legacy; StartedAt = $StartedAt; StartedAtProblem = $(if ($null -eq $StartedAt) { 'it is not a date' }); Settings = $Settings; SettingsProblem = $SettingsProblem; Window = $null; WindowProblem = 'it is not recorded'; Values = [ordered]@{} }
+            param($StartedAt = $script:Now.AddDays(-1), $Settings = $script:Default, [switch]$Legacy, [switch]$Missing, $SettingsProblem, $MetricsOffSince)
+            $Values = [ordered]@{}
+            if ($null -ne $MetricsOffSince) { $Values['MetricsOffSince'] = $MetricsOffSince }
+            [pscustomobject]@{ Exists = -not $Missing; Legacy = [bool]$Legacy; StartedAt = $StartedAt; StartedAtProblem = $(if ($null -eq $StartedAt) { 'it is not a date' }); Settings = $Settings; SettingsProblem = $SettingsProblem; Window = $null; WindowProblem = 'it is not recorded'; Values = $Values }
         }
+        # When a run turned the metrics off, as the record holds it (New-ResumeRunRecord).
+        $script:OffSince = $script:Now.AddHours(-3).ToString('o', [cultureinfo]::InvariantCulture)
     }
 
     It '<Label> -> <Mode>' -ForEach @(
@@ -1105,16 +1187,127 @@ Describe 'Resolve-RunStart and its readers' {
         @{ Label = 'old, -ResumeFailedOnly'; Info = { script:New-Info -StartedAt $script:Now.AddDays(-9) }; Switches = @{ ResumeFailedOnly = $true }; Mode = 'Continue'; Reason = 'old-explicit' }
         @{ Label = 'old, -Resume, other settings'; Info = { script:New-Info -StartedAt $script:Now.AddDays(-9) }; Switches = @{ Resume = $true; Obfuscate = $true }; Mode = 'Stop'; Reason = 'settings-differ' }
         @{ Label = 'old, no switch, other settings'; Info = { script:New-Info -StartedAt $script:Now.AddDays(-9) }; Switches = @{ Obfuscate = $true }; Mode = 'New'; Reason = 'too-old' }
-        @{ Label = 'other settings, -ResumeFailedOnly'; Info = { script:New-Info }; Switches = @{ ResumeFailedOnly = $true; SkipMetrics = $true }; Mode = 'Stop'; Reason = 'settings-differ' }
+        @{ Label = 'other settings, -ResumeFailedOnly'; Info = { script:New-Info }; Switches = @{ ResumeFailedOnly = $true; Obfuscate = $true }; Mode = 'Stop'; Reason = 'settings-differ' }
         @{ Label = 'unreadable settings'; Info = { script:New-Info -Settings $null -SettingsProblem 'they are not a JSON object' }; Switches = @{}; Mode = 'Stop'; Reason = 'settings-unreadable' }
         @{ Label = 'a file that is not the right shape, other settings'; Info = { $I = script:New-Info -Settings $null -SettingsProblem 'they are not recorded'; $I | Add-Member -NotePropertyName ShapeProblem -NotePropertyValue 'FailedAttempts is not a list' -Force; $I }; Switches = @{ Obfuscate = $true }; Mode = 'Continue'; Reason = 'wrong-shape' }
         @{ Label = 'an earlier version''s file, other settings'; Info = { script:New-Info -Legacy -StartedAt $null -Settings $null -SettingsProblem 'they are not recorded' }; Switches = @{ Obfuscate = $true }; Mode = 'Continue'; Reason = 'legacy' }
+        # -SkipMetrics alone may turn the metrics off on a run that continues; nothing turns them on again.
+        @{ Label = 'metrics off, no switch'; Info = { script:New-Info }; Switches = @{ SkipMetrics = $true }; Mode = 'Continue'; Reason = 'continue'; Off = $true }
+        @{ Label = 'metrics off, -Resume'; Info = { script:New-Info }; Switches = @{ Resume = $true; SkipMetrics = $true }; Mode = 'Continue'; Reason = 'continue'; Off = $true }
+        @{ Label = 'metrics off, -ResumeFailedOnly'; Info = { script:New-Info }; Switches = @{ ResumeFailedOnly = $true; SkipMetrics = $true }; Mode = 'Continue'; Reason = 'continue'; Off = $true }
+        @{ Label = 'metrics off, old, -Resume'; Info = { script:New-Info -StartedAt $script:Now.AddDays(-9) }; Switches = @{ Resume = $true; SkipMetrics = $true }; Mode = 'Continue'; Reason = 'old-explicit'; Off = $true }
+        @{ Label = 'metrics off, old, no switch'; Info = { script:New-Info -StartedAt $script:Now.AddDays(-9) }; Switches = @{ SkipMetrics = $true }; Mode = 'New'; Reason = 'too-old' }
+        @{ Label = 'metrics off with another setting'; Info = { script:New-Info }; Switches = @{ SkipMetrics = $true; IncludeDisabled = $true }; Mode = 'Stop'; Reason = 'settings-differ' }
+        @{ Label = 'metrics off, -Fresh'; Info = { script:New-Info }; Switches = @{ Fresh = $true; SkipMetrics = $true }; Mode = 'New'; Reason = 'fresh' }
+        @{ Label = 'metrics turned off earlier, kept off'; Info = { script:New-Info -MetricsOffSince $script:OffSince }; Switches = @{ SkipMetrics = $true }; Mode = 'Continue'; Reason = 'continue' }
+        @{ Label = 'metrics turned off earlier, on again'; Info = { script:New-Info -MetricsOffSince $script:OffSince }; Switches = @{}; Mode = 'Stop'; Reason = 'settings-differ' }
+        @{ Label = 'metrics turned off earlier, on again, -ResumeFailedOnly'; Info = { script:New-Info -MetricsOffSince $script:OffSince }; Switches = @{ ResumeFailedOnly = $true }; Mode = 'Stop'; Reason = 'settings-differ' }
+        @{ Label = 'metrics turned off at a time that cannot be read, on again'; Info = { script:New-Info -MetricsOffSince 'soon' }; Switches = @{}; Mode = 'Stop'; Reason = 'settings-differ' }
+        @{ Label = 'a run that started with -SkipMetrics, metrics on'; Info = { script:New-Info -Settings (Get-RunDataSettings -SkipMetrics $true) }; Switches = @{}; Mode = 'Stop'; Reason = 'settings-differ' }
     ) {
-        $Settings = Get-RunDataSettings -Obfuscate ([bool]$Switches.Obfuscate) -SkipMetrics ([bool]$Switches.SkipMetrics)
+        $Settings = Get-RunDataSettings -Obfuscate ([bool]$Switches.Obfuscate) -SkipMetrics ([bool]$Switches.SkipMetrics) -IncludeDisabled ([bool]$Switches.IncludeDisabled)
         $D = Resolve-RunStart -Info (& $Info) -Resume ([bool]$Switches.Resume) -ResumeFailedOnly ([bool]$Switches.ResumeFailedOnly) -Fresh ([bool]$Switches.Fresh) -Settings $Settings -Now $script:Now
         $D.Mode | Should -Be $Mode
         $D.Reason | Should -Be $Reason
         $D.ExitCode | Should -Be $(if ($Mode -eq 'Stop') { 1 } else { 0 })
+        $D.MetricsOff | Should -Be ([bool]$Off)
+    }
+
+    It 'turns the metrics off on a run that continues: <Case>' -ForEach @(
+        @{ Case = 'a recent run'; Days = -1; Switches = @{}; Age = $null }
+        @{ Case = 'a run past the age limit, -Resume'; Days = -9; Switches = @{ Resume = $true }; Age = 'WARNING: The unfinished run started {0}, more than 7 days ago. This run continues it because -Resume was passed.' }
+        @{ Case = '-ResumeFailedOnly'; Days = -1; Switches = @{ ResumeFailedOnly = $true }; Age = $null }
+    ) {
+        $StartedAt = $script:Now.AddDays($Days)
+        $Started = Format-RunStartTime -Time $StartedAt
+        $D = Resolve-RunStart -Info (script:New-Info -StartedAt $StartedAt) -Resume ([bool]$Switches.Resume) -ResumeFailedOnly ([bool]$Switches.ResumeFailedOnly) -Settings (Get-RunDataSettings -SkipMetrics $true) -Now $script:Now
+        # The way to metrics on every subscription drops -SkipMetrics, and -Resume or -ResumeFailedOnly, which -Fresh does not take.
+        $MetricsFreshHow = if ($Switches.ResumeFailedOnly) { 'run the same command without -ResumeFailedOnly, -Resume or -SkipMetrics, with -Fresh,' } else { 'run the same command without -Resume or -SkipMetrics, with -Fresh,' }
+        $Expected = @(('Metrics off: the unfinished run started {0} collected metrics, and this run continues it with -SkipMetrics, so the subscriptions it collects have none; those collected earlier in the run keep theirs. The end of this run, its RunSummary.log and its MainSummary.html list the subscriptions without metrics. To go on after this run, run the same command without -Fresh or -ResumeFailedOnly, with -Resume, and keep -SkipMetrics (the commands this run prints carry it); for metrics on every subscription, {1} to start a new run that collects every subscription again.' -f $Started, $MetricsFreshHow))
+        if ($Age) { $Expected += ($Age -f $Started) }
+        @($D.Lines | ForEach-Object Text) | Should -Be $Expected
+        @($D.Lines | ForEach-Object Colour | Sort-Object -Unique) | Should -Be @('Yellow')
+        @($D.Differences) | Should -BeNullOrEmpty
+        $D.MetricsOff | Should -BeTrue
+        # That way starts a new run that collects metrics.
+        $Way = Resolve-RunStart -Info (script:New-Info -StartedAt $StartedAt) -Fresh $true -Settings (Get-RunDataSettings) -Now $script:Now
+        $Way.Mode | Should -Be 'New'
+        $Way.Reason | Should -Be 'fresh'
+        $Way.MetricsOff | Should -BeFalse
+    }
+
+    It 'stops a run that turns the metrics on again after a run turned them off, and names when; the way on carries -SkipMetrics' {
+        $D = Resolve-RunStart -Info (script:New-Info -MetricsOffSince $script:OffSince) -Settings $script:Default -Now $script:Now
+        $D.Mode | Should -Be 'Stop'
+        $Started = Format-RunStartTime -Time $script:Now.AddDays(-1)
+        $Off = Format-RunStartTime -Time $script:Now.AddHours(-3)
+        @($D.Lines | ForEach-Object Text) | Should -Be @(
+            ('ERROR: This run stops here (exit 1), before it signs in, collects anything or writes the resume state: the unfinished run started {0} used other settings than this run, and one consolidated zip must not mix them.' -f $Started)
+            ('  -SkipMetrics: on in the unfinished run since {0}, when a run that continued it turned the metrics off; off in this run. A run that continues it cannot turn them on again.' -f $Off)
+            '  Next: run the same command with the unfinished run''s settings (-SkipMetrics) to continue it, or pass -Fresh to start a new run that collects every subscription again.'
+        )
+        @($D.Differences | ForEach-Object { '{0}|{1}|{2}' -f $_.Name, $_.Stored, $_.Given }) | Should -Be @('SkipMetrics|True|False')
+        # With another change too, each is named; the record's own -SkipMetrics start value does not show.
+        $Two = Resolve-RunStart -Info (script:New-Info -MetricsOffSince $script:OffSince) -Settings (Get-RunDataSettings -Obfuscate $true) -Now $script:Now
+        @($Two.Lines | ForEach-Object Text | Where-Object { $_ -like '  -*' }) | Should -Be @(
+            '  -Obfuscate: off in the unfinished run, on in this run.'
+            ('  -SkipMetrics: on in the unfinished run since {0}, when a run that continued it turned the metrics off; off in this run. A run that continues it cannot turn them on again.' -f $Off)
+        )
+        $Two.MetricsOff | Should -BeFalse
+    }
+
+    It 'New-ResumeRunRecord records when a run turned the metrics off, keeps it on every later run, and a new run has none' {
+        $Window = Get-ConsumptionWindow -Now $script:Now
+        $Stored = [pscustomobject]@{ Values = [ordered]@{ RunStartedAt = $script:Now.AddDays(-1).ToString('o', [cultureinfo]::InvariantCulture); RunSettings = [pscustomobject]$script:Default; ConsumptionWindowStart = 'x'; ConsumptionWindowEnd = 'y' } }
+        $Off = Resolve-RunStart -Info (script:New-Info) -Settings (Get-RunDataSettings -SkipMetrics $true) -Now $script:Now
+        $R1 = New-ResumeRunRecord -Start $Off -StoredRun $Stored -StoredRunId 'run-1' -StartedAt $script:Now -Settings (Get-RunDataSettings -SkipMetrics $true) -Window $Window
+        $R1.Info['MetricsOffSince'] | Should -Be $script:Now.ToString('o', [cultureinfo]::InvariantCulture)
+        $R1.Info['RunSettings'].SkipMetrics | Should -BeFalse -Because 'the settings stay as the run started'
+        (Get-RunMetricsOff -Values $R1.Info).Text | Should -Be (Format-RunStartTime -Time $script:Now)
+        # The next run continues with -SkipMetrics: the time is the first run's.
+        $Stored2 = [pscustomobject]@{ Values = $R1.Info }
+        $Keep = Resolve-RunStart -Info (script:New-Info -MetricsOffSince $R1.Info['MetricsOffSince']) -Settings (Get-RunDataSettings -SkipMetrics $true) -Now $script:Now.AddHours(1)
+        $Keep.MetricsOff | Should -BeFalse
+        $R2 = New-ResumeRunRecord -Start $Keep -StoredRun $Stored2 -StoredRunId 'run-1' -StartedAt $script:Now.AddHours(1) -Settings (Get-RunDataSettings -SkipMetrics $true) -Window $Window
+        $R2.Info['MetricsOffSince'] | Should -Be $R1.Info['MetricsOffSince']
+        # A run that keeps the metrics, and a new run: no key.
+        $Same = Resolve-RunStart -Info (script:New-Info) -Settings $script:Default -Now $script:Now
+        (New-ResumeRunRecord -Start $Same -StoredRun $Stored -StoredRunId 'run-1' -StartedAt $script:Now -Settings $script:Default -Window $Window).Info.Contains('MetricsOffSince') | Should -BeFalse
+        $New = Resolve-RunStart -Info (script:New-Info) -Fresh $true -Settings (Get-RunDataSettings -SkipMetrics $true) -Now $script:Now
+        (New-ResumeRunRecord -Start $New -StoredRun $Stored -StoredRunId 'run-1' -StartedAt $script:Now -Settings (Get-RunDataSettings -SkipMetrics $true) -Window $Window).Info.Contains('MetricsOffSince') | Should -BeFalse
+        @(Get-ResumeRunInfoKeys) | Should -Contain 'MetricsOffSince' -Because 'every save of the state keeps the key'
+    }
+
+    It 'Get-RunMetricsOff reads <Case>' -ForEach @(
+        @{ Case = 'no key'; Values = [ordered]@{}; Text = $null }
+        @{ Case = 'an empty value'; Values = [ordered]@{ MetricsOffSince = '' }; Text = $null }
+        @{ Case = 'a null value'; Values = [ordered]@{ MetricsOffSince = $null }; Text = $null }
+        @{ Case = 'a UTC time'; Values = [ordered]@{ MetricsOffSince = '2026-10-30T09:00:00.0000000Z' }; Text = '30 Oct 2026 09:00 UTC' }
+        @{ Case = 'a date ConvertFrom-Json made'; Values = [ordered]@{ MetricsOffSince = [datetime]::new(2026, 10, 30, 9, 0, 0, [System.DateTimeKind]::Utc) }; Text = '30 Oct 2026 09:00 UTC' }
+        @{ Case = 'a text that is not a date'; Values = [ordered]@{ MetricsOffSince = 'soon' }; Text = 'a time that cannot be read' }
+    ) {
+        $Off = Get-RunMetricsOff -Values $Values
+        if ($null -eq $Text) { $Off | Should -BeNullOrEmpty }
+        else { $Off.Text | Should -Be $Text }
+    }
+
+    It 'New-CompletedReportRecord marks a report collected with -SkipMetrics, and Get-MetricsOffSubscriptions names the reports without metrics' {
+        $Root = Join-Path $TestDrive 'inv'
+        $Zip = Join-Path $Root 'ResourcesReport_1/ResourcesReport_1.zip'
+        New-Item -ItemType Directory -Path (Split-Path $Zip) -Force | Out-Null
+        Set-Content -LiteralPath $Zip -Value 'x'
+        $With = New-CompletedReportRecord -InventoryRoot $Root -Id 'sub-a' -Name 'Sub A' -ZipPath $Zip -Obfuscated $false
+        @($With.PSObject.Properties.Name) | Should -Be @('Id', 'Name', 'Zip', 'Obfuscated') -Because 'a report with metrics keeps the shape earlier runs wrote'
+        $Without = New-CompletedReportRecord -InventoryRoot $Root -Id 'sub-c' -Name 'Sub C' -ZipPath $Zip -Obfuscated $false -NoMetrics $true
+        $Without.NoMetrics | Should -BeTrue
+        $Records = @($With, $Without, [pscustomobject]@{ Id = 'sub-e'; Name = 'Sub E'; Zip = 'x'; Obfuscated = $false; NoMetrics = 'yes' })
+        $Carried = @([pscustomobject]@{ Id = 'sub-a'; Name = 'Sub A' }, [pscustomobject]@{ Id = 'sub-c'; Name = 'Sub C' }, [pscustomobject]@{ Id = 'sub-e'; Name = 'Sub E' })
+        $Collected = @([pscustomobject]@{ Id = 'sub-d'; Name = 'Sub D' }, [pscustomobject]@{ Id = 'sub-b'; Name = 'Sub B' })
+        # This run collected with -SkipMetrics: its own subscriptions and the carried report collected so.
+        @(Get-MetricsOffSubscriptions -Collected $Collected -Carried $Carried -Reports $Records -SkipMetrics $true | ForEach-Object { '{0} ({1})' -f $_.Name, $_.Id }) | Should -Be @('Sub B (sub-b)', 'Sub C (sub-c)', 'Sub D (sub-d)')
+        # A run that collects metrics names only carried reports without them.
+        @(Get-MetricsOffSubscriptions -Collected $Collected -Carried $Carried -Reports $Records -SkipMetrics $false | ForEach-Object { $_.Id }) | Should -Be @('sub-c')
+        @(Get-MetricsOffSubscriptions -Collected @() -Carried @() -Reports @() -SkipMetrics $true) | Should -BeNullOrEmpty
     }
 
     It 'names every differing setting with the stored and the given value' {
@@ -2361,10 +2554,11 @@ Describe 'One run record in every write, and advice that runs as stated' -Skip:$
         script:Get-StartLines $R3 | Should -Be @('Starting a new run.')
     }
 
-    It 'an explicit <Switch> of a run past the age limit with -SkipMetrics <Stored> in the unfinished run and <Given> in this run stops without claiming to continue; the matching settings continue, then a new run' -ForEach @(
-        @{ Switch = '-Resume'; Stored = 'on'; Given = 'off'; First = @('-SkipMetrics'); Mismatch = @('-Resume'); Match = @('-Resume', '-SkipMetrics'); Next = @('-SkipMetrics'); Metrics = $false }
-        @{ Switch = '-Resume'; Stored = 'off'; Given = 'on'; First = @(); Mismatch = @('-Resume', '-SkipMetrics'); Match = @('-Resume'); Next = @(); Metrics = $true }
-        @{ Switch = '-ResumeFailedOnly'; Stored = 'on'; Given = 'off'; First = @('-SkipMetrics'); Mismatch = @('-ResumeFailedOnly'); Match = $null; Next = $null; Metrics = $false }
+    It 'an explicit <Switch> of a run past the age limit with -SkipMetrics <Stored> in the unfinished run and <Given> in this run<Also> stops without claiming to continue; the matching settings continue, then a new run' -ForEach @(
+        @{ Switch = '-Resume'; Stored = 'on'; Given = 'off'; Also = ''; First = @('-SkipMetrics'); Mismatch = @('-Resume'); Match = @('-Resume', '-SkipMetrics'); Next = @('-SkipMetrics'); Metrics = $false }
+        # -SkipMetrics alone turns the metrics off (a run that continues may do that), so this run changes -IncludeDisabled too.
+        @{ Switch = '-Resume'; Stored = 'off'; Given = 'on'; Also = ', and -IncludeDisabled too,'; First = @(); Mismatch = @('-Resume', '-SkipMetrics', '-IncludeDisabled'); Match = @('-Resume'); Next = @(); Metrics = $true }
+        @{ Switch = '-ResumeFailedOnly'; Stored = 'on'; Given = 'off'; Also = ''; First = @('-SkipMetrics'); Mismatch = @('-ResumeFailedOnly'); Match = $null; Next = $null; Metrics = $false }
     ) {
         script:Invoke-InterruptedRun -Streams 1 -Arguments $First
         script:Set-StateKeys @{ RunStartedAt = [datetime]::UtcNow.AddDays(-9).ToString('o', [cultureinfo]::InvariantCulture) }
@@ -3043,7 +3237,7 @@ function Move-OtherRunStreamStateFilesOrStop
 
     It 'a start that stops before it signs in leaves the files of another run under their names and names none of them: <Case>' -ForEach @(
         @{ Case = '-Fresh with -Resume'; Arguments = @('-Fresh', '-Resume') }
-        @{ Case = 'other settings than the unfinished run''s'; Arguments = @('-SkipMetrics') }
+        @{ Case = 'other settings than the unfinished run''s'; Arguments = @('-IncludeDisabled') }
     ) {
         # Run X: A and B complete, C hangs. Another run's file lists D as done and A as failed.
         script:Invoke-InterruptedRun -Streams 1

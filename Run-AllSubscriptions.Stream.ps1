@@ -538,7 +538,7 @@ for ($i = 0; $i -lt $PairCount; $i++)
         }
 
         # Record the zip this run wrote, replacing any earlier record for the sub.
-        $NewReport = New-CompletedReportRecord -InventoryRoot $InventoryRoot -Id $SubId -Name $SubName -ZipPath $Global:ZipOutputFile -Obfuscated ([bool]$Obfuscate)
+        $NewReport = New-CompletedReportRecord -InventoryRoot $InventoryRoot -Id $SubId -Name $SubName -ZipPath $Global:ZipOutputFile -Obfuscated ([bool]$Obfuscate) -NoMetrics ([bool]$SkipMetrics)
         if ($null -ne $NewReport)
         {
             $Reports = @(@($Reports | Where-Object { $null -ne $_ -and [string]$_.Id -ne $SubId }) + $NewReport)

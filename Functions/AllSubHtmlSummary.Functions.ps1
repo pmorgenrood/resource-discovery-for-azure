@@ -485,6 +485,11 @@ function New-RdaAllSubHtmlSummary
         # own banner and not the Failed count.
         $UnreadableStreams = @(),
 
+        # Optional: the subscriptions whose report has no metrics because a run
+        # turned the metrics off part way ({ Name; Id }, Get-MetricsOffSubscriptions).
+        # Their banner names them, or counts them under -Obfuscated.
+        $MetricsOffSubs = @(),
+
         # Display-only header fields.
         $TenantId,
         $Version,
@@ -831,6 +836,18 @@ function New-RdaAllSubHtmlSummary
         else
         {
             [void]$Banners.AppendFormat('<div class="banner warn"><b>VM sizes incomplete: {0} subscription(s).</b> Compute VM size lookups still failed after their retries for: {1}</div>', $SizesIncompleteList.Count, (ConvertTo-HtmlSafe (($SizesIncompleteList | ForEach-Object { [string]$_.Name }) -join ', ')))
+        }
+    }
+    $MetricsOffList = @(@($MetricsOffSubs) | Where-Object { $null -ne $_ })
+    if ($MetricsOffList.Count -gt 0)
+    {
+        if ($IsObfuscated)
+        {
+            [void]$Banners.AppendFormat('<div class="banner warn"><b>Metrics turned off: {0} subscription(s).</b> -SkipMetrics turned the metrics off part way through the run, so the reports of those subscriptions have no metrics; the others keep theirs.</div>', $MetricsOffList.Count)
+        }
+        else
+        {
+            [void]$Banners.AppendFormat('<div class="banner warn"><b>Metrics turned off: {0} subscription(s).</b> -SkipMetrics turned the metrics off part way through the run, so the reports of these subscriptions have no metrics; the others keep theirs: {1}</div>', $MetricsOffList.Count, (ConvertTo-HtmlSafe (($MetricsOffList | ForEach-Object { [string]$_.Name }) -join ', ')))
         }
     }
     # An entry with Incomplete = $true is a collector that wrote its rows but could not read some of them after
