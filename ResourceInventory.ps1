@@ -3291,6 +3291,18 @@ if (-not $RunAllSubs.IsPresent)
     $Global:ConsumptionRecordCount = 0
 }
 
+# How many entries each run-wide health list holds before this run adds any.
+# Under -RunAllSubs the lists keep the entries of every subscription the wrapper
+# (or stream worker) collected before this one, so the Diagnostics log takes
+# only the entries after these counts. A direct run counts here, after the block
+# above starts its lists from zero. Each list is read through Get-Variable, so a
+# list that was never set counts as none, also under a caller's Set-StrictMode.
+$script:HealthEntriesAtStart = @{
+    CollectorFailuresFrom     = @(Get-Variable -Name 'CollectorFailures' -Scope Global -ErrorAction SilentlyContinue | ForEach-Object { $_.Value } | Where-Object { $null -ne $_ }).Count
+    MetricsFailedSubsFrom     = @(Get-Variable -Name 'MetricsFailedSubs' -Scope Global -ErrorAction SilentlyContinue | ForEach-Object { $_.Value } | Where-Object { $null -ne $_ }).Count
+    ConsumptionFailedSubsFrom = @(Get-Variable -Name 'ConsumptionFailedSubs' -Scope Global -ErrorAction SilentlyContinue | ForEach-Object { $_.Value } | Where-Object { $null -ne $_ }).Count
+}
+
 $Global:Runtime = Measure-Command -Expression {
     Variables
     RunInventorySetup
@@ -3391,7 +3403,7 @@ $JsonFiles = @(Get-ChildItem -LiteralPath $DefaultPath -Filter "*.json" | Where-
 
 if ($Obfuscate.IsPresent)
 {
-    $DiagnosticsFile = Write-RdaShareableDiagnosticsLog -DefaultPath $DefaultPath -ReportName $Global:ReportName -RunDateTime $Global:CurrentDateTime -Version $Global:Version -PhaseTimings $script:PhaseTimings -Obfuscated:$Obfuscate.IsPresent
+    $DiagnosticsFile = Write-RdaShareableDiagnosticsLog -DefaultPath $DefaultPath -ReportName $Global:ReportName -RunDateTime $Global:CurrentDateTime -Version $Global:Version -PhaseTimings $script:PhaseTimings -Obfuscated:$Obfuscate.IsPresent @script:HealthEntriesAtStart
 
     $ShareableExtras = @()
     if (-not [string]::IsNullOrEmpty($DiagnosticsFile) -and (Test-Path -LiteralPath $DiagnosticsFile)) { $ShareableExtras += $DiagnosticsFile }
@@ -3405,7 +3417,7 @@ if ($Obfuscate.IsPresent)
 }
 else
 {
-    $DiagnosticsFile = Write-RdaShareableDiagnosticsLog -DefaultPath $DefaultPath -ReportName $Global:ReportName -RunDateTime $Global:CurrentDateTime -Version $Global:Version -PhaseTimings $script:PhaseTimings
+    $DiagnosticsFile = Write-RdaShareableDiagnosticsLog -DefaultPath $DefaultPath -ReportName $Global:ReportName -RunDateTime $Global:CurrentDateTime -Version $Global:Version -PhaseTimings $script:PhaseTimings @script:HealthEntriesAtStart
     $ShareableExtras = @()
     if (-not [string]::IsNullOrEmpty($DiagnosticsFile) -and (Test-Path -LiteralPath $DiagnosticsFile)) { $ShareableExtras += $DiagnosticsFile }
 
