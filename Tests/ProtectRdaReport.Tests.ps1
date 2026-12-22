@@ -2900,7 +2900,9 @@ Describe 'Protect-RdaReport.ps1 masks what a plain report holds only in part as 
 
     It 'masks a report with Fabric capacities whose Airflow jobs hold fixed words and whole numbers <Case>, writes each job list as the collector does, and Reveal gives the section back' -ForEach @(
         @{ Case = 'as a run writes them'; Tag = $null }
-        @{ Case = 'beside a tag value equal to a word of a job'; Tag = 'AlwaysOn' }
+        # OneHourInactivity: the one word of a job the leak scan looks for in any text (a value
+        # of letters only is looked for there from 12 letters on, Test-RdaMaskedOutputLeak).
+        @{ Case = 'beside a tag value equal to a word of a job'; Tag = 'OneHourInactivity' }
     ) {
         $Zip = & $script:Change @{ 'Inventory_*.json' = { param($T) $T = script:Add-RdaTestFabricSection $T $script:FabricSectionJson; if ($Tag) { $T = $T.Replace('"Value":"cc-demo"', ('"Value":"{0}"' -f $Tag)) }; $T } }
         $PlainMembers = script:Read-Zip $Zip
