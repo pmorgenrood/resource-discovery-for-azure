@@ -8,6 +8,9 @@ param()
 
 BeforeAll {
     $script:Collector = Join-Path $PSScriptRoot '../Services/Analytics/FabricCapacities.ps1'
+    # Get-ConsumptionWindow and ConvertFrom-ConsumptionWindowArgument, as ResourceInventory.ps1 loads them.
+    $script:CommonFunctions = Join-Path $PSScriptRoot '../Functions/Common.Functions.ps1'
+    . $script:CommonFunctions
     if (-not (Get-Command -Name Invoke-AzRestMethod -ErrorAction SilentlyContinue))
     {
         function global:Invoke-AzRestMethod { param($Uri, $ResourceId, $Path, $Method) }
@@ -142,6 +145,57 @@ BeforeAll {
     function Invoke-Collector($Resources)
     {
         & $script:Collector -Sub $script:Subs -Resources $Resources -Task 'Processing' -ResourceIdDictionary $null
+    }
+
+    # The first UTC day of the window a run starting at this moment uses (Get-ConsumptionWindow), as a UTC midnight.
+    function Get-TestWindowStart
+    {
+        [datetime]::SpecifyKind((Get-ConsumptionWindow).Start, [System.DateTimeKind]::Utc)
+    }
+
+    # The collector as ResourceInventory.ps1 runs it: RunInventorySetup sets $script:ConsumptionWindow from
+    # -ConsumptionWindowStart/-ConsumptionWindowEnd, then a function further down runs '& $Module'.
+    $script:RunLikeInventory = Join-Path $TestDrive 'run-like-inventory.ps1'
+    Set-Content -LiteralPath $script:RunLikeInventory -Encoding utf8 -Value @'
+param($Collector, $Subs, $Resources, [string]$ConsumptionWindowStart, [string]$ConsumptionWindowEnd)
+function RunInventorySetup { $script:ConsumptionWindow = ConvertFrom-ConsumptionWindowArgument -Start $ConsumptionWindowStart -End $ConsumptionWindowEnd }
+function ExecuteInventoryProcessing
+{
+    function CreateResourceJobs { foreach ($Module in @(Get-Item -LiteralPath $Collector)) { & $Module -Sub $Subs -Resources $Resources -Task 'Processing' -ResourceIdDictionary $null } }
+    CreateResourceJobs
+}
+RunInventorySetup
+ExecuteInventoryProcessing
+'@
+
+    # The collector in a child pwsh whose host time zone is $Zone, with no run window set (a collector run on its
+    # own) and every Azure call answered with an empty list. Returns the row's WindowStart|WindowEnd and the UTC
+    # clock read just before and just after.
+    $script:ZoneScript = Join-Path $TestDrive 'fabric-in-zone.ps1'
+    Set-Content -LiteralPath $script:ZoneScript -Encoding utf8 -Value @"
+. '$($script:CommonFunctions.Replace("'", "''"))'
+function Write-Log { param([string]`$Message, [string]`$Severity, [switch]`$NoConsole, [switch]`$ToDebugLog) }
+function Invoke-AzRestMethod { param(`$Uri, `$ResourceId, `$Path, `$Method) [pscustomobject]@{ StatusCode = 200; Content = '{"value":[]}'; Headers = `$null } }
+`$Row = [pscustomobject]@{ id = '/subscriptions/00000000-1111-2222-3333-444444444444/resourceGroups/rg-data-dev/providers/Microsoft.Fabric/capacities/capdatadev01'; NAME = 'capdatadev01'; TYPE = 'microsoft.fabric/capacities'; LOCATION = 'northeurope'; RESOURCEGROUP = 'rg-data-dev'; subscriptionId = '00000000-1111-2222-3333-444444444444'; SKU = [pscustomobject]@{ name = 'F64' }; PROPERTIES = [pscustomobject]@{ state = 'Active' } }
+`$Before = [datetime]::UtcNow
+`$Out = @(& '$($script:Collector.Replace("'", "''"))' -Sub @() -Resources @(`$Row) -Task 'Processing' -ResourceIdDictionary `$null)[0]
+`$After = [datetime]::UtcNow
+'{0}|{1}|{2}|{3}|{4}' -f `$Out.WindowStart, `$Out.WindowEnd, `$Before.ToString('o'), `$After.ToString('o'), [System.TimeZoneInfo]::Local.BaseUtcOffset.TotalHours
+"@
+    $script:Pwsh = (Get-Process -Id $PID).Path
+
+    function Invoke-CollectorInZone([string]$Zone)
+    {
+        $Saved = $env:TZ
+        try
+        {
+            $env:TZ = $Zone
+            return [string](& $script:Pwsh -NoProfile -NonInteractive -File $script:ZoneScript)
+        }
+        finally
+        {
+            if ($null -eq $Saved) { Remove-Item -Path 'Env:TZ' -ErrorAction SilentlyContinue } else { $env:TZ = $Saved }
+        }
     }
 }
 
@@ -527,7 +581,7 @@ Describe 'FabricCapacities collector' {
         }
         finally { [System.Threading.Thread]::CurrentThread.CurrentCulture = $Old }
         $LogCall = [uri]::UnescapeDataString(@($global:FabricCapacitiesTest.Calls | Where-Object { $_ -match 'eventtypes' })[0])
-        $Expect = (Get-Date).Date.AddDays(-31).ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)
+        $Expect = (Get-TestWindowStart).ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)
         $LogCall | Should -Match ([regex]::Escape("eventTimestamp ge '$Expect" + 'T00:00:00Z'))
     }
 
@@ -602,17 +656,75 @@ Describe 'FabricCapacities collector' {
         finally { [System.Threading.Thread]::CurrentThread.CurrentCulture = $Old }
         $Inv = [System.Globalization.CultureInfo]::InvariantCulture
         $Row.WindowStart | Should -BeOfType [string]
-        $Row.WindowStart | Should -Be ((Get-Date).Date.AddDays(-31).ToString('yyyy-MM-dd', $Inv) + 'T00:00:00Z')
-        $Row.WindowEnd | Should -Be ((Get-Date).Date.AddDays(-1).ToString('yyyy-MM-dd', $Inv) + 'T00:00:00Z')
+        $Window = Get-ConsumptionWindow
+        $Row.WindowStart | Should -Be ($Window.Start.ToString('yyyy-MM-dd', $Inv) + 'T00:00:00Z')
+        $Row.WindowEnd | Should -Be ($Window.End.ToString('yyyy-MM-dd', $Inv) + 'T00:00:00Z')
         $Span = [datetimeoffset]::Parse($Row.WindowEnd, $Inv) - [datetimeoffset]::Parse($Row.WindowStart, $Inv)
         $Span.TotalHours | Should -Be $Row.WindowHours
     }
 
-    It 'takes the window from the same local dates the consumption read sends, read as UTC days' {
+    It 'takes the window from the UTC days the consumption read covers (Get-ConsumptionWindow) when no run window is set' {
         $null = Invoke-Collector @((Get-TestCapacityRow))
         $LogCall = @($global:FabricCapacitiesTest.Calls | Where-Object { $_ -match 'eventtypes' })[0]
-        $Expect = (Get-Date).Date.AddDays(-31).ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture) + 'T00:00:00Z'
+        $Expect = (Get-TestWindowStart).ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture) + 'T00:00:00Z'
         [uri]::UnescapeDataString($LogCall) | Should -Match ([regex]::Escape("eventTimestamp ge '$Expect'"))
+    }
+
+    It 'takes Get-ConsumptionWindow when no run window is set under Set-StrictMode -Version Latest' {
+        $Rows = @(& {
+                Set-StrictMode -Version Latest
+                Invoke-Collector @((Get-TestCapacityRow))
+            })
+        $Inv = [System.Globalization.CultureInfo]::InvariantCulture
+        $Window = Get-ConsumptionWindow
+        $Rows.Count | Should -Be 1
+        $Rows[0].WindowStart | Should -Be ($Window.Start.ToString('yyyy-MM-dd', $Inv) + 'T00:00:00Z')
+        $Rows[0].WindowEnd | Should -Be ($Window.End.ToString('yyyy-MM-dd', $Inv) + 'T00:00:00Z')
+    }
+
+    It 'takes the UTC window, not the host local date, on a host at <Zone>' -TestCases @(
+        @{ Zone = 'Pacific/Pago_Pago'; Offset = -11 }, @{ Zone = 'Pacific/Kiritimati'; Offset = 14 }
+    ) {
+        $Parts = (Invoke-CollectorInZone $Zone) -split '\|'
+        $Parts.Count | Should -Be 5 -Because 'the child pwsh prints WindowStart|WindowEnd|before|after|offset'
+        [double]$Parts[4] | Should -Be $Offset -Because 'the child must really run in that zone, or the test proves nothing'
+        $Inv = [System.Globalization.CultureInfo]::InvariantCulture
+        $Allowed = foreach ($Clock in @($Parts[2], $Parts[3]))
+        {
+            $Window = Get-ConsumptionWindow -Now ([datetimeoffset]::Parse($Clock, $Inv).UtcDateTime)
+            '{0}T00:00:00Z|{1}T00:00:00Z' -f $Window.Start.ToString('yyyy-MM-dd', $Inv), $Window.End.ToString('yyyy-MM-dd', $Inv)
+        }
+        ('{0}|{1}' -f $Parts[0], $Parts[1]) | Should -BeIn @($Allowed)
+    }
+
+    It 'takes the run window ResourceInventory.ps1 holds, as a resumed run keeps it (<Days> days old)' -TestCases @(
+        @{ Days = 5 }, @{ Days = 12 }
+    ) {
+        $Inv = [System.Globalization.CultureInfo]::InvariantCulture
+        $Today = [datetime]::UtcNow.Date
+        $StoredStart = $Today.AddDays(-31 - $Days).ToString('yyyy-MM-dd', $Inv)
+        $StoredEnd = $Today.AddDays(-1 - $Days).ToString('yyyy-MM-dd', $Inv)
+        $Row = @(& $script:RunLikeInventory -Collector $script:Collector -Subs $script:Subs -Resources @((Get-TestCapacityRow)) -ConsumptionWindowStart $StoredStart -ConsumptionWindowEnd $StoredEnd)[0]
+        $Row.WindowStart | Should -Be ($StoredStart + 'T00:00:00Z')
+        $Row.WindowEnd | Should -Be ($StoredEnd + 'T00:00:00Z')
+        $Row.WindowHours | Should -Be 720
+        $Row.ActiveHours | Should -Be 720 -Because 'an Active capacity with no pause or resume ran every hour of the stored window'
+        $LogCall = [uri]::UnescapeDataString(@($global:FabricCapacitiesTest.Calls | Where-Object { $_ -match 'eventtypes' })[0])
+        $LogCall | Should -Match ([regex]::Escape("eventTimestamp ge '$StoredStart" + 'T00:00:00Z'))
+    }
+
+    It 'counts ActiveHours over the stored run window, not over the days the host clock gives' {
+        $Inv = [System.Globalization.CultureInfo]::InvariantCulture
+        $StoredStartDay = [datetime]::SpecifyKind([datetime]::UtcNow.Date.AddDays(-40), [System.DateTimeKind]::Utc)
+        $Routes = Get-TestDefaultRoute
+        # A suspend 48 hours into the stored window; the capacity then stayed paused.
+        $Routes['eventtypes/management/values'] = Get-TestResponse 200 @{ value = @(
+                @{ eventTimestamp = $StoredStartDay.AddHours(48).ToString('o'); operationName = @{ value = 'Microsoft.Fabric/capacities/suspend/action' }; status = @{ value = 'Succeeded' } }
+            )
+        }
+        Use-TestRoute $Routes
+        $Row = @(& $script:RunLikeInventory -Collector $script:Collector -Subs $script:Subs -Resources @((Get-TestCapacityRow -State 'Paused')) -ConsumptionWindowStart $StoredStartDay.ToString('yyyy-MM-dd', $Inv) -ConsumptionWindowEnd $StoredStartDay.AddDays(30).ToString('yyyy-MM-dd', $Inv))[0]
+        $Row.ActiveHours | Should -Be 48 -Because 'the hours run from the stored window start to the suspend'
     }
 
     It 'counts 0 hours for a Paused capacity with no pause or resume' {
@@ -622,7 +734,7 @@ Describe 'FabricCapacities collector' {
     }
 
     It 'counts the hours between a resume and a suspend inside the window' {
-        $Start = [datetime]::SpecifyKind((Get-Date).Date.AddDays(-31), [System.DateTimeKind]::Utc)
+        $Start = Get-TestWindowStart
         $Routes = Get-TestDefaultRoute
         $Routes['eventtypes/management/values'] = Get-TestResponse 200 @{ value = @(
                 @{ eventTimestamp = $Start.AddHours(10).ToString('o'); operationName = @{ value = 'Microsoft.Fabric/capacities/resume/action' }; status = @{ value = 'Started' } },
@@ -641,7 +753,7 @@ Describe 'FabricCapacities collector' {
     }
 
     It 'counts a capacity suspended inside the window as active up to the suspend' {
-        $Start = [datetime]::SpecifyKind((Get-Date).Date.AddDays(-31), [System.DateTimeKind]::Utc)
+        $Start = Get-TestWindowStart
         $Routes = Get-TestDefaultRoute
         $Routes['eventtypes/management/values'] = Get-TestResponse 200 @{ value = @(
                 @{ eventTimestamp = $Start.AddHours(48).ToString('o'); operationName = @{ value = 'Microsoft.Fabric/capacities/suspend/action' }; status = @{ value = 'Succeeded' } }
@@ -663,7 +775,7 @@ Describe 'FabricCapacities collector' {
     }
 
     It 'counts a capacity made inside the window from its creation time' {
-        $Start = [datetime]::SpecifyKind((Get-Date).Date.AddDays(-31), [System.DateTimeKind]::Utc)
+        $Start = Get-TestWindowStart
         $Routes = Get-TestDefaultRoute
         $Routes['/resources\?api-version=2021-04-01&\$expand=createdTime'] = Get-TestResponse 200 @{ value = @(@{ id = "/subscriptions/$script:SubId/resourceGroups/rg-data-dev/providers/Microsoft.Fabric/capacities/capdatadev01"; createdTime = $Start.AddHours(700).ToString('o') }) }
         Use-TestRoute $Routes
@@ -677,7 +789,7 @@ Describe 'FabricCapacities collector' {
     It 'ignores the events of an earlier capacity with the same id, deleted and made again inside the window (<Old>)' -TestCases @(
         @{ Old = 'suspend'; Op = 'Microsoft.Fabric/capacities/suspend/action' }, @{ Old = 'resume'; Op = 'Microsoft.Fabric/capacities/resume/action' }
     ) {
-        $Start = [datetime]::SpecifyKind((Get-Date).Date.AddDays(-31), [System.DateTimeKind]::Utc)
+        $Start = Get-TestWindowStart
         $Routes = Get-TestDefaultRoute
         $Routes['/resources\?api-version=2021-04-01&\$expand=createdTime'] = Get-TestResponse 200 @{ value = @(@{ id = "/subscriptions/$script:SubId/resourceGroups/rg-data-dev/providers/Microsoft.Fabric/capacities/capdatadev01"; createdTime = $Start.AddHours(480).ToString('o') }) }
         $Routes['eventtypes/management/values'] = Get-TestResponse 200 @{ value = @(

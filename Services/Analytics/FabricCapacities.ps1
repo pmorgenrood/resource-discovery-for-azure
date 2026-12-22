@@ -170,16 +170,17 @@ if ($Task -eq 'Processing')
 
         $IdPattern = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
 
-        # The consumption window, the same days the bill read covers: GetResorceConsumption in ResourceInventory.ps1
-        # builds day -31 and day -1 from the host's LOCAL calendar date, and Get-UsageAggregates sends them with no
-        # zone, so the bill's UTC days are those local dates. The window is therefore those dates read as UTC
-        # midnights (not today's UTC date, which differs from the local date for part of every day off UTC).
-        # shortcut: the bill read builds its own dates later in the run, so a run that crosses local midnight between this
-        # collector and the consumption read gets a window one day off the bill; the Inconsistent check is the
-        # guard. Upgrade: one window computed once per run in ResourceInventory.ps1 for both.
-        $LocalToday = (Get-Date).Date
-        $WindowStart = [datetime]::SpecifyKind($LocalToday.AddDays(-31), [System.DateTimeKind]::Utc)
-        $WindowEnd = [datetime]::SpecifyKind($LocalToday.AddDays(-1), [System.DateTimeKind]::Utc)
+        # The consumption window, the same UTC days the consumption data covers. ResourceInventory.ps1 sets it once
+        # per run in $script:ConsumptionWindow (RunInventorySetup), and GetResorceConsumption reads the consumption
+        # data over it: the UTC dates of day -31 and day -1 (Get-ConsumptionWindow), or under -RunAllSubs the window
+        # the wrapper stored when the run started, which a resumed run keeps. This collector runs as '& $Module' in a
+        # child scope of that script, so Get-Variable finds that variable. A collector run on its own (no such
+        # variable, also under Set-StrictMode) takes Get-ConsumptionWindow, the same UTC days. Never the host's local
+        # date: it is one day off the UTC date for part of every day off UTC.
+        $RunWindow = Get-Variable -Name 'ConsumptionWindow' -ValueOnly -ErrorAction Ignore
+        if ($null -eq $RunWindow -or $RunWindow.Start -isnot [datetime] -or $RunWindow.End -isnot [datetime]) { $RunWindow = Get-ConsumptionWindow }
+        $WindowStart = [datetime]::SpecifyKind($RunWindow.Start.Date, [System.DateTimeKind]::Utc)
+        $WindowEnd = [datetime]::SpecifyKind($RunWindow.End.Date, [System.DateTimeKind]::Utc)
         $WindowHours = [int][math]::Round(($WindowEnd - $WindowStart).TotalHours)
         # The window as written on every row: UTC, ISO 8601, invariant culture (for example 2026-10-17T00:00:00Z).
         $WindowStartText = $WindowStart.ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
