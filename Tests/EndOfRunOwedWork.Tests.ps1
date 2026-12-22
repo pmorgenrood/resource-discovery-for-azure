@@ -9,6 +9,11 @@
 # subscription it did not collect because the sign-in to Azure ran out has a
 # way on: the run that continues it, after a new sign-in. Its guide names it.
 #
+# It also decides whether the run clears its resume state ($ClearStateDue):
+# only when nothing is owed. A subscription that failed, one the network let no
+# run reach, one the lost sign-in left, and one a network stop kept with an
+# incomplete report are each owed to the run that continues this one.
+#
 # The seam: the wrapper's own statements, read from Run-AllSubscriptions.ps1
 # with the PowerShell parser and run here with the variables they read.
 #
@@ -33,6 +38,16 @@ BeforeAll {
     $script:NotListedOnlyBlock = [scriptblock]::Create(
         "param(`$RetryNotListed, `$RetryOwedCount, `$FailedSubscriptions, `$NotAttemptedSubscriptions, `$SignInStopSubscriptions, `$NotCollected, `$ZipOwedIds, `$MissingReportCount)`n" +
         $Switch[0].Argument.Extent.Text)
+
+    # $ClearStateDue, the test of the clear of the resume state at the end of the run.
+    $ClearDue = @($Ast.EndBlock.Statements | Where-Object { $_.Extent.Text.StartsWith('$ClearStateDue = ') })
+    if ($ClearDue.Count -ne 1) { throw "Expected one `$ClearStateDue in the wrapper, found $($ClearDue.Count)." }
+    $script:ClearDueBlock = [scriptblock]::Create(
+        "param([hashtable]`$Owed, `$ResumeStateFile)`n" +
+        "`$FailedSubscriptions = @(); `$RetryOwedCount = 0; `$NotCollected = @(); `$ZipOwedIds = @(); `$BundleBuildError = `$null; `$MissingReportCount = 0; `$UnreadableStreamSummaries = @(); `$LeftStreamFiles = @(); `$RunEndUnreadable = `$false; `$NotAttemptedSubscriptions = @(); `$SignInStopSubscriptions = @(); `$NetworkStopKept = @()`n" +
+        "foreach (`$Name in @(`$Owed.Keys)) { Set-Variable -Name `$Name -Value `$Owed[`$Name] }`n" +
+        $ClearDue[0].Extent.Text + "`n" +
+        "& `$ClearStateDue")
 
     $script:NotListed = @([pscustomobject]@{ Id = 'sub-b'; Name = 'Sub B' })
     $script:SignInStop = @([pscustomobject]@{ Id = 'sub-c'; Name = 'Sub C'; Reason = 'the sign-in to Azure ran out' })
@@ -63,5 +78,25 @@ Describe 'The guide of a run whose retry list holds only a Not Listed entry' {
         $Guide = script:Get-Guide $Only
         $Guide | Should -Not -Contain $script:NotListedGuide
         @($Guide | Where-Object { $_ -like '  Run stopped part way, or not everything done: ./Run-AllSubscriptions.ps1 -TenantID <tenant id> -Resume*' }) | Should -HaveCount 1 -Because ($Guide -join "`n")
+    }
+}
+
+Describe 'The clear of the resume state at the end of the run' {
+    BeforeEach {
+        $script:State = Join-Path $TestDrive '.resume-state-t.json'
+        Set-Content -LiteralPath $script:State -Value '{}'
+    }
+
+    It 'clears it when nothing is owed' {
+        & $script:ClearDueBlock @{} $script:State | Should -BeTrue
+    }
+
+    It 'keeps it for <Case>' -ForEach @(
+        @{ Case = 'a subscription that failed'; Owed = @{ FailedSubscriptions = @('Sub A') } }
+        @{ Case = 'a subscription the run did not reach because Azure could not be reached'; Owed = @{ NotAttemptedSubscriptions = @([pscustomobject]@{ Id = 'sub-a'; Name = 'Sub A' }) } }
+        @{ Case = 'a subscription the run did not collect because the sign-in ran out'; Owed = @{ SignInStopSubscriptions = @([pscustomobject]@{ Id = 'sub-a'; Name = 'Sub A' }) } }
+        @{ Case = 'a subscription whose report a network stop kept incomplete'; Owed = @{ NetworkStopKept = @([pscustomobject]@{ Id = 'sub-a'; Name = 'Sub A' }) } }
+    ) {
+        & $script:ClearDueBlock $Owed $script:State | Should -BeFalse
     }
 }

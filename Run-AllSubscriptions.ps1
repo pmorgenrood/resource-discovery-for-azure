@@ -5096,7 +5096,7 @@ $SubscriptionsFailed = @($FailedSubscriptions | Where-Object { $null -ne $_ }).C
 # The other causes of 2 (a missing report, as for the verification gap).
 $ExitTwoReasons = @()
 # Whether this run clears the resume state when it ends (the test of the clear below).
-$ClearStateDue = { $FailedSubscriptions.Count -eq 0 -and $RetryOwedCount -eq 0 -and $NotCollected.Count -eq 0 -and $ZipOwedIds.Count -eq 0 -and $null -eq $BundleBuildError -and -not ($MissingReportCount -gt 0) -and $UnreadableStreamSummaries.Count -eq 0 -and $LeftStreamFiles.Count -eq 0 -and -not $RunEndUnreadable -and $NotAttemptedSubscriptions.Count -eq 0 -and $SignInStopSubscriptions.Count -eq 0 -and (Test-Path -LiteralPath $ResumeStateFile -PathType Leaf) }
+$ClearStateDue = { $FailedSubscriptions.Count -eq 0 -and $RetryOwedCount -eq 0 -and $NotCollected.Count -eq 0 -and $ZipOwedIds.Count -eq 0 -and $null -eq $BundleBuildError -and -not ($MissingReportCount -gt 0) -and $UnreadableStreamSummaries.Count -eq 0 -and $LeftStreamFiles.Count -eq 0 -and -not $RunEndUnreadable -and $NotAttemptedSubscriptions.Count -eq 0 -and $SignInStopSubscriptions.Count -eq 0 -and $NetworkStopKept.Count -eq 0 -and (Test-Path -LiteralPath $ResumeStateFile -PathType Leaf) }
 # Read here, before RunSummary.log goes into the zip: a save of the resume state that failed in this run, with no
 # later save that worked, gives 2, with or without a state file, so the log in the zip, the last lines and the
 # exit code agree. While the file is there and the run keeps it, the FAILED banner below says what to do. No
