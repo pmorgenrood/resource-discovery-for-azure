@@ -1872,7 +1872,7 @@ function Get-ConsumptionCheckVerdict
     }
     if ($Probe.PositiveFound)
     {
-        return [pscustomobject]@{ Outcome = 'Pass'; Passed = $true; Detail = ('usage values found{0} ({1} row(s) read over {2} page(s))' -f $ForRg, $Probe.RowsSeen, $Probe.PagesRead) }
+        return [pscustomobject]@{ Outcome = 'Pass'; Passed = $true; Detail = ('usage values found{0} ({1} row(s) read over {2} page(s): the check stops at its first page with usage; the consumption phase reads every page)' -f $ForRg, $Probe.RowsSeen, $Probe.PagesRead) }
     }
     if ($null -ne $Probe.Error)
     {

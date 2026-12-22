@@ -642,8 +642,8 @@ Describe 'A run with -Service' -Skip:$IsWindows {
         $R.ExitCode | Should -Be 4
         $R.Text | Should -Contain '=================== FAILED (collectors) ==================='
         # The rows it read are in the inventory file of the report, so it is named as partly collected, never as missing.
-        $R.Text | Should -Contain 'One or more collectors are partly collected: the rows they read are in the inventory files of the reports, the rest were not read after their retries.'
-        $R.Text | Should -Contain '  A collector marked (partly collected) above could not read all of its rows after its retries: the rows it read are in the inventory file of the report, and the subscription is on the retry list.'
+        $R.Text | Should -Contain 'One or more collectors are partly collected: the rows they read are in the inventory files of the reports; the rest were not read after their retries, or the collector wrote errors that did not stop it.'
+        $R.Text | Should -Contain '  A collector marked (partly collected) above could not read all of its rows after its retries, or wrote errors that did not stop it: the rows it read are in the inventory file of the report, and the subscription is on the retry list.'
         $R.Text | Should -Contain '      AVDUsers (partly collected): AVD user counts: 1 of 1 host pool(s) not read after their retries (Throttled).'
         @($R.Text | Where-Object { $_ -cmatch 'MISSING|missing \(not empty\)' }) | Should -BeNullOrEmpty
         $State = script:Read-StateAt $ServiceState

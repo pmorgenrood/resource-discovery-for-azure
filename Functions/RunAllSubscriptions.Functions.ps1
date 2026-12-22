@@ -1435,7 +1435,8 @@ function Get-NetworkStopIncompleteReason
 # ResourceInventory.ps1 appends one entry to $Global:MetricsFailedSubs
 # or $Global:ConsumptionFailedSubs for each such gap, and to
 # $Global:CollectorFailures, with Incomplete = $true, for a collector that wrote
-# its rows but could not read some of them after its retries (a collector that
+# its rows but could not read some of them after its retries, or that wrote
+# errors that did not stop it (a collector that
 # threw is not counted here: it does not keep the subscription on the retry
 # list); -MetricsBefore, -ConsumptionBefore and -CollectorBefore are the sizes
 # of those lists just before the call for this subscription, so only the

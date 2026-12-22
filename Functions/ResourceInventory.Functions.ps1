@@ -956,7 +956,14 @@ function Write-RdaShareableDiagnosticsLog
         [string]$RunDateTime,
         [string]$Version,
         $PhaseTimings,
-        [switch]$Obfuscated
+        [switch]$Obfuscated,
+        # How many entries each health list held when this run started. The log
+        # lists only the entries added after them: under Run-AllSubscriptions.ps1
+        # the lists keep the entries of every subscription collected before this
+        # one, and this run's dictionaries hold none of their names.
+        [int]$CollectorFailuresFrom = 0,
+        [int]$MetricsFailedSubsFrom = 0,
+        [int]$ConsumptionFailedSubsFrom = 0
     )
 
     try
@@ -992,15 +999,17 @@ function Write-RdaShareableDiagnosticsLog
         # case: these are only nil-initialized by the wrapper, so in a direct
         # ResourceInventory.ps1 run they can be $null, and @($null) is a ONE-element
         # array (the single $null) that would otherwise render a phantom "failure"
-        # line. Filtering nulls yields a genuine "0" when there were none.
-        $CollectorFails = @(@($Global:CollectorFailures) | Where-Object { $null -ne $_ })
+        # line. Filtering nulls yields a genuine "0" when there were none. Then the
+        # entries the lists held before this run (the *From counts) are skipped.
+        $CollectorFails = @(@($Global:CollectorFailures) | Where-Object { $null -ne $_ } | Select-Object -Skip $CollectorFailuresFrom)
+        $MetricsThisRun = @(@($Global:MetricsFailedSubs) | Where-Object { $null -ne $_ } | Select-Object -Skip $MetricsFailedSubsFrom)
         # Metrics skipped for the sign-in, and metrics left incomplete because Azure
         # Monitor kept failing (Complete = $false), each with its own count.
-        $MetricsSkips = @(@($Global:MetricsFailedSubs) | Where-Object { $null -ne $_ -and -not (Test-MetricsIncompleteEntry -Entry $_) })
+        $MetricsSkips = @($MetricsThisRun | Where-Object { -not (Test-MetricsIncompleteEntry -Entry $_) })
         # VM size lookups that still failed (Source = 'VmSizes') get their own section.
-        $MetricsIncomplete = @(Get-MetricsIncompleteEntries -Entries @(@($Global:MetricsFailedSubs) | Where-Object { -not (Test-VmSizesIncompleteEntry -Entry $_) }))
-        $SizesIncomplete = @(Get-MetricsIncompleteEntries -Entries @(@($Global:MetricsFailedSubs) | Where-Object { Test-VmSizesIncompleteEntry -Entry $_ }))
-        $ConsumpSkips = @(@($Global:ConsumptionFailedSubs) | Where-Object { $null -ne $_ })
+        $MetricsIncomplete = @(Get-MetricsIncompleteEntries -Entries @($MetricsThisRun | Where-Object { -not (Test-VmSizesIncompleteEntry -Entry $_) }))
+        $SizesIncomplete = @(Get-MetricsIncompleteEntries -Entries @($MetricsThisRun | Where-Object { Test-VmSizesIncompleteEntry -Entry $_ }))
+        $ConsumpSkips = @(@($Global:ConsumptionFailedSubs) | Where-Object { $null -ne $_ } | Select-Object -Skip $ConsumptionFailedSubsFrom)
 
         $DiagLines = [System.Collections.Generic.List[string]]::new()
         if ($Obfuscated)

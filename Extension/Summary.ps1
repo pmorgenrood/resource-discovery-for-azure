@@ -71,7 +71,8 @@ param(
     # the same as a subscription that has none of that type, so the report
     # names these types in a banner. One with Incomplete = $true: a collector
     # that wrote the rows it read and could not read the rest after its retries
-    # (the AVD user counts), named as partly collected, its rows kept.
+    # (the AVD user counts), or that wrote errors that did not stop it, named as
+    # partly collected, its rows kept.
     # Optional; omitted on standalone invocations.
     $CollectorFailures = @(),
 
@@ -863,7 +864,7 @@ $CollectorBanner = ''
 $CollectorNames = @()
 $CollectorFailureList = @(@($CollectorFailures) | Where-Object { $null -ne $_ })
 # A record with Incomplete = $true is a collector that wrote its rows but could not read some of them after its
-# retries (the AVD user counts): the rows it read are in the inventory file of the report, so it is named as partly
+# retries (the AVD user counts), or that wrote errors that did not stop it: the rows it read are in the inventory file of the report, so it is named as partly
 # collected, not missing. That file holds sections this page does not show (the AVD user counts), so the banner
 # names the file.
 $PartialFailureList = @($CollectorFailureList | Where-Object { $null -ne $_.PSObject.Properties['Incomplete'] -and $_.Incomplete -eq $true })
@@ -878,7 +879,7 @@ $PartialNames = @($PartialFailureList | ForEach-Object { if ([string]::IsNullOrW
 if ($PartialNames.Count -gt 0)
 {
     $PartialNameList = (($PartialNames | ForEach-Object { '<code>' + (ConvertTo-HtmlSafe $_) + '</code>' }) -join ', ')
-    $CollectorBanner += ('<div class="coverage-banner"><span class="coverage-icon">&#9888;</span><div><b>Partly collected:</b> {0} collector(s) could not read all of their rows after their retries (throttling, a timeout, a server error or a partial answer): {1}. The rows they read are in the inventory file of this report (Inventory_*.json); collect the subscription again for the rest.</div></div>' -f $PartialNames.Count, $PartialNameList)
+    $CollectorBanner += ('<div class="coverage-banner"><span class="coverage-icon">&#9888;</span><div><b>Partly collected:</b> {0} collector(s) could not read all of their rows after their retries (throttling, a timeout, a server error or a partial answer), or wrote errors that did not stop them: {1}. The rows they read are in the inventory file of this report (Inventory_*.json); collect the subscription again for the rest.</div></div>' -f $PartialNames.Count, $PartialNameList)
 }
 
 # VM billing-coverage banner. Rendered only when the inventory shows materially
@@ -985,5 +986,5 @@ if ($CollectorNames.Count -gt 0)
 }
 if ($PartialNames.Count -gt 0)
 {
-    Write-Host ("  Collection INCOMPLETE: {0} collector(s) partly collected (the rows they read are in the inventory file, the rest were not read after their retries): {1}" -f $PartialNames.Count, ($PartialNames -join ', ')) -ForegroundColor Yellow
+    Write-Host ("  Collection INCOMPLETE: {0} collector(s) partly collected (the rows they read are in the inventory file; the rest were not read after their retries, or the collector wrote errors that did not stop it): {1}" -f $PartialNames.Count, ($PartialNames -join ', ')) -ForegroundColor Yellow
 }

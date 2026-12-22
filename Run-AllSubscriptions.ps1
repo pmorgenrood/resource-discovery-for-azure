@@ -4870,7 +4870,7 @@ if ($CollectorFailuresList.Count -gt 0)
         }
     }
     # An entry with Incomplete = $true is a collector that wrote its rows but could not read some of them
-    # after its retries (the AVD user counts): the rows it read are in the inventory file of the report, so it is
+    # after its retries (the AVD user counts), or that wrote errors that did not stop it: the rows it read are in the inventory file of the report, so it is
     # not called missing.
     $PartialFailures = @($CollectorFailuresList | Where-Object { $null -ne $_ -and $null -ne $_.PSObject.Properties['Incomplete'] -and $_.Incomplete -eq $true })
     if ($PartialFailures.Count -lt $CollectorFailuresList.Count)
@@ -4879,7 +4879,7 @@ if ($CollectorFailuresList.Count -gt 0)
     }
     if ($PartialFailures.Count -gt 0)
     {
-        Write-Host "  A collector marked (partly collected) above could not read all of its rows after its retries: the rows it read are in the inventory file of the report, and the subscription is on the retry list." -ForegroundColor Yellow
+        Write-Host "  A collector marked (partly collected) above could not read all of its rows after its retries, or wrote errors that did not stop it: the rows it read are in the inventory file of the report, and the subscription is on the retry list." -ForegroundColor Yellow
     }
     if ($ContinueUnsafe) { Write-Host '  To retry, start a new run with -Fresh; investigate the error(s) above if they repeat.' -ForegroundColor Yellow }
     else { Write-Host "  Re-run to retry, or investigate the error(s) above if they repeat." -ForegroundColor Yellow }
@@ -5508,7 +5508,7 @@ if (@($Global:CollectorFailures).Count -gt 0)
     }
     if ($PartialFailures.Count -gt 0)
     {
-        Write-Host "One or more collectors are partly collected: the rows they read are in the inventory files of the reports, the rest were not read after their retries." -ForegroundColor Red
+        Write-Host "One or more collectors are partly collected: the rows they read are in the inventory files of the reports; the rest were not read after their retries, or the collector wrote errors that did not stop it." -ForegroundColor Red
     }
     if ($ContinueUnsafe) { Write-Host 'To retry, start a new run with -Fresh; investigate the error(s) above if they repeat.' -ForegroundColor Red }
     else { Write-Host "Re-run to retry, or investigate the error(s) above if they repeat." -ForegroundColor Red }

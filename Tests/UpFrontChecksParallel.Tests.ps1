@@ -185,8 +185,8 @@ Describe 'Up-front checks in parallel' {
         @($Usage | ForEach-Object { $_.Sub }) | Should -Be @('sub-01', 'sub-02')
         ($Usage[0].Start -lt $Usage[1].End -and $Usage[1].Start -lt $Usage[0].End) | Should -BeTrue -Because 'the two usage requests overlap in time'
         # sub-01 answers 2 rows and sub-02 3 rows, so each result came from its own subscription.
-        $Check.Results[0].Detail | Should -Be 'usage values found (2 row(s) read over 1 page(s))'
-        $Check.Results[1].Detail | Should -Be 'usage values found (3 row(s) read over 1 page(s))'
+        $Check.Results[0].Detail | Should -Be 'usage values found (2 row(s) read over 1 page(s): the check stops at its first page with usage; the consumption phase reads every page)'
+        $Check.Results[1].Detail | Should -Be 'usage values found (3 row(s) read over 1 page(s): the check stops at its first page with usage; the consumption phase reads every page)'
     }
 
     It 'retries, 8 at a time, a usage request that fails with a failed token cache check, and keeps its own answer' {
@@ -198,9 +198,9 @@ Describe 'Up-front checks in parallel' {
         Test-Path -LiteralPath (Join-Path $env:RDA_TEST_CALL_DIR 'cachecheck-sub-02') | Should -BeTrue -Because 'the first usage request of sub-02 failed'
         @(Get-Calls | Where-Object { $_.Kind -eq 'usage' -and $_.Sub -eq 'sub-02' }).Count | Should -Be 1 -Because 'the retry answered'
         @($Check.Results | ForEach-Object { '{0}|{1}|{2}' -f $_.Id, $_.Outcome, $_.Detail }) | Should -Be @(
-            'sub-01|Pass|usage values found (2 row(s) read over 1 page(s))'
-            'sub-02|Pass|usage values found (3 row(s) read over 1 page(s))'
-            'sub-03|Pass|usage values found (4 row(s) read over 1 page(s))'
+            'sub-01|Pass|usage values found (2 row(s) read over 1 page(s): the check stops at its first page with usage; the consumption phase reads every page)'
+            'sub-02|Pass|usage values found (3 row(s) read over 1 page(s): the check stops at its first page with usage; the consumption phase reads every page)'
+            'sub-03|Pass|usage values found (4 row(s) read over 1 page(s): the check stops at its first page with usage; the consumption phase reads every page)'
         )
         $Check.ShouldBlock | Should -BeFalse
     }
@@ -214,7 +214,7 @@ Describe 'Up-front checks in parallel' {
         $Calls = Get-Calls
         $FirstEnd = (@($Calls | Where-Object { $_.Kind -eq 'usage' -and $_.Sub -eq 'sub-01' }))[0].End
         @($Calls | Where-Object { $_.Kind -eq 'usage' -and $_.Sub -ne 'sub-01' -and $_.End -lt $FirstEnd }).Count | Should -Be 3 -Because 'the other three finished first'
-        @($Result.Printed | Where-Object { $_ -like '  `[Pass`] *' -and $_ -like '*usage values*' }) | Should -Be @(1..4 | ForEach-Object { '  [Pass] Subscription {0:d2} - usage values found ({1} row(s) read over 1 page(s)) (t)' -f $_, ($_ + 1) })
+        @($Result.Printed | Where-Object { $_ -like '  `[Pass`] *' -and $_ -like '*usage values*' }) | Should -Be @(1..4 | ForEach-Object { '  [Pass] Subscription {0:d2} - usage values found ({1} row(s) read over 1 page(s): the check stops at its first page with usage; the consumption phase reads every page) (t)' -f $_, ($_ + 1) })
     }
 
     It 'reads the shared role definition once for the whole run' {

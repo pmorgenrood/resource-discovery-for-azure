@@ -207,6 +207,24 @@ Describe 'Billing row loop: the Consumption CSV byte for byte' {
         $script:ResourceIdDictionary[$script:MissUri.ToLowerInvariant()] | Should -Be $Masked
     }
 
+    # No #TYPE line is the default from PowerShell 6 on, and PowerShell 7.7 warns
+    # that -NoTypeInformation is obsolete each time it is used: once per page here.
+    It 'writes each page without the -NoTypeInformation switch' {
+        # A function of that name runs in place of the cmdlet for the phase, and
+        # keeps, for each call, whether it named the switch.
+        $script:CsvCalls = [System.Collections.Generic.List[bool]]::new()
+        Set-Item -Path function:Export-Csv -Value {
+            [CmdletBinding()]
+            param([Parameter(ValueFromPipeline = $true)][object]$InputObject, [string]$LiteralPath, [object]$Encoding, [switch]$Append, [switch]$NoTypeInformation)
+            begin { $script:CsvCalls.Add($PSBoundParameters.ContainsKey('NoTypeInformation')) }
+            process { }
+        }
+        $Run = Invoke-Phase -Mode Plain
+        $Run.FailedSubs | Should -Be 0
+        $script:CsvCalls | Should -HaveCount 3
+        @($script:CsvCalls | Where-Object { $_ }) | Should -HaveCount 0
+    }
+
     It 'covers a row with no additionalInfo, a reservation row and a row of another resource group' {
         $Run = Invoke-Phase -Mode Plain
         $Run.Text | Should -Match ([regex]::Escape('"additionalInfo"":{""ConsumptionMeter"":"""",""ImageType"":"""",""AHB"":"""",""vCores"":0'))

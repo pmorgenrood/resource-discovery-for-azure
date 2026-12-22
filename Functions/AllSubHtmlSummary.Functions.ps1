@@ -838,7 +838,7 @@ function New-RdaAllSubHtmlSummary
         }
     }
     # An entry with Incomplete = $true is a collector that wrote its rows but could not read some of them after
-    # its retries (the AVD user counts): the rows it read are in the inventory file of its report, so it is not
+    # its retries (the AVD user counts), or that wrote errors that did not stop it: the rows it read are in the inventory file of its report, so it is not
     # counted as one that threw. Its banner comes first, then the one of the collectors that threw.
     $PartialCollectorList = @($CollectorList | Where-Object { $null -ne $_.PSObject.Properties['Incomplete'] -and $_.Incomplete -eq $true })
     $ThrewCollectorCount = $CollectorList.Count - $PartialCollectorList.Count
@@ -847,7 +847,7 @@ function New-RdaAllSubHtmlSummary
         # One entry per subscription and collector: counted as collectors and as the subscriptions they are in.
         $PartialCollectors = [System.Collections.Generic.HashSet[string]]::new([string[]]@($PartialCollectorList | ForEach-Object { [string]$_.Module }), [System.StringComparer]::OrdinalIgnoreCase).Count
         $PartialSubscriptions = [System.Collections.Generic.HashSet[string]]::new([string[]]@($PartialCollectorList | ForEach-Object { [string]$_.Id }), [System.StringComparer]::OrdinalIgnoreCase).Count
-        [void]$Banners.AppendFormat('<div class="banner warn"><b>{0} collector(s) partly collected</b> in {1} subscription(s) across the run (collectors that could not read all of their rows after their retries: throttling, a timeout, a server error or a partial answer; the rows they read are in the inventory files of the reports).</div>', $PartialCollectors, $PartialSubscriptions)
+        [void]$Banners.AppendFormat('<div class="banner warn"><b>{0} collector(s) partly collected</b> in {1} subscription(s) across the run (collectors that could not read all of their rows after their retries (throttling, a timeout, a server error or a partial answer), or that wrote errors that did not stop them; the rows they read are in the inventory files of the reports).</div>', $PartialCollectors, $PartialSubscriptions)
     }
     if ($ThrewCollectorCount -gt 0)
     {
