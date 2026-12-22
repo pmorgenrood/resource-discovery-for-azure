@@ -39,11 +39,20 @@
 # check meet network loss after the network wait gave up, UsageCheckNetDown
 # (true) does the same to every up-front usage check, TokenNetDown (true) to the
 # sign-in's token check, and ListNetDown (true) to the subscription list.
+# MetricRows (subscription id -> the rows of that subscription) and MetricQuery
+# (Refused, Throws or Timeout) answer the metrics request estimate's Resource
+# Graph query; each such query adds a line to <home>/metric-queries.txt.
+# InsightsNotRegisteredIds lists the subscriptions whose Microsoft.Insights
+# provider reads NotRegistered.
 # Every call of the stand-in adds its subscription id to <home>/called.txt.
 # Each call opens the file for itself alone and tries again while another call
 # holds it. So no call is lost when two streams record at the same moment: on
 # Windows; on Linux and macOS when .NET's file locking is on (the default) and
 # the file system has locks (see the comment at the record).
+# Every call also writes what it was given of -UseBatchMetrics, '<id> True' or
+# '<id> False', to a file of its own: <home>/given-<a new guid>.txt.
+# Cloud (a name) is the Azure environment the stand-in context names; without
+# it the context names AzureCloud.
 # On Windows the wrapper writes to C:\InventoryReports, whatever the home. A test
 # that runs there uses the helpers at the end of this file: it runs only with
 # RDA_TEST_WINDOWS_WRAPPER=1 and no C:\InventoryReports yet, makes that folder,
@@ -66,7 +75,7 @@ function New-RdaWrapperProcessTool
         Copy-Item -LiteralPath (Join-Path $RepoRoot $Item) -Destination $ToolRoot -Recurse -Force
     }
     @'
-param([string]$TenantID, [string]$SubscriptionID, [switch]$RunAllSubs, [switch]$Obfuscate, [switch]$SkipMetrics, [switch]$SkipConsumption, [switch]$DeviceLogin, [int]$ConcurrencyLimit)
+param([string]$TenantID, [string]$SubscriptionID, [switch]$RunAllSubs, [switch]$Obfuscate, [switch]$SkipMetrics, [switch]$SkipConsumption, [switch]$DeviceLogin, [switch]$UseBatchMetrics, [int]$ConcurrencyLimit)
 $Scenario = Get-Content -LiteralPath $env:RDA_STANDIN_AZURE -Raw | ConvertFrom-Json
 # The case's own folder (on Windows $HOME is the user's profile, not the HOME the
 # harness sets), and the wrapper's inventory root, by the wrapper's own rule.
@@ -99,6 +108,8 @@ for ($CalledTry = 1; ; $CalledTry++)
         Start-Sleep -Milliseconds 5
     }
 }
+# What this call was given of -UseBatchMetrics, in a file of its own, so two streams never write one file.
+Set-Content -LiteralPath (Join-Path $CaseHome ('given-{0}.txt' -f [guid]::NewGuid().ToString('N'))) -Value ('{0} {1}' -f $SubscriptionID, [bool]$UseBatchMetrics) -Encoding utf8
 # One bounded call that never answers is given up and left behind in this process,
 # and the subscription is then collected as usual.
 if (@($Scenario.StuckIds) -contains $SubscriptionID)
@@ -189,7 +200,7 @@ function Get-RdaStandInContext
         Account      = [pscustomobject]@{ Id = 'operator@example.com'; Type = 'User' }
         Tenant       = [pscustomobject]@{ Id = (Get-RdaStandInScenario).Tenant }
         Subscription = $null
-        Environment  = [pscustomobject]@{ Name = 'AzureCloud'; ResourceManagerUrl = 'https://management.azure.com/' }
+        Environment  = [pscustomobject]@{ Name = $(if ((Get-RdaStandInScenario).Cloud) { [string](Get-RdaStandInScenario).Cloud } else { 'AzureCloud' }); ResourceManagerUrl = 'https://management.azure.com/' }
     }
 }
 function Get-AzContext { [CmdletBinding()] param() Get-RdaStandInContext }
@@ -251,7 +262,26 @@ function Invoke-AzRestMethod
     if ($Path -match '^/subscriptions/([^/?]+)/providers/Microsoft\.Authorization/permissions\?') { return & $Answer 200 @{ value = @(@{ actions = @('*/read'); notActions = @() }) } }
     if ($Method -eq 'POST' -and $Path -like '/providers/Microsoft.ResourceGraph/resources*')
     {
-        $Ids = @(($Payload | ConvertFrom-Json).subscriptions)
+        $Asked = $Payload | ConvertFrom-Json
+        $Ids = @($Asked.subscriptions)
+        # The metrics request estimate's query (the one that asks for Rows): each call adds
+        # its subscription ids, as one line, to <home>/metric-queries.txt, and is answered
+        # from the scenario's MetricRows (subscription id -> the Rows of that subscription),
+        # or as MetricQuery says: Refused (HTTP 403), Throws, or Timeout (as a call that ran
+        # out of its time limit throws). The refusal and the thrown error name a person, an id
+        # and a path, as Azure's can. With no MetricRows the answer holds no row.
+        if ([string]$Asked.query -match 'make_list')
+        {
+            $Scenario = Get-RdaStandInScenario
+            Add-Content -LiteralPath (Join-Path $env:RDA_STANDIN_HOME 'metric-queries.txt') -Value ($Ids -join ',')
+            $How = if ($null -ne $Scenario.PSObject.Properties['MetricQuery']) { [string]$Scenario.MetricQuery } else { '' }
+            if ($How -eq 'Refused') { return & $Answer 403 @{ error = @{ code = 'AuthorizationFailed'; message = 'stand-in: the query is refused for someone@example.com at /subscriptions/12345678-1234-1234-1234-123456789012/resourceGroups/rg-payroll' } } }
+            if ($How -eq 'Throws') { throw [System.InvalidOperationException]::new("stand-in: the query failed for someone@example.com at /subscriptions/12345678-1234-1234-1234-123456789012/resourceGroups/rg-payroll`nits second line") }
+            if ($How -eq 'Timeout') { throw [System.TimeoutException]::new('Invoke-AzRestMethod did not answer within 120 s') }
+            $Listed = if ($null -ne $Scenario.PSObject.Properties['MetricRows']) { $Scenario.MetricRows } else { $null }
+            $Data = @(foreach ($Id in $Ids) { if ($null -ne $Listed -and $null -ne $Listed.PSObject.Properties[[string]$Id]) { @{ subscriptionId = $Id; Rows = @($Listed.PSObject.Properties[[string]$Id].Value) } } })
+            return & $Answer 200 @{ data = $Data }
+        }
         return & $Answer 200 @{ data = @($Ids | ForEach-Object { @{ subscriptionId = $_; ResourceCount = 1 } }) }
     }
     if ($Path -match '^/subscriptions/([^/?]+)/providers/Microsoft\.Commerce/UsageAggregates\?')
@@ -262,6 +292,13 @@ function Invoke-AzRestMethod
             throw [System.Net.Http.HttpRequestException]::new('No such host is known. (management.azure.com:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound))
         }
         return & $Answer 200 @{ value = @(@{ properties = @{ quantity = 1.5; meterCategory = 'Stand-in'; instanceData = '' } }) }
+    }
+    # InsightsNotRegisteredIds: Microsoft.Insights reads NotRegistered on these subscriptions
+    # (the -UseBatchMetrics preflight); on any other its state cannot be read.
+    if ($Path -match '^/subscriptions/([^/?]+)/providers/Microsoft\.Insights\?')
+    {
+        $Scenario = Get-RdaStandInScenario
+        if ($null -ne $Scenario.PSObject.Properties['InsightsNotRegisteredIds'] -and @($Scenario.InsightsNotRegisteredIds) -contains $Matches[1]) { return & $Answer 200 @{ namespace = 'Microsoft.Insights'; registrationState = 'NotRegistered' } }
     }
     return & $Answer 404 @{ error = @{ code = 'NotFound'; message = 'stand-in: no answer for this path' } }
 }

@@ -13,7 +13,8 @@ param (
     # for up to 50 resources of one subscription, region and type) instead of
     # one request per resource. Off by default. Asks before registering the
     # Microsoft.Insights resource provider where it is missing (see README).
-    [switch]$UseMetricsBatch,
+    [Alias('UseMetricsBatch')]
+    [switch]$UseBatchMetrics,
     [switch]$Resume,
     # Retry only the subscriptions that failed on a previous run: the script
     # processes exactly the failures recorded in the resume-state file and
@@ -134,7 +135,10 @@ param (
     # unless -IncludeDisabled), that no other run holds the tenant's run lock
     # and that the run could start from its resume state, and that the
     # signed-in identity can read them (with usage access unless
-    # -SkipConsumption). Exits 0 after 'Every check passed', or 1 naming the
+    # -SkipConsumption), and prints the Metrics: line
+    # (when the count can be made), about how many Azure Monitor requests the
+    # run would send (no line with -SkipMetrics), before 'Every check passed'.
+    # Exits 0 after 'Every check passed', or 1 naming the
     # check that failed (a setup check, PowerShell 7 to the Az.Accounts load,
     # stops with its own message, as in a run). It writes no report, zip,
     # transcript, resume state or run lock, and creates nothing in the
@@ -1044,7 +1048,14 @@ if ($PreflightOnly)
             & $PreflightFailed 'read access'
         }
         Write-AccessPreflightReport -Decision $PfDecision -ScopeCount $PfScope.Count
+        # The run's line on its Azure Monitor requests, for the subscriptions it would collect.
+        if (-not $SkipMetrics)
+        {
+            Write-RdaMetricsEstimate -SubscriptionIds @($PfScope | ForEach-Object { [string]$_.Id }) -MetricsScript (Join-Path $PSScriptRoot 'Extension/Metrics.ps1') -UseBatchMetrics ([bool]$UseBatchMetrics) -CheckOnly $true
+        }
         Write-Host 'Every check passed.' -ForegroundColor Green
+        # After an Azure call that was given up the exit ends the process directly, and the finally below does not run.
+        if ($null -ne $PfCopy -and (Test-Path -LiteralPath $PfCopy)) { Remove-Item -LiteralPath $PfCopy -Recurse -Force -ErrorAction SilentlyContinue }
         & $PfDone 0
     }
     finally
@@ -1237,7 +1248,7 @@ $RunDataSettings = Get-RunDataSettings -Obfuscate ([bool]$Obfuscate) -SkipMetric
 $RetryCommandSettings = Get-RetryCommandSettings -Settings $RunDataSettings -DeviceLogin ([bool]$DeviceLogin) -SubscriptionID $(if ($OneSubscription) { $SubscriptionID } else { '' }) -Service $Service -ObfuscationDictionary $ObfuscationDictionary
 # Printed commands keep the metrics method; it is not a run-data setting (the
 # records are the same either way), so a resumed run may change it.
-if ($UseMetricsBatch) { $RetryCommandSettings['UseMetricsBatch'] = $true }
+if ($UseBatchMetrics) { $RetryCommandSettings['UseBatchMetrics'] = $true }
 # What the resume state and the per-stream state files say about the
 # unfinished run, and how this run starts from it (Get-RunStartView, read
 # only; -PreflightOnly reads it the same way).
@@ -2093,7 +2104,7 @@ $RetryNotInRunIds = @($FailedAttempts | Where-Object { $null -ne $_ -and $RunSub
 # with exit 2 (Retry Limit Reached).
 $RetryLimitedNotInRunIds = @(Get-RetryLimitedAttempts -FailedAttempts $FailedAttempts | Where-Object { $RunSubscriptionIds -notcontains [string]$_.Id } | ForEach-Object { [string]$_.Id })
 
-# -UseMetricsBatch only: the metrics batch API needs the Microsoft.Insights
+# -UseBatchMetrics only: the metrics batch API needs the Microsoft.Insights
 # resource provider registered on each subscription. Read its state on every
 # subscription this run collects, and offer once to register it where it is
 # missing (Invoke-RdaInsightsProviderPreflight). Nothing is registered without
@@ -2104,7 +2115,7 @@ $RetryLimitedNotInRunIds = @(Get-RetryLimitedAttempts -FailedAttempts $FailedAtt
 # registered meanwhile; the next run reads the state again.
 $MetricsBatchPerCallIds = @()
 $InsightsScope = @($RunSubscriptionIds | Where-Object { -not ($Resume -and $CompletedIds -contains $_) })
-if ($UseMetricsBatch -and -not $SkipMetrics -and $InsightsScope.Count -gt 0)
+if ($UseBatchMetrics -and -not $SkipMetrics -and $InsightsScope.Count -gt 0)
 {
     $MetricsBatchPerCallIds = @((Invoke-RdaInsightsProviderPreflight -SubscriptionIds $InsightsScope).NotRegistered)
 }
@@ -2251,6 +2262,16 @@ else
     Write-Host ("Parallelism: -ParallelStreams {0} ({1}), -ConcurrencyLimit {2} ({3}). Pass either flag to override." -f $ParallelStreams, $StreamsSrc, $ConcurrencyLimit, $ConcurrencySrc) -ForegroundColor DarkGray
 }
 
+# About how many Azure Monitor requests the metrics step will send for the
+# subscriptions this run collects (those the Microsoft.Insights preflight above
+# reads), and for a big estate a suggestion of -UseBatchMetrics. One line; it
+# changes nothing, asks nothing and registers nothing, and a count that cannot
+# be made only leaves the line out (Write-RdaMetricsEstimate).
+if (-not $SkipMetrics)
+{
+    Write-RdaMetricsEstimate -SubscriptionIds $InsightsScope -MetricsScript (Join-Path $PSScriptRoot 'Extension/Metrics.ps1') -UseBatchMetrics ([bool]$UseBatchMetrics) -PerCallSubscriptionIds $MetricsBatchPerCallIds
+}
+
 # Build passthrough hashtable for optional switches
 $InventoryPassthrough = @{}
 if ($DeviceLogin) { $InventoryPassthrough['DeviceLogin'] = $true }
@@ -2258,8 +2279,8 @@ if ($Obfuscate) { $InventoryPassthrough['Obfuscate'] = $true }
 if ($SkipMetrics) { $InventoryPassthrough['SkipMetrics'] = $true }
 if ($SkipConsumption) { $InventoryPassthrough['SkipConsumption'] = $true }
 if ($IncludeNetworkResources) { $InventoryPassthrough['IncludeNetworkResources'] = $true }
-if ($UseMetricsBatch) { $InventoryPassthrough['UseMetricsBatch'] = $true }
-if ($UseMetricsBatch -and $MetricsBatchPerCallIds.Count -gt 0) { $InventoryPassthrough['MetricsBatchPerCallSubscriptionIds'] = [string[]]$MetricsBatchPerCallIds }
+if ($UseBatchMetrics) { $InventoryPassthrough['UseBatchMetrics'] = $true }
+if ($UseBatchMetrics -and $MetricsBatchPerCallIds.Count -gt 0) { $InventoryPassthrough['MetricsBatchPerCallSubscriptionIds'] = [string[]]$MetricsBatchPerCallIds }
 if ($Service.Count -gt 0) { $InventoryPassthrough['Service'] = [string[]]$Service }
 if (-not [string]::IsNullOrEmpty($ObfuscationDictionary)) { $InventoryPassthrough['ObfuscationDictionary'] = $ObfuscationDictionary }
 # Always forward ConcurrencyLimit so the operator can tune metrics-phase
@@ -3085,8 +3106,8 @@ else
                 if ($SkipMetrics) { $WorkerArgs.SkipMetrics = $true }
                 if ($SkipConsumption) { $WorkerArgs.SkipConsumption = $true }
                 if ($IncludeNetworkResources) { $WorkerArgs.IncludeNetworkResources = $true }
-                if ($UseMetricsBatch) { $WorkerArgs.UseMetricsBatch = $true }
-                if ($UseMetricsBatch -and $MetricsBatchPerCallIds.Count -gt 0) { $WorkerArgs.MetricsBatchPerCallSubscriptionIds = [string[]]$MetricsBatchPerCallIds }
+                if ($UseBatchMetrics) { $WorkerArgs.UseBatchMetrics = $true }
+                if ($UseBatchMetrics -and $MetricsBatchPerCallIds.Count -gt 0) { $WorkerArgs.MetricsBatchPerCallSubscriptionIds = [string[]]$MetricsBatchPerCallIds }
                 # A -Service run: its collectors, and the key of its own resume
                 # state, which names the stream's state file.
                 if ($Service.Count -gt 0) { $WorkerArgs.Service = [string[]]$Service; $WorkerArgs.ResumeScope = $ResumeScope }

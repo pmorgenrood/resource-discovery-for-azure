@@ -18,11 +18,14 @@
 #   -Obfuscate       pass -Obfuscate.
 #   -NoResources     the subscriptions hold no resources and have no usage.
 #   -DebugOutput     pass -Debug.
-#   -UseMetricsBatch pass -UseMetricsBatch. The disk is then attached (so it has
+#   -UseBatchMetrics pass -UseBatchMetrics. The disk is then attached (so it has
 #                    metrics), Microsoft.Insights reads NotRegistered at the
 #                    preflight and Registered after it (registered meanwhile),
 #                    and no metrics data plane token is given, so nothing is
 #                    sent to the batch endpoint.
+#   -BatchSwitchName the name -UseBatchMetrics goes to the run under (default UseBatchMetrics),
+#                    so a test can start the run with the alias -UseMetricsBatch.
+#   -CloudName       the Azure environment the stand-in sign-in names (default AzureCloud).
 #   -Runs            how many runs, one after another, in this one session
 #                    (default 1). With more than one, run <n> writes to
 #                    <Out>/run<n>/ and the exit code is the last run's.
@@ -50,13 +53,16 @@ param(
     [switch]$Obfuscate,
     [switch]$NoResources,
     [switch]$DebugOutput,
-    [switch]$UseMetricsBatch,
+    [switch]$UseBatchMetrics,
+    [string]$BatchSwitchName = 'UseBatchMetrics',
+    [string]$CloudName = 'AzureCloud',
     [int]$Runs = 1,
     [switch]$FailFirstRunConsumption,
     [switch]$RunAllSubs,
     [string]$ListsOut = ''
 )
-$Global:StandInBatch = [bool]$UseMetricsBatch
+$Global:StandInBatch = [bool]$UseBatchMetrics
+$Global:StandInCloud = $CloudName
 $Global:StandInInsightsReads = 0
 $PSStyle.OutputRendering = 'PlainText'
 [System.Globalization.CultureInfo]::CurrentCulture = $Culture
@@ -111,7 +117,7 @@ function global:Get-AzContext
 {
     [CmdletBinding()] param()
     if (-not $Global:StandInSignedIn) { return $null }
-    [pscustomobject]@{ Tenant = [pscustomobject]@{ Id = $Global:StandInTenant }; Subscription = [pscustomobject]@{ Id = $Global:StandInContextSub; Name = 'stand-in' }; Account = [pscustomobject]@{ Id = 'tester'; Type = 'User' }; Environment = [pscustomobject]@{ Name = 'AzureCloud' } }
+    [pscustomobject]@{ Tenant = [pscustomobject]@{ Id = $Global:StandInTenant }; Subscription = [pscustomobject]@{ Id = $Global:StandInContextSub; Name = 'stand-in' }; Account = [pscustomobject]@{ Id = 'tester'; Type = 'User' }; Environment = [pscustomobject]@{ Name = $Global:StandInCloud } }
 }
 function global:Set-AzContext { [CmdletBinding()] param($Subscription, $Scope, $Context, $Tenant) $Global:StandInContextSub = [string]$Subscription; $null }
 function global:Connect-AzAccount { [CmdletBinding()] param($Tenant, [switch]$UseDeviceAuthentication, $Scope) $Global:StandInSignedIn = $true; $null }
@@ -184,7 +190,7 @@ if ($Out) { $Params.OutputDirectory = $Out }
 if ($ResourceGroup) { $Params.ResourceGroup = $ResourceGroup }
 if ($Obfuscate) { $Params.Obfuscate = $true }
 if ($DebugOutput) { $Params.Debug = $true }
-if ($UseMetricsBatch) { $Params.UseMetricsBatch = $true }
+if ($UseBatchMetrics) { $Params[$BatchSwitchName] = $true }
 if ($RunAllSubs)
 {
     $Params.RunAllSubs = $true

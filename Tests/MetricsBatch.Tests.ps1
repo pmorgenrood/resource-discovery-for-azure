@@ -2,7 +2,7 @@
 # =============================================================================
 # MetricsBatch.Tests.ps1
 #
-# Tests for -UseMetricsBatch in Extension/Metrics.ps1 (the Azure Monitor batch
+# Tests for -UseBatchMetrics in Extension/Metrics.ps1 (the Azure Monitor batch
 # API, metrics:getBatch) and for the Microsoft.Insights provider preflight in
 # Functions/Common.Functions.ps1:
 #   - work items: grouped by subscription, region, namespace, metric names,
@@ -295,7 +295,7 @@ Export-ModuleMember -Function Get-AzMetric
     # the records and the debug log lines.
     function Invoke-MetricsRun
     {
-        param([object[]]$Resources, [string]$RunName, [switch]$Batch, [hashtable]$Control = @{}, [int]$Concurrency = 16, [switch]$Obfuscate, [hashtable]$Dictionaries, [string[]]$PerCallSubscriptions = @(), [object[]]$Subscriptions = $script:Subscriptions, [int]$CallTimeout = 120)
+        param([object[]]$Resources, [string]$RunName, [switch]$Batch, [string]$BatchName = 'UseBatchMetrics', [hashtable]$Control = @{}, [int]$Concurrency = 16, [switch]$Obfuscate, [hashtable]$Dictionaries, [string[]]$PerCallSubscriptions = @(), [object[]]$Subscriptions = $script:Subscriptions, [int]$CallTimeout = 120)
 
         $RunDir = Join-Path $TestDrive $RunName
         $CallDir = Join-Path $RunDir 'calls'
@@ -315,10 +315,10 @@ Export-ModuleMember -Function Get-AzMetric
             ConcurrencyLimit           = $Concurrency
             FilePath                   = (Join-Path $RunDir 'Metrics_test')
             Obfuscate                  = [bool]$Obfuscate
-            UseMetricsBatch            = [bool]$Batch
             MetricsBatchEndpointFormat = $script:Endpoint
             MetricsCallTimeoutSeconds  = $CallTimeout
         }
+        $Arguments[$BatchName] = [bool]$Batch
         if ($PerCallSubscriptions.Count -gt 0) { $Arguments['MetricsBatchPerCallSubscriptionIds'] = $PerCallSubscriptions }
         if ($Obfuscate)
         {
@@ -505,7 +505,7 @@ Describe 'Metrics.ps1 batch work items' {
     }
 }
 
-Describe 'Metrics.ps1 without -UseMetricsBatch' {
+Describe 'Metrics.ps1 without -UseBatchMetrics' {
 
     It 'makes no batch request, reads no provider state and gets no token' {
         $Run = Invoke-MetricsRun -Resources (Get-MixedResources) -RunName 'off'
@@ -518,7 +518,7 @@ Describe 'Metrics.ps1 without -UseMetricsBatch' {
     }
 }
 
-Describe 'Metrics.ps1 with -UseMetricsBatch' {
+Describe 'Metrics.ps1 with -UseBatchMetrics' {
 
     BeforeAll {
         $script:Mixed = Get-MixedResources
@@ -700,7 +700,7 @@ Describe 'Metrics.ps1 with -UseMetricsBatch' {
 
         $Run.TokenCalls.Count | Should -Be 0
         $Run.Calls.Count | Should -Be 1
-        @($Run.DebugLines | Where-Object { $_ -match 'not the Azure Monitor one' }).Count | Should -Be 1
+        @($Run.DebugLines | Where-Object { $_ -cmatch '\[batch\] -UseBatchMetrics: the batch endpoint is not the Azure Monitor one' }).Count | Should -Be 1
     }
 
     It 'uses the per-resource path outside AzureCloud' {
@@ -716,6 +716,7 @@ Describe 'Metrics.ps1 with -UseMetricsBatch' {
 
         $Run.Posts.Count | Should -Be 0
         Assert-SameRecords -Expected $script:PerResource -Actual $Run
+        @($Run.DebugLines | Where-Object { $_ -cmatch "\[batch\] -UseBatchMetrics: the Azure environment is 'AzureUSGovernment', not AzureCloud" }).Count | Should -Be 1
     }
 
     It 'keeps a subscription the preflight left unregistered on the per-resource path, even once registered' {
@@ -821,7 +822,33 @@ Describe 'Metrics.ps1 with -UseMetricsBatch' {
     It 'counts a request sent again after a 401 once' {
         $Run = Invoke-MetricsRun -Resources @($script:Mixed[2]) -RunName 'batch-401-count' -Batch -Control @{ Status = 401; FailFirst = 1 }
 
-        @($Run.DebugLines | Where-Object { $_ -match 'Metrics batch \(-UseMetricsBatch\): 1 getBatch request\(s\) \(2 attempt\(s\)\) for 1 resource\(s\)' }).Count | Should -Be 1
+        @($Run.DebugLines | Where-Object { $_ -match 'Metrics batch \(-UseBatchMetrics\): 1 getBatch request\(s\) \(2 attempt\(s\)\) for 1 resource\(s\)' }).Count | Should -Be 1
+    }
+
+    It 'names the switch -UseBatchMetrics in every debug line it writes' {
+        $Run = Invoke-MetricsRun -Resources @($script:Mixed[2]) -RunName 'batch-switch-name' -Batch
+
+        # Case for case, in the two lines a batch run writes.
+        @($Run.DebugLines | Where-Object { $_ -cmatch '\[batch\] -UseBatchMetrics: \d+ batch request\(s\) planned for \d+ subscription\(s\)' }).Count | Should -Be 1
+        @($Run.DebugLines | Where-Object { $_ -cmatch 'Metrics batch \(-UseBatchMetrics\): \d+ getBatch request' }).Count | Should -Be 1
+        @($Run.DebugLines | Where-Object { $_ -match 'UseMetricsBatch' }).Count | Should -Be 0
+        # And in the text of every debug line that names a switch: five lines, each with this one name.
+        $Ast = [System.Management.Automation.Language.Parser]::ParseFile($script:MetricsScript, [ref]$null, [ref]$null)
+        $Texts = @($Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.CommandAst] -and $N.GetCommandName() -ceq 'Write-MetricsDiag' }, $true) | ForEach-Object { $_.Extent.Text } | Where-Object { $_ -match '-Use\w+' })
+        $Texts.Count | Should -Be 5
+        foreach ($Text in $Texts) { @([regex]::Matches($Text, '(?i)-Use\w+') | ForEach-Object { $_.Value } | Where-Object { $_ -cne '-UseBatchMetrics' }).Count | Should -Be 0 -Because $Text }
+    }
+
+    It 'takes the alias -UseMetricsBatch as the same switch: the same requests, records and debug lines' {
+        $Named = Invoke-MetricsRun -Resources $script:Mixed -RunName 'batch-name-new' -Batch
+        $Alias = Invoke-MetricsRun -Resources $script:Mixed -RunName 'batch-name-alias' -Batch -BatchName 'UseMetricsBatch'
+
+        $Alias.Posts.Count | Should -BeGreaterThan 0
+        $Alias.Posts.Count | Should -Be $Named.Posts.Count
+        $Alias.Calls.Count | Should -Be $Named.Calls.Count
+        Assert-SameRecords -Expected $Named -Actual $Alias
+        @($Alias.DebugLines | Where-Object { $_ -match 'Metrics batch \(-UseBatchMetrics\): \d+ getBatch request' }).Count | Should -Be 1
+        @($Alias.DebugLines | Where-Object { $_ -match 'UseMetricsBatch' }).Count | Should -Be 0
     }
 
     It 'reads the answer''s keys without regard to case' {
@@ -863,7 +890,7 @@ $env:RDA_TEST_METRIC_CALL_DIR = Join-Path $Out 'calls'
 New-Item -ItemType Directory -Path $env:RDA_TEST_METRIC_CALL_DIR -Force | Out-Null
 $Global:DebugLogFile = Join-Path $Out 'debug.log'
 $Disk = [pscustomobject]@{ TYPE = 'microsoft.compute/disks'; Id = '/subscriptions/12345678-1234-1234-1234-123456789012/resourceGroups/rg/providers/Microsoft.Compute/disks/disk-x'; subscriptionId = '12345678-1234-1234-1234-123456789012'; ResourceGroup = 'rg'; Name = 'disk-x'; Location = 'westeurope'; ManagedBy = '/subscriptions/x/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm' }
-$null = & (Join-Path $RepoRoot 'Extension/Metrics.ps1') -Subscriptions @([pscustomobject]@{ id = '12345678-1234-1234-1234-123456789012'; Name = 's'; tenantId = 't' }) -Resources @($Disk) -Task 'Processing' -ConcurrencyLimit 4 -FilePath (Join-Path $Out 'Metrics_test') -Obfuscate $false -UseMetricsBatch -MetricsBatchEndpointFormat $Endpoint *>&1
+$null = & (Join-Path $RepoRoot 'Extension/Metrics.ps1') -Subscriptions @([pscustomobject]@{ id = '12345678-1234-1234-1234-123456789012'; Name = 's'; tenantId = 't' }) -Resources @($Disk) -Task 'Processing' -ConcurrencyLimit 4 -FilePath (Join-Path $Out 'Metrics_test') -Obfuscate $false -UseBatchMetrics -MetricsBatchEndpointFormat $Endpoint *>&1
 '@
         $Out = Join-Path $TestDrive 'no-add-type'
         New-Item -ItemType Directory -Path $Out -Force | Out-Null
@@ -874,7 +901,7 @@ $null = & (Join-Path $RepoRoot 'Extension/Metrics.ps1') -Subscriptions @([pscust
         @(Get-ChildItem -LiteralPath (Join-Path $script:ServerDir 'calls') -File).Count | Should -Be 0
         @(Get-ChildItem -LiteralPath (Join-Path $Out 'calls') -File).Count | Should -Be 1
         @((Get-Content -LiteralPath (Join-Path $Out 'Metrics_test_1.json') -Raw | ConvertFrom-Json).Metrics).Count | Should -Be 4
-        @(Get-Content -LiteralPath (Join-Path $Out 'debug.log') | Where-Object { $_ -match 'could not load the batch point type' }).Count | Should -Be 1
+        @(Get-Content -LiteralPath (Join-Path $Out 'debug.log') | Where-Object { $_ -cmatch '\[batch\] -UseBatchMetrics: could not load the batch point type' }).Count | Should -Be 1
     }
 
     It 'asks Get-AzMetric for every resource of an answer that is not readable JSON' {
@@ -1000,6 +1027,13 @@ Describe 'Invoke-RdaInsightsProviderPreflight' {
         @($Result.Registered) | Should -Be @('sub-a', 'sub-b', 'sub-c')
     }
 
+    It 'names the switch -UseBatchMetrics in the line it prints first' {
+        $null = Invoke-RdaInsightsProviderPreflight -SubscriptionIds 'sub-a' -Interactive $true -ReadAnswer { param($P) $script:Prompts.Add($P); 'y' }
+
+        Should -Invoke Write-Host -ParameterFilter { $Object -ceq '-UseBatchMetrics: checking the Microsoft.Insights resource provider on 1 subscription(s)...' } -Times 1 -Exactly
+        Should -Invoke Write-Host -ParameterFilter { [string]$Object -match 'UseMetricsBatch' } -Times 0 -Exactly
+    }
+
     It 'registers the missing ones on y, after one prompt that names their count' {
         $Result = Invoke-RdaInsightsProviderPreflight -SubscriptionIds 'sub-a', 'sub-b', 'sub-c' -Interactive $true -ReadAnswer { param($P) $script:Prompts.Add($P); 'Y' }
 
@@ -1007,6 +1041,28 @@ Describe 'Invoke-RdaInsightsProviderPreflight' {
         @($script:Registered | Sort-Object) | Should -Be @('sub-b', 'sub-c')
         @($Result.Registered | Sort-Object) | Should -Be @('sub-a', 'sub-b', 'sub-c')
         $Result.NotRegistered.Count | Should -Be 0
+    }
+
+    It 'checks, asks and registers on y in a cloud other than AzureCloud too, as the README says' {
+        $Global:RdaTestBatchEnvironment = 'AzureUSGovernment'
+        try
+        {
+            (Get-AzContext).Environment.Name | Should -Be 'AzureUSGovernment'
+            $Result = Invoke-RdaInsightsProviderPreflight -SubscriptionIds 'sub-a', 'sub-b', 'sub-c' -Interactive $true -ReadAnswer { param($P) $script:Prompts.Add($P); 'Y' }
+        }
+        finally
+        {
+            $Global:RdaTestBatchEnvironment = 'AzureCloud'
+        }
+
+        Should -Invoke Write-Host -ParameterFilter { $Object -ceq '-UseBatchMetrics: checking the Microsoft.Insights resource provider on 3 subscription(s)...' } -Times 1 -Exactly
+        @($script:Prompts) | Should -Be @('Register Microsoft.Insights on these 2 subscription(s) now? [Y/N]')
+        @($script:Registered | Sort-Object) | Should -Be @('sub-b', 'sub-c')
+        @($Result.Registered | Sort-Object) | Should -Be @('sub-a', 'sub-b', 'sub-c')
+        # The README says what the switch does there; that no batch request is sent there is shown by 'uses the per-resource path outside AzureCloud'.
+        $Readme = (Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'README.md') -Raw) -replace '\s+', ' '
+        $Readme.Contains('- Azure public cloud (`AzureCloud`). In other clouds no batch request is sent and metrics are collected one resource at a time; the `Microsoft.Insights` check above still runs with the switch, and still registers on a `Y`.', [System.StringComparison]::Ordinal) | Should -BeTrue
+        $Readme.Contains('the switch has no effect', [System.StringComparison]::OrdinalIgnoreCase) | Should -BeFalse
     }
 
     It 'registers nothing on n and prints the register command per subscription' {
@@ -1131,6 +1187,22 @@ Describe 'Invoke-RdaInsightsProviderPreflight' {
 
 Describe 'A direct run hands its preflight result to the metrics phase' -Skip:$IsWindows {
 
+    It 'checks Microsoft.Insights on a direct run in a cloud other than AzureCloud too' {
+        $Harness = Join-Path $PSScriptRoot 'Helpers/InnerRunHarness.ps1'
+        $Work = Join-Path $TestDrive 'direct-run-other-cloud'
+        $Tree = Join-Path $Work 'tree'
+        $Out = Join-Path $Work 'out'
+        New-Item -ItemType Directory -Path $Tree, $Out -Force | Out-Null
+        foreach ($Item in @('ResourceInventory.ps1', 'Version.json', 'Functions', 'Extension', 'Services')) { Copy-Item -LiteralPath (Join-Path $script:RepoRoot $Item) -Destination $Tree -Recurse -Force }
+        $Pwsh = (Get-Process -Id $PID).Path
+
+        $Console = @(& $Pwsh -NoProfile -NonInteractive -File $Harness -Tree $Tree -Out $Out -UseBatchMetrics -CloudName AzureUSGovernment 2>&1 | ForEach-Object { [string]$_ })
+
+        ($Console -join "`n") | Should -Match '-UseBatchMetrics: checking the Microsoft.Insights resource provider on 1 subscription'
+        ($Console -join "`n") | Should -Match 'No one can answer a prompt in this session'
+        ($Console -join "`n") | Should -Match 'Register-AzResourceProvider -ProviderNamespace Microsoft.Insights'
+    }
+
     It 'keeps a subscription answered no (no console) on the per-resource path, though registered meanwhile' {
         $Harness = Join-Path $PSScriptRoot 'Helpers/InnerRunHarness.ps1'
         $Work = Join-Path $TestDrive 'direct-run'
@@ -1140,7 +1212,7 @@ Describe 'A direct run hands its preflight result to the metrics phase' -Skip:$I
         foreach ($Item in @('ResourceInventory.ps1', 'Version.json', 'Functions', 'Extension', 'Services')) { Copy-Item -LiteralPath (Join-Path $script:RepoRoot $Item) -Destination $Tree -Recurse -Force }
         $Pwsh = (Get-Process -Id $PID).Path
 
-        $Console = @(& $Pwsh -NoProfile -NonInteractive -File $Harness -Tree $Tree -Out $Out -UseMetricsBatch -DebugOutput 2>&1 | ForEach-Object { [string]$_ })
+        $Console = @(& $Pwsh -NoProfile -NonInteractive -File $Harness -Tree $Tree -Out $Out -UseBatchMetrics -DebugOutput 2>&1 | ForEach-Object { [string]$_ })
         $Debug = @(Get-ChildItem -LiteralPath $Out -Recurse -Filter 'DebugLog_*.log' | ForEach-Object { Get-Content -LiteralPath $_.FullName })
 
         ($Console -join "`n") | Should -Match 'No one can answer a prompt in this session'
@@ -1150,7 +1222,200 @@ Describe 'A direct run hands its preflight result to the metrics phase' -Skip:$I
     }
 }
 
-Describe 'Microsoft.Insights is never registered without -UseMetricsBatch and a y' {
+Describe 'The switch is -UseBatchMetrics on every script, and -UseMetricsBatch is its alias' {
+
+    BeforeAll {
+        $script:RepoRoot = Split-Path $PSScriptRoot -Parent
+    }
+
+    It 'declares <Script> with the switch -UseBatchMetrics, the alias -UseMetricsBatch, and no parameter named -UseMetricsBatch' -ForEach @(
+        @{ Script = 'Run-AllSubscriptions.ps1' }, @{ Script = 'Run-AllSubscriptions.Stream.ps1' }, @{ Script = 'ResourceInventory.ps1' }, @{ Script = 'Extension/Metrics.ps1' }
+    ) {
+        $Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:RepoRoot $Script), [ref]$null, [ref]$null)
+        $Names = @($Ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
+        $Names | Should -Contain 'UseBatchMetrics'
+        $Names | Should -Not -Contain 'UseMetricsBatch'
+        $Param = @($Ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -ceq 'UseBatchMetrics' })[0]
+        $Param.StaticType | Should -Be ([switch])
+        $Aliases = @($Param.Attributes | Where-Object { $_.TypeName.Name -ieq 'Alias' } | ForEach-Object { $_.PositionalArguments | ForEach-Object { $_.Value } })
+        $Aliases | Should -Be @('UseMetricsBatch')
+    }
+
+    It 'lets PowerShell bind <Script> -UseMetricsBatch to the one switch' -ForEach @(
+        @{ Script = 'Run-AllSubscriptions.ps1' }, @{ Script = 'Run-AllSubscriptions.Stream.ps1' }, @{ Script = 'ResourceInventory.ps1' }, @{ Script = 'Extension/Metrics.ps1' }
+    ) {
+        $Path = Join-Path $script:RepoRoot $Script
+        $Parameter = (Get-Command $Path).Parameters['UseBatchMetrics']
+        $Parameter.SwitchParameter | Should -BeTrue
+        @($Parameter.Aliases) | Should -BeExactly @('UseMetricsBatch')
+        # Bound, not only declared: the script's own parameters with a body that tells what was bound, called
+        # as the script is called. A parameter that must be given gets a value.
+        $Ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$null, [ref]$null)
+        $Stub = [scriptblock]::Create($Ast.ParamBlock.Extent.Text + "`n" + '[pscustomobject]@{ Bound = @($PSBoundParameters.Keys); On = [bool]$UseBatchMetrics }')
+        $Needed = @{}
+        foreach ($Entry in (Get-Command $Path).Parameters.GetEnumerator()) { if (@($Entry.Value.Attributes | Where-Object { $_ -is [System.Management.Automation.ParameterAttribute] -and $_.Mandatory }).Count -gt 0) { $Needed[$Entry.Key] = 'x' } }
+        $Typed = & $Stub @Needed -UseMetricsBatch
+        @($Typed.Bound | Where-Object { $_ -match 'Batch' }) | Should -BeExactly @('UseBatchMetrics')
+        $Typed.On | Should -BeTrue
+        $Off = & $Stub @Needed -UseMetricsBatch:$false
+        @($Off.Bound | Where-Object { $_ -match 'Batch' }) | Should -BeExactly @('UseBatchMetrics')
+        $Off.On | Should -BeFalse
+        @((& $Stub @Needed).Bound | Where-Object { $_ -match 'Batch' }).Count | Should -Be 0
+    }
+
+    It 'names -UseMetricsBatch only where it is accepted: the four alias attributes and the reader of a run summary' {
+        $Own = $script:RepoRoot
+        # The product's own files, less the tests. In a git tree they are the files git lists: the files it tracks, and
+        # the files it does not track and does not ignore, so a new script is read before it is added. What a run or a
+        # tool left in the tree and git ignores (a report folder, a log, a folder of copies of the tool) and git's own
+        # files are no part of the product. A listed file that is there and cannot be read fails the test. In a tree
+        # with no .git, or one git cannot list, they are the files a walk finds, of any type and in hidden folders too,
+        # less git's own folder or file, an output folder a run of the tool left in the tree (InventoryReports and its
+        # kin) and the folder Invoke-RdaBeforeAfter.ps1 makes where it is run (rda-before-after-<time>); there a file
+        # that cannot be read is passed over. Each failure below says which of the two ways gave the files.
+        $Listed = $null
+        if ((Test-Path -LiteralPath (Join-Path $Own '.git')) -and $null -ne (Get-Command -Name 'git' -CommandType Application -ErrorAction SilentlyContinue))
+        {
+            # --cached: the tracked files. --others with --exclude-standard: the files that are not tracked, less the
+            # ones the ignore rules name. -z: each name as it is, ended by a NUL (https://git-scm.com/docs/git-ls-files).
+            # git's own error text is dropped and its exit code is read: a line it writes as an error must not end the test.
+            $Raw = & { $ErrorActionPreference = 'SilentlyContinue'; & git -C $Own ls-files -z --cached --others --exclude-standard 2>$null }
+            if ($LASTEXITCODE -eq 0) { $Listed = @((@($Raw) -join "`n") -split "`0" | Where-Object { $_ }) }
+        }
+        $ByGit = $null -ne $Listed
+        $Way = if ($ByGit) { 'the files of this scan are the ones git lists (tracked, or not tracked and not ignored)' } else { 'the files of this scan are the ones a walk of the folder finds (it has no .git that git can list)' }
+        $Files = if ($ByGit)
+        {
+            # Each path once: git lists a file with a merge conflict once for each side. A path that is a folder is no
+            # file to read: a tracked link to a folder, or another project's folder inside this one.
+            $Once = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+            @($Listed | Where-Object { -not $_.StartsWith('Tests/', [System.StringComparison]::Ordinal) -and $Once.Add($_) -and -not (Test-Path -LiteralPath (Join-Path $Own $_) -PathType Container) })
+        }
+        else
+        {
+            $Skipped = '^(\.git|InventoryReports.*|rda-before-after-.*)$'
+            @(Get-ChildItem -LiteralPath $Own -Force | Where-Object { $_.Name -cnotin 'Tests', '.git' } | ForEach-Object { if ($_.PSIsContainer) { Get-ChildItem -LiteralPath $_.FullName -Recurse -File -Force -ErrorAction SilentlyContinue } else { $_ } } | ForEach-Object { $_.FullName.Substring($Own.Length + 1) -replace '\\', '/' } | Where-Object {
+                    $Parts = @($_ -split '/')
+                    -not ($Parts.Count -gt 1 -and @($Parts[0..($Parts.Count - 2)] | Where-Object { $_ -cmatch $Skipped }).Count -gt 0)
+                })
+        }
+        $Unread = [System.Collections.Generic.List[string]]::new()
+        $Hits = @(foreach ($Rel in $Files)
+            {
+                $Lines = $null
+                try { $Lines = [System.IO.File]::ReadAllLines((Join-Path $Own $Rel)) }
+                # A tracked file taken out of the working tree holds nothing to read.
+                catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] { continue }
+                catch { if ($ByGit) { $Unread.Add($Rel) }; continue }
+                foreach ($Line in $Lines) { if ($Line.IndexOf('UseMetricsBatch', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { [pscustomobject]@{ File = $Rel; Text = $Line.Trim() } } }
+            })
+        $Unread.Count | Should -Be 0 -Because ('git lists a file that cannot be read: ' + ($Unread -join ', '))
+        @($Hits.File | Sort-Object -Unique) | Should -Be @(@('Extension/Metrics.ps1', 'Functions/OfflineObfuscation.Functions.ps1', 'ResourceInventory.ps1', 'Run-AllSubscriptions.Stream.ps1', 'Run-AllSubscriptions.ps1') | Sort-Object) -Because $Way
+        foreach ($Script in 'Extension/Metrics.ps1', 'ResourceInventory.ps1', 'Run-AllSubscriptions.Stream.ps1', 'Run-AllSubscriptions.ps1')
+        {
+            @($Hits | Where-Object { $_.File -ceq $Script }).Text | Should -BeExactly @("[Alias('UseMetricsBatch')]") -Because ('{0}; {1}' -f $Script, $Way)
+        }
+        # In the reader of a run summary -UseMetricsBatch is only ever read, and turned into -UseBatchMetrics: one
+        # comment, and four lines that name it only in a compare or a replace that gives -UseBatchMetrics.
+        $Reads = @(
+            "if (`$PName -ceq 'UseMetricsBatch') { `$PName = 'UseBatchMetrics' }"
+            "if (`$_.Groups[1].Value -ceq 'UseMetricsBatch') { 'UseBatchMetrics' }"
+            "elseif (`$Line -ceq '  -UseMetricsBatch') { '  -UseBatchMetrics' }"
+            "-creplace ' -UseMetricsBatch(?=[ )]|`$)', ' -UseBatchMetrics'"
+        )
+        $InReader = @($Hits | Where-Object { $_.File -ceq 'Functions/OfflineObfuscation.Functions.ps1' })
+        $InReader.Count | Should -Be 5 -Because $Way
+        @($InReader | Where-Object { $_.Text -ceq '# A log that names the switch -UseMetricsBatch, its alias, is read as -UseBatchMetrics: it is the same switch.' }).Count | Should -Be 1
+        foreach ($Hit in @($InReader | Where-Object { -not $_.Text.StartsWith('#', [System.StringComparison]::Ordinal) }))
+        {
+            $Rest = $Hit.Text
+            foreach ($Read in $Reads) { $Rest = $Rest.Replace($Read, '') }
+            $Rest | Should -Not -Match 'UseMetricsBatch' -Because $Hit.Text
+        }
+    }
+
+    It 'links to the section of -UseBatchMetrics in the README, and no README link misses its heading' {
+        $Readme = @(Get-Content -LiteralPath (Join-Path $script:RepoRoot 'README.md'))
+        # The check reads a closed list of heading forms, the ones this README holds, and no other. A heading line
+        # starts in the first column with one to six # and a space; lines inside a ``` fence are no headings. Its text
+        # is made of letters A to Z in either case, digits, single spaces, the marks ( ) , . & and -, a colon with a
+        # space after it, and code spans of letters, digits and hyphens between one backtick each. For such a heading
+        # GitHub's rule for the anchor (the "Section links" part of
+        # https://docs.github.com/en/get-started/writing-on-github/getting-started-with-writing-and-formatting-on-github/basic-writing-and-formatting-syntax)
+        # comes to: the backticks go and the text between them stays, letters become small, each space becomes a
+        # hyphen, the other marks go and a hyphen stays; a heading that repeats gets -1, -2. A heading of any other
+        # form fails the test by name: the check does not say what GitHub makes of it.
+        $ReadForm = '\A(?:[A-Za-z0-9(),.&-]|:(?= )|`[A-Za-z0-9-]+`| (?! ))+\z'
+        $AnchorOf = {
+            param([string]$Heading)
+            ($Heading.ToLowerInvariant() -replace '[^a-z0-9 -]', '') -replace ' ', '-'
+        }
+        # Each form on the list, in a heading of this README, with its anchor.
+        foreach ($Case in @(
+                @{ Heading = 'Faster metrics for big tenants (-UseBatchMetrics)'; Anchor = 'faster-metrics-for-big-tenants--usebatchmetrics' }
+                @{ Heading = 'When to use `-SkipConsumption`'; Anchor = 'when-to-use--skipconsumption' }
+                @{ Heading = 'Choosing where to run for large tenants: Cloud Shell vs local'; Anchor = 'choosing-where-to-run-for-large-tenants-cloud-shell-vs-local' }
+                @{ Heading = 'Step 2: Get the Script'; Anchor = 'step-2-get-the-script' }
+                @{ Heading = 'Exit Codes (ResourceInventory.ps1, direct run)'; Anchor = 'exit-codes-resourceinventoryps1-direct-run' }
+                @{ Heading = 'Privacy & Obfuscation Parameters'; Anchor = 'privacy--obfuscation-parameters' }
+            ))
+        {
+            $Case.Heading | Should -MatchExactly $ReadForm
+            (& $AnchorOf $Case.Heading) | Should -BeExactly $Case.Anchor -Because $Case.Heading
+        }
+        # Forms that are not on the list: none of them is read.
+        foreach ($Other in @(
+                'A [link](#other-heading) here', 'A link by [reference][ref]', 'An ![image](a.png) here', 'See <https://example.com> first',
+                'With <code>tag</code> inside', 'Sizes <10 GB> and up', 'A _short_ note', 'A *short* note', 'About my_func_name', 'The `_internal_` helper',
+                'A span `with space` inside', 'Not \_emph\_ here', 'Closed heading ##', "Tabs`there", 'Two  spaces', 'Fish &amp; chips', 'Launch :rocket: now',
+                ('The letter ' + [char]0x398), ('A d' + [char]0xE9 + 'j' + [char]0xE0 + ' vu'), 'What''s new', 'Either/or', 'Why?'
+            ))
+        {
+            $Other | Should -Not -MatchExactly $ReadForm
+        }
+        $Seen = @{}
+        $Fence = $false
+        $NotRead = [System.Collections.Generic.List[string]]::new()
+        $Anchors = @(foreach ($Line in $Readme)
+            {
+                if ($Line.TrimStart().StartsWith('```', [System.StringComparison]::Ordinal)) { $Fence = -not $Fence; continue }
+                # A line that starts with one to six # and white space, or ends there: a heading, or one in another form.
+                if ($Fence -or $Line -notmatch '^ {0,3}#{1,6}(?:\s+(.*?))?\s*$') { continue }
+                $Heading = [string]$Matches[1]
+                if ($Line -cnotmatch '^#{1,6} ' -or $Heading -cnotmatch $ReadForm) { $NotRead.Add($Line.Trim()); continue }
+                $Anchor = & $AnchorOf $Heading
+                if ($Seen.ContainsKey($Anchor)) { $Seen[$Anchor]++; '{0}-{1}' -f $Anchor, $Seen[$Anchor] } else { $Seen[$Anchor] = 0; $Anchor }
+            })
+        $NotRead.Count | Should -Be 0 -Because ('this heading holds a form the link check does not read: ' + ($NotRead -join ' | '))
+        $Links = @([regex]::Matches(($Readme -join "`n"), '\]\(#([^)\s]+)\)') | ForEach-Object { $_.Groups[1].Value })
+        $Links.Count | Should -BeGreaterThan 0
+        $Missing = @($Links | Where-Object { $Anchors -cnotcontains $_ } | Sort-Object -Unique)
+        $Missing.Count | Should -Be 0 -Because ($Missing -join ', ')
+        @($Anchors | Where-Object { $_ -ceq 'faster-metrics-for-big-tenants--usebatchmetrics' }).Count | Should -Be 1
+        @($Links | Where-Object { $_ -ceq 'faster-metrics-for-big-tenants--usebatchmetrics' }).Count | Should -Be 2
+    }
+
+    It 'runs a direct run started with -UseMetricsBatch as it runs with -UseBatchMetrics' -Skip:$IsWindows {
+        $Harness = Join-Path $PSScriptRoot 'Helpers/InnerRunHarness.ps1'
+        $Work = Join-Path $TestDrive 'direct-run-alias'
+        $Tree = Join-Path $Work 'tree'
+        $Out = Join-Path $Work 'out'
+        New-Item -ItemType Directory -Path $Tree, $Out -Force | Out-Null
+        foreach ($Item in @('ResourceInventory.ps1', 'Version.json', 'Functions', 'Extension', 'Services')) { Copy-Item -LiteralPath (Join-Path $script:RepoRoot $Item) -Destination $Tree -Recurse -Force }
+        $Pwsh = (Get-Process -Id $PID).Path
+
+        $Console = @(& $Pwsh -NoProfile -NonInteractive -File $Harness -Tree $Tree -Out $Out -UseBatchMetrics -BatchSwitchName UseMetricsBatch -DebugOutput 2>&1 | ForEach-Object { [string]$_ })
+        $Debug = @(Get-ChildItem -LiteralPath $Out -Recurse -Filter 'DebugLog_*.log' | ForEach-Object { Get-Content -LiteralPath $_.FullName })
+
+        ($Console -join "`n") | Should -Match '-UseBatchMetrics: checking the Microsoft.Insights resource provider on 1 subscription'
+        ($Console -join "`n") | Should -Match 'No one can answer a prompt in this session'
+        @($Debug | Where-Object { $_ -match 'was left without Microsoft.Insights at the start of the run' }).Count | Should -Be 1
+        @($Debug | Where-Object { $_ -match 'could not get a metrics data plane token' }).Count | Should -Be 0
+        ($Console + $Debug) -join "`n" | Should -Not -Match 'UseMetricsBatch'
+    }
+}
+
+Describe 'Microsoft.Insights is never registered without -UseBatchMetrics and a y' {
 
     BeforeAll {
         $script:ProductFiles = @(Get-ChildItem -LiteralPath $script:RepoRoot -Recurse -Filter '*.ps1' | Where-Object { $_.FullName -notmatch '[\\/]Tests[\\/]' })
@@ -1180,17 +1445,17 @@ Describe 'Microsoft.Insights is never registered without -UseMetricsBatch and a 
         @($script:Calls | Where-Object { $_.Ast.Extent.Text -match '/register\?' }).Count | Should -Be 0
     }
 
-    It 'forwards -UseMetricsBatch and the per-call list to every inner run and to Metrics.ps1' {
+    It 'forwards -UseBatchMetrics and the per-call list to every inner run and to Metrics.ps1' {
         $Wrapper = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'Run-AllSubscriptions.ps1') -Raw
         $Stream = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'Run-AllSubscriptions.Stream.ps1') -Raw
         $Inner = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'ResourceInventory.ps1') -Raw
-        $Wrapper | Should -Match ([regex]::Escape("if (`$UseMetricsBatch) { `$InventoryPassthrough['UseMetricsBatch'] = `$true }"))
-        $Wrapper | Should -Match ([regex]::Escape("if (`$UseMetricsBatch) { `$WorkerArgs.UseMetricsBatch = `$true }"))
+        $Wrapper | Should -Match ([regex]::Escape("if (`$UseBatchMetrics) { `$InventoryPassthrough['UseBatchMetrics'] = `$true }"))
+        $Wrapper | Should -Match ([regex]::Escape("if (`$UseBatchMetrics) { `$WorkerArgs.UseBatchMetrics = `$true }"))
         $Wrapper | Should -Match ([regex]::Escape("`$InventoryPassthrough['MetricsBatchPerCallSubscriptionIds'] = [string[]]`$MetricsBatchPerCallIds"))
         $Wrapper | Should -Match ([regex]::Escape("`$WorkerArgs.MetricsBatchPerCallSubscriptionIds = [string[]]`$MetricsBatchPerCallIds"))
-        $Stream | Should -Match ([regex]::Escape("if (`$UseMetricsBatch) { `$InventoryPassthrough['UseMetricsBatch'] = `$true }"))
+        $Stream | Should -Match ([regex]::Escape("if (`$UseBatchMetrics) { `$InventoryPassthrough['UseBatchMetrics'] = `$true }"))
         $Stream | Should -Match ([regex]::Escape("`$InventoryPassthrough['MetricsBatchPerCallSubscriptionIds'] = [string[]]`$MetricsBatchPerCallSubscriptionIds"))
-        $Inner | Should -Match ([regex]::Escape('-UseMetricsBatch:$UseMetricsBatch.IsPresent -MetricsBatchPerCallSubscriptionIds'))
+        $Inner | Should -Match ([regex]::Escape('-UseBatchMetrics:$UseBatchMetrics.IsPresent -MetricsBatchPerCallSubscriptionIds'))
     }
 
     It 'keeps a direct run''s preflight result where the metrics phase reads it (script scope)' {
@@ -1234,14 +1499,157 @@ Describe 'Microsoft.Insights is never registered without -UseMetricsBatch and a 
         }
     }
 
-    It 'runs the preflight only under -UseMetricsBatch' {
+    It 'runs the preflight only under -UseBatchMetrics' {
         $Preflight = @($script:Calls | Where-Object { $_.Name -eq 'Invoke-RdaInsightsProviderPreflight' })
         @($Preflight | ForEach-Object { $_.File } | Sort-Object) | Should -Be @('ResourceInventory.ps1', 'Run-AllSubscriptions.ps1')
         foreach ($Call in $Preflight)
         {
             $Node = $Call.Ast.Parent
             while ($null -ne $Node -and $Node -isnot [System.Management.Automation.Language.IfStatementAst]) { $Node = $Node.Parent }
-            $Node.Clauses[0].Item1.Extent.Text | Should -Match 'UseMetricsBatch'
+            $Node.Clauses[0].Item1.Extent.Text | Should -Match 'UseBatchMetrics'
         }
+    }
+}
+
+Describe 'The request estimate counts what the metrics step sends' {
+
+    BeforeAll {
+        # The rows Resource Graph gives for the estimate's query (Get-RdaMetricsEstimateQuery) over
+        # these resources: per subscription, 'count|region|type|owner|master|kind' for each group.
+        function ConvertTo-EstimateData
+        {
+            param([object[]]$Resources)
+            $Types = @(Get-RdaMetricsResourceTypes)
+            $Rows = [ordered]@{}
+            foreach ($Resource in $Resources)
+            {
+                $Type = ([string]$Resource.TYPE).ToLowerInvariant()
+                if ($Types -notcontains $Type) { continue }
+                $Kind = if ($Type -in 'microsoft.sql/servers/databases', 'microsoft.web/sites') { ([string]$Resource.kind).ToLowerInvariant() } else { '' }
+                $Owner = if ($Type -eq 'microsoft.compute/disks' -and -not [string]::IsNullOrEmpty([string]$Resource.ManagedBy)) { '1' } else { '0' }
+                $Master = if ($Type -eq 'microsoft.sql/servers/databases' -and [string]$Resource.Name -eq 'master') { '1' } else { '0' }
+                $SubId = [string]$Resource.subscriptionId
+                if (-not $Rows.Contains($SubId)) { $Rows[$SubId] = [ordered]@{} }
+                $Key = '{0}|{1}|{2}|{3}|{4}' -f ([string]$Resource.Location).ToLowerInvariant(), $Type, $Owner, $Master, $Kind
+                $Rows[$SubId][$Key] = 1 + [int]$Rows[$SubId][$Key]
+            }
+            return @(foreach ($SubId in $Rows.Keys) { [pscustomobject]@{ subscriptionId = $SubId; Rows = @(foreach ($Key in $Rows[$SubId].Keys) { '{0}|{1}' -f $Rows[$SubId][$Key], $Key }) } })
+        }
+        function Get-EstimateFor
+        {
+            param([object[]]$Resources)
+            $script:EstimateData = @(ConvertTo-EstimateData -Resources $Resources)
+            Mock Invoke-AzRestMethod -ParameterFilter { $Method -eq 'POST' -and $Path -like '/providers/Microsoft.ResourceGraph/resources*' } -MockWith { [pscustomobject]@{ StatusCode = 200; Content = (@{ data = $script:EstimateData } | ConvertTo-Json -Depth 6) } }
+            return Get-RdaMetricsRequestEstimate -SubscriptionIds $script:SubscriptionId, $script:OtherSubscriptionId -MetricsScript $script:MetricsScript
+        }
+        # What a run of the metrics step sent: the per-resource requests of its summary line, and with
+        # -UseBatchMetrics the getBatch requests of its batch line added to them.
+        function Get-SentRequests
+        {
+            param($Run)
+            $Plain = @($Run.DebugLines | ForEach-Object { if ($_ -match 'Azure Monitor requests: (\d+) for \d+ metric definition') { [int]$Matches[1] } })
+            $Batch = @($Run.DebugLines | ForEach-Object { if ($_ -match 'Metrics batch \(-UseBatchMetrics\): (\d+) getBatch request') { [int]$Matches[1] } })
+            $Plain.Count | Should -Be 1
+            return [pscustomobject]@{ PerResource = $Plain[0]; Batch = $(if ($Batch.Count -eq 1) { $Batch[0] } else { 0 }) }
+        }
+        $Many = { param([int]$Count, [scriptblock]$Make) @(for ($Index = 1; $Index -le $Count; $Index++) { & $Make $Index }) }
+        # Subscription A: 54 virtual machines in two regions, 101 disks with an owner and 4 without,
+        # 53 databases of three kinds and master, 3 function apps and 2 web apps, and a type with no metrics.
+        $script:EstimateA = @(
+            (& $Many 52 { param($Index) New-TestResource -Type 'microsoft.compute/virtualmachines' -Provider 'Microsoft.Compute/virtualMachines' -Name ('vm-we-{0:D3}' -f $Index) })
+            (& $Many 2 { param($Index) New-TestResource -Type 'microsoft.compute/virtualmachines' -Provider 'Microsoft.Compute/virtualMachines' -Name ('vm-ne-{0:D3}' -f $Index) -Location 'northeurope' })
+            (& $Many 101 { param($Index) New-TestDisk -Name ('disk-{0:D3}' -f $Index) })
+            (& $Many 4 { param($Index) New-TestResource -Type 'microsoft.compute/disks' -Provider 'Microsoft.Compute/disks' -Name ('free-disk-{0:D3}' -f $Index) })
+            (& $Many 48 { param($Index) New-TestResource -Type 'microsoft.sql/servers/databases' -Provider 'Microsoft.Sql/servers/sql-test/databases' -Name ('db-dtu-{0:D3}' -f $Index) -Kind 'v12.0,user' })
+            (& $Many 3 { param($Index) New-TestResource -Type 'microsoft.sql/servers/databases' -Provider 'Microsoft.Sql/servers/sql-test/databases' -Name ('db-vcore-{0:D3}' -f $Index) -Kind 'v12.0,user,vcore' })
+            (& $Many 2 { param($Index) New-TestResource -Type 'microsoft.sql/servers/databases' -Provider 'Microsoft.Sql/servers/sql-test/databases' -Name ('db-serverless-{0:D3}' -f $Index) -Kind 'v12.0,user,vcore,serverless' })
+            (New-TestResource -Type 'microsoft.sql/servers/databases' -Provider 'Microsoft.Sql/servers/sql-test/databases' -Name 'master' -Kind 'v12.0,system')
+            (& $Many 3 { param($Index) New-TestResource -Type 'microsoft.web/sites' -Provider 'Microsoft.Web/sites' -Name ('func-{0:D3}' -f $Index) -Kind 'functionapp,linux' })
+            (& $Many 2 { param($Index) New-TestResource -Type 'microsoft.web/sites' -Provider 'Microsoft.Web/sites' -Name ('web-{0:D3}' -f $Index) -Kind 'app,linux' })
+            (New-TestResource -Type 'microsoft.storage/storageaccounts' -Provider 'Microsoft.Storage/storageAccounts' -Name 'stor01')
+        ) | ForEach-Object { $_ }
+        # Subscription B: one or two of each other type, 51 disks, and a registry in the region 'global', which the batch
+        # plan keeps one request for each resource.
+        $OtherSub = @{ SubscriptionId = $script:OtherSubscriptionId }
+        $script:EstimateB = @(
+            (& $Many 2 { param($Index) New-TestResource -Type 'microsoft.compute/virtualmachinescalesets' -Provider 'Microsoft.Compute/virtualMachineScaleSets' -Name ('vmss-{0:D3}' -f $Index) @OtherSub })
+            (New-TestResource -Type 'microsoft.documentdb/databaseaccounts' -Provider 'Microsoft.DocumentDB/databaseAccounts' -Name 'cosmos-01' @OtherSub)
+            (& $Many 2 { param($Index) New-TestResource -Type 'microsoft.dbforpostgresql/flexibleservers' -Provider 'Microsoft.DBforPostgreSQL/flexibleServers' -Name ('pgflex-{0:D3}' -f $Index) @OtherSub })
+            (New-TestResource -Type 'microsoft.dbformysql/flexibleservers' -Provider 'Microsoft.DBforMySQL/flexibleServers' -Name 'myflex-01' @OtherSub)
+            (New-TestResource -Type 'microsoft.dbformariadb/servers' -Provider 'Microsoft.DBforMariaDB/servers' -Name 'maria-01' @OtherSub)
+            (New-TestResource -Type 'microsoft.dbforpostgresql/servers' -Provider 'Microsoft.DBforPostgreSQL/servers' -Name 'pg-01' @OtherSub)
+            (New-TestResource -Type 'microsoft.dbformysql/servers' -Provider 'Microsoft.DBforMySQL/servers' -Name 'my-01' @OtherSub)
+            (& $Many 51 { param($Index) New-TestDisk -Name ('disk-b-{0:D3}' -f $Index) @OtherSub })
+            (New-TestResource -Type 'microsoft.containerregistry/registries' -Provider 'Microsoft.ContainerRegistry/registries' -Name 'acr01' @OtherSub)
+            (New-TestResource -Type 'microsoft.containerregistry/registries' -Provider 'Microsoft.ContainerRegistry/registries' -Name 'acrglobal' -Location 'global' @OtherSub)
+        ) | ForEach-Object { $_ }
+    }
+
+    It 'gives each subscription the requests the per-resource path and the batch path send for the same resources' {
+        $Estimate = Get-EstimateFor -Resources (@($script:EstimateA) + @($script:EstimateB))
+        $Estimate.Skipped | Should -BeNullOrEmpty
+        @($Estimate.Subscriptions).Count | Should -Be 2
+        $Cases = @(
+            @{ Name = 'a'; SubscriptionId = $script:SubscriptionId; Resources = $script:EstimateA; ByHand = 426; BatchByHand = 19 }
+            @{ Name = 'b'; SubscriptionId = $script:OtherSubscriptionId; Resources = $script:EstimateB; ByHand = 73; BatchByHand = 20 }
+        )
+        foreach ($Case in $Cases)
+        {
+            $Counted = @($Estimate.Subscriptions | Where-Object { $_.SubscriptionId -eq $Case.SubscriptionId })[0]
+            # The per-resource path: every Get-AzMetric call is one request of the summary line.
+            $Plain = Invoke-MetricsRun -Resources $Case.Resources -RunName ('estimate-plain-' + $Case.Name)
+            $PlainSent = Get-SentRequests -Run $Plain
+            $PlainSent.PerResource | Should -Be $Plain.Calls.Count
+            $Counted.Requests | Should -Be $PlainSent.PerResource -Because ('subscription ' + $Case.Name)
+            # The batch path: the getBatch requests, and the per-resource requests of what it cannot express.
+            $Batch = Invoke-MetricsRun -Resources $Case.Resources -RunName ('estimate-batch-' + $Case.Name) -Batch
+            $BatchSent = Get-SentRequests -Run $Batch
+            $BatchSent.Batch | Should -Be $Batch.Posts.Count
+            $BatchSent.PerResource | Should -Be $Batch.Calls.Count
+            $Counted.BatchRequests | Should -Be ($BatchSent.Batch + $BatchSent.PerResource) -Because ('subscription ' + $Case.Name)
+            # The same numbers, worked out by hand from the type lists (see the comment below).
+            $Counted.Requests | Should -Be $Case.ByHand
+            $Counted.BatchRequests | Should -Be $Case.BatchByHand
+        }
+        # By hand, subscription A. Per resource: 54 machines x 2 requests (two aggregations) = 108;
+        # 101 disks x 1 = 101; 51 databases x 4 + 2 serverless x 5 = 214; 3 function apps x 1 = 3; 426.
+        # In batches of up to 50 that share region, type, metric names, window, grain and aggregation:
+        # machines 2 x 2 (52 in one region) + 2 x 1 (2 in the other) = 6; disks 3; databases 9 (the DTU
+        # and vCore names differ in two groups: 1 + 1 + 1 + 1; all 53 share two groups: 2 + 2; serverless
+        # 1); function apps 1; 19. Subscription B: 4 + 4 + 4 + 2 + 2 + 2 + 2 + 51 + 1 + 1 = 73, and
+        # 2 + 4 + 2 + 2 + 2 + 2 + 2 + 2 + 1 + 1 (the registry in 'global', one request of its own) = 20.
+
+        # The lines for these numbers: under the threshold nothing is suggested.
+        Get-RdaMetricsEstimateLine -Subscriptions $Estimate.Subscriptions -UseBatchMetrics $false -Cloud 'AzureCloud' | Should -BeExactly 'Metrics: about 499 Azure Monitor requests in 2 subscriptions (largest: 426).'
+        Get-RdaMetricsEstimateLine -Subscriptions $Estimate.Subscriptions -UseBatchMetrics $true -Cloud 'AzureCloud' | Should -BeExactly 'Metrics: about 39 Azure Monitor requests in 2 subscriptions (largest: 20).'
+    }
+
+    It 'counts a function app on a Flex Consumption plan as any other: the same per-resource requests, and one batch request fewer where both kinds share a region' {
+        $Plan = New-TestResource -Type 'microsoft.web/serverfarms' -Provider 'Microsoft.Web/serverfarms' -Name 'plan-flex'
+        $Plan | Add-Member -NotePropertyName sku -NotePropertyValue ([pscustomobject]@{ name = 'FC1'; tier = 'FlexConsumption' })
+        $Flex = New-TestResource -Type 'microsoft.web/sites' -Provider 'Microsoft.Web/sites' -Name 'func-flex' -Kind 'functionapp,linux'
+        $Flex | Add-Member -NotePropertyName properties -NotePropertyValue ([pscustomobject]@{ serverFarmId = $Plan.Id })
+        $Other = New-TestResource -Type 'microsoft.web/sites' -Provider 'Microsoft.Web/sites' -Name 'func-plain' -Kind 'functionapp,linux'
+        $Other | Add-Member -NotePropertyName properties -NotePropertyValue ([pscustomobject]@{ serverFarmId = $null })
+        $Resources = @($Plan, $Flex, $Other)
+
+        $Counted = @((Get-EstimateFor -Resources $Resources).Subscriptions)[0]
+        $Plain = Get-SentRequests -Run (Invoke-MetricsRun -Resources $Resources -RunName 'estimate-flex-plain')
+        $Batch = Get-SentRequests -Run (Invoke-MetricsRun -Resources $Resources -RunName 'estimate-flex-batch' -Batch)
+
+        $Plain.PerResource | Should -Be 2
+        $Counted.Requests | Should -Be 2
+        ($Batch.Batch + $Batch.PerResource) | Should -Be 2
+        $Counted.BatchRequests | Should -Be 1
+    }
+
+    It 'counts with the batch size of the batch plan itself' {
+        # 51 disks are two batches of the plan (50 and 1); the estimate reads the plan's own size.
+        $Disks = @(1..51 | ForEach-Object { New-TestDisk -Name ('disk-size-{0:D3}' -f $_) })
+        $Counted = @((Get-EstimateFor -Resources $Disks).Subscriptions)[0]
+        $Counted.Requests | Should -Be 51
+        $Counted.BatchRequests | Should -Be 2
+        $Plan = [System.Management.Automation.Language.Parser]::ParseFile($script:MetricsScript, [ref]$null, [ref]$null).FindAll({ param($N) $N -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $N.Name -eq 'New-MetricBatchPlan' }, $true)[0]
+        @($Plan.Body.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'MaxResources' })[0].DefaultValue.Value | Should -Be 50
     }
 }

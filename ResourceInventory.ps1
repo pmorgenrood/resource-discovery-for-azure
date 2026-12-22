@@ -25,7 +25,8 @@ param ($TenantID,
     # request for up to 50 resources of one subscription, region and type.
     # Off by default. Whatever the batch cannot answer is collected with one
     # request per resource, so the records are the same.
-    [switch]$UseMetricsBatch,
+    [Alias('UseMetricsBatch')]
+    [switch]$UseBatchMetrics,
     $ConcurrencyLimit = 6,
     $MetricsLookbackDays = 31,
     $ReportName = 'ResourcesReport',
@@ -36,7 +37,7 @@ param ($TenantID,
     # not valid) the run computes the window itself.
     [string]$ConsumptionWindowStart,
     [string]$ConsumptionWindowEnd,
-    # Internal, set by Run-AllSubscriptions.ps1 with -UseMetricsBatch: the
+    # Internal, set by Run-AllSubscriptions.ps1 with -UseBatchMetrics: the
     # subscriptions its preflight left without Microsoft.Insights, whose
     # metrics stay on the per-resource path this run. Last, so the position
     # of every earlier parameter stays as it was.
@@ -1759,10 +1760,10 @@ Function RunInventorySetup()
             $script:ConsumptionCheckResult = $ConsumptionCheck
         }
 
-        # -UseMetricsBatch only: offer once to register the Microsoft.Insights
+        # -UseBatchMetrics only: offer once to register the Microsoft.Insights
         # resource provider where it is missing (see Run-AllSubscriptions.ps1;
         # under -RunAllSubs the wrapper has asked already).
-        if ($UseMetricsBatch.IsPresent -and -not $SkipMetrics.IsPresent -and @($ConsumptionCheckScope).Count -gt 0)
+        if ($UseBatchMetrics.IsPresent -and -not $SkipMetrics.IsPresent -and @($ConsumptionCheckScope).Count -gt 0)
         {
             # Script scope: this runs inside RunInventorySetup, and the metrics phase
             # (another function) must see the list.
@@ -2255,7 +2256,7 @@ function ExecuteInventoryProcessing()
 
             $Global:AzMetrics = New-Object PSObject
             $Global:AzMetrics | Add-Member -MemberType NoteProperty -Name Metrics -Value NotSet
-            $Global:AzMetrics.Metrics = & $MetricPath -Subscriptions $Subscriptions -Resources $Resources -Task "Processing" -ConcurrencyLimit $ConcurrencyLimit -FilePath $MetricsFilePath -ResourceIdDictionary $(if ($Obfuscate.IsPresent) { $ResourceIdDictionary } else { $null }) -ResourceNameDictionary $(if ($Obfuscate.IsPresent) { $ResourceNameDictionary } else { $null }) -ResourceSubDictionary $(if ($Obfuscate.IsPresent) { $ResourceSubscriptionDictionary } else { $null }) -ResourceGroupDictionary $(if ($Obfuscate.IsPresent) { $ResourceResourceGroupDictionary } else { $null }) -Obfuscate $Obfuscate.IsPresent -MetricsLookbackDays $MetricsLookbackDays -UseMetricsBatch:$UseMetricsBatch.IsPresent -MetricsBatchPerCallSubscriptionIds @($MetricsBatchPerCallSubscriptionIds | Where-Object { $_ })
+            $Global:AzMetrics.Metrics = & $MetricPath -Subscriptions $Subscriptions -Resources $Resources -Task "Processing" -ConcurrencyLimit $ConcurrencyLimit -FilePath $MetricsFilePath -ResourceIdDictionary $(if ($Obfuscate.IsPresent) { $ResourceIdDictionary } else { $null }) -ResourceNameDictionary $(if ($Obfuscate.IsPresent) { $ResourceNameDictionary } else { $null }) -ResourceSubDictionary $(if ($Obfuscate.IsPresent) { $ResourceSubscriptionDictionary } else { $null }) -ResourceGroupDictionary $(if ($Obfuscate.IsPresent) { $ResourceResourceGroupDictionary } else { $null }) -Obfuscate $Obfuscate.IsPresent -MetricsLookbackDays $MetricsLookbackDays -UseBatchMetrics:$UseBatchMetrics.IsPresent -MetricsBatchPerCallSubscriptionIds @($MetricsBatchPerCallSubscriptionIds | Where-Object { $_ })
         }
     }
 
@@ -3490,7 +3491,7 @@ if (-not $RunAllSubs.IsPresent -and $ZipWritten)
     $RetryTenant = if (-not [string]::IsNullOrEmpty($TenantID)) { $TenantID } else { $script:RdaRunTenant }
     # Each command carries this run's resource group, settings, sign-in switches
     # and output switches (never -Secret).
-    $RetrySettings = [ordered]@{ Obfuscate = $Obfuscate.IsPresent; SkipMetrics = $SkipMetrics.IsPresent; SkipConsumption = $SkipConsumption.IsPresent; IncludeNetworkResources = $IncludeNetworkResources.IsPresent; UseMetricsBatch = $UseMetricsBatch.IsPresent; DeviceLogin = $DeviceLogin.IsPresent; UseManagedIdentity = $UseManagedIdentity.IsPresent }
+    $RetrySettings = [ordered]@{ Obfuscate = $Obfuscate.IsPresent; SkipMetrics = $SkipMetrics.IsPresent; SkipConsumption = $SkipConsumption.IsPresent; IncludeNetworkResources = $IncludeNetworkResources.IsPresent; UseBatchMetrics = $UseBatchMetrics.IsPresent; DeviceLogin = $DeviceLogin.IsPresent; UseManagedIdentity = $UseManagedIdentity.IsPresent }
     $RetryArgs = @{ ResourceGroup = $ResourceGroup; Settings = $RetrySettings; Appid = [string]$Appid; Service = $Service; OutputDirectory = [string]$OutputDirectory; ObfuscationDictionary = $ObfuscationDictionary }
     $SignInAdvice = @(if ($ConsumptionSignInSkipped) { 'The consumption phase was skipped: no usable Azure context/token after one reconnect attempt. Sign in again (Connect-AzAccount), then collect it again.' })
     Write-ConsumptionFailedBanner -Entries $ConsumptionIncomplete -Advice (@($SignInAdvice) + @('To collect one again, run:') + @($ConsumptionIncomplete | ForEach-Object { '  ' + (Get-DirectRunRetryCommand -TenantID $RetryTenant -SubscriptionID $_.Id @RetryArgs) }))

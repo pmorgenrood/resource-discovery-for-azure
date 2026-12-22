@@ -13,6 +13,10 @@ Azure sign-in and makes no Azure call.
 consolidated zip). `-OutputDirectory` is a new or empty folder; by default it is next to `-Path`,
 named `<name of -Path>_masked`.
 
+Mask a report with the copy of the tool that made it, or a newer one: a copy that does not know a
+switch named in the run summary stops with "ERROR: RunSummary.log is cut off or not as a run writes
+it. Nothing was written."
+
 ## What it writes
 
 The same layout a `-Obfuscate` run leaves in its inventory folder:

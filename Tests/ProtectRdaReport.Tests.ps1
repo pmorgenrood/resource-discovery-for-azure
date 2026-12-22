@@ -1203,7 +1203,7 @@ Describe 'The run summary and the diagnostics log read back write what a -Obfusc
             [pscustomobject]@{ Name = 'Sub X: (odd)'; Id = '00000000-0000-0000-0000-000000000004'; Kind = 'not enabled or excluded'; Reason = 'not enabled or excluded (state: Disabled)' }
         )
         $RunArgs = @{
-            InvocationParameters = [ordered]@{ ParallelStreams = 4; UseMetricsBatch = [switch]::Present; ResumeMaxAgeDays = 'Contoso'; SkipMetrics = [switch]::Present; DeviceLogin = [switch]::Present; SubscriptionID = '00000000-0000-0000-0000-00000000000f' }
+            InvocationParameters = [ordered]@{ ParallelStreams = 4; UseBatchMetrics = [switch]::Present; ResumeMaxAgeDays = 'Contoso'; SkipMetrics = [switch]::Present; DeviceLogin = [switch]::Present; SubscriptionID = '00000000-0000-0000-0000-00000000000f' }
             Version = '3.2.3'; StartTime = [datetime]'2026-11-13 08:00:00'; EndTime = [datetime]'2026-11-13 16:05:09'
             Visible = 5; Excluded = 1; Eligible = 4; Processed = 4; Skipped = 0
             EmptyNoAccess = @([pscustomobject]@{ Name = 'Sub NA'; Id = 'id-na' }); EmptyGenuinelyEmpty = @(); EmptyUndetermined = @()
@@ -1219,9 +1219,16 @@ Describe 'The run summary and the diagnostics log read back write what a -Obfusc
         # The guide's commands carry the run's switches (-SkipMetrics, -DeviceLogin), in the masked log too: they continue
         # the plain run, whose settings a run that continues it must keep.
         $RunArgs.CommandSettings = Get-RetryCommandSettings -Settings (Get-RunDataSettings -Obfuscate $false -SkipMetrics $true -SkipConsumption $false -IncludeDisabled $false -IncludeNetworkResources $false) -DeviceLogin $true -SubscriptionID '00000000-0000-0000-0000-00000000000f'
-        $RunArgs.CommandSettings['UseMetricsBatch'] = $true
+        $RunArgs.CommandSettings['UseBatchMetrics'] = $true
         $Plain = Get-RunSummaryLogContent @RunArgs
         $Plain | Should -Contain 'Which flag to use (this run is not complete):'
+        # The same run as a copy of the tool that names the switch -UseMetricsBatch writes it: this writer, given that name.
+        $OtherName = { param($Table) $Out = [ordered]@{}; foreach ($Key in @($Table.Keys)) { $Out[$(if ($Key -ceq 'UseBatchMetrics') { 'UseMetricsBatch' } else { $Key })] = $Table[$Key] }; $Out }
+        $AliasArgs = @{} + $RunArgs
+        $AliasArgs.InvocationParameters = & $OtherName $RunArgs.InvocationParameters
+        $AliasArgs.CommandSettings = & $OtherName $RunArgs.CommandSettings
+        $AliasLog = @(Get-RunSummaryLogContent @AliasArgs)
+        $AliasFresh = @(Get-RunSummaryLogContent @AliasArgs -FreshOnly)
         $Kinds = @($Without | ForEach-Object { [pscustomobject]@{ Kind = $_.Kind } })
         $RunArgs.CoverageLines = @(Get-RunReportCoverageLines -Coverage ([pscustomobject]@{ InRun = 4; Visible = 5; ReportsInZip = 2; UnnamedMissing = 1; WithoutReport = $Kinds }) -Obfuscated)
         $RunArgs.InvocationParameters['Obfuscate'] = [switch]::Present
@@ -1231,15 +1238,43 @@ Describe 'The run summary and the diagnostics log read back write what a -Obfusc
         @($Again | Where-Object { $_ -notlike 'Generated (UTC)*' }) | Should -Be @($Expected | Where-Object { $_ -notlike 'Generated (UTC)*' })
         ($Again -join "`n") | Should -Not -Match 'Sub |id-|Contoso|boom'
         # The guide is read back as the run writes it, with the placeholders and the switches; a changed guide is refused.
-        ($Again -join "`n") | Should -Match '-TenantID <tenant id> -SubscriptionID <subscription id> -Resume -SkipMetrics -DeviceLogin -UseMetricsBatch \(it continues'
+        ($Again -join "`n") | Should -Match '-TenantID <tenant id> -SubscriptionID <subscription id> -Resume -SkipMetrics -DeviceLogin -UseBatchMetrics \(it continues'
         @($Again | Where-Object { $_ -match '\./Run-AllSubscriptions\.ps1 [^(]*-Obfuscate' }).Count | Should -Be 0
         $Again | Should -Contain '  Masked after the run: this run did not use -Obfuscate, and the commands above continue it as it ran. When it is complete, mask its consolidated zip again: ./Protect-RdaReport.ps1 -Path <AllSubscriptions_ResourcesReport_*.zip>'
         ($Again -join "`n") | Should -Not -Match '00000000-0000-0000-0000-00000000000f'
-        { ConvertFrom-RdaRunSummaryText -Lines @($Plain -replace '-Resume -SkipMetrics -DeviceLogin -UseMetricsBatch \(it continues', '-Resume -DeviceLogin -SkipMetrics -UseMetricsBatch (it continues') } | Should -Throw
+        { ConvertFrom-RdaRunSummaryText -Lines @($Plain -replace '-Resume -SkipMetrics -DeviceLogin -UseBatchMetrics \(it continues', '-Resume -DeviceLogin -SkipMetrics -UseBatchMetrics (it continues') } | Should -Throw
         # A switch of the guide the run was not given, or one it was given that the guide leaves out, is refused.
-        { ConvertFrom-RdaRunSummaryText -Lines @($Plain -replace '-Resume -SkipMetrics -DeviceLogin -UseMetricsBatch \(it continues', '-Resume -SkipMetrics -DeviceLogin (it continues') } | Should -Throw '*does not carry the switches*'
-        { ConvertFrom-RdaRunSummaryText -Lines @($Plain -replace '-Resume -SkipMetrics -DeviceLogin -UseMetricsBatch \(it continues', '-Resume -DeviceLogin -UseMetricsBatch (it continues') } | Should -Throw '*does not carry the switches*'
-        { ConvertFrom-RdaRunSummaryText -Lines @($Plain -replace '-Resume -SkipMetrics -DeviceLogin -UseMetricsBatch \(it continues', '-Resume -SkipMetrics -SkipConsumption -DeviceLogin -UseMetricsBatch (it continues') } | Should -Throw '*does not carry the switches*'
+        { ConvertFrom-RdaRunSummaryText -Lines @($Plain -replace '-Resume -SkipMetrics -DeviceLogin -UseBatchMetrics \(it continues', '-Resume -SkipMetrics -DeviceLogin (it continues') } | Should -Throw '*does not carry the switches*'
+        { ConvertFrom-RdaRunSummaryText -Lines @($Plain -replace '-Resume -SkipMetrics -DeviceLogin -UseBatchMetrics \(it continues', '-Resume -DeviceLogin -UseBatchMetrics (it continues') } | Should -Throw '*does not carry the switches*'
+        { ConvertFrom-RdaRunSummaryText -Lines @($Plain -replace '-Resume -SkipMetrics -DeviceLogin -UseBatchMetrics \(it continues', '-Resume -SkipMetrics -SkipConsumption -DeviceLogin -UseBatchMetrics (it continues') } | Should -Throw '*does not carry the switches*'
+        # A log that names the switch -UseMetricsBatch (written above by this writer, given that name): the name stands in
+        # Parameters: and in each of the guide's four commands, and nothing else differs. It is read as -UseBatchMetrics,
+        # and the masked log written from it says -UseBatchMetrics, as for a log that names the switch so.
+        @($AliasLog | Where-Object { $_ -cmatch 'UseMetricsBatch' }).Count | Should -Be 5
+        @($AliasLog | Where-Object { $_ -cmatch '\./Run-AllSubscriptions\.ps1 .*-UseMetricsBatch\b' }).Count | Should -Be 4
+        @($AliasLog | Where-Object { $_ -cmatch 'UseBatchMetrics' }).Count | Should -Be 0
+        @($AliasLog | Where-Object { $_ -notlike 'Generated (UTC)*' }) | Should -BeExactly @($Plain -creplace 'UseBatchMetrics', 'UseMetricsBatch' | Where-Object { $_ -notlike 'Generated (UTC)*' })
+        $FromAlias = (ConvertFrom-RdaRunSummaryText -Lines $AliasLog).Arguments
+        $FromAlias.InvocationParameters.Contains('UseBatchMetrics') | Should -BeTrue
+        $FromAlias.InvocationParameters.Contains('UseMetricsBatch') | Should -BeFalse
+        $FromAlias.CommandSettings['UseBatchMetrics'] | Should -BeTrue
+        $AgainFromAlias = Get-RunSummaryLogContent @FromAlias -Obfuscated
+        @($AgainFromAlias | Where-Object { $_ -notlike 'Generated (UTC)*' }) | Should -Be @($Expected | Where-Object { $_ -notlike 'Generated (UTC)*' })
+        ($AgainFromAlias -join "`n") | Should -Not -Match 'UseMetricsBatch'
+        # The same for a guide of one command (a run that can only start over): that command names the switch too.
+        @($AliasFresh | Where-Object { $_ -cmatch '\./Run-AllSubscriptions\.ps1 .*-UseMetricsBatch\b' }).Count | Should -Be 1
+        @($AliasFresh | Where-Object { $_ -cmatch 'UseBatchMetrics' }).Count | Should -Be 0
+        $FromFresh = (ConvertFrom-RdaRunSummaryText -Lines $AliasFresh).Arguments
+        $FromFresh.FreshOnly | Should -BeTrue
+        $FromFresh.InvocationParameters.Contains('UseBatchMetrics') | Should -BeTrue
+        $FromFresh.InvocationParameters.Contains('UseMetricsBatch') | Should -BeFalse
+        $FromFresh.CommandSettings['UseBatchMetrics'] | Should -BeTrue
+        $AgainFromFresh = @(Get-RunSummaryLogContent @FromFresh -Obfuscated)
+        @($AgainFromFresh | Where-Object { $_ -cmatch '-Fresh .*-UseBatchMetrics\b' }).Count | Should -Be 1
+        ($AgainFromFresh -join "`n") | Should -Not -Match 'UseMetricsBatch'
+        # The other way round: a log that names a switch this copy does not have, as the log of a later copy can, is
+        # refused, and the mask then stops and writes nothing. The mask's guide says which copy to use.
+        { ConvertFrom-RdaRunSummaryText -Lines @($Plain -creplace '^  -UseBatchMetrics$', '  -UseBatchMetricsLater' -creplace ' -UseBatchMetrics(?=[ )]|$)', ' -UseBatchMetricsLater') } | Should -Throw '*parameter the wrapper does not have*'
         # A line of a failure message that equals a list header does not start the list over (it would drop the entries counted so far).
         $HeaderAt = [array]::IndexOf([string[]]@($Plain), 'Collector failures (detail):')
         $HeaderAt | Should -BeGreaterThan 0
@@ -1256,7 +1291,7 @@ Describe 'The run summary and the diagnostics log read back write what a -Obfusc
         $Later = @($Plain[0..$LaterAt]) + 'Consumption failed subscriptions (detail):' + @($Plain[($LaterAt + 1)..($Plain.Count - 1)])
         { ConvertFrom-RdaRunSummaryText -Lines $Later } | Should -Throw '*cut off*'
         # -Obfuscate in a plain log's guide is refused (a plain run's commands never carry it).
-        { ConvertFrom-RdaRunSummaryText -Lines @($Plain -replace '-Resume -SkipMetrics -DeviceLogin -UseMetricsBatch \(it continues', '-Resume -Obfuscate -SkipMetrics -DeviceLogin -UseMetricsBatch (it continues') } | Should -Throw '*does not carry the switches*'
+        { ConvertFrom-RdaRunSummaryText -Lines @($Plain -replace '-Resume -SkipMetrics -DeviceLogin -UseBatchMetrics \(it continues', '-Resume -Obfuscate -SkipMetrics -DeviceLogin -UseBatchMetrics (it continues') } | Should -Throw '*does not carry the switches*'
         # The guide is where the writer puts it: a copy of it inside a message below is not it. With the real guide cut out and a copy put in the detail lists, the log is refused.
         $GuideAt = [array]::IndexOf([string[]]@($Plain), 'Which flag to use (this run is not complete):')
         $GuideEnd = $GuideAt + 1; while ($Plain[$GuideEnd] -ne '') { $GuideEnd++ }
@@ -1264,6 +1299,17 @@ Describe 'The run summary and the diagnostics log read back write what a -Obfusc
         $Cut = @($Plain[0..($GuideAt - 2)]) + @($Plain[$GuideEnd..($Plain.Count - 1)]) + $Copy
         { ConvertFrom-RdaRunSummaryText -Lines $Cut } | Should -Throw '*not as the run writes it*'
         { ConvertFrom-RdaRunSummaryText -Lines @($Plain -replace 'Past the retry limit \(3 failed runs in a row\)', 'Past the limit') } | Should -Throw '*not as the run writes it*'
+    }
+
+    It 'holds the guide''s sentence about a copy that does not know a switch against the words the mask writes (it reads three texts and runs no tool)' {
+        # The guide's sentence, as one line of text.
+        $Guide = (Get-Content -LiteralPath (Join-Path $script:RepoRoot 'docs/offline-obfuscate.md') -Raw) -replace '\s+', ' '
+        $Guide.Contains('Mask a report with the copy of the tool that made it, or a newer one: a copy that does not know a switch named in the run summary stops with "ERROR: RunSummary.log is cut off or not as a run writes it. Nothing was written."', [System.StringComparison]::Ordinal) | Should -BeTrue
+        # It quotes the line the mask prints when its reader refuses the log: the words of that stop in the mask's
+        # script, after the 'ERROR: ' the script writes before the words of every stop.
+        $Mask = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'Protect-RdaReport.ps1') -Raw
+        $Mask.Contains("Stop-RdaOfflineMask 'RunSummary.log is cut off or not as a run writes it. Nothing was written.'", [System.StringComparison]::Ordinal) | Should -BeTrue
+        $Mask.Contains('Write-Host ("ERROR: {0}" -f $Why)', [System.StringComparison]::Ordinal) | Should -BeTrue
     }
 
     It 'Write-RdaShareableDiagnosticsLog: the plain log read back gives the -Obfuscated log, with no failure text and the facts kept' {

@@ -14,8 +14,9 @@ param(
     # Opt-in: ask the Azure Monitor batch API (metrics:getBatch) for up to 50
     # resources of one subscription, region and type in one request. Anything it
     # cannot answer goes through the per-resource Get-AzMetric path below.
-    [switch]$UseMetricsBatch,
-    # Subscriptions the -UseMetricsBatch preflight left without Microsoft.Insights
+    [Alias('UseMetricsBatch')]
+    [switch]$UseBatchMetrics,
+    # Subscriptions the -UseBatchMetrics preflight left without Microsoft.Insights
     # (the person said no, nobody could answer, the register failed or did not
     # finish in time): their metrics stay on the per-resource path this run.
     [string[]]$MetricsBatchPerCallSubscriptionIds = @(),
@@ -327,7 +328,7 @@ function ConvertTo-MetricBatchInterval
 #     and aggregation, so one getBatch request answers all of them;
 #   - a plain group (the group's own array), for a group the batch call cannot
 #     express, or of a subscription not in $AllowedSubscriptionIds; it goes
-#     through the per-resource path exactly as without -UseMetricsBatch.
+#     through the per-resource path exactly as without -UseBatchMetrics.
 # Resource ids are compared without case. A resource listed twice joins the
 # same unit and each of its groups gets the same answer.
 function New-MetricBatchPlan
@@ -407,7 +408,9 @@ function Get-MetricWorkItemDefCount
     return @($Item).Count
 }
 
-if ($Task -eq 'Processing')
+# -Task 'Estimate' builds the same definitions, from the same lists, and returns
+# their request counts (below) before anything is asked of Azure.
+if ($Task -eq 'Processing' -or $Task -eq 'Estimate')
 {
     function Write-MetricsDiag([string]$Line)
     {
@@ -729,6 +732,67 @@ if ($Task -eq 'Processing')
 
 
     $MetricCount = $MetricDefs.Count
+
+    # -Task 'Estimate' (Get-RdaMetricsRequestEstimate, before a run collects): how many
+    # Azure Monitor requests the resources above ask for, counted with this file's own
+    # lists, Group-MetricDefinition and New-MetricBatchPlan. Nothing is asked of Azure.
+    # A resource can carry a whole number in EstimateWeight: it then stands for that
+    # many resources of its subscription, region, type and kind, which all get the same
+    # definitions. One object per subscription that has definitions:
+    #   Requests       one per group, as the per-resource path sends them;
+    #   BatchRequests  as -UseBatchMetrics plans them: a batch unit holds up to the plan's
+    #                  own MaxResources resources, and a group the batch cannot express
+    #                  stays one request per resource.
+    if ($Task -eq 'Estimate')
+    {
+        $EstimateOf = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $EstimateSubIds = [System.Collections.Generic.List[string]]::new()
+        foreach ($Resource in $Resources)
+        {
+            if ($null -eq $Resource -or [string]::IsNullOrEmpty([string]$Resource.Id)) { continue }
+            $Weight = if ($null -ne $Resource.PSObject.Properties['EstimateWeight']) { [long]$Resource.EstimateWeight } else { 1 }
+            $EstimateOf[([string]$Resource.Id).TrimEnd('/')] = [pscustomobject]@{ SubscriptionId = [string]$Resource.subscriptionId; Weight = $Weight }
+            if (-not [string]::IsNullOrEmpty([string]$Resource.subscriptionId)) { $EstimateSubIds.Add([string]$Resource.subscriptionId) }
+        }
+        $EstimateGroups = if ($MetricCount -gt 0) { Group-MetricDefinition -MetricDefs $MetricDefs } else { [System.Collections.Generic.List[object]]::new() }
+        $EstimatePlan = New-MetricBatchPlan -MetricGroups $EstimateGroups -AllowedSubscriptionIds $EstimateSubIds
+        # The plan's own batch size: the default of its -MaxResources.
+        $EstimateBatchSize = [int](@((Get-Command -Name 'New-MetricBatchPlan').ScriptBlock.Ast.Body.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'MaxResources' })[0].DefaultValue.Value)
+        $EstimateBySub = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $EstimateRow = {
+            param([string]$SubId)
+            if (-not $EstimateBySub.ContainsKey($SubId)) { $EstimateBySub[$SubId] = [pscustomobject]@{ SubscriptionId = $SubId; Requests = [long]0; BatchRequests = [long]0 } }
+            $EstimateBySub[$SubId]
+        }
+        foreach ($Group in $EstimateGroups)
+        {
+            $Entry = $EstimateOf[([string]$Group[0].Id).TrimEnd('/')]
+            $Row = & $EstimateRow $Entry.SubscriptionId
+            $Row.Requests += $Entry.Weight
+        }
+        # Units that share a key are one run of batches: their resources are counted together.
+        $EstimateUnits = [ordered]@{}
+        foreach ($Item in $EstimatePlan)
+        {
+            if ($Item -is [System.Array])
+            {
+                $Entry = $EstimateOf[([string]$Item[0].Id).TrimEnd('/')]
+                $Row = & $EstimateRow $Entry.SubscriptionId
+                $Row.BatchRequests += $Entry.Weight
+                continue
+            }
+            $UnitKey = '{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}' -f $Item.SubscriptionId, $Item.Region, $Item.Namespace, ((@($Item.MetricNames) | ForEach-Object { $_.ToLowerInvariant() } | Sort-Object) -join ','), $Item.Aggregation, $Item.Interval, $Item.StartTime, $Item.EndTime
+            if (-not $EstimateUnits.Contains($UnitKey)) { $EstimateUnits[$UnitKey] = [pscustomobject]@{ SubscriptionId = [string]$EstimateOf[[string]$Item.ResourceIds[0]].SubscriptionId; Resources = [long]0 } }
+            foreach ($UnitResourceId in $Item.ResourceIds) { $EstimateUnits[$UnitKey].Resources += $EstimateOf[[string]$UnitResourceId].Weight }
+        }
+        foreach ($Unit in $EstimateUnits.Values)
+        {
+            $Row = & $EstimateRow $Unit.SubscriptionId
+            $Row.BatchRequests += [long][math]::Ceiling($Unit.Resources / [double]$EstimateBatchSize)
+        }
+        return @($EstimateBySub.Values)
+    }
+
     $WarningPreference = "SilentlyContinue"
     $MetricAzContext = $null
 
@@ -839,7 +903,7 @@ if ($Task -eq 'Processing')
         $MetricGroups = [System.Collections.Generic.List[object]]::new()
     }
 
-    # -UseMetricsBatch: which subscriptions may use the batch API, and a token
+    # -UseBatchMetrics: which subscriptions may use the batch API, and a token
     # for the metrics data plane per tenant. A subscription left out keeps the
     # per-resource path, with one line in the debug log saying why.
     $UseBatchApi = $false
@@ -858,7 +922,7 @@ if ($Task -eq 'Processing')
     $MetricBatchTokenRenewed = @{}
     $MetricBatchTokens = @{}
     $MetricBatchTenantOfSub = @{}
-    if ($UseMetricsBatch -and $MetricGroups.Count -gt 0)
+    if ($UseBatchMetrics -and $MetricGroups.Count -gt 0)
     {
         $BatchEnvironment = if ($null -ne $MetricAzContext -and $null -ne $MetricAzContext.Environment) { [string]$MetricAzContext.Environment.Name } else { '' }
         # The token is sent to this host, so only the Azure Monitor endpoint (or a
@@ -866,11 +930,11 @@ if ($Task -eq 'Processing')
         $EndpointOk = $MetricsBatchEndpointFormat -ceq 'https://{0}.metrics.monitor.azure.com' -or $MetricsBatchEndpointFormat -match '^http://(127\.0\.0\.1|localhost)(:\d+)?/'
         if (-not $EndpointOk)
         {
-            Write-MetricsDiag "[batch] -UseMetricsBatch: the batch endpoint is not the Azure Monitor one; every metric uses the per-resource path."
+            Write-MetricsDiag "[batch] -UseBatchMetrics: the batch endpoint is not the Azure Monitor one; every metric uses the per-resource path."
         }
         elseif ($BatchEnvironment -ne 'AzureCloud')
         {
-            Write-MetricsDiag ("[batch] -UseMetricsBatch: the Azure environment is '{0}', not AzureCloud; the batch endpoint is only known for AzureCloud, so every metric uses the per-resource path." -f $BatchEnvironment)
+            Write-MetricsDiag ("[batch] -UseBatchMetrics: the Azure environment is '{0}', not AzureCloud; the batch endpoint is only known for AzureCloud, so every metric uses the per-resource path." -f $BatchEnvironment)
         }
         else
         {
@@ -943,7 +1007,7 @@ if ($Task -eq 'Processing')
                 catch
                 {
                     # For example Constrained Language Mode, where Add-Type is not allowed.
-                    Write-MetricsDiag ("[batch] -UseMetricsBatch: could not load the batch point type ({0}); every metric uses the per-resource path." -f $_.Exception.Message)
+                    Write-MetricsDiag ("[batch] -UseBatchMetrics: could not load the batch point type ({0}); every metric uses the per-resource path." -f $_.Exception.Message)
                     $AllowedBatchSubs.Clear()
                 }
             }
@@ -952,13 +1016,13 @@ if ($Task -eq 'Processing')
                 $UseBatchApi = $true
                 $MetricGroups = New-MetricBatchPlan -MetricGroups $MetricGroups -AllowedSubscriptionIds $AllowedBatchSubs
                 $BatchUnitCount = @($MetricGroups | Where-Object { $_ -isnot [System.Array] }).Count
-                Write-MetricsDiag ("[batch] -UseMetricsBatch: {0} batch request(s) planned for {1} subscription(s); {2} group(s) keep the per-resource path." -f $BatchUnitCount, $AllowedBatchSubs.Count, ($MetricGroups.Count - $BatchUnitCount))
+                Write-MetricsDiag ("[batch] -UseBatchMetrics: {0} batch request(s) planned for {1} subscription(s); {2} group(s) keep the per-resource path." -f $BatchUnitCount, $AllowedBatchSubs.Count, ($MetricGroups.Count - $BatchUnitCount))
             }
         }
     }
 
     # The one copy of Add-MetricRecord, defined in each parallel runspace that builds
-    # records (the per-resource requests and, with -UseMetricsBatch, the batch
+    # records (the per-resource requests and, with -UseBatchMetrics, the batch
     # requests), so both write exactly the same records. It reads $DiagBag and
     # $MetricBag from the runspace that defines it.
     $AddMetricRecordSource = @'
@@ -1225,7 +1289,7 @@ function Add-MetricRecord
                             try { $Counts[$Index] += $By } finally { [System.Threading.Monitor]::Exit($Counts) }
                         }
 
-                        # Every group of the unit to the per-resource path, as without -UseMetricsBatch.
+                        # Every group of the unit to the per-resource path, as without -UseBatchMetrics.
                         function Send-AllGroupsOn
                         {
                             foreach ($Group in $Unit.Groups)
@@ -1592,7 +1656,7 @@ function Add-MetricRecord
                             }
                             if ($GroupAnswers.Count -eq 0)
                             {
-                                # Nothing usable for this resource: its group as without -UseMetricsBatch.
+                                # Nothing usable for this resource: its group as without -UseBatchMetrics.
                                 $Outcomes.Add([pscustomobject]@{ Kind = 'Fallback'; Group = $Group })
                                 Add-BatchCount 5 @($Group).Count
                                 continue
@@ -1674,7 +1738,7 @@ function Add-MetricRecord
                 $BatchUnits = $null
             }
 
-            # Each parallel item is one group of definitions (with -UseMetricsBatch: one the
+            # Each parallel item is one group of definitions (with -UseBatchMetrics: one the
             # batch requests did not answer, or could not express). A pass sends them all;
             # the groups the network did not carry are sent again in the next pass once
             # Wait-RdaNetworkRecovery finds Azure. After $MetricNetworkMaxWaits waits, or
@@ -2213,10 +2277,10 @@ function Add-MetricRecord
     # so the request count is reported on the next line.
     Write-MetricsDiag ("Metric definitions: {0} | Success: {1} | Timeout: {2} | Throttled: {3} | Error: {4} | Elapsed: {5}s" -f $DiagTotal, $OkCount, $TimeoutCount, $ThrottledCount, $ErrorCount, [math]::Round($PhaseStopwatch.Elapsed.TotalSeconds, 1))
     Write-MetricsDiag ("Azure Monitor requests: {0} for {1} metric definition(s), of which {2} single-metric fallback request(s); retries not counted" -f $MetricRequestCounts[0], $MetricCount, $MetricRequestCounts[1])
-    if ($UseMetricsBatch)
+    if ($UseBatchMetrics)
     {
         # The per-resource requests above include those made for what the batch could not answer.
-        Write-MetricsDiag ("Metrics batch (-UseMetricsBatch): {0} getBatch request(s) ({1} attempt(s)) for {2} resource(s); {3} resource(s) answered, {4} metric definition(s) answered, {5} sent on to the per-resource path." -f $MetricBatchCounts[0], $MetricBatchCounts[1], $MetricBatchCounts[2], $MetricBatchCounts[3], $MetricBatchCounts[4], $MetricBatchCounts[5])
+        Write-MetricsDiag ("Metrics batch (-UseBatchMetrics): {0} getBatch request(s) ({1} attempt(s)) for {2} resource(s); {3} resource(s) answered, {4} metric definition(s) answered, {5} sent on to the per-resource path." -f $MetricBatchCounts[0], $MetricBatchCounts[1], $MetricBatchCounts[2], $MetricBatchCounts[3], $MetricBatchCounts[4], $MetricBatchCounts[5])
         foreach ($Note in @($MetricBatchNotes | Sort-Object))
         {
             Write-MetricsDiag ('[batch] ' + $Note)

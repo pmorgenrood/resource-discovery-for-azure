@@ -4,7 +4,7 @@
 #
 # How Extension/Metrics.ps1 treats a metric request the network did not carry
 # (DNS, a refused or reset connection, an answer cut off), on the per-resource
-# path (Get-AzMetric) and on the batch path (-UseMetricsBatch, metrics:getBatch).
+# path (Get-AzMetric) and on the batch path (-UseBatchMetrics, metrics:getBatch).
 #
 # WHY THIS TEST EXISTS
 # --------------------
@@ -162,7 +162,7 @@ Export-ModuleMember -Function Get-AzMetric
             ConcurrencyLimit           = 4
             FilePath                   = (Join-Path $RunDir 'Metrics_test')
             Obfuscate                  = $false
-            UseMetricsBatch            = [bool]$Batch
+            UseBatchMetrics            = [bool]$Batch
             MetricsBatchEndpointFormat = $script:Endpoint
         }
         try { $null = & (Join-Path (Split-Path $PSScriptRoot -Parent) 'Extension/Metrics.ps1') @Arguments *>&1 }
