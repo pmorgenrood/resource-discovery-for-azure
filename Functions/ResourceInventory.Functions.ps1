@@ -1277,6 +1277,14 @@ function ConvertTo-MarketplaceConsumptionRow
         if ($DeploymentSkus.ContainsKey($Key)) { $DeploymentSku = $DeploymentSkus[$Key] }
     }
 
+    # ConvertFrom-Json turns the ISO times of the API into [datetime]
+    # values. Write them as the usage rows of the CSV do, in the invariant
+    # culture, so the text does not follow the time pattern of the host.
+    $UsageStart = $Properties.usageStart
+    $UsageEnd = $Properties.usageEnd
+    if ($UsageStart -is [datetime]) { $UsageStart = $UsageStart.ToString('M/d/yyyy h:mm:ss tt', [cultureinfo]::InvariantCulture) }
+    if ($UsageEnd -is [datetime]) { $UsageEnd = $UsageEnd.ToString('M/d/yyyy h:mm:ss tt', [cultureinfo]::InvariantCulture) }
+
     $OfferName = [string]$Properties.offerName
     $InstanceData = [PSCustomObject]@{
         'Microsoft.Resources' = [PSCustomObject]@{
@@ -1295,8 +1303,8 @@ function ConvertTo-MarketplaceConsumptionRow
         MeterSubCategory   = $OfferName
         Quantity           = $Properties.consumedQuantity
         Unit               = [string]$Properties.unitOfMeasure
-        UsageStartTime     = $Properties.usageStart
-        UsageEndTime       = $Properties.usageEnd
+        UsageStartTime     = $UsageStart
+        UsageEndTime       = $UsageEnd
         ResourceId         = $ResourceId
         ResourceLocation   = ''
         ConsumptionMeter   = ''

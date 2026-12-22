@@ -195,3 +195,36 @@ Describe 'Export-MarketplaceConsumption' {
         Should -Invoke Export-Csv -Times 0
     }
 }
+
+Describe 'Marketplace usage times in the consumption CSV' {
+    # ResourceInventory.ps1 sets en-US before it writes the CSV. ICU 72
+    # and later give en-US a U+202F space before AM or PM; the second case
+    # sets that time pattern on a copy of en-US. The third case writes in
+    # a culture with other date and time patterns.
+    It 'writes the times of an API record as the usage rows do in culture <Name>' -ForEach @(
+        @{ Name = 'en-US'; CultureName = 'en-US'; Pattern = '' }
+        @{ Name = 'en-US with U+202F before AM or PM'; CultureName = 'en-US'; Pattern = ('h:mm:ss' + [char]0x202F + 'tt') }
+        @{ Name = 'de-DE'; CultureName = 'de-DE'; Pattern = '' }
+    ) {
+        $Json = '{"tags":null,"properties":{"meterId":"claude-consumption-units","consumedQuantity":1,"usageStart":"2026-11-21T00:00:00.0000000Z","usageEnd":"2026-11-21T23:59:59.0000000Z","instanceId":"' + $script:AccountId + '"}}'
+        $Record = $Json | ConvertFrom-Json
+        $Culture = [System.Globalization.CultureInfo]::GetCultureInfo($CultureName).Clone()
+        if ($Pattern -ne '') { $Culture.DateTimeFormat.LongTimePattern = $Pattern }
+        $Before = [System.Threading.Thread]::CurrentThread.CurrentCulture
+        $Path = Join-Path $TestDrive 'MarketplaceTimes.csv'
+        try
+        {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = $Culture
+            ConvertTo-MarketplaceConsumptionRow -Record $Record |
+                Export-Csv -LiteralPath $Path -Encoding utf8 -NoTypeInformation
+        }
+        finally
+        {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = $Before
+        }
+
+        $Written = Import-Csv -LiteralPath $Path
+        $Written.UsageStartTime | Should -BeExactly '11/21/2026 12:00:00 AM'
+        $Written.UsageEndTime | Should -BeExactly '11/21/2026 11:59:59 PM'
+    }
+}
