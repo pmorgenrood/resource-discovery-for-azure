@@ -2653,3 +2653,72 @@ Describe 'Protect-RdaReport.ps1 writes the rows whose usage is not counted as a 
         }
     }
 }
+
+Describe 'Protect-RdaReport.ps1 masks a Marketplace row as a live -Obfuscate run writes it' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot 'Helpers/SyntheticReportZip.ps1')
+        # The same estate with one Claude record from the Marketplace usage API, which the
+        # usage pages also give as a row with only a meter id.
+        $script:PlainMp = New-RdaSyntheticReportZip -RepoRoot $script:RepoRoot -TestsRoot $PSScriptRoot -Plain -Marketplace
+        $script:LiveMp = New-RdaSyntheticReportZip -RepoRoot $script:RepoRoot -TestsRoot $PSScriptRoot -Marketplace
+        $script:Work = Join-Path ([IO.Path]::GetTempPath()) ('RdaProtectMp_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory -Path $script:Work | Out-Null
+        $script:MpOut = Join-Path $script:Work 'masked'
+        $script:MpRun = script:Invoke-Protect -Path $script:PlainMp.ZipPath -Out $script:MpOut
+        $Folder = @(Get-ChildItem -LiteralPath $script:MpOut -Directory -ErrorAction SilentlyContinue)[0]
+        $script:MpZip = if ($null -ne $Folder) { @(Get-ChildItem -LiteralPath $Folder.FullName -Filter 'ResourcesReport_*.zip')[0].FullName } else { $null }
+        $script:MpDict = if ($null -ne $Folder) { @(Get-ChildItem -LiteralPath $Folder.FullName -Filter 'ObfuscationDictionary_*.json')[0].FullName } else { $null }
+        # The consumption CSV text of a report zip.
+        $script:CsvText = {
+            param([string]$Zip)
+            $M = script:Read-Zip $Zip
+            $M[@($M.Keys | Where-Object { $_ -like 'Consumption_*.csv' })[0]]
+        }
+    }
+    AfterAll {
+        Remove-RdaTestReportZip $script:PlainMp
+        Remove-RdaTestReportZip $script:LiveMp
+        if ($script:Work) { Remove-Item -LiteralPath $script:Work -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
+    It 'has the Marketplace row in the plain report, every tag kept, and not the row with only a meter id' {
+        $script:PlainMp.Exit | Should -Be 0 -Because $script:PlainMp.Console
+        $Rows = @((& $script:CsvText $script:PlainMp.ZipPath) | ConvertFrom-Csv)
+        $Mp = @($Rows | Where-Object { $_.MeterCategory -ceq 'SaaS' })
+        $Mp.Count | Should -Be 1
+        $Mp[0].Tags | Should -BeExactly '{"deployment":"dep-claude-demo","model":"claude-sonnet-5","usage_type":"input-tokens","owner":"team-demo"}'
+        $Mp[0].DeploymentSku | Should -BeExactly 'GlobalStandard'
+        $Mp[0].ResourceLocation | Should -BeExactly 'eastus'
+        @($Rows | Where-Object { $_.MeterId -ceq 'claude-consumption-units' }).Count | Should -Be 1 -Because 'the usage pages'' row of the same usage is left out'
+    }
+
+    It 'gives the same bytes on every line of the consumption file, tokens aside, and the same values through each side''s dictionary' {
+        $script:LiveMp.Exit | Should -Be 0 -Because $script:LiveMp.Console
+        $script:MpRun.ExitCode | Should -Be 0 -Because ($script:MpRun.Text -join ' | ')
+        $T = (Get-RdaTokenPattern).TrimStart('^').TrimEnd('$')
+        $Lines = @{}
+        foreach ($Side in 'Live', 'Offline')
+        {
+            $Zip = if ($Side -eq 'Live') { $script:LiveMp.ZipPath } else { $script:MpZip }
+            $Lines[$Side] = @((& $script:CsvText $Zip) -split "`r?`n" | Where-Object { $_ -ne '' })
+        }
+        $Lines['Offline'].Count | Should -Be $Lines['Live'].Count -Because 'both files hold the same rows'
+        for ($L = 0; $L -lt $Lines['Live'].Count; $L++)
+        {
+            ($Lines['Offline'][$L] -replace $T, '<t>') | Should -BeExactly ($Lines['Live'][$L] -replace $T, '<t>') -Because ('offline = live on line {0} of the consumption file' -f ($L + 1))
+        }
+        $Live = script:Get-UnmaskedReport $script:LiveMp.ZipPath $script:LiveMp.DictionaryPath
+        $Offline = script:Get-UnmaskedReport $script:MpZip $script:MpDict
+        $At = @(for ($I = 0; $I -lt $Live['Consumption'].Count; $I++) { if ($Live['Consumption'][$I]['MeterCategory'] -ceq 'SaaS') { $I } })
+        $At.Count | Should -Be 1
+        script:ConvertTo-SortedJson $Offline['Consumption'][$At[0]] | Should -BeExactly (script:ConvertTo-SortedJson $Live['Consumption'][$At[0]])
+    }
+
+    It 'keeps only the model and usage type tags, and no part of the account''s id' {
+        $Text = & $script:CsvText $script:MpZip
+        $Mp = @($Text | ConvertFrom-Csv | Where-Object { $_.MeterCategory -ceq 'SaaS' })
+        $Mp.Count | Should -Be 1
+        $Mp[0].Tags | Should -BeExactly '{"model":"claude-sonnet-5","usage_type":"input-tokens"}'
+        foreach ($Real in 'dep-claude-demo', 'team-demo', 'foundry-demo', 'rg-demo', '12345678-1234-1234-1234-123456789012') { $Text.Contains($Real) | Should -BeFalse -Because "'$Real' is a real value" }
+    }
+}
