@@ -2982,22 +2982,35 @@ function ExecuteInventoryProcessing()
             $UsageData = $null
 
             # Azure can end the usage pages early: an answer with no next-page marker
-            # after a full page, while it holds usage of later days. So when the last
-            # page with rows was full, the days after the latest usage day read
-            # ($LastUsageDay) are asked for again: reported from the day after it
-            # ($CheckFrom) to the window end, same options, through the same call as
-            # every page. The check's rows are read, never written. A row of a later
-            # day means the pull ended early, and the subscription is recorded
-            # INCOMPLETE below. A whole pull already holds every row reported in that
-            # range, none of a day after $LastUsageDay, so the check never flags it.
-            # $CheckDone: the check read its last page and found no later usage, so
+            # after a full page, while it holds more usage. So when the last page with
+            # rows was full, usage is asked for again from the latest usage day read
+            # ($LastUsageDay) on: reported from that day ($CheckFrom, the window start
+            # at the earliest) to the window end, same options, through the same call
+            # as every page. The check's rows are read, never written. The rows of
+            # $LastUsageDay are counted in the pull ($LastDayRows) and in the check
+            # ($CheckDayRows). A row of a later day, or more rows of that day than the
+            # pull read, means the pull ended early, and the subscription is recorded
+            # INCOMPLETE below.
+            # After a whole pull the two counts are equal: usage of a day is never
+            # reported before that day, so both ranges hold every row of it that was
+            # reported by the window end, and a query by reported time gives the same
+            # rows each time
+            # (https://learn.microsoft.com/en-us/previous-versions/azure/reference/mt219001(v=azure.100)).
+            # A check that ends on a full page with no next-page marker itself, or that
+            # holds fewer rows of that day than the pull, proves nothing: INCOMPLETE too,
+            # as usage pages that may have ended early. So a whole pull is recorded
+            # INCOMPLETE when it and its check both end on a full page.
+            # $CheckDone: the check read its last page and found the pull complete, so
             # a failure after it (the write of the Marketplace rows) is not the check's.
             $LastUsageDay = $null
             $LastDayText = $null
+            $LastDayRows = 0
             $LastPageFull = $false
             $CheckFrom = $null
             $CheckPages = 0
-            $LaterUsageFound = $false
+            $CheckDayRows = 0
+            $CheckPageFull = $false
+            $MoreUsageFound = $false
             $CheckDone = $false
 
             # How the Marketplace read ended (Get-MarketplaceConsumptionRows): a failed
@@ -3090,14 +3103,24 @@ function ExecuteInventoryProcessing()
                     if ($null -ne $CheckFrom)
                     {
                         $CheckPages++
-                        foreach ($CheckRow in @($UsageData.UsageAggregations.Properties))
+                        $CheckRows = @($UsageData.UsageAggregations.Properties | Where-Object { $null -ne $_ })
+                        foreach ($CheckRow in $CheckRows)
                         {
-                            if ($CheckRow.UsageStartTime -is [datetime] -and $CheckRow.UsageStartTime.Date -gt $LastUsageDay) { $LaterUsageFound = $true; break }
+                            if ($CheckRow.UsageStartTime -isnot [datetime]) { continue }
+                            if ($CheckRow.UsageStartTime.Date -gt $LastUsageDay) { $MoreUsageFound = $true; break }
+                            if ($CheckRow.UsageStartTime.Date -eq $LastUsageDay) { $CheckDayRows++ }
                         }
-                        if ($LaterUsageFound)
+                        if ($MoreUsageFound)
                         {
                             throw ("Azure ended the usage pages early: a full page of {0} rows came with no next-page marker, but Azure has usage after {1}, the last usage day read" -f $FullPageRows, $LastDayText)
                         }
+                        if ($CheckDayRows -gt $LastDayRows)
+                        {
+                            $MoreUsageFound = $true
+                            throw ("Azure ended the usage pages early: a full page of {0} rows came with no next-page marker, but Azure has more than the {1} row(s) read of {2}, the last usage day read" -f $FullPageRows, $LastDayRows, $LastDayText)
+                        }
+                        # An empty answer after a full page counts as none, as in the pull.
+                        if ($CheckRows.Count -gt 0) { $CheckPageFull = $CheckRows.Count -ge $FullPageRows }
                         $MorePages = ('ContinuationToken' -in $UsageData.psobject.properties.name -and $UsageData.ContinuationToken)
                         if ($MorePages -and $ConsumptionPageIndex -ge $MaxPages)
                         {
@@ -3106,6 +3129,9 @@ function ExecuteInventoryProcessing()
                         }
                         if (-not $MorePages)
                         {
+                            Write-Log -Message ("Consumption check: the pull read {0} row(s) of {1}, the last usage day read; the check read {2} row(s) of that day." -f $LastDayRows, $LastDayText, $CheckDayRows) -Severity 'Info' -NoConsole -ToDebugLog
+                            if ($CheckPageFull) { throw 'the check ended on a full page with no next-page marker too' }
+                            if ($CheckDayRows -lt $LastDayRows) { throw ('the check read {0} row(s) of that day, fewer than the {1} the pull read' -f $CheckDayRows, $LastDayRows) }
                             $CheckDone = $true
                             Write-Log -Message ("Consumption for {0}: the last usage page was full and had no next-page marker; the check of the days from {1} to {2} ({3} page(s)) found no usage after {4}, the last usage day read, so the pull is complete." -f $sub.Name, $CheckFrom.ToString('yyyy-MM-dd', $InvariantCulture), $ReportedEndTime.ToString('yyyy-MM-dd', $InvariantCulture), $CheckPages, $LastDayText) -Severity 'Info' -NoConsole -ToDebugLog
                         }
@@ -3124,10 +3150,15 @@ function ExecuteInventoryProcessing()
 
                     for ($Item = 0; $Item -lt $UsageDataExport.Count; $Item++)
                     {
-                        # The latest usage day read, from every row Azure sent (before the
-                        # -ResourceGroup filter below), for the check after the last page.
+                        # The latest usage day read and how many rows it has, from every row
+                        # Azure sent (before the -ResourceGroup filter below), for the check
+                        # after the last page.
                         $RowStart = $UsageDataExport[$Item].UsageStartTime
-                        if ($RowStart -is [datetime] -and ($null -eq $LastUsageDay -or $RowStart.Date -gt $LastUsageDay)) { $LastUsageDay = $RowStart.Date }
+                        if ($RowStart -is [datetime])
+                        {
+                            if ($null -eq $LastUsageDay -or $RowStart.Date -gt $LastUsageDay) { $LastUsageDay = $RowStart.Date; $LastDayRows = 1 }
+                            elseif ($RowStart.Date -eq $LastUsageDay) { $LastDayRows++ }
+                        }
 
                         # A row whose InstanceData is missing, not JSON, or JSON without
                         # 'Microsoft.Resources' keeps its cost with blank resource fields, as
@@ -3261,12 +3292,13 @@ function ExecuteInventoryProcessing()
                     }
 
                     # The pull ended on a full page (an empty answer after it counts as
-                    # none): ask for the days after the latest usage day read, from the
-                    # window start at the earliest. None left before the window end: complete.
+                    # none): ask again from the latest usage day read on, from the window
+                    # start at the earliest, also when that day is the last of the window.
+                    # Azure is asked for no range that starts at the window end or later.
                     if ($UsageDataExport.Count -gt 0) { $LastPageFull = $UsageDataExport.Count -ge $FullPageRows }
                     if (-not $MorePages -and $LastPageFull -and $null -ne $LastUsageDay)
                     {
-                        $CheckFrom = [datetime]::SpecifyKind($LastUsageDay.AddDays(1), [System.DateTimeKind]::Unspecified)
+                        $CheckFrom = [datetime]::SpecifyKind($LastUsageDay, [System.DateTimeKind]::Unspecified)
                         if ($CheckFrom -lt $ReportedStartTime) { $CheckFrom = $ReportedStartTime }
                         if ($CheckFrom -lt $ReportedEndTime)
                         {
@@ -3285,11 +3317,11 @@ function ExecuteInventoryProcessing()
                 $ConsumptionFailedThisSub = $true
                 $StopReason = $_.Exception.Message
                 # The check and $CutAdvice are named only when the check failed or found a
-                # cut; a failure after a check that found no later usage is named as it is.
+                # cut; a failure after a check that found the pull complete is named as it is.
                 $CheckFailed = $null -ne $CheckFrom -and -not $CheckDone
-                if ($CheckFailed -and -not $LaterUsageFound)
+                if ($CheckFailed -and -not $MoreUsageFound)
                 {
-                    $StopReason = ("The usage pages may have ended early: a full page of {0} rows came with no next-page marker, and the check for usage after {1}, the last usage day read, failed: {2}" -f $FullPageRows, $LastDayText, $StopReason)
+                    $StopReason = ("The usage pages may have ended early: a full page of {0} rows came with no next-page marker, and the check for usage from {1}, the last usage day read, failed: {2}" -f $FullPageRows, $LastDayText, $StopReason)
                 }
                 $ConsumptionFailureMessage = ("{0} (stopped at consumption page {1}, after {2} record(s); this subscription's consumption is INCOMPLETE)" -f $StopReason, $ConsumptionPageIndex, $ConsumptionRecordsThisSub)
                 if ($CheckFailed) { $ConsumptionFailureMessage += ' ' + $CutAdvice }

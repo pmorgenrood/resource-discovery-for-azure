@@ -269,15 +269,15 @@ Describe 'Consumption phase (GetResorceConsumption in ResourceInventory.ps1)' {
             }
         }
 
-        # A usage page of $Count rows of resource group $Group: the last row on
-        # $LastDay, the others on $FirstDay. $Token is its next-page marker.
+        # A usage page of $Count rows of resource group $Group: the last $LastDayRows
+        # rows on $LastDay, the others on $FirstDay. $Token is its next-page marker.
         function New-DatedUsagePage
         {
-            param([int]$Count, [datetime]$FirstDay, [datetime]$LastDay, [string]$Token = $null, [string]$Group = 'rg-one')
+            param([int]$Count, [datetime]$FirstDay, [datetime]$LastDay, [string]$Token = $null, [string]$Group = 'rg-one', [int]$LastDayRows = 1)
             $Rows = for ($i = 0; $i -lt $Count; $i++)
             {
                 $Row = New-UsageRow -ResourceUri ('/subscriptions/sub-a/resourceGroups/{0}/providers/Microsoft.Network/networkSecurityGroups/nsg-{1}' -f $Group, $i)
-                $Day = if ($i -eq $Count - 1) { $LastDay } else { $FirstDay }
+                $Day = if ($i -ge $Count - $LastDayRows) { $LastDay } else { $FirstDay }
                 $Row.Properties.UsageStartTime = $Day
                 $Row.Properties.UsageEndTime = $Day.AddDays(1)
                 $Row
@@ -659,8 +659,8 @@ Describe 'Consumption phase (GetResorceConsumption in ResourceInventory.ps1)' {
     }
 
     # Azure can end the usage pages early: a full page of 1000 rows with no
-    # next-page marker, while it holds usage of later days. The window here is
-    # 2026-09-26 to 2026-10-26.
+    # next-page marker, while it holds more usage. The window here is 2026-09-26 to
+    # 2026-10-26.
     It 'records the subscription incomplete when its last page is full, has no next-page marker, and Azure has usage after the last usage day read' {
         $script:ConsumptionWindow = Get-ConsumptionWindow -Now ([datetime]'2026-10-27T10:00:00')
         $script:FullPage = New-DatedUsagePage -Count 1000 -FirstDay ([datetime]'2026-10-01') -LastDay ([datetime]'2026-10-03')
@@ -733,7 +733,7 @@ Describe 'Consumption phase (GetResorceConsumption in ResourceInventory.ps1)' {
         GetResorceConsumption
         Should -Invoke Get-UsageAggregates -Times 2 -Exactly
         @($Global:ConsumptionFailedSubs).Count | Should -Be 1
-        $Global:ConsumptionFailedSubs[0].Message | Should -Match 'a full page of 1000 rows came with no next-page marker, and the check for usage after 2026-10-03, the last usage day read, failed: stand-in: the check request was refused \(403 Forbidden\)'
+        $Global:ConsumptionFailedSubs[0].Message | Should -Match 'a full page of 1000 rows came with no next-page marker, and the check for usage from 2026-10-03, the last usage day read, failed: stand-in: the check request was refused \(403 Forbidden\)'
         $Global:ConsumptionFailedSubs[0].Message | Should -Match 'stopped at consumption page 2, after 1000 record\(s\)'
         $Global:ConsumptionFailedSubs[0].RecordsCollected | Should -Be 1000
     }
@@ -767,16 +767,16 @@ Describe 'Consumption phase (GetResorceConsumption in ResourceInventory.ps1)' {
         $Entry = $Global:ConsumptionFailedSubs[0]
         $Entry.Complete | Should -BeFalse
         $Entry.Message | Should -Match 'stand-in: the consumption file could not be written \(disk full\) \(stopped at consumption page 2, after 998 record\(s\); this subscription''s consumption is INCOMPLETE\)'
-        $Entry.Message | Should -Not -Match 'the check for usage after'
+        $Entry.Message | Should -Not -Match 'the check for usage'
         $Entry.Message | Should -Not -Match 'ended early'
         $Entry.Message | Should -Not -Match 'fails 3 runs in a row'
     }
 
-    It 'collects a subscription whose last page is full when Azure has no usage after the last usage day read, with one check of the days after it' {
+    It 'collects a subscription whose last page is full when one check from the last usage day read finds as many rows of that day and no later usage' {
         $script:ConsumptionWindow = Get-ConsumptionWindow -Now ([datetime]'2026-10-27T10:00:00')
-        $script:FullPage = New-DatedUsagePage -Count 1000 -FirstDay ([datetime]'2026-10-01') -LastDay ([datetime]'2026-10-03')
-        # Rows reported late, of days already read: no later usage.
-        $script:CheckPage = New-DatedUsagePage -Count 3 -FirstDay ([datetime]'2026-10-02') -LastDay ([datetime]'2026-10-03')
+        $script:FullPage = New-DatedUsagePage -Count 1000 -FirstDay ([datetime]'2026-10-01') -LastDay ([datetime]'2026-10-03') -LastDayRows 40
+        # The rows of the last usage day, and two reported late of a day before it.
+        $script:CheckPage = New-DatedUsagePage -Count 42 -FirstDay ([datetime]'2026-10-02') -LastDay ([datetime]'2026-10-03') -LastDayRows 40
         Mock Get-UsageAggregates {
             if ($ReportedStartTime -eq $script:ConsumptionWindow.Start) { return $script:FullPage }
             $script:CheckPage
@@ -787,11 +787,117 @@ Describe 'Consumption phase (GetResorceConsumption in ResourceInventory.ps1)' {
         @(Import-Csv -Path $Global:ConsumptionFileCsv).Count | Should -Be 1000
         Should -Invoke Get-UsageAggregates -Times 2 -Exactly
         Should -Invoke Get-UsageAggregates -Times 1 -Exactly -ParameterFilter {
-            $ReportedStartTime -eq [datetime]'2026-10-04' -and $ReportedStartTime.Kind -eq [System.DateTimeKind]::Unspecified -and
+            $ReportedStartTime -eq [datetime]'2026-10-03' -and $ReportedStartTime.Kind -eq [System.DateTimeKind]::Unspecified -and
             $ReportedEndTime -eq $script:ConsumptionWindow.End -and [string]::IsNullOrEmpty($ContinuationToken) -and
             $AggregationGranularity -eq 'Daily' -and $ShowDetails -eq $true
         }
-        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $NoConsole -and $ToDebugLog -and $Message -match 'found no usage after 2026-10-03, the last usage day read' }
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $NoConsole -and $ToDebugLog -and $Message -ceq 'Consumption check: the pull read 40 row(s) of 2026-10-03, the last usage day read; the check read 40 row(s) of that day.' }
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $NoConsole -and $ToDebugLog -and $Message -ceq 'Consumption for Alpha: the last usage page was full and had no next-page marker; the check of the days from 2026-10-03 to 2026-10-26 (1 page(s)) found no usage after 2026-10-03, the last usage day read, so the pull is complete.' }
+    }
+
+    # The pull ends inside its last usage day: the rest of that day is missing, and no later day may be there to show it.
+    It 'records the subscription incomplete when Azure has more rows of the last usage day read than the pull holds (<Case>)' -ForEach @(
+        @{ Case = 'a day inside the window'; Day = '2026-10-03'; Empty = $false; Page = 2 }
+        @{ Case = 'the last day of the window'; Day = '2026-10-25'; Empty = $false; Page = 2 }
+        @{ Case = 'an empty answer after the full page'; Day = '2026-10-03'; Empty = $true; Page = 3 }
+    ) {
+        $script:ConsumptionWindow = Get-ConsumptionWindow -Now ([datetime]'2026-10-27T10:00:00')
+        $script:FullPage = New-DatedUsagePage -Count 1000 -FirstDay ([datetime]'2026-10-01') -LastDay ([datetime]$Day) -LastDayRows 40 -Token $(if ($Empty) { 'page-2' })
+        $script:EmptyPage = [pscustomobject]@{ UsageAggregations = @(); ContinuationToken = $null }
+        $script:CheckPage = New-DatedUsagePage -Count 41 -FirstDay ([datetime]$Day) -LastDay ([datetime]$Day)
+        Mock Get-UsageAggregates {
+            if ($ReportedStartTime -ne $script:ConsumptionWindow.Start) { return $script:CheckPage }
+            if ($ContinuationToken -eq 'page-2') { return $script:EmptyPage }
+            $script:FullPage
+        }
+        GetResorceConsumption
+        @($Global:ConsumptionFailedSubs).Count | Should -Be 1
+        $Entry = $Global:ConsumptionFailedSubs[0]
+        $Entry.Message | Should -Match ('^Azure ended the usage pages early: a full page of 1000 rows came with no next-page marker, but Azure has more than the 40 row\(s\) read of {0}, the last usage day read \(stopped at consumption page {1}, after 1000 record\(s\); this subscription''s consumption is INCOMPLETE\)' -f $Day, $Page)
+        $Entry.Complete | Should -BeFalse
+        @(Import-Csv -Path $Global:ConsumptionFileCsv).Count | Should -Be 1000
+        Should -Invoke Write-Log -Times 0 -Exactly -ParameterFilter { $Message -match 'so the pull is complete' }
+    }
+
+    # Such a check proves nothing about the pull. The wrapper keeps the subscription on the retry list with this
+    # reason, up to its retry limit (RetryLimit.Tests.ps1).
+    It 'records the subscription incomplete, as pages that may have ended early, when the check <Case>' -ForEach @(
+        @{ Case = 'reads fewer rows of the last usage day than the pull'; Rows = 38; LastDayRows = 38; Read = 38; Reason = 'the check read 38 row(s) of that day, fewer than the 40 the pull read' }
+        @{ Case = 'ends on a full page with no next-page marker'; Rows = 1000; LastDayRows = 40; Read = 40; Reason = 'the check ended on a full page with no next-page marker too' }
+        @{ Case = 'reads no row at all'; Rows = 0; LastDayRows = 0; Read = 0; Reason = 'the check read 0 row(s) of that day, fewer than the 40 the pull read' }
+    ) {
+        . (Join-Path $script:RepoRoot 'Functions/RunAllSubscriptions.Functions.ps1')
+        $script:ConsumptionWindow = Get-ConsumptionWindow -Now ([datetime]'2026-10-27T10:00:00')
+        $script:FullPage = New-DatedUsagePage -Count 1000 -FirstDay ([datetime]'2026-10-01') -LastDay ([datetime]'2026-10-03') -LastDayRows 40
+        $script:CheckPage = New-DatedUsagePage -Count $Rows -FirstDay ([datetime]'2026-10-02') -LastDay ([datetime]'2026-10-03') -LastDayRows $LastDayRows
+        Mock Get-UsageAggregates {
+            if ($ReportedStartTime -eq $script:ConsumptionWindow.Start) { return $script:FullPage }
+            $script:CheckPage
+        }
+        GetResorceConsumption
+        Should -Invoke Get-UsageAggregates -Times 2 -Exactly
+        @($Global:ConsumptionFailedSubs).Count | Should -Be 1
+        $Entry = $Global:ConsumptionFailedSubs[0]
+        $Start = 'The usage pages may have ended early: a full page of 1000 rows came with no next-page marker, and the check for usage from 2026-10-03, the last usage day read, failed: ' + $Reason + ' (stopped at consumption page 2, after 1000 record(s); this subscription''s consumption is INCOMPLETE)'
+        $Entry.Message.StartsWith($Start, [System.StringComparison]::Ordinal) | Should -BeTrue -Because $Entry.Message
+        $Entry.Complete | Should -BeFalse
+        (Get-IncompleteDataReason -ConsumptionEntries @($Entry)).StartsWith('Consumption incomplete: ' + $Start, [System.StringComparison]::Ordinal) | Should -BeTrue
+        $script:Counts = 'Consumption check: the pull read 40 row(s) of 2026-10-03, the last usage day read; the check read {0} row(s) of that day.' -f $Read
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $NoConsole -and $ToDebugLog -and $Message -ceq $script:Counts }
+        Should -Invoke Write-Log -Times 0 -Exactly -ParameterFilter { $Message -match 'so the pull is complete' }
+    }
+
+    It 'counts a last usage day of more than one page in the pull and in the check: <Case>' -ForEach @(
+        @{ Case = 'the same rows, complete'; Rest = 300; Failed = 0 }
+        @{ Case = 'one row more in Azure, incomplete'; Rest = 301; Failed = 1 }
+    ) {
+        $script:ConsumptionWindow = Get-ConsumptionWindow -Now ([datetime]'2026-10-27T10:00:00')
+        $Day = [datetime]'2026-10-03'
+        # 2300 rows of the last usage day: 300 on the first page, 1000 on each of the next two.
+        $script:Pull = @{
+            ''       = New-DatedUsagePage -Count 1000 -FirstDay ([datetime]'2026-10-02') -LastDay $Day -LastDayRows 300 -Token 'page-2'
+            'page-2' = New-DatedUsagePage -Count 1000 -FirstDay $Day -LastDay $Day -Token 'page-3'
+            'page-3' = New-DatedUsagePage -Count 1000 -FirstDay $Day -LastDay $Day
+        }
+        $script:Check = @{
+            ''        = New-DatedUsagePage -Count 1000 -FirstDay $Day -LastDay $Day -Token 'check-2'
+            'check-2' = New-DatedUsagePage -Count 1000 -FirstDay $Day -LastDay $Day -Token 'check-3'
+            'check-3' = New-DatedUsagePage -Count $Rest -FirstDay $Day -LastDay $Day
+        }
+        Mock Get-UsageAggregates {
+            if ($ReportedStartTime -eq $script:ConsumptionWindow.Start) { return $script:Pull[[string]$ContinuationToken] }
+            $script:Check[[string]$ContinuationToken]
+        }
+        GetResorceConsumption
+        Should -Invoke Get-UsageAggregates -Times 6 -Exactly
+        $Global:ConsumptionRecordCount | Should -Be 3000
+        @($Global:ConsumptionFailedSubs).Count | Should -Be $Failed
+        if ($Failed)
+        {
+            $Global:ConsumptionFailedSubs[0].Message | Should -Match 'but Azure has more than the 2300 row\(s\) read of 2026-10-03, the last usage day read'
+        }
+        else
+        {
+            Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Message -ceq 'Consumption check: the pull read 2300 row(s) of 2026-10-03, the last usage day read; the check read 2300 row(s) of that day.' }
+            Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Message -match '\(3 page\(s\)\) found no usage after 2026-10-03, the last usage day read, so the pull is complete' }
+        }
+    }
+
+    It 'collects a subscription whose pull ends on an empty answer after a full page when the check finds as many rows of the last usage day' {
+        $script:ConsumptionWindow = Get-ConsumptionWindow -Now ([datetime]'2026-10-27T10:00:00')
+        $script:FullPage = New-DatedUsagePage -Count 1000 -FirstDay ([datetime]'2026-10-01') -LastDay ([datetime]'2026-10-03') -LastDayRows 40 -Token 'page-2'
+        $script:EmptyPage = [pscustomobject]@{ UsageAggregations = @(); ContinuationToken = $null }
+        $script:CheckPage = New-DatedUsagePage -Count 40 -FirstDay ([datetime]'2026-10-03') -LastDay ([datetime]'2026-10-03')
+        Mock Get-UsageAggregates {
+            if ($ReportedStartTime -ne $script:ConsumptionWindow.Start) { return $script:CheckPage }
+            if ($ContinuationToken -eq 'page-2') { return $script:EmptyPage }
+            $script:FullPage
+        }
+        GetResorceConsumption
+        Should -Invoke Get-UsageAggregates -Times 3 -Exactly
+        @($Global:ConsumptionFailedSubs).Count | Should -Be 0
+        $Global:ConsumptionRecordCount | Should -Be 1000
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Message -match 'found no usage after 2026-10-03, the last usage day read, so the pull is complete' }
     }
 
     It 'reads the next page of the check when its first page holds no later usage' {
@@ -806,7 +912,7 @@ Describe 'Consumption phase (GetResorceConsumption in ResourceInventory.ps1)' {
         }
         GetResorceConsumption
         Should -Invoke Get-UsageAggregates -Times 3 -Exactly
-        Should -Invoke Get-UsageAggregates -Times 1 -Exactly -ParameterFilter { $ReportedStartTime -eq [datetime]'2026-10-04' -and $ContinuationToken -eq 'check-2' }
+        Should -Invoke Get-UsageAggregates -Times 1 -Exactly -ParameterFilter { $ReportedStartTime -eq [datetime]'2026-10-03' -and $ContinuationToken -eq 'check-2' }
         @($Global:ConsumptionFailedSubs).Count | Should -Be 1
         $Global:ConsumptionFailedSubs[0].Message | Should -Match 'stopped at consumption page 3, after 1000 record\(s\)'
     }
@@ -822,20 +928,27 @@ Describe 'Consumption phase (GetResorceConsumption in ResourceInventory.ps1)' {
         Should -Invoke Write-Log -Times 0 -Exactly -ParameterFilter { $Message -match 'last usage day read' }
     }
 
-    It 'asks for no check when the last usage day read is the last day of the window' {
+    It 'asks for the check of that day when the last usage day read is the last day of the window, and collects the subscription when the check finds as many rows' {
         $script:ConsumptionWindow = Get-ConsumptionWindow -Now ([datetime]'2026-10-27T10:00:00')
-        $script:Page = New-DatedUsagePage -Count 1000 -FirstDay ([datetime]'2026-10-24') -LastDay ([datetime]'2026-10-25')
-        Mock Get-UsageAggregates { $script:Page }
+        $script:FullPage = New-DatedUsagePage -Count 1000 -FirstDay ([datetime]'2026-10-24') -LastDay ([datetime]'2026-10-25') -LastDayRows 40
+        $script:CheckPage = New-DatedUsagePage -Count 40 -FirstDay ([datetime]'2026-10-25') -LastDay ([datetime]'2026-10-25')
+        Mock Get-UsageAggregates {
+            if ($ReportedStartTime -eq $script:ConsumptionWindow.Start) { return $script:FullPage }
+            $script:CheckPage
+        }
         GetResorceConsumption
-        Should -Invoke Get-UsageAggregates -Times 1 -Exactly
+        Should -Invoke Get-UsageAggregates -Times 2 -Exactly
+        Should -Invoke Get-UsageAggregates -Times 1 -Exactly -ParameterFilter { $ReportedStartTime -eq [datetime]'2026-10-25' -and $ReportedEndTime -eq [datetime]'2026-10-26' }
         @($Global:ConsumptionFailedSubs).Count | Should -Be 0
         $Global:ConsumptionRecordCount | Should -Be 1000
     }
 
-    It 'asks for the check from the window start when the last usage day read is before it' {
+    # Rows reported late, all of days before the window. The check then has other rows
+    # of such days too: only the rows of the last usage day count, on both sides.
+    It 'asks for the check from the window start when the last usage day read is before it, and counts only the rows of that day' {
         $script:ConsumptionWindow = Get-ConsumptionWindow -Now ([datetime]'2026-10-27T10:00:00')
-        $script:FullPage = New-DatedUsagePage -Count 1000 -FirstDay ([datetime]'2026-09-20') -LastDay ([datetime]'2026-09-22')
-        $script:CheckPage = New-DatedUsagePage -Count 1 -FirstDay ([datetime]'2026-09-22') -LastDay ([datetime]'2026-09-22')
+        $script:FullPage = New-DatedUsagePage -Count 1000 -FirstDay ([datetime]'2026-09-20') -LastDay ([datetime]'2026-09-22') -LastDayRows 40
+        $script:CheckPage = New-DatedUsagePage -Count 900 -FirstDay ([datetime]'2026-09-20') -LastDay ([datetime]'2026-09-22') -LastDayRows 40
         $script:Calls = 0
         Mock Get-UsageAggregates {
             $script:Calls++
@@ -845,6 +958,7 @@ Describe 'Consumption phase (GetResorceConsumption in ResourceInventory.ps1)' {
         GetResorceConsumption
         Should -Invoke Get-UsageAggregates -Times 2 -Exactly -ParameterFilter { $ReportedStartTime -eq $script:ConsumptionWindow.Start -and $ReportedEndTime -eq $script:ConsumptionWindow.End }
         @($Global:ConsumptionFailedSubs).Count | Should -Be 0
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Message -ceq 'Consumption check: the pull read 40 row(s) of 2026-09-22, the last usage day read; the check read 40 row(s) of that day.' }
     }
 
     It 'under -ResourceGroup, checks on the rows Azure sent, not the rows kept' {

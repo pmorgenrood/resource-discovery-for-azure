@@ -154,20 +154,32 @@ subscription has the same limit of 10,000 pages (see
 
 The pull ends when an answer has no `ContinuationToken`. Azure can send such
 an answer too early: a full page of 1,000 rows with no next-page marker (or an
-empty answer after a full page) while it still holds usage of later days. So
-when the last page with rows was full, the phase asks for the days after the
-latest usage day it read: reported from the day after it (the window start at
-the earliest) to the window end, with the same options, and it reads that
-answer's pages until one holds a row of a later day or the pages end. These
-rows are read, never written. A row of a later day records the subscription's
-consumption INCOMPLETE (`Azure ended the usage pages early: …`), and so does a
-check that fails; the next run reads the subscription again whole (under
-`Run-AllSubscriptions.ps1`, up to its retry limit). A whole pull already holds
-every row reported in that range, none of them of a later day, so the check
-never flags a subscription whose usage ends early or arrives late. A pull
-whose last page is part-full, or whose last usage day read is the window's
-last day, asks for nothing more. The page size of 1,000 rows is what the usage
-API sends; Microsoft's documentation does not give it.
+empty answer after a full page) while it still holds more usage. So when the
+last page with rows was full, the phase asks again from the latest usage day it
+read: reported from that day (the window start at the earliest) to the window
+end, with the same options. These rows are read, never written. The phase counts
+the rows of that day in the pull and in this check:
+
+| The check finds | The subscription's consumption |
+|---|---|
+| as many rows of that day as the pull, none of a later day | complete |
+| a row of a later day, or more rows of that day than the pull | INCOMPLETE (`Azure ended the usage pages early: …`) |
+| fewer rows of that day than the pull, or its own last page is full with no next-page marker | INCOMPLETE (`The usage pages may have ended early: …`), as the check proves nothing |
+| an error | INCOMPLETE (`The usage pages may have ended early: …`) |
+
+After INCOMPLETE the next run reads the subscription again whole (under
+`Run-AllSubscriptions.ps1`, up to its retry limit). A whole pull and its check
+hold the same rows of that day: usage of a day is never reported before that
+day, and a query by reported time
+[gives the same rows each time](https://learn.microsoft.com/en-us/previous-versions/azure/reference/mt219001(v=azure.100)).
+So usage that ends early or arrives late is not flagged. A whole pull is
+flagged when its own last page and the last page of the check are both full: its
+row count and that of the check are then both exact multiples of 1,000. A run
+that continues the unfinished run reads the same window again, so it can flag
+the subscription again, up to the retry limit. A new run on a later day reads
+another window, with other counts. A pull whose last page is part-full asks for
+nothing more. The page size of 1,000 rows is what the usage API sends;
+Microsoft's documentation does not give it.
 
 ## The columns
 
@@ -266,8 +278,8 @@ On an obfuscated run this is surfaced in the shareable
 failed/incomplete subscriptions"**, so a truncated billing sheet is obvious in
 the shared bundle rather than something you have to infer from a suspiciously
 round row count. Subscriptions **not** listed there collected consumption
-cleanly (the loop exited because the `ContinuationToken` was exhausted, and a
-pull that ended on a full page found no later usage; see
+cleanly (the loop exited because the `ContinuationToken` was exhausted, and for
+a pull that ended on a full page the check found no more usage; see
 [A pull that Azure ends early](#a-pull-that-azure-ends-early)).
 
 ## Recovering from a consumption crash
