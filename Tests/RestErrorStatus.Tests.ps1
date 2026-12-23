@@ -1,9 +1,9 @@
-#Requires -Version 7.0
+#Requires -Version 7.2
 # =============================================================================
 # RestErrorStatus.Tests.ps1
 #
 # The HTTP status of a REST answer outside 2xx, on every PowerShell the scripts
-# accept (#Requires -Version 7.0).
+# accept (#Requires -Version 7.2).
 #
 # Three calls send their own requests through Invoke-AzRestMethod and throw an
 # HttpRequestException for an answer they do not take: the role check's ARM
@@ -20,9 +20,9 @@
 # property, exist on .NET 5 and later only; PowerShell 7.0 runs on .NET Core
 # 3.1. There New-ConsumptionHttpException adds the status as a StatusCode note
 # property, and on every version it keeps the status in Data['RdaHttpStatus']
-# too, so these tests hold on PowerShell 7.0 as on later versions. The facts
-# of a failed usage page (Get-RdaErrorFacts, which reads StatusCode) name the
-# status the same way.
+# too, so the status reads the same with that constructor and without it. The
+# facts of a failed usage page (Get-RdaErrorFacts, which reads StatusCode) name
+# the status the same way.
 #
 # Test-RdaNetworkFailure reads that status too. An answer of Azure whose text
 # holds a network phrase ("connection reset", "connection refused") is an

@@ -80,6 +80,12 @@ Describe 'The PowerShell minimum' {
         $Wrong | Should -BeNullOrEmpty
     }
 
+    It 'is the version wherever a comment of the tool, of a test or of a test helper quotes that #Requires line' {
+        $Quoted = @(Get-ChildItem -LiteralPath $script:Root -Filter '*.ps1' -Recurse -File | Select-String -Pattern '\(#Requires -Version ([0-9.]+)\)')
+        $Quoted.Count | Should -BeGreaterThan 0
+        @($Quoted | Where-Object { $_.Matches[0].Groups[1].Value -ne $script:Minimum } | ForEach-Object { '{0}:{1}: {2}' -f $_.Filename, $_.LineNumber, $_.Line }) | Should -BeNullOrEmpty
+    }
+
     It 'is the version wherever the README or a script that starts a run says what PowerShell the tool needs' {
         # "PowerShell 7 or later", "PowerShell 7 and the Az modules", "PowerShell
         # 7 to the Az.Accounts load" and "needs PowerShell 7" each state the

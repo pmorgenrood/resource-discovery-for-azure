@@ -1,7 +1,7 @@
 # An HttpRequestException that carries its own StatusCode, as the status readers
 # see one (Get-ConsumptionErrorStatusCode in Functions/Common.Functions.ps1 and
 # Get-MetricExceptionStatus in Extension/Metrics.ps1), on every PowerShell 7 the
-# scripts accept (#Requires -Version 7.0). The constructor that takes a status
+# scripts accept (#Requires -Version 7.2). The constructor that takes a status
 # and the StatusCode property exist on .NET 5 and later only
 # (https://learn.microsoft.com/en-us/dotnet/api/system.net.http.httprequestexception.-ctor,
 # https://learn.microsoft.com/en-us/dotnet/api/system.net.http.httprequestexception.statuscode);

@@ -1368,7 +1368,7 @@ function Test-ConsumptionRowsHavePositiveQuantity
 }
 
 # An HttpRequestException that carries an HTTP status on every PowerShell the
-# scripts accept (#Requires -Version 7.0). The constructor that takes a status
+# scripts accept (#Requires -Version 7.2). The constructor that takes a status
 # exists on .NET 5 and later only
 # (https://learn.microsoft.com/en-us/dotnet/api/system.net.http.httprequestexception.-ctor),
 # and so does the StatusCode property
