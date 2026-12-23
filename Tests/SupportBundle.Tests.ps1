@@ -1157,8 +1157,10 @@ Describe 'New-RdaSupportBundle.ps1' {
 
         It 'puts the number of a name that differs only in case before its extension on a host set to Thai (th-TH), whose text rules skip marks such as . and /' -Skip:($IsWindows) {
             $Root = New-StoppedRunRoot $script:TestRoot
-            New-TestFile (Join-Path $Root 'DebugLog_Case.log') 'upper'
-            New-TestFile (Join-Path $Root 'debuglog_case.log') 'lower'
+            # Names of the shape the tool writes: the script copies no other log.
+            $Upper = Get-LogName 'Case'
+            New-TestFile (Join-Path $Root $Upper) 'upper'
+            New-TestFile (Join-Path $Root $Upper.ToLowerInvariant()) 'lower'
             $Saved = [cultureinfo]::CurrentCulture
             try
             {
@@ -1166,9 +1168,10 @@ Describe 'New-RdaSupportBundle.ps1' {
                 $Result = Invoke-Bundle -InventoryRoot $Root -OutputPath (New-OutputFolder)
             }
             finally { [cultureinfo]::CurrentCulture = $Saved }
-            $Names = @(Get-ZipEntryNames $Result.Path | Where-Object { $_ -match '(?i)^logs/debuglog_case' })
+            $Stem = '(?i)^logs/' + [regex]::Escape(($Upper -replace '\.log$', ''))
+            $Names = @(Get-ZipEntryNames $Result.Path | Where-Object { $_ -match $Stem })
             $Names.Count | Should -Be 2
-            @($Names | Where-Object { $_ -notmatch '(?i)^logs/debuglog_case(~2)?\.log$' }) | Should -BeNullOrEmpty
+            @($Names | Where-Object { $_ -notmatch ($Stem + '(~2)?\.log$') }) | Should -BeNullOrEmpty
         }
 
         It 'does not overwrite a bundle already in -OutputPath' {
