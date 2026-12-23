@@ -111,13 +111,15 @@ if ($Task -eq 'Processing')
 
         # Every page of a list call. Fabric pages carry 'continuationUri', ARM pages 'nextLink'; a next page is
         # followed only on the same API host, at most $MaxPages pages. A page whose 'value' is not a list is
-        # ApiUnavailable; more pages than that, or a next page on another host, is Partial.
+        # ApiUnavailable; more pages than that, a next page already read, or one on another host, is Partial.
         function Get-FabricCapacityList([string]$Uri, [string]$Path)
         {
             $Items = [System.Collections.Generic.List[object]]::new()
             $Next = if ($Uri) { $Uri } else { $Path }
+            $Asked = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
             for ($Page = 0; $Page -lt $MaxPages -and -not [string]::IsNullOrEmpty($Next); $Page++)
             {
+                if (-not $Asked.Add($Next)) { return [pscustomobject]@{ Status = 'Partial'; Items = $Items } }
                 $Request = if ($Uri) { @{ Uri = $Next; ResourceId = $FabricApi } } else { @{ Path = $Next } }
                 $Result = Invoke-FabricCapacityGet $Request
                 # A later page that cannot be read keeps the pages read before it: the list is then Partial.

@@ -57,8 +57,8 @@ counted twice; a bare row of a day with no Marketplace row is kept. Records with
 a meter, such as the monthly plan subscription, are skipped.
 
 The Marketplace rows are written after the last usage page. So a pull that stops
-before that (a usage page that still fails after its retries, the page limit, or a
-pull that Azure ended early, below) writes no Marketplace row, while the pages it
+before that (a usage page that still fails after its retries, the page limit, a
+next-page marker sent twice, or a pull that Azure ended early, below) writes no Marketplace row, while the pages it
 wrote already leave out the bare rows those Marketplace rows cover: that usage is
 in the file in neither form. Such a pull reports the subscription's consumption
 INCOMPLETE, and the next run reads the subscription again whole.
@@ -150,6 +150,12 @@ never runs out cannot keep a run going without end. The Marketplace read of a
 subscription has the same limit of 10,000 pages (see
 [Marketplace usage](#marketplace-usage)).
 
+If Azure sends a next-page marker it has already sent in the same pull, the pull
+stops at once and the page that brought it is not written, so no page is in the
+file twice. That subscription's consumption is INCOMPLETE too:
+`Azure sent the same next-page marker a second time, so this page and any page after it were not used`.
+The check of the next section is guarded the same way, with its own markers.
+
 ### A pull that Azure ends early
 
 The pull ends when an answer has no `ContinuationToken`. Azure can send such
@@ -165,7 +171,7 @@ the rows of that day in the pull and in this check:
 | as many rows of that day as the pull, none of a later day | complete |
 | a row of a later day, or more rows of that day than the pull | INCOMPLETE (`Azure ended the usage pages early: …`) |
 | fewer rows of that day than the pull, or its own last page is full with no next-page marker | INCOMPLETE (`The usage pages may have ended early: …`), as the check proves nothing |
-| an error | INCOMPLETE (`The usage pages may have ended early: …`) |
+| an error, or a next-page marker sent twice | INCOMPLETE (`The usage pages may have ended early: …`) |
 
 After INCOMPLETE the next run reads the subscription again whole (under
 `Run-AllSubscriptions.ps1`, up to its retry limit). A whole pull and its check

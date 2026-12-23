@@ -945,6 +945,18 @@ Describe 'FabricCapacities collector' {
         $Row.ActiveHoursSource | Should -Be 'Unavailable'
     }
 
+    It 'asks for no page of a list twice when Fabric names a page already read, and ends Partial' {
+        $Routes = Get-TestDefaultRoute
+        $Key = "/v1/workspaces/$script:WsGuid/apacheAirflowJobs$"
+        $First = $Routes[$Key].Content | ConvertFrom-Json
+        $Routes[$Key] = Get-TestResponse 200 @{ value = @($First.value); continuationUri = "https://api.fabric.microsoft.com/v1/workspaces/$script:WsGuid/apacheAirflowJobs" }
+        Use-TestRoute $Routes
+        $Row = @(Invoke-Collector @((Get-TestCapacityRow)))[0]
+        $Row.AirflowStatus | Should -Be 'Partial'
+        @($Row.AirflowJobs).Count | Should -Be 3 -Because 'each job is listed once'
+        @($global:FabricCapacitiesTest.Calls | Where-Object { $_ -match 'apacheAirflowJobs$' -and $_ -match $script:WsGuid }).Count | Should -Be 1
+    }
+
     It 'follows a continuation page on the Fabric host only' {
         $Routes = [ordered]@{}
         $Routes['/v1/capacities\?continuationToken=p2$'] = Get-TestResponse 200 @{ value = @(@{ id = $script:CapGuid; displayName = 'capdatadev01'; sku = 'F64'; region = 'North Europe' }) }

@@ -2762,7 +2762,8 @@ function ExecuteInventoryProcessing()
 
     # $MaxPages: the most usage pages read for one subscription. A paging token
     # that never runs out would otherwise keep the run reading without end; at
-    # the limit the subscription's consumption is reported INCOMPLETE. At the
+    # the limit the subscription's consumption is reported INCOMPLETE. A marker
+    # Azure sends a second time ends the pull at once ($SeenMarkers). At the
     # usage API's page size (up to 1,000 rows a page) 10,000 pages is about 10
     # million rows for one subscription.
     function GetResorceConsumption([int]$MaxPages = 10000)
@@ -2980,6 +2981,11 @@ function ExecuteInventoryProcessing()
             # from it. A subscription whose pull failed part-way leaves its token
             # there, so each subscription starts with none.
             $UsageData = $null
+            # The next-page markers Azure has sent in this pull. An answer that brings one
+            # of them again would lead back to pages already read, so it is not used and
+            # the subscription is INCOMPLETE. The check below asks for another range, so it
+            # starts with none.
+            $SeenMarkers = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
 
             # Azure can end the usage pages early: an answer with no next-page marker
             # after a full page, while it holds more usage. So when the last page with
@@ -3097,6 +3103,13 @@ function ExecuteInventoryProcessing()
                             Write-Log -Message ("Consumption page query failed for {0} (attempt {1}/{2}): {3}. Retrying in {4}s..." -f $sub.Name, $ConsumptionAttempt, $ConsumptionMaxRetries, $_.Exception.Message, $ConsumptionBackoffSeconds) -Severity 'Warning'
                             Start-Sleep -Seconds $ConsumptionBackoffSeconds
                         }
+                    }
+
+                    # Tested before a row is written or counted: the answer can be the page that brought this marker first.
+                    $NextMarker = if ('ContinuationToken' -in $UsageData.psobject.properties.name) { [string]$UsageData.ContinuationToken } else { '' }
+                    if ($NextMarker -and -not $SeenMarkers.Add($NextMarker))
+                    {
+                        throw 'Azure sent the same next-page marker a second time, so this page and any page after it were not used'
                     }
 
                     # A page of the check (set below the row loop): read, not written.
@@ -3305,6 +3318,7 @@ function ExecuteInventoryProcessing()
                             $LastDayText = $LastUsageDay.ToString('yyyy-MM-dd', $InvariantCulture)
                             $MorePages = $true
                             $UsageData = $null
+                            $SeenMarkers.Clear()
                         }
                         else { $CheckFrom = $null }
                     }
