@@ -2341,8 +2341,9 @@ function Test-MetricsIncompleteEntry
 # Why the Azure Monitor requests of $Entries still failed: the words in brackets
 # after 'still failed after their retries' in each entry's Message (Extension/
 # Metrics.ps1 writes them, for example '(timeout, server error)'), each once, in
-# the order they first appear, joined with ', '. '' when no entry gives any. The
-# Message is read because it is the field a stream's rows and the run summary keep.
+# the order they first appear, joined with ', '. An entry whose resources were not
+# found gives 'resources not found'. '' when no entry gives any. The Message is
+# read because it is the field a stream's rows and the run summary keep.
 function Get-MetricsIncompleteReasons
 {
     param([object[]]$Entries)
@@ -2351,13 +2352,43 @@ function Get-MetricsIncompleteReasons
     {
         if ($null -eq $Entry -or $null -eq $Entry.PSObject.Properties['Message']) { continue }
         $Found = [regex]::Match([string]$Entry.Message, 'still failed after their retries \(([^)]*)\)')
-        if (-not $Found.Success) { continue }
-        foreach ($Word in ($Found.Groups[1].Value -split ', '))
+        $Given = if (Test-MetricsNotFoundEntry -Entry $Entry) { 'resources not found' } elseif ($Found.Success) { $Found.Groups[1].Value } else { continue }
+        foreach ($Word in ($Given -split ', '))
         {
             if (-not [string]::IsNullOrWhiteSpace($Word) -and -not $Words.Contains($Word)) { $Words.Add($Word) }
         }
     }
     return ($Words -join ', ')
+}
+
+# True for the entry of a subscription of which Azure Monitor found none of the
+# resources it was asked for (HTTP 404): Extension/Metrics.ps1 writes its Message.
+# Such a request is not retried, so the banners do not say that it was.
+function Test-MetricsNotFoundEntry
+{
+    param([object]$Entry)
+    $null -ne $Entry -and $null -ne $Entry.PSObject.Properties['Message'] -and
+    [string]$Entry.Message -cmatch '^Azure Monitor found none of the (?:[0-9]+ )?resources it was asked for \(HTTP 404\)'
+}
+
+# $Entries in the groups the console banner and the main summary name apart, each
+# with its Text (what happened, with the reasons in brackets) and its Entries: the
+# requests that still failed after their retries, then the resources not found. A
+# group with no entry is left out.
+function Get-MetricsIncompleteGroups
+{
+    param([object[]]$Entries)
+    $NotFound = @(@($Entries) | Where-Object { Test-MetricsNotFoundEntry -Entry $_ })
+    $Failed = @(@($Entries) | Where-Object { $null -ne $_ -and -not (Test-MetricsNotFoundEntry -Entry $_) })
+    if ($Failed.Count -gt 0)
+    {
+        $Reasons = Get-MetricsIncompleteReasons -Entries $Failed
+        [pscustomobject]@{ Text = ('Azure Monitor requests still failed after their retries{0}' -f $(if ($Reasons) { ' ({0})' -f $Reasons })); Entries = $Failed }
+    }
+    if ($NotFound.Count -gt 0)
+    {
+        [pscustomobject]@{ Text = ('{0} by Azure Monitor (HTTP 404)' -f (Get-MetricsIncompleteReasons -Entries $NotFound)); Entries = $NotFound }
+    }
 }
 
 # True for an incomplete entry from a VM size lookup (Get-RdaVmSizeSkus,
@@ -2384,8 +2415,9 @@ function Get-MetricsIncompleteHeading
 }
 
 # The last lines of a run in which the metrics of one or more subscriptions are
-# incomplete because Azure Monitor kept failing: each subscription, then $Advice
-# (the command that collects them again). Run-AllSubscriptions.ps1 and direct
+# incomplete because Azure Monitor kept failing or found none of their resources:
+# each subscription under its reason, then $Advice (the command that collects them
+# again). Run-AllSubscriptions.ps1 and direct
 # runs of ResourceInventory.ps1 then exit 3 (5 with a collector failure).
 # Prints nothing when there are none.
 function Write-MetricsIncompleteBanner
@@ -2401,16 +2433,13 @@ function Write-MetricsIncompleteBanner
     if ($Sizes.Count -eq 0 -and $Metrics.Count -eq 0) { return }
     Write-Host ''
     Write-Host ('=================== FAILED ({0}) ===================' -f (Get-MetricsIncompleteHeading -Entries $Incomplete)) -ForegroundColor Red
-    if ($Metrics.Count -gt 0)
+    foreach ($Group in @(Get-MetricsIncompleteGroups -Entries $Metrics))
     {
-        # The reasons the entries give (Get-MetricsIncompleteReasons), in brackets, or none.
-        $Reasons = Get-MetricsIncompleteReasons -Entries $Metrics
-        $ReasonText = if ($Reasons) { ' ({0})' -f $Reasons } else { '' }
-        Write-Host ('Metrics are incomplete for {0} subscription(s): Azure Monitor requests still failed after their retries{1}:' -f $Metrics.Count, $ReasonText) -ForegroundColor Red
-    }
-    foreach ($Entry in $Metrics)
-    {
-        Write-Host ('  - {0} ({1})' -f $Entry.Name, $Entry.Id) -ForegroundColor Red
+        Write-Host ('Metrics are incomplete for {0} subscription(s): {1}:' -f $Group.Entries.Count, $Group.Text) -ForegroundColor Red
+        foreach ($Entry in $Group.Entries)
+        {
+            Write-Host ('  - {0} ({1})' -f $Entry.Name, $Entry.Id) -ForegroundColor Red
+        }
     }
     if ($Sizes.Count -gt 0)
     {

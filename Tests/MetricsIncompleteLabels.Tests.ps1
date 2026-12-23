@@ -227,6 +227,81 @@ Describe 'End banners: the reasons the Azure Monitor requests still failed' {
     }
 }
 
+# A subscription of which Azure Monitor finds none of the resources (HTTP 404) is
+# metrics incomplete too. A 404 is not retried, so no banner may say that it was.
+Describe 'End banners: a subscription whose resources Azure Monitor did not find' {
+
+    BeforeAll {
+        $script:NoneFound = 'Azure Monitor found none of the {0} resources it was asked for (HTTP 404); their metrics are recorded as errors.'
+        $script:NotFoundOnly = @(
+            [pscustomobject]@{ Name = 'sub-g'; Id = 'sub-g'; Message = ($script:NoneFound -f 2); ReportFolder = 'ResourcesReport_g'; Complete = $false }
+            [pscustomobject]@{ Name = 'sub-h'; Id = 'sub-h'; Message = ($script:NoneFound -f 14); ReportFolder = 'ResourcesReport_h'; Complete = $false }
+        )
+        $script:TimedOut = [pscustomobject]@{ Name = 'sub-t'; Id = 'sub-t'; Message = 'Azure Monitor requests for 1 resource(s) still failed after their retries (timeout); their metrics are recorded as errors.'; ReportFolder = 'ResourcesReport_t'; Complete = $false }
+        $script:Both = @($script:NotFoundOnly[0], $script:TimedOut, $script:NotFoundOnly[1])
+
+        function script:Get-MetricsBanner
+        {
+            param([object[]]$Entries, [bool]$Obfuscated)
+            $Run = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $Run -Force | Out-Null
+            $Out = Join-Path $Run 'main.html'
+            New-RdaAllSubHtmlSummary -RunOutputDirectory $Run -HtmlFile $Out -Obfuscated:$Obfuscated -MetricsFailedSubs $Entries | Out-Null
+            [regex]::Matches((Get-Content -LiteralPath $Out -Raw), '<b>Metrics incomplete:.*?</div>') | ForEach-Object { $_.Value }
+        }
+    }
+
+    It 'reads the reason from the words the metrics phase writes' {
+        (Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'Extension/Metrics.ps1') -Raw).Contains("'" + $script:NoneFound + "'") | Should -BeTrue
+        Get-MetricsIncompleteReasons -Entries $script:NotFoundOnly | Should -BeExactly 'resources not found'
+        Get-MetricsIncompleteReasons -Entries $script:Both | Should -BeExactly 'resources not found, timeout'
+    }
+
+    It 'says in the console banner that the resources were not found, not that requests were retried' {
+        $Lines = @(Write-MetricsIncompleteBanner -Entries $script:NotFoundOnly -Advice @('advice') 6>&1 | ForEach-Object { [string]$_ })
+        $Lines | Should -Be @(
+            ''
+            '=================== FAILED (metrics) ==================='
+            'Metrics are incomplete for 2 subscription(s): resources not found by Azure Monitor (HTTP 404):'
+            '  - sub-g (sub-g)'
+            '  - sub-h (sub-h)'
+            'advice'
+            '========================================================'
+        )
+    }
+
+    It 'lists each subscription under its own reason in the console banner when both happened' {
+        $Lines = @(Write-MetricsIncompleteBanner -Entries $script:Both -Advice @('advice') 6>&1 | ForEach-Object { [string]$_ })
+        $Lines | Should -Be @(
+            ''
+            '=================== FAILED (metrics) ==================='
+            'Metrics are incomplete for 1 subscription(s): Azure Monitor requests still failed after their retries (timeout):'
+            '  - sub-t (sub-t)'
+            'Metrics are incomplete for 2 subscription(s): resources not found by Azure Monitor (HTTP 404):'
+            '  - sub-g (sub-g)'
+            '  - sub-h (sub-h)'
+            'advice'
+            '========================================================'
+        )
+    }
+
+    It 'says so in the main summary, with and without names (<Obfuscated>)' -ForEach @(
+        @{ Obfuscated = $false; Tail = ' for: sub-g, sub-h</div>' }
+        @{ Obfuscated = $true; Tail = ' for those subscriptions.</div>' }
+    ) {
+        script:Get-MetricsBanner -Entries $script:NotFoundOnly -Obfuscated $Obfuscated |
+            Should -BeExactly ('<b>Metrics incomplete: 2 subscription(s).</b> Resources not found by Azure Monitor (HTTP 404)' + $Tail)
+    }
+
+    It 'names both reasons in the main summary, each with its subscriptions or their number (<Obfuscated>)' -ForEach @(
+        @{ Obfuscated = $false; Failed = ' for 1 subscription(s): sub-t. '; NotFound = ' for 2 subscription(s): sub-g, sub-h</div>' }
+        @{ Obfuscated = $true; Failed = ' for 1 subscription(s). '; NotFound = ' for 2 subscription(s).</div>' }
+    ) {
+        script:Get-MetricsBanner -Entries $script:Both -Obfuscated $Obfuscated |
+            Should -BeExactly ('<b>Metrics incomplete: 3 subscription(s).</b> Azure Monitor requests still failed after their retries (timeout)' + $Failed + 'Resources not found by Azure Monitor (HTTP 404)' + $NotFound)
+    }
+}
+
 # A VM size lookup that still failed (Get-RdaVmSizeSkus) is filed with the metrics
 # entries so -Resume collects the subscription again, but with Source = 'VmSizes':
 # the banners must name VM sizes, not Azure Monitor, or the operator looks at the

@@ -289,6 +289,24 @@ Describe 'Main summary: a VM size gap marks its row VM sizes, and reads back' {
         ({ ConvertFrom-RdaMainSummaryMark -Html $Plain -RunSummary $AsMetrics } | Should -Throw -PassThru).Exception.Message | Should -MatchExactly 'run summary'
     }
 
+    # The offline mask writes the page again from what the plain page shows. A subscription
+    # whose resources were not found (HTTP 404, not retried) must not come back as a failed request.
+    It 'keeps the resources not found apart from the failed requests when the offline mask writes the page again (<Case>)' -ForEach @(
+        @{ Case = 'not found only'; Failed = 0; Banner = '<b>Metrics incomplete: 2 subscription(s).</b> Resources not found by Azure Monitor (HTTP 404) for those subscriptions.</div>' }
+        @{ Case = 'both'; Failed = 1; Banner = '<b>Metrics incomplete: 3 subscription(s).</b> Azure Monitor requests still failed after their retries for 1 subscription(s). Resources not found by Azure Monitor (HTTP 404) for 2 subscription(s).</div>' }
+        @{ Case = 'both, next to a sign-in skip'; Failed = 1; Auth = 1; Banner = '<b>Metrics incomplete: 3 subscription(s).</b> Azure Monitor requests still failed after their retries for 1 subscription(s). Resources not found by Azure Monitor (HTTP 404) for 2 subscription(s).</div>' }
+    ) {
+        $Entries = @(
+            if ($Auth) { [pscustomobject]@{ Name = 'sub-a'; Id = 'sub-a'; Message = 'Metrics phase skipped'; ReportFolder = '' } }
+            foreach ($Name in 'sub-g', 'sub-h') { [pscustomobject]@{ Name = $Name; Id = $Name; Message = 'Azure Monitor found none of the 2 resources it was asked for (HTTP 404); their metrics are recorded as errors.'; ReportFolder = ''; Complete = $false } }
+            if ($Failed) { [pscustomobject]@{ Name = 'sub-t'; Id = 'sub-t'; Message = 'm'; ReportFolder = ''; Complete = $false } }
+        )
+        $Marks = ConvertFrom-RdaMainSummaryMark -Html (script:Get-MainHtml $Entries) -RunSummary ([pscustomobject]@{ ConsumptionFailedSubs = $null; MetricsFailedSubs = $Entries })
+        $Masked = script:Get-MainHtml $Marks.MetricsFailedSubs -Obf
+        $Masked.Contains($Banner, [System.StringComparison]::Ordinal) | Should -BeTrue -Because $Masked
+        $Masked | Should -Be (script:Get-MainHtml $Entries -Obf)
+    }
+
     It 'does not fit a run summary that counts one VM size entry fewer than the page, with the same metrics entries' {
         $Plain = script:Get-MainHtml $script:Entries
         $Fewer = [pscustomobject]@{ ConsumptionFailedSubs = $null; MetricsFailedSubs = @($script:Entries[1], $script:Entries[2]) }

@@ -818,18 +818,19 @@ function New-RdaAllSubHtmlSummary
     }
     if ($MetricsIncompleteList.Count -gt 0)
     {
-        # The reasons the entries give (Get-MetricsIncompleteReasons, fixed words, no
-        # names), in brackets, or none.
-        $MetricsReasons = Get-MetricsIncompleteReasons -Entries $MetricsIncompleteList
-        $MetricsReasonText = if ($MetricsReasons) { ' ({0})' -f $MetricsReasons } else { '' }
-        if ($IsObfuscated)
-        {
-            [void]$Banners.AppendFormat('<div class="banner warn"><b>Metrics incomplete: {0} subscription(s).</b> Azure Monitor requests still failed after their retries{1} for those subscriptions.</div>', $MetricsIncompleteList.Count, (ConvertTo-HtmlSafe $MetricsReasonText))
-        }
-        else
-        {
-            [void]$Banners.AppendFormat('<div class="banner warn"><b>Metrics incomplete: {0} subscription(s).</b> Azure Monitor requests still failed after their retries{1} for: {2}</div>', $MetricsIncompleteList.Count, (ConvertTo-HtmlSafe $MetricsReasonText), (ConvertTo-HtmlSafe (($MetricsIncompleteList | ForEach-Object { [string]$_.Name }) -join ', ')))
-        }
+        # What happened, with the reasons the entries give (Get-MetricsIncompleteGroups:
+        # fixed words, no names). With two groups, each says for how many
+        # subscriptions; ConvertFrom-RdaMainSummaryMark reads this text back.
+        $MetricsGroups = @(Get-MetricsIncompleteGroups -Entries $MetricsIncompleteList)
+        $MetricsSentences = @(foreach ($MetricsGroup in $MetricsGroups)
+            {
+                $MetricsText = ConvertTo-HtmlSafe ($MetricsGroup.Text.Substring(0, 1).ToUpperInvariant() + $MetricsGroup.Text.Substring(1))
+                $MetricsFor = if ($MetricsGroups.Count -gt 1) { ' for {0} subscription(s)' -f $MetricsGroup.Entries.Count } elseif ($IsObfuscated) { ' for those subscriptions' } else { ' for' }
+                $MetricsNames = if ($IsObfuscated) { '' } else { ': ' + (ConvertTo-HtmlSafe (($MetricsGroup.Entries | ForEach-Object { [string]$_.Name }) -join ', ')) }
+                $MetricsText + $MetricsFor + $MetricsNames
+            })
+        $MetricsEnd = if ($IsObfuscated) { '.' } else { '' }
+        [void]$Banners.AppendFormat('<div class="banner warn"><b>Metrics incomplete: {0} subscription(s).</b> {1}{2}</div>', $MetricsIncompleteList.Count, ($MetricsSentences -join '. '), $MetricsEnd)
     }
     if ($SizesIncompleteList.Count -gt 0)
     {
