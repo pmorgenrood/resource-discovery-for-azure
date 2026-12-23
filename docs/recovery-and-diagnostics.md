@@ -141,6 +141,11 @@ Behaviour:
   apart: a merge that stops changes nothing in them. A reused `-OutputDirectory`
   still holds the old run's files, including its dictionary, so the merge would
   stop again.
+  When one of the two runs found no resources, its `ResourceIdMap` is empty and
+  no resource can carry two masked ids, so the merge goes on. It warns when the
+  two dictionaries share no masked token in any map: the recovery run was
+  probably not seeded, and a subscription, a resource group or a tag value can
+  then carry two tokens in the merged bundle.
   When neither bundle has a dictionary, the merge also stops if either
   inventory holds masked tokens (`prod_`/`nonprod_` and a GUID), and the error
   names that bundle. A masked run writes its dictionary in its report folder,

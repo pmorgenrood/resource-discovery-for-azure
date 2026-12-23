@@ -752,6 +752,43 @@ Describe 'Merge-RecoveryData masking guards (stop before anything is written)' {
         Test-Path -Path $Result.OutputZip | Should -BeTrue
     }
 
+    # No resource can carry two tokens then, so the merge goes on; a subscription or a tag value can.
+    It 'warns and merges when the recovery was not seeded and <Case>' -ForEach @(
+        @{ Case = 'the gap found no resources'; GapIds = [ordered]@{}; RecIds = [ordered]@{ 'prod_recNew' = '/id/new' } }
+        @{ Case = 'the recovery found no resources'; GapIds = [ordered]@{ 'prod_gapTok' = '/id/gap' }; RecIds = [ordered]@{} }
+    ) {
+        $C = New-Case
+        $GapDict = [ordered]@{ GeneratedAt = '2026-01-01 00:00:00'; ResourceIdMap = $GapIds; TagMap = [ordered]@{ 'prod_gapTag' = 'payments' } }
+        $RecDict = [ordered]@{ GeneratedAt = '2026-01-02 00:00:00'; ResourceIdMap = $RecIds; TagMap = [ordered]@{ 'prod_recTag' = 'payments' } }
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @() }) -Dictionary $GapDict
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) }) -Dictionary $RecDict
+
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue
+
+        @($Result.Warnings).Count | Should -Be 1
+        $Result.Warnings[0] | Should -BeLike ("*share no masked token*probably not seeded with the gap dictionary*re-run the recovery with -Obfuscate -ObfuscationDictionary '{0}'*" -f (Join-Path $C.Gap ('ObfuscationDictionary_{0}.json' -f $script:GapBase)))
+        Test-Path -Path $Result.OutputZip | Should -BeTrue
+    }
+
+    It 'merges with no warning when the recovery was seeded and <Case>' -ForEach @(
+        @{ Case = 'the gap found no resources'; GapIds = [ordered]@{}; RecIds = [ordered]@{ 'prod_recNew' = '/id/new' }; GapTags = [ordered]@{ 'prod_gapTag' = 'payments' } }
+        @{ Case = 'none of the ids of the gap was kept'; GapIds = [ordered]@{ 'prod_gapTok' = '/id/gap' }; RecIds = [ordered]@{}; GapTags = [ordered]@{ 'prod_gapTag' = 'payments' } }
+        @{ Case = 'the gap holds no masked token at all'; GapIds = [ordered]@{}; RecIds = [ordered]@{ 'prod_recNew' = '/id/new' }; GapTags = [ordered]@{} }
+    ) {
+        $C = New-Case
+        $RecTags = [ordered]@{ 'prod_recTag' = 'billing' }
+        foreach ($Token in $GapTags.Keys) { $RecTags[$Token] = $GapTags[$Token] }
+        $GapDict = [ordered]@{ GeneratedAt = '2026-01-01 00:00:00'; ResourceIdMap = $GapIds; TagMap = $GapTags }
+        $RecDict = [ordered]@{ GeneratedAt = '2026-01-02 00:00:00'; ResourceIdMap = $RecIds; TagMap = $RecTags }
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @() }) -Dictionary $GapDict
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) }) -Dictionary $RecDict
+
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue
+
+        @($Result.Warnings).Count | Should -Be 0
+        Test-Path -Path $Result.OutputZip | Should -BeTrue
+    }
+
     It 'leaves an existing output folder untouched when it stops' {
         $C = New-Case
         $GapDict = [ordered]@{ GeneratedAt = '2026-01-01 00:00:00'; ResourceIdMap = [ordered]@{ 'prod_gapTok' = '/id/gap' } }

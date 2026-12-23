@@ -236,6 +236,25 @@ function Merge-RecoveryData
         return , $InventoryTokens
     }
 
+    # -- The tokens of a parsed dictionary: the keys of all its maps.
+    function Get-DictionaryToken
+    {
+        param($Dictionary)
+
+        $Tokens = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($MapProp in $Dictionary.PSObject.Properties)
+        {
+            # Only object-valued properties are token maps; skip scalar metadata
+            # such as GeneratedAt.
+            if ($MapProp.Value -is [System.Management.Automation.PSCustomObject])
+            {
+                foreach ($TokenKey in $MapProp.Value.PSObject.Properties.Name) { if ($TokenKey) { [void]$Tokens.Add($TokenKey) } }
+            }
+        }
+        # The comma keeps PowerShell from unrolling the set into its items.
+        return , $Tokens
+    }
+
     # -- Verify an ObfuscationDictionary actually BELONGS to a given inventory.
     #    An obfuscated inventory holds per-resource tokens (prod_/nonprod_<guid>);
     #    each one is a KEY of one of the dictionary's maps (token -> real).
@@ -249,17 +268,7 @@ function Merge-RecoveryData
     {
         param([string]$DictionaryPath, [string]$InventoryPath)
 
-        $DictKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-        $Dict = Get-Content -LiteralPath $DictionaryPath -Raw | ConvertFrom-Json
-        foreach ($MapProp in $Dict.PSObject.Properties)
-        {
-            # Only object-valued properties are token maps; skip scalar metadata
-            # such as GeneratedAt.
-            if ($MapProp.Value -is [System.Management.Automation.PSCustomObject])
-            {
-                foreach ($TokenKey in $MapProp.Value.PSObject.Properties.Name) { [void]$DictKeys.Add($TokenKey) }
-            }
-        }
+        $DictKeys = Get-DictionaryToken -Dictionary (Get-Content -LiteralPath $DictionaryPath -Raw | ConvertFrom-Json)
 
         # Each distinct token in the inventory must be a key of one of the
         # dictionary's maps.
@@ -412,13 +421,24 @@ function Merge-RecoveryData
             $RecoveryDictCheck = Get-Content -LiteralPath $RecoveryDictionaryFile.FullName -Raw | ConvertFrom-Json
             # Drop the $null that an empty or missing map yields, so an empty
             # ResourceIdMap (a run that found no resources) counts as 0 keys and
-            # the check below is skipped instead of stopping a merge that no
-            # re-run could ever get past.
+            # does not stop the merge: no resource can carry two tokens then, and
+            # a gap without resources would stop it again after every re-run.
             $GapIdKeys = @($GapDictCheck.ResourceIdMap.PSObject.Properties.Name | Where-Object { $_ })
             $RecoveryIdKeys = @($RecoveryDictCheck.ResourceIdMap.PSObject.Properties.Name | Where-Object { $_ })
             if (@($GapIdKeys).Count -gt 0 -and @($RecoveryIdKeys).Count -gt 0)
             {
                 $SharedIdKeyCount = @($RecoveryIdKeys | Where-Object { $_ -in $GapIdKeys }).Count
+            }
+            else
+            {
+                # Compared over all the maps instead: a seeded run writes the gap's name,
+                # tag and free-text tokens again. A gap with no token at all has nothing a
+                # recovery could give a second one.
+                $GapTokens = Get-DictionaryToken -Dictionary $GapDictCheck
+                if ($GapTokens.Count -gt 0 -and -not $GapTokens.Overlaps((Get-DictionaryToken -Dictionary $RecoveryDictCheck)))
+                {
+                    Add-MergeWarning ("the recovery bundle's dictionary '{0}' and the gap bundle's dictionary '{1}' share no masked token, and at least one of them holds no resource id (its run found no resources). The recovery run was probably not seeded with the gap dictionary. The merge goes on, since no resource id can carry two tokens here, but a subscription, a resource group or a tag value can. To give each one token, re-run the recovery with -Obfuscate -ObfuscationDictionary '{2}' into a new folder (the default when -OutputDirectory is not set; a reused folder still holds the old files), then run this merge again with -RecoveryBundlePath pointing at it." -f $RecoveryDictionaryFile.Name, $GapDictionaryFile.Name, $GapDictionaryFile.FullName)
+                }
             }
         }
         catch
