@@ -59,6 +59,13 @@ BeforeAll {
         }, $true) | Select-Object -First 1
     if ($null -eq $LoginFn) { throw 'LoginSession was not found in ResourceInventory.ps1. Has it been renamed or removed?' }
     $script:LoginFunctionText = $LoginFn.Extent.Text
+    # LoginSession sorts the tenant list with Get-RdaSortCulture, a top-level function of the same script.
+    $SortFn = $Ast.FindAll({
+            param($Node)
+            $Node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $Node.Name -eq 'Get-RdaSortCulture'
+        }, $true) | Select-Object -First 1
+    if ($null -eq $SortFn) { throw 'Get-RdaSortCulture was not found in ResourceInventory.ps1. Has it been renamed or removed?' }
+    $script:SortCultureFunctionText = $SortFn.Extent.Text
 
     $script:TenantA = [guid]::NewGuid().ToString()
     $script:TenantB = [guid]::NewGuid().ToString()
@@ -80,6 +87,7 @@ AfterAll {
 Describe 'LoginSession on a direct run' {
 
     BeforeAll {
+        . ([scriptblock]::Create($script:SortCultureFunctionText))
         . ([scriptblock]::Create($script:LoginFunctionText))
 
         # The Azure CLI must not be used at all.
@@ -503,6 +511,8 @@ $ErrorActionPreference = 'SilentlyContinue'
 . (Join-Path $Root 'Functions/Common.Functions.ps1')
 $Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'ResourceInventory.ps1'), [ref]$null, [ref]$null)
 $Fn = $Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $N.Name -eq 'LoginSession' }, $true) | Select-Object -First 1
+$Sort = $Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $N.Name -eq 'Get-RdaSortCulture' }, $true) | Select-Object -First 1
+. ([scriptblock]::Create($Sort.Extent.Text))
 . ([scriptblock]::Create($Fn.Extent.Text))
 
 # Simulated sign-in state. A sign-in "succeeds" but never yields a token,
