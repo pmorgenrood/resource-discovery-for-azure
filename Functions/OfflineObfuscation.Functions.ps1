@@ -426,6 +426,29 @@ function Test-RdaReportMasked
     return $false
 }
 
+# The resource names in a full id, given as its parts (the id split at '/'). After each
+# 'providers' come the namespace and the type (Azure's words), then the name, then a child
+# type and its name, and so on.
+# The last part of an id that ends in 'providers/microsoft.security/pricings/<plan>' is left
+# out: it is a Defender plan, which Azure names (VirtualMachines, StorageAccounts and others:
+# https://learn.microsoft.com/en-us/rest/api/defenderforcloud/pricings/list), and a masked id
+# of a VM or a storage account holds the same word as its type. A resource of that name is
+# still returned from its own id, and so is each name of an id that goes on after the plan.
+function Get-RdaIdNamePart
+{
+    param([string[]]$Parts)
+
+    $Providers = -1
+    for ($i = 3; $i -lt $Parts.Count; $i++)
+    {
+        if ($Parts[$i] -ieq 'providers') { $Providers = $i; continue }
+        $Place = $i - $Providers
+        if ($Providers -lt 0 -or $Place -lt 3 -or ($Place % 2) -ne 1 -or $Parts[$i] -eq '$system') { continue }
+        if ($Place -eq 3 -and $i -eq ($Parts.Count - 1) -and $Parts[$i - 2] -ieq 'microsoft.security' -and $Parts[$i - 1] -ieq 'pricings') { continue }
+        $Parts[$i]
+    }
+}
+
 # The real values a masked report must not hold, from the run's dictionaries (each
 # real id's subscription, group and name parts, subscription and group names, tag
 # values and free text) and from $ExtraValue (the plain values the field rules
@@ -446,14 +469,7 @@ function Get-RdaRealValueSet
             & $Add $Id
             & $Add $Parts[2]
             if ($Parts.Count -gt 4 -and $Parts[3] -ieq 'resourcegroups') { & $Add $Parts[4] }
-            # After each 'providers' come the namespace and the type (Azure's words),
-            # then the name, then a child type and its name, and so on.
-            $Providers = -1
-            for ($i = 3; $i -lt $Parts.Count; $i++)
-            {
-                if ($Parts[$i] -ieq 'providers') { $Providers = $i; continue }
-                if ($Providers -ge 0 -and ($i - $Providers) -ge 3 -and (($i - $Providers) % 2) -eq 1 -and $Parts[$i] -ne '$system') { & $Add $Parts[$i] }
-            }
+            foreach ($Name in @(Get-RdaIdNamePart -Parts $Parts)) { & $Add $Name }
         }
     }
     foreach ($Map in @($Global:ObfuscationSubscriptionTokens, $Global:ObfuscationResourceGroupTokens))
@@ -478,12 +494,7 @@ function Get-RdaRealValueSet
         {
             & $Add $Parts[2]
             if ($Parts.Count -gt 4 -and $Parts[3] -ieq 'resourcegroups') { & $Add $Parts[4] }
-            $Providers = -1
-            for ($i = 3; $i -lt $Parts.Count; $i++)
-            {
-                if ($Parts[$i] -ieq 'providers') { $Providers = $i; continue }
-                if ($Providers -ge 0 -and ($i - $Providers) -ge 3 -and (($i - $Providers) % 2) -eq 1 -and $Parts[$i] -ne '$system') { & $Add $Parts[$i] }
-            }
+            foreach ($Name in @(Get-RdaIdNamePart -Parts $Parts)) { & $Add $Name }
         }
     }
     return $Set

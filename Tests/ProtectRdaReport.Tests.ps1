@@ -350,6 +350,65 @@ Describe 'The masked-field check, the real values and the exempt words' {
         $Set.Contains('serverfarms') | Should -BeFalse
     }
 
+    It 'takes the name of a Defender plan as Azure''s word, not a real value, from <Source> with the id <Case>' -ForEach @(
+        foreach ($Source in 'the ids of the run', 'a value of the report')
+        {
+            @{ Source = $Source; Case = 'as Azure writes it'; Plan = 'providers/Microsoft.Security/pricings/VirtualMachines' }
+            @{ Source = $Source; Case = 'in lower case'; Plan = 'providers/microsoft.security/pricings/virtualmachines' }
+            @{ Source = $Source; Case = 'in upper case'; Plan = 'PROVIDERS/MICROSOFT.SECURITY/PRICINGS/VIRTUALMACHINES' }
+        }
+    ) {
+        $Sub = '/subscriptions/33333333-3333-3333-3333-333333333333'
+        # The plan of the subscription, and the plan of one VM (an id with two 'providers').
+        $Ids = @("$Sub/$Plan", "$Sub/resourcegroups/rg-far-01/providers/microsoft.compute/virtualmachines/vm-far-01/$Plan")
+        foreach ($Map in 'ResourceIdDictionary', 'ResourceNameDictionary', 'ResourceSubscriptionDictionary', 'ResourceResourceGroupDictionary', 'ObfuscationSubscriptionTokens', 'ObfuscationResourceGroupTokens', 'TagValueDictionary', 'FreeTextDictionary') { Set-Variable -Name $Map -Scope Global -Value $null }
+        try
+        {
+            if ($Source -eq 'a value of the report') { $Set = Get-RdaRealValueSet -ExtraValue $Ids }
+            else
+            {
+                $Global:ResourceIdDictionary = @{ $Ids[0] = 't0'; $Ids[1] = 't1' }
+                $Global:ResourceNameDictionary = @{ $Ids[0] = 't2'; $Ids[1] = 't3' }
+                $Set = Get-RdaRealValueSet
+            }
+            foreach ($V in '33333333-3333-3333-3333-333333333333', 'rg-far-01', 'vm-far-01') { @($Set) -contains $V | Should -BeTrue -Because $V }
+            @($Set) -contains 'VirtualMachines' | Should -BeFalse -Because 'Azure names the plan'
+        }
+        finally { $Global:ResourceIdDictionary = $null; $Global:ResourceNameDictionary = $null }
+    }
+
+    It 'takes the word VirtualMachines as a real value from <Source> when it is <Case>, beside an id of that Defender plan' -ForEach @(
+        foreach ($Source in 'the ids of the run', 'a value of the report')
+        {
+            @{ Source = $Source; Case = 'the name of a VM'; Id = 'resourcegroups/rg-far-01/providers/microsoft.compute/virtualmachines/VirtualMachines'; Name = @() }
+            @{ Source = $Source; Case = 'the name of a resource of another Microsoft.Security type'; Id = 'resourcegroups/rg-far-01/providers/microsoft.security/automations/VirtualMachines'; Name = @() }
+            @{ Source = $Source; Case = 'followed by more parts in the id'; Id = 'providers/Microsoft.Security/pricings/VirtualMachines/securityOperators/operator-far-01'; Name = @('operator-far-01') }
+        }
+    ) {
+        $Sub = '/subscriptions/33333333-3333-3333-3333-333333333333'
+        $Ids = @("$Sub/providers/Microsoft.Security/pricings/VirtualMachines", "$Sub/$Id")
+        foreach ($Map in 'ResourceIdDictionary', 'ResourceNameDictionary', 'ResourceSubscriptionDictionary', 'ResourceResourceGroupDictionary', 'ObfuscationSubscriptionTokens', 'ObfuscationResourceGroupTokens', 'TagValueDictionary', 'FreeTextDictionary') { Set-Variable -Name $Map -Scope Global -Value $null }
+        try
+        {
+            if ($Source -eq 'a value of the report') { $Set = Get-RdaRealValueSet -ExtraValue $Ids }
+            else { $Global:ResourceIdDictionary = @{ $Ids[0] = 't0'; $Ids[1] = 't1' }; $Set = Get-RdaRealValueSet }
+            foreach ($V in @('VirtualMachines') + $Name) { @($Set) -contains $V | Should -BeTrue -Because $V }
+        }
+        finally { $Global:ResourceIdDictionary = $null }
+    }
+
+    It 'finds a VM''s name of letters only that is left in a masked file (<Name>), beside an id of a Defender plan' -ForEach @(
+        @{ Name = 'paymentsgateway'; Text = '"Name","paymentsgateway"' }
+        @{ Name = 'storageaccounts'; Text = '"Name","StorageAccounts"' }
+    ) {
+        foreach ($Map in 'ResourceIdDictionary', 'ResourceNameDictionary', 'ResourceSubscriptionDictionary', 'ResourceResourceGroupDictionary', 'ObfuscationSubscriptionTokens', 'ObfuscationResourceGroupTokens', 'TagValueDictionary', 'FreeTextDictionary') { Set-Variable -Name $Map -Scope Global -Value $null }
+        $Sub = '/subscriptions/33333333-3333-3333-3333-333333333333'
+        $File = Join-Path $TestDrive "$Name.csv"
+        Set-Content -LiteralPath $File -Value $Text -NoNewline
+        $Real = Get-RdaRealValueSet -ExtraValue @("$Sub/providers/Microsoft.Security/pricings/StorageAccounts", "$Sub/resourcegroups/rg-far-01/providers/microsoft.compute/virtualmachines/$Name")
+        @(Test-RdaMaskedOutputLeak -Path $File -RealValue $Real).Count | Should -Be 1
+    }
+
     It 'takes no value of a list a rule masks inside (a cloud service''s Roles) as an Azure word' {
         $Exempt = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
         $Rows = @{ CloudServices = @(@{ ID = 'x'; Name = 'n'; Location = 'eastus'; Roles = @(@{ RoleName = 'contoso-api-web'; SkuName = 'standard_d2' }) }) }
@@ -2733,6 +2792,40 @@ Describe 'Protect-RdaReport.ps1 masks what a plain report holds only in part as 
     It 'labels the page of a report over several subscriptions with their count, as the run does' {
         $M = & $script:Masked (& $script:Change @{ 'ResourcesReport_*.html' = { param($T) $T -replace '<b>Subscription:</b> [^<]+', '<b>Subscription:</b> 2 subscriptions (consolidated)' } })
         $M.Members[@($M.Members.Keys | Where-Object { $_ -like '*.html' })[0]] | Should -Match '2 subscriptions \(consolidated\)'
+    }
+
+    It 'masks a report whose bill has rows of the Defender plans VirtualMachines and StorageAccounts beside a VM and a storage account, with the ids <Case>' -ForEach @(
+        @{ Case = 'as Azure writes them'; Type = 'providers/Microsoft.Security/pricings'; Plans = @('VirtualMachines', 'StorageAccounts') }
+        @{ Case = 'in lower case'; Type = 'providers/microsoft.security/pricings'; Plans = @('virtualmachines', 'storageaccounts') }
+        @{ Case = 'in upper case'; Type = 'providers/MICROSOFT.SECURITY/PRICINGS'; Plans = @('VIRTUALMACHINES', 'STORAGEACCOUNTS') }
+    ) {
+        $Sub = '12345678-1234-1234-1234-123456789012'
+        $PlanIds = @($Plans | ForEach-Object { "/subscriptions/$Sub/$Type/$_" })
+        # Each plan row is the VM's usage row with the plan's id in both places the row holds its id.
+        $AddRows = {
+            param($T)
+            $Lines = @($T.TrimEnd() -split "`r?`n")
+            $OfVm = @($Lines | Where-Object { $_ -match '(?i)/virtualmachines/vm-demo"' })[0]
+            $New = @($PlanIds | ForEach-Object { [regex]::Replace($OfVm, '(?i)/subscriptions/[^"]+/virtualmachines/vm-demo(?=")', $_) })
+            (($Lines + $New) -join "`r`n") + "`r`n"
+        }.GetNewClosure()
+        $Zip = & $script:Change @{ 'Consumption_*.csv' = $AddRows }
+        $PlainRows = @((script:Read-Zip $Zip).GetEnumerator() | Where-Object { $_.Key -like 'Consumption_*' } | ForEach-Object { $_.Value | ConvertFrom-Csv })
+        @($PlainRows | Select-Object -Last 2 | ForEach-Object { $_.ResourceId }) | Should -BeExactly $PlanIds -Because 'the plain bill holds the two plan rows'
+        $M = & $script:Masked $Zip
+        $Text = $M.Members[@($M.Members.Keys | Where-Object { $_ -like 'Consumption_*' })[0]]
+        $Rows = @($Text | ConvertFrom-Csv | Select-Object -Last 2)
+        $Token = (Get-RdaTokenPattern).TrimStart('^').TrimEnd('$')
+        for ($i = 0; $i -lt 2; $i++)
+        {
+            $Rows[$i].ResourceId | Should -MatchExactly ('^/subscriptions/{0}/{1}/{0}$' -f $Token, [regex]::Escape($Type)) -Because 'the subscription and the plan are tokens'
+            (ConvertFrom-RdaJsonText -Text $Rows[$i].InstanceData)['Microsoft.Resources']['ResourceUri'] | Should -BeExactly $Rows[$i].ResourceId
+            $M.Dict.ResourceIdMap[$Rows[$i].ResourceId] | Should -BeExactly $PlanIds[$i]
+        }
+        foreach ($Member in $M.Members.Values) { $Member.Contains($Sub) | Should -BeFalse -Because 'the subscription id is a real value' }
+        # The masked inventory holds the two words as Azure's type words, where the scan reads them.
+        $Inventory = $M.Members[@($M.Members.Keys | Where-Object { $_ -like 'Inventory_*' })[0]]
+        foreach ($Word in 'microsoft.compute/virtualmachines/', 'microsoft.storage/storageaccounts/') { $Inventory.Contains($Word) | Should -BeTrue -Because $Word }
     }
 
     It 'refuses a report whose logs, page or consumption hold text a run does not write there' {
