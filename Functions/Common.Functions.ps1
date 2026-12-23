@@ -4800,10 +4800,13 @@ function Global:Test-RdaBoundedTimeout
 # when no exception in the
 # chain carries a code, and only as the English words listed below: on another
 # language a failure with no code reads as an ordinary error.
-# An HTTP status is read from StatusCode, Response.StatusCode, and an int Status
+# An HTTP status is read from StatusCode, Response.StatusCode, an int Status
 # from 100 to 599 (Azure.RequestFailedException.Status: "Gets the HTTP status code of
 # the response. Returns 0 if response was not received",
-# https://learn.microsoft.com/en-us/dotnet/api/azure.requestfailedexception.status);
+# https://learn.microsoft.com/en-us/dotnet/api/azure.requestfailedexception.status),
+# and Data['RdaHttpStatus'], where New-ConsumptionHttpException keeps the status
+# of an answer on every PowerShell (on PowerShell 7.0 HttpRequestException has
+# no StatusCode);
 # a TimeoutException or an OperationCanceledException (a TaskCanceledException is
 # one) anywhere in the chain counts as a lost network, whatever raised it: the
 # HTTP client cancels a request that got no answer in time with one, on .NET Core
@@ -4833,6 +4836,7 @@ function Global:Test-RdaNetworkFailure
         # An int only: WebException.Status, for one, is an enum with another meaning.
         if ($null -ne $Props['Status'] -and $Ex.Status -is [int] -and $Ex.Status -ge 100 -and $Ex.Status -le 599) { $Statuses += , $Ex.Status }
         if ($null -ne $Props['Response'] -and $null -ne $Ex.Response -and $null -ne $Ex.Response.PSObject.Properties['StatusCode']) { $Statuses += , $Ex.Response.StatusCode }
+        if ($Ex -is [System.Exception] -and $null -ne $Ex.Data -and $Ex.Data.Contains('RdaHttpStatus')) { $Statuses += , $Ex.Data['RdaHttpStatus'] }
         foreach ($Status in $Statuses)
         {
             if ($null -eq $Status) { continue }

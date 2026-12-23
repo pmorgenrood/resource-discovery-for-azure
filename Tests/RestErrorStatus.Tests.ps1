@@ -24,6 +24,11 @@
 # of a failed usage page (Get-RdaErrorFacts, which reads StatusCode) name the
 # status the same way.
 #
+# Test-RdaNetworkFailure reads that status too. An answer of Azure whose text
+# holds a network phrase ("connection reset", "connection refused") is an
+# answer, not a lost network: the call is not held for the network wait
+# (Wait-RdaNetworkRecovery).
+#
 # The seam: a stand-in Invoke-AzRestMethod (a function, so
 # Invoke-RdaBoundedCommand runs it in this runspace), and mocks of Start-Sleep
 # and Wait-RdaNetworkRecovery. No network, no Azure.
@@ -191,6 +196,45 @@ Describe 'REST errors keep their HTTP status on every PowerShell' {
             $Verdict = Get-ConsumptionCheckVerdict -Probe $Probe
             $Verdict.Outcome | Should -Be $Outcome
             $Verdict.Detail | Should -Be ('query failed (HTTP {0}, {1} attempt(s)): StandInCode: stand-in answer' -f $Status, $Calls)
+        }
+    }
+
+    Describe 'An answer of Azure whose text names a network failure (Test-RdaNetworkFailure)' {
+        BeforeAll {
+            $script:Window = Get-ConsumptionWindow -Now ([datetime]'2026-10-26T10:00:00')
+        }
+
+        It 'is no network failure when the status <Status> is kept in Data only, as on PowerShell 7.0' -ForEach @(
+            @{ Status = 403; Text = 'Connection refused for this client by policy.' }
+            @{ Status = 503; Text = 'The backend connection was reset. Please retry.' }
+        ) {
+            $Ex = [System.Net.Http.HttpRequestException]::new($Text)
+            $Ex.Data['RdaHttpStatus'] = $Status
+            Test-RdaNetworkFailure -Exception $Ex | Should -BeFalse
+            Test-RdaNetworkFailure -Exception ([System.Exception]::new('outer', $Ex)) | Should -BeFalse
+        }
+
+        It 'reads the text as a network failure when Data holds no status, or a status of 0' {
+            $Ex = [System.Net.Http.HttpRequestException]::new('The backend connection was reset. Please retry.')
+            Test-RdaNetworkFailure -Exception $Ex | Should -BeTrue
+            $Ex.Data['RdaHttpStatus'] = 0
+            Test-RdaNetworkFailure -Exception $Ex | Should -BeTrue
+        }
+
+        It 'after a <Status> that says "<Text>", the usage page asks <Calls> time(s) with <Said>, ends <Outcome> and does not wait for the network' -ForEach @(
+            @{ Status = 403; Calls = 1; Waits = @(); Said = 'no wait'; Outcome = 'Denied'; Text = 'Connection refused for this client by policy.' }
+            @{ Status = 503; Calls = 4; Waits = @(2, 4, 8); Said = 'waits of 2, 4 and 8 s'; Outcome = 'Error'; Text = 'The backend connection was reset. Please retry.' }
+        ) {
+            $script:RestStatus = $Status
+            $script:RestContent = '{"error":{"code":"StandInCode","message":"' + $Text + '"}}'
+            $Probe = Invoke-ConsumptionValueProbe -SubscriptionId 'sub-a' -Window $script:Window
+            $Probe.Attempts | Should -Be $Calls
+            $script:RestCalls | Should -Be $Calls
+            ($script:Slept -join ',') | Should -Be ($Waits -join ',')
+            Should -Invoke Wait-RdaNetworkRecovery -Times 0 -Exactly
+            $Verdict = Get-ConsumptionCheckVerdict -Probe $Probe
+            $Verdict.Outcome | Should -Be $Outcome
+            $Verdict.Detail | Should -Be ('query failed (HTTP {0}, {1} attempt(s)): StandInCode: {2}' -f $Status, $Calls, $Text)
         }
     }
 }
