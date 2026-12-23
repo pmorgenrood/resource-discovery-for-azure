@@ -368,6 +368,12 @@ per-subscription ZIPs into **one** outer ZIP shaped exactly like a normal
 multi-subscription run — so the ingestion server consumes it the same way, just
 with the chosen dimensions un-masked.
 
+A zip in a folder is its report when it is named `ResourcesReport_*`, or when the
+dictionary of its own run is beside it: a run with `-ReportName` writes
+`<ReportName>_<stamp>.zip` and `ObfuscationDictionary_<ReportName>_<stamp>.json`. A
+`*_revealed.zip` is never a report. So the folder `Protect-RdaReport.ps1` writes for a
+report made with `-ReportName` is revealed with `./Reveal.ps1 -InventoryRoot <OutputDirectory>`.
+
 ```powershell
 # Reveal Subscription name + Resource Group across every sub into one outer zip
 ./Reveal.ps1

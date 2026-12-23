@@ -1,4 +1,4 @@
-#requires -Version 7.0
+#requires -Version 7.2
 param(
     $Subscriptions,
     $Resources, # The massive list of raw discovered infrastructure items (VMs, Disks, DBs)

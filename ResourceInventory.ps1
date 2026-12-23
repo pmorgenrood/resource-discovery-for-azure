@@ -43,12 +43,28 @@ param ($TenantID,
     # of every earlier parameter stays as it was.
     [string[]]$MetricsBatchPerCallSubscriptionIds)
 
-# PowerShell 7 on every platform, checked first, before any module or sign-in
-# step can stop the run with other advice.
-if ($PSVersionTable.PSVersion.Major -lt 7)
+# PowerShell 7.2 or later on every platform, checked first, before any module
+# or sign-in step can stop the run with other advice: the Az modules this tool
+# needs do not load on PowerShell 7.0 or 7.1. The same check, word for word, is
+# in Run-AllSubscriptions.ps1. Only syntax Windows PowerShell 5.1 reads, and no
+# #Requires line in this script: PowerShell applies one before any line runs,
+# so this message, with the command that upgrades PowerShell, would not print.
+if ($PSVersionTable.PSVersion.Major -lt 7 -or ($PSVersionTable.PSVersion.Major -eq 7 -and $PSVersionTable.PSVersion.Minor -lt 2))
 {
-    Write-Host "You must use PowerShell 7 to run the inventory script." -ForegroundColor Red
-    Write-Host "https://learn.microsoft.com/en-us/powershell/scripting/install/installing-powershell" -ForegroundColor Yellow
+    Write-Host ('ERROR: This tool needs PowerShell 7.2 or later. This is PowerShell {0}. The run stopped before creating or writing any file (exit 1).' -f $PSVersionTable.PSVersion) -ForegroundColor Red
+    if ($PSVersionTable.Platform -ne 'Unix')
+    {
+        if ($PSVersionTable.PSVersion.Major -lt 7) { Write-Host '  Install PowerShell 7 (it installs next to Windows PowerShell): winget install --id Microsoft.PowerShell --source winget' -ForegroundColor Yellow }
+        else { Write-Host '  Upgrade it: winget upgrade --id Microsoft.PowerShell' -ForegroundColor Yellow }
+    }
+    elseif ([string]$PSVersionTable.OS -like 'Darwin*') { Write-Host '  Upgrade it: brew update && brew upgrade powershell' -ForegroundColor Yellow }
+    else
+    {
+        Write-Host '  Upgrade it on Ubuntu or Debian: sudo apt-get update && sudo apt-get install -y powershell' -ForegroundColor Yellow
+        Write-Host '  Upgrade it on Red Hat Enterprise Linux: sudo dnf upgrade -y powershell' -ForegroundColor Yellow
+    }
+    Write-Host '  Other ways to install it: https://learn.microsoft.com/powershell/scripting/install/installing-powershell' -ForegroundColor Yellow
+    Write-Host '  Then open the new PowerShell (pwsh) and run the same command again.' -ForegroundColor Yellow
     exit 1
 }
 
@@ -1020,7 +1036,7 @@ Function RunInventorySetup()
                 $Global:PlatformOS = 'PowerShell Desktop'
             }
 
-            # PowerShell 7 is checked at the top of the script.
+            # PowerShell 7.2 or later is checked at the top of the script.
             Write-Log -Message ("PowerShell Version {0}" -f $PSVersionTable.PSVersion.Major) -Severity 'Info'
         }
 

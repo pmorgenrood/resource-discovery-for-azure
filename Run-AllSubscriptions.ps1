@@ -129,8 +129,8 @@ param (
     [string]$SubscriptionID,
 
     # Run only the checks a run makes before it collects, then stop: PowerShell
-    # 7 and the Az modules (with the same install offers), the Az.Accounts
-    # version, that Az.Accounts loads, the sign-in, that the tenant lists the
+    # 7.2 or later and the Az modules (with the same install offers), the
+    # Az.Accounts version, that Az.Accounts loads, the sign-in, that the tenant lists the
     # subscriptions (with -SubscriptionID: that one, and that it is Enabled
     # unless -IncludeDisabled), that no other run holds the tenant's run lock
     # and that the run could start from its resume state, and that the
@@ -139,7 +139,7 @@ param (
     # (when the count can be made), about how many Azure Monitor requests the
     # run would send (no line with -SkipMetrics), before 'Every check passed'.
     # Exits 0 after 'Every check passed', or 1 naming the
-    # check that failed (a setup check, PowerShell 7 to the Az.Accounts load,
+    # check that failed (a setup check, PowerShell 7.2 to the Az.Accounts load,
     # stops with its own message, as in a run). It writes no report, zip,
     # transcript, resume state or run lock, and creates nothing in the
     # inventory folder. After -SubscriptionID, so the positions of the
@@ -248,7 +248,7 @@ if ($PSDefaultParameterValues -is [System.Collections.IDictionary])
 
 # ---------------------------------------------------------------------------
 # PowerShell 7 bootstrap. This MUST run before the dot-source below: the helper
-# files this script loads declare "#requires -Version 7.0", which Windows
+# files this script loads declare "#requires -Version 7.2", which Windows
 # PowerShell 5.1 cannot load. Rather than fail with a blunt version error, this
 # block (written in the 5.1 + 7 common language subset, so 5.1 reaches it
 # instead of choking at parse time) re-launches the run under PowerShell 7,
@@ -306,7 +306,7 @@ if ($PSVersionTable.PSVersion.Major -lt 7)
         exit 1
     }
 
-    Write-Host ("Detected Windows PowerShell {0}. This tool requires PowerShell 7." -f $PSVersionTable.PSVersion) -ForegroundColor Yellow
+    Write-Host ("Detected Windows PowerShell {0}. This tool requires PowerShell 7.2 or later." -f $PSVersionTable.PSVersion) -ForegroundColor Yellow
 
     $PwshPath = $null
     $PwshCommand = Get-Command pwsh -ErrorAction SilentlyContinue
@@ -424,6 +424,33 @@ if ($PSVersionTable.PSVersion.Major -lt 7)
     Write-Host ("Re-launching under PowerShell 7: {0}" -f $PwshPath) -ForegroundColor Cyan
     & $PwshPath -NoLogo -NoProfile -File $PSCommandPath @ForwardArgs
     exit $LASTEXITCODE
+}
+
+# PowerShell 7.2 or later: the Az modules this tool needs do not load on
+# PowerShell 7.0 or 7.1. Checked here, before the helper files load (their
+# #Requires line would stop the run with PowerShell's own message, which gives
+# no upgrade command). The same check, word for word, is at the top of
+# ResourceInventory.ps1. This script has no #Requires line: PowerShell applies
+# one before any line runs, so neither this message nor the Windows PowerShell
+# 5.1 re-launch above could run. Windows PowerShell 5.1 syntax, like the block
+# above.
+if ($PSVersionTable.PSVersion.Major -lt 7 -or ($PSVersionTable.PSVersion.Major -eq 7 -and $PSVersionTable.PSVersion.Minor -lt 2))
+{
+    Write-Host ('ERROR: This tool needs PowerShell 7.2 or later. This is PowerShell {0}. The run stopped before creating or writing any file (exit 1).' -f $PSVersionTable.PSVersion) -ForegroundColor Red
+    if ($PSVersionTable.Platform -ne 'Unix')
+    {
+        if ($PSVersionTable.PSVersion.Major -lt 7) { Write-Host '  Install PowerShell 7 (it installs next to Windows PowerShell): winget install --id Microsoft.PowerShell --source winget' -ForegroundColor Yellow }
+        else { Write-Host '  Upgrade it: winget upgrade --id Microsoft.PowerShell' -ForegroundColor Yellow }
+    }
+    elseif ([string]$PSVersionTable.OS -like 'Darwin*') { Write-Host '  Upgrade it: brew update && brew upgrade powershell' -ForegroundColor Yellow }
+    else
+    {
+        Write-Host '  Upgrade it on Ubuntu or Debian: sudo apt-get update && sudo apt-get install -y powershell' -ForegroundColor Yellow
+        Write-Host '  Upgrade it on Red Hat Enterprise Linux: sudo dnf upgrade -y powershell' -ForegroundColor Yellow
+    }
+    Write-Host '  Other ways to install it: https://learn.microsoft.com/powershell/scripting/install/installing-powershell' -ForegroundColor Yellow
+    Write-Host '  Then open the new PowerShell (pwsh) and run the same command again.' -ForegroundColor Yellow
+    exit 1
 }
 
 # ---------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 7.2
 # =============================================================================
 # OfflineObfuscation.Functions.ps1
 #
@@ -1817,7 +1817,11 @@ function ConvertFrom-RdaRunSummaryText
 #   MetricFields     the keys a metric record can have (Extension/Metrics.ps1);
 #   ConsumptionColumns  the Consumption CSV header, in order (the Select-Object of
 #                    the consumption loop in ResourceInventory.ps1);
-#   InstanceInfo     the additionalInfo keys of the InstanceData column (the same loop).
+#   InstanceInfo     the additionalInfo keys of the InstanceData column (the same loop);
+#   FixedLists       collector name -> field -> the keys of the records of a list the
+#                    collector builds with +=, in its order, each with the words its value
+#                    is read through ($null: a whole number), for a list that holds
+#                    fixed words and whole numbers only (a Fabric capacity's AirflowJobs).
 function Get-RdaReportShape
 {
     param([Parameter(Mandatory = $true)][string]$RepoRoot)
@@ -1829,6 +1833,7 @@ function Get-RdaReportShape
     $Sections = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::Ordinal)
     $Raw = @{}
     $Nested = @{}
+    $FixedLists = @{}
     foreach ($File in Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'Services') -Recurse -Filter '*.ps1' -File)
     {
         $Ast = [System.Management.Automation.Language.Parser]::ParseFile($File.FullName, [ref]$null, [ref]$null)
@@ -1859,6 +1864,36 @@ function Get-RdaReportShape
             $Keys = @($Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.AssignmentStatementAst] -and $N.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $N.Left.VariablePath.UserPath -ieq $Var }, $true) | ForEach-Object { $_.Right.FindAll({ param($N) $N -is [System.Management.Automation.Language.HashtableAst] }, $false) } | ForEach-Object { $_.KeyValuePairs } | ForEach-Object { $_.Item1.Extent.Text.Trim("'", '"') })
             $Nested[$File.BaseName][$Into] = [System.Collections.Generic.HashSet[string]]::new([string[]]$Keys, [System.StringComparer]::Ordinal)
         }
+        # The records a field holds in a list the collector builds with += ('Jobs' = @($Jobs), each
+        # record added by $Jobs += [ordered]@{...}): that field's nested keys are those hashtables'
+        # keys, kept in their order. Each key's words are the text constants of a variable its value
+        # is read through, when the collector sets that variable to constants only
+        # ($Words = @('Small', 'Large')); a key read through no such variable holds a whole number.
+        $FixedLists[$File.BaseName] = @{}
+        $IsVar = { param($N, [string]$Name) $N -is [System.Management.Automation.Language.AssignmentStatementAst] -and $N.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $N.Left.VariablePath.UserPath -ieq $Name }
+        foreach ($Pair in @($Records | ForEach-Object { $_.KeyValuePairs }))
+        {
+            if ($Pair.Item2.Extent.Text -notmatch '^@\(\$(\w+)\)\z') { continue }
+            $ListVar = $Matches[1]
+            $Tables = @($Ast.FindAll({ param($N) (& $IsVar $N $ListVar) -and $N.Operator -eq [System.Management.Automation.Language.TokenKind]::PlusEquals }, $true) | ForEach-Object { $_.Right.FindAll({ param($N) $N -is [System.Management.Automation.Language.HashtableAst] }, $false) })
+            if ($Tables.Count -eq 0) { continue }
+            $Keys = [ordered]@{}
+            foreach ($KV in @($Tables | ForEach-Object { $_.KeyValuePairs }))
+            {
+                $Words = $null
+                foreach ($Ref in @($KV.Item2.FindAll({ param($N) $N -is [System.Management.Automation.Language.VariableExpressionAst] }, $true)))
+                {
+                    $Sets = @($Ast.FindAll({ param($N) & $IsVar $N $Ref.VariablePath.UserPath }, $true))
+                    # Set somewhere (a loop variable or a parameter is not), and never from a variable or a command.
+                    $Constant = $Sets.Count -gt 0 -and @($Sets | Where-Object { @($_.Right.FindAll({ param($N) $N -is [System.Management.Automation.Language.VariableExpressionAst] -or $N -is [System.Management.Automation.Language.CommandAst] }, $true)).Count -gt 0 }).Count -eq 0
+                    if ($Constant) { $Words = [string[]]@($Sets | ForEach-Object { $_.Right.FindAll({ param($N) $N -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) } | ForEach-Object { $_.Value }) }
+                }
+                $Keys[$KV.Item1.Extent.Text.Trim("'", '"')] = $Words
+            }
+            $Field = $Pair.Item1.Extent.Text.Trim("'", '"')
+            $Nested[$File.BaseName][$Field] = [System.Collections.Generic.HashSet[string]]::new([string[]]@($Keys.Keys), [System.StringComparer]::Ordinal)
+            $FixedLists[$File.BaseName][$Field] = $Keys
+        }
     }
     # The metric record is built inside a script block the parallel workers run, which the
     # parser reads as text, so its keys are read from the text: the one hashtable with MetricTotalCount.
@@ -1875,6 +1910,7 @@ function Get-RdaReportShape
     return [pscustomobject]@{
         Sections           = $Sections
         Nested             = $Nested
+        FixedLists         = $FixedLists
         Raw                = $Raw
         MetricFields       = [System.Collections.Generic.HashSet[string]]::new([string[]]$MetricKeys, [System.StringComparer]::Ordinal)
         ConsumptionColumns = [string[]]$Columns
@@ -1938,6 +1974,23 @@ function Get-RdaUnknownInventoryShape
                         # A record only where the collector adds records, holding only their keys and plain values.
                         if ($null -eq $Allowed -or $Inner -isnot [hashtable] -or @($Inner.Keys | Where-Object { -not $Allowed.Contains($_) }).Count -gt 0 -or @($Inner.Values | Where-Object { $_ -is [hashtable] -or $_ -is [array] }).Count -gt 0) { return ('a nested field the {0} collector does not write' -f $Section) }
                     }
+                    # A list of fixed words and whole numbers (FixedLists): each value is null, one of the
+                    # words its key is read through (case for case), or, for a key with no words, a whole
+                    # number 0 or more. Nothing in it is then a real value, as nothing in it is masked.
+                    $Fixed = $Shape.FixedLists[$Section][$K]
+                    if ($null -ne $Fixed -and $null -ne $Row[$K])
+                    {
+                        foreach ($Inner in @($Row[$K]))
+                        {
+                            foreach ($IK in @($Inner.Keys))
+                            {
+                                $V = $Inner[$IK]
+                                $Words = $Fixed[$IK]
+                                $Kept = if ($null -eq $V) { $true } elseif ($null -ne $Words) { $Words -ccontains $V } else { $V -is [long] -and $V -ge 0 }
+                                if (-not $Kept) { return ('a nested value the {0} collector does not write' -f $Section) }
+                            }
+                        }
+                    }
                 }
             }
             if ($Row.ContainsKey('Tags') -and $null -ne $Row['Tags'])
@@ -2000,10 +2053,11 @@ function Test-RdaAzureWordCandidate([string]$Text)
 # neither a run nor this script masks: every inventory field but the masked ones (ID,
 # Name, ResourceGroup, Subscription, Tags, a Databricks or Synapse workspace's ManagedResourceGroup
 # (the row masking gives it its group token), each rule's field and a list a rule masks
-# inside), and the metric fields that name Azure's own things.
+# inside), the words in a list of fixed words and whole numbers ($FixedLists, the
+# shape's FixedLists), and the metric fields that name Azure's own things.
 function Add-RdaExemptValue
 {
-    param($Rows, $Metrics, $Rules, $Exempt)
+    param($Rows, $Metrics, $Rules, $Exempt, $FixedLists)
 
     $Add = {
         param($Value)
@@ -2017,6 +2071,12 @@ function Add-RdaExemptValue
         $RuleFields = @($Rules | Where-Object { $_.Section -eq $Section } | ForEach-Object { $_.Field; if ($_.Within) { $_.Within } })
         if ($Section -in 'Databricks', 'Synapse') { $RuleFields += 'ManagedResourceGroup' }
         foreach ($Row in @($Rows[$Section])) { foreach ($K in @($Row.Keys)) { if ($Masked -notcontains $K -and $RuleFields -notcontains $K) { & $Add $Row[$K] } } }
+        # Such a list holds only its collector's words (Get-RdaUnknownInventoryShape checks it first).
+        $Lists = if ($null -ne $FixedLists) { $FixedLists[$Section] } else { $null }
+        foreach ($Field in @(if ($null -ne $Lists) { $Lists.Keys }))
+        {
+            foreach ($Row in @($Rows[$Section])) { foreach ($Item in @($Row[$Field] | Where-Object { $_ -is [hashtable] })) { foreach ($V in @($Item.Values)) { & $Add $V } } }
+        }
     }
     foreach ($MObj in @($Metrics)) { foreach ($Rec in @($MObj['Metrics'])) { foreach ($K in 'Location', 'Service', 'Metric', 'MetricAggregate', 'MetricMeasure', 'MetricTimeGrain') { & $Add $Rec[$K] } } }
 }
@@ -2207,6 +2267,40 @@ function Resolve-RdaRealPath([string]$Path)
         if (-not $Changed) { return $At }
     }
     throw 'a path holds too many links'
+}
+
+# The report name and the stamp of a file a run names <Prefix><report name>_<stamp><Suffix>. ResourceInventory.ps1
+# names its folder, report zip, page and every file of the report after its -ReportName (ResourcesReport when it
+# is not given) and its stamp ($Global:CurrentDateTime: the run's time and a process number). The name is taken as
+# the run wrote it, as a -Obfuscate run keeps it: one character or more, none of them a control character or a
+# mark a file name cannot hold where a run writes one (/ \ : * ? " < > |), so no path can be made of it. The stamp
+# is taken only in the form a run writes. Case for case. $null for a name of any other form.
+function Get-RdaRunFileName
+{
+    param([string]$Name, [string]$Prefix, [string]$Suffix)
+    $Pattern = '^{0}([^\x00-\x1F\x7F/\\:*?"<>|]+)_(\d{{14}}(?:\d{{3}})?(?:[0-9a-f]{{4}})?){1}\z' -f [regex]::Escape($Prefix), [regex]::Escape($Suffix)
+    $Found = [regex]::Match($Name, $Pattern, [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+    if (-not $Found.Success) { return $null }
+    [pscustomobject]@{ ReportName = $Found.Groups[1].Value; Stamp = $Found.Groups[2].Value }
+}
+
+# True when a value shows where a masked report shows its report name, case-insensitive: in the name itself, or
+# across its edge in a name made of it. Protect-RdaReport.ps1 names the folder <name><stamp>, the files Inventory_,
+# Metrics_, Consumption_, Diagnostics_ and ObfuscationDictionary_<name>_<stamp> (the zip and the page, <name>_<stamp>,
+# lie within each of them) and titles the page 'Azure Resource Inventory - <name> - '. The text around the name is
+# taken only as far as a value of this length reaches into the name from it: text every report holds (Inventory_,
+# the stamp) is not of the name. Nothing past the stamp is taken: a value would have to hold the whole stamp.
+function Test-RdaReportNameHolds
+{
+    param([string]$ReportName, [string]$Stamp, [string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+    $Reach = $Value.Length - 1
+    foreach ($Around in @(@('', $Stamp), @('Inventory_', "_$Stamp"), @('Metrics_', "_$Stamp"), @('Consumption_', "_$Stamp"), @('Diagnostics_', "_$Stamp"), @('ObfuscationDictionary_', "_$Stamp"), @('Azure Resource Inventory - ', ' - ')))
+    {
+        $Near = $Around[0].Substring([Math]::Max(0, $Around[0].Length - $Reach)) + $ReportName + $Around[1].Substring(0, [Math]::Min($Around[1].Length, $Reach))
+        if ($Near.IndexOf($Value, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+    }
+    $false
 }
 
 # True for a consumption time as the run writes it ('M/d/yyyy h:mm:ss tt', invariant) or an

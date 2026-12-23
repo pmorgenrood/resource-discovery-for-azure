@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 7.2
 <#
 .SYNOPSIS
     Build a working aggregate "main" HTML summary from a CONSOLIDATED outer zip

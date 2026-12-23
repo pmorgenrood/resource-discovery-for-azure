@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 7.2
 <#
 .SYNOPSIS
     Reveal obfuscated Azure inventory reports back to their real values - either
@@ -16,7 +16,7 @@
     ALL-SUBSCRIPTIONS MODE (-InventoryRoot, or no mode parameter at all)
         A multi-subscription run (Run-AllSubscriptions.ps1 -Obfuscate) leaves,
         under the inventory root, one folder per subscription. Each folder holds:
-          - an obfuscated report zip : ResourcesReport_<stamp>.zip
+          - an obfuscated report zip : <ReportName>_<stamp>.zip (ResourcesReport by default)
           - its matching dictionary  : ObfuscationDictionary_<ReportName>_<stamp>.json
         This mode walks those folders, pairs each obfuscated zip with the
         dictionary sitting next to it, runs the reveal engine on each pair (in a
@@ -28,9 +28,11 @@
 
     Both modes reveal ONLY the dimensions you select (default: Subscription name
     + Resource Group); everything else stays masked. Pairing in all-mode is done
-    WITHIN each folder (dictionary and report zip share the same <stamp>), so it
-    works regardless of -ReportName and never crosses one subscription's tokens
-    against another's dictionary.
+    WITHIN each folder, so it never crosses one subscription's tokens against
+    another's dictionary. A zip in a folder is its report when it is named
+    ResourcesReport_* or the dictionary of its own run is beside it
+    (ObfuscationDictionary_<zip name>.json), so a report written with -ReportName
+    is found too; a *_revealed.zip never is.
 
     HANDLE WITH CARE. The output contains the real values you chose to reveal.
     Share it only with the party meant to ingest it. Dictionaries and any
@@ -312,9 +314,12 @@ foreach ($Folder in $Folders)
     $Dict = Get-ChildItem -LiteralPath $Folder.FullName -Filter 'ObfuscationDictionary_*.json' -File -ErrorAction SilentlyContinue |
         Select-Object -First 1
 
-    # The obfuscated per-sub report, excluding any *_revealed.zip left by a prior run.
-    $Zip = Get-ChildItem -LiteralPath $Folder.FullName -Filter 'ResourcesReport_*.zip' -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -notlike '*_revealed.zip' } |
+    # The obfuscated per-sub report: ResourcesReport_*.zip, or a zip of another name that has
+    # the dictionary of its own run beside it (-ReportName writes <name>_<stamp>.zip and
+    # ObfuscationDictionary_<name>_<stamp>.json), excluding any *_revealed.zip left by a prior run.
+    $DictNames = @(Get-ChildItem -LiteralPath $Folder.FullName -Filter 'ObfuscationDictionary_*.json' -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+    $Zip = Get-ChildItem -LiteralPath $Folder.FullName -Filter '*.zip' -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -notlike '*_revealed.zip' -and ($_.Name -like 'ResourcesReport_*' -or $DictNames -contains ('ObfuscationDictionary_' + [System.IO.Path]::GetFileNameWithoutExtension($_.Name) + '.json')) } |
         Select-Object -First 1
 
     if ($null -eq $Dict -or $null -eq $Zip)

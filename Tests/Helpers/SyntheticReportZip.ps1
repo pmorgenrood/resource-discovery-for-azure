@@ -202,7 +202,9 @@ function New-RdaSyntheticReportZip
     # -Marketplace: the Marketplace usage API gives one Claude record of a Foundry account
     # (and one record with no meter), and the usage pages give the same usage once more as
     # a row with only a meter id.
-    param([string]$RepoRoot, [string]$TestsRoot, [switch]$Plain, [switch]$DroppedRows, [switch]$Marketplace)
+    # -ReportName: the run's -ReportName (ResourcesReport when not given), which names
+    # its folder, its report zip and every file of it.
+    param([string]$RepoRoot, [string]$TestsRoot, [switch]$Plain, [switch]$DroppedRows, [switch]$Marketplace, [string]$ReportName)
 
     $WorkDir = Join-Path ([System.IO.Path]::GetTempPath()) ('RdaSyntheticReport_' + $PID + '_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
     $Tree = Join-Path $WorkDir 'tree'
@@ -235,7 +237,7 @@ Export-ModuleMember -Function Get-AzMetric
 
     $Harness = Join-Path $WorkDir 'run.ps1'
     @'
-param([string]$Tree, [string]$Out, [string]$Modules, [string]$StandIns, [switch]$Plain, [switch]$DroppedRows, [switch]$Marketplace)
+param([string]$Tree, [string]$Out, [string]$Modules, [string]$StandIns, [switch]$Plain, [switch]$DroppedRows, [switch]$Marketplace, [string]$ReportName)
 $PSStyle.OutputRendering = 'PlainText'
 $env:PSModulePath = $Modules + [System.IO.Path]::PathSeparator + $env:PSModulePath
 $Global:RdaSessionInitialized = $true
@@ -436,6 +438,7 @@ $env:RDA_AZPS_STANDINS = $StandIns
 Set-Location $Tree
 $Params = @{ SubscriptionID = $SubId; OutputDirectory = $Out }
 if (-not $Plain) { $Params.Obfuscate = $true }
+if ($ReportName) { $Params.ReportName = $ReportName }
 & (Join-Path $Tree 'ResourceInventory.ps1') @Params
 exit $LASTEXITCODE
 '@ | Set-Content -Path $Harness -Encoding utf8
@@ -445,9 +448,12 @@ exit $LASTEXITCODE
     if ($Plain) { $ArgList += '-Plain' }
     if ($DroppedRows) { $ArgList += '-DroppedRows' }
     if ($Marketplace) { $ArgList += '-Marketplace' }
+    if ($ReportName) { $ArgList += @('-ReportName', $ReportName) }
     $Console = @(& $Pwsh @ArgList 2>&1 | ForEach-Object { [string]$_ })
     $Exit = $LASTEXITCODE
-    $Zip = Get-ChildItem -Path $Out -Filter 'ResourcesReport_*.zip' -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+    # The run's report zip is named after its report name.
+    $ZipFilter = if ($ReportName) { $ReportName + '_*.zip' } else { 'ResourcesReport_*.zip' }
+    $Zip = Get-ChildItem -Path $Out -Filter $ZipFilter -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
     $Dict = Get-ChildItem -Path $Out -Filter 'ObfuscationDictionary_*.json' -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
     # A run that did not end with 0 (a collector failed: exit 4) can still
     # leave a zip, with resource types missing, and the tests would then skip
