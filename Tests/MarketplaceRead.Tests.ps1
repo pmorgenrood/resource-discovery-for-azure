@@ -7,7 +7,9 @@
 # (GetResorceConsumption in ResourceInventory.ps1) counts it:
 # - every GET has a time limit (Invoke-RdaBoundedCommand), waits for a lost
 #   network, waits out a Retry-After, follows only the path and query of a
-#   next-page link, stops on a link it has already read and at a page cap;
+#   next-page link, stops on a link it has already read and at a page cap,
+#   and throws an answer other than 200 or 204 with its status and error
+#   code, on PowerShell 7.0 too;
 # - a failed read leaves the subscription's consumption incomplete, as a
 #   failed usage page does; an offer without the Marketplace usage API does not;
 # - which records are kept (-ResourceGroup by its segment), which accounts are
@@ -288,6 +290,25 @@ Describe 'Marketplace usage read: limits on each GET' {
 
         Should -Invoke Invoke-AzRestMethod -Times 1 -Exactly
         Should -Invoke Write-Log -Times 0 -Exactly -ParameterFilter { $Severity -eq 'Warning' }
+    }
+
+    # The HttpRequestException constructor that takes a status is on .NET 5 and
+    # later only; on PowerShell 7.0 (.NET Core 3.1) the failure must still be built.
+    It 'throws an answer of HTTP <Status> as an HttpRequestException with its status and error code' -ForEach @(
+        @{ Status = 400; Code = 'SubscriptionTypeNotSupported'; Unsupported = $true }
+        @{ Status = 403; Code = 'AuthorizationFailed'; Unsupported = $false }
+        @{ Status = 503; Code = 'ServiceUnavailable'; Unsupported = $false }
+    ) {
+        $script:Answer = [pscustomobject]@{ StatusCode = $Status; Content = ('{"error":{"code":"' + $Code + '","message":"stand-in"}}') }
+        Mock Invoke-AzRestMethod { $script:Answer }
+        $Thrown = $null
+        try { $null = Invoke-ArmGetAllPages -Path '/x/list' -TimeoutKind 'Consumption' } catch { $Thrown = $_.Exception }
+
+        $Thrown | Should -BeOfType [System.Net.Http.HttpRequestException]
+        $Thrown.Message | Should -BeLike "GET /x/list returned HTTP $($Status):*"
+        Get-ConsumptionErrorStatusCode -Exception $Thrown | Should -Be $Status
+        @($Thrown.Data['RdaArmErrorCodes']) | Should -Contain $Code
+        Test-MarketplaceOfferUnsupported -Exception $Thrown | Should -Be $Unsupported
     }
 }
 

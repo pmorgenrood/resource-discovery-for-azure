@@ -1404,7 +1404,8 @@ function Invoke-ArmBoundedGet
 # Every page of the Azure list at $Path ({ value; nextLink }), each one read by
 # Invoke-ArmBoundedGet. A 204 answer (no content) is a list with no items. Any
 # other answer than 200 or 204 throws an HttpRequestException that carries its
-# HTTP status, with the Azure error codes of its body in Data['RdaArmErrorCodes']
+# HTTP status (New-ConsumptionHttpException, so on PowerShell 7.0 too), with the
+# Azure error codes of its body in Data['RdaArmErrorCodes']
 # (Get-AzGraphErrorInfo). Only the path and query of nextLink are followed, on
 # the Resource Manager endpoint of the Azure context like every other call
 # here, so the token never goes to a host named in the answer. It throws on a
@@ -1431,7 +1432,7 @@ function Invoke-ArmGetAllPages
         if ($Status -eq 204) { break }
         if ($Status -ne 200)
         {
-            $Failure = [System.Net.Http.HttpRequestException]::new(("GET {0} returned HTTP {1}: {2}" -f $Target, $Response.StatusCode, $Response.Content), $null, [System.Net.HttpStatusCode]$Status)
+            $Failure = New-ConsumptionHttpException -Message ("GET {0} returned HTTP {1}: {2}" -f $Target, $Response.StatusCode, $Response.Content) -Status $Status
             $Failure.Data['RdaArmErrorCodes'] = @((Get-AzGraphErrorInfo -Content ([string]$Response.Content)).Codes)
             throw $Failure
         }
