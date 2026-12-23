@@ -916,9 +916,9 @@ if ($Task -eq 'Processing' -or $Task -eq 'Estimate')
     # Azure Monitor gives the failure as an ErrorResponse with its code
     # (https://learn.microsoft.com/en-us/rest/api/monitor/metrics/list?view=rest-monitor-2023-10-01).
     # Such a resource is gone, not failed: its metrics are recorded as errors, and
-    # it does not make its subscription metrics incomplete, since no later run can
-    # collect it either. A subscription of which two or more resources were asked
-    # for and none was found is the exception (see the end of the phase).
+    # it does not make its subscription metrics incomplete: a later run lists it only
+    # if it was moved. A subscription of which two or more resources were asked for
+    # and none was found is the exception (see the end of the phase).
     $MetricGoneIds = [System.Collections.Concurrent.ConcurrentBag[string]]::new()
 
     # $MetricCount is $MetricDefs.Count, set above. The guard keeps a run with no
