@@ -630,6 +630,31 @@ Describe 'FabricCapacities collector' {
         Should -Invoke Write-Log -Times 0 -Exactly -ParameterFilter { $Severity -eq 'Warning' }
     }
 
+    It 'tells the person running the tool, by counts only, when run hours were not read (<Case>)' -TestCases @(
+        @{ Case = 'the activity log answers 403'; Route = 'eventtypes/management/values'; State = 'Active' },
+        @{ Case = 'the creation time answers 403'; Route = '/resources\?api-version=2021-04-01&\$expand=createdTime'; State = 'Active' },
+        @{ Case = 'a state that does not show whether it ran'; Route = $null; State = 'Provisioning' }
+    ) {
+        Mock Write-Log { }
+        $Routes = Get-TestDefaultRoute
+        if ($Route) { $Routes[$Route] = Get-TestResponse 403 }
+        Use-TestRoute $Routes
+        @(Invoke-Collector @((Get-TestCapacityRow -State $State)))[0].ActiveHoursSource | Should -Be 'Unavailable'
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Warning' }
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Warning' -and $Message -match 'run hours could not be read for 1 of 1 ' -and $Message -match 'can be' -and $Message -notmatch 'capdatadev01|rg-data-dev|sub-data-dev|00000000-' }
+    }
+
+    It 'writes one line for several capacities, with how many have no run hours, and none when every one has' {
+        Mock Write-Log { }
+        # The creation time is known for the first capacity only.
+        $Rows = @(Invoke-Collector @((Get-TestCapacityRow), (Get-TestCapacityRow -Name 'capdatadev02'), (Get-TestCapacityRow -Name 'capdatadev03')))
+        @($Rows | ForEach-Object { $_.ActiveHoursSource }) | Should -Be @('ActivityLog', 'Unavailable', 'Unavailable')
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Message -match 'run hours could not be read for 2 of 3 ' }
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Message -match 'run hours' }
+        $null = Invoke-Collector @((Get-TestCapacityRow))
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Message -match 'run hours' } -Because 'the second run read every capacity, so it adds none'
+    }
+
     It 'says on every run that read a capacity that workspaces the identity cannot see are not counted' {
         Mock Write-Log { }
         $null = Invoke-Collector @((Get-TestCapacityRow))

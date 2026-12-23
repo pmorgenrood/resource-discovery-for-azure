@@ -373,6 +373,14 @@ if ($Task -eq 'Processing')
             $Tmp += $Obj
         }
 
+        # One line for the person running the tool when run hours could not be read (counts only, no names). A
+        # failed call, no access and a state that is neither running nor paused all end here, so it names no one cause.
+        $NoHours = @($Tmp | Where-Object { $_.ActiveHoursSource -eq 'Unavailable' })
+        if ($NoHours.Count -gt 0 -and (Get-Command -Name Write-Log -ErrorAction SilentlyContinue))
+        {
+            Write-Log -Message ("Fabric capacities: run hours could not be read for {0} of {1} capacity(ies). Their inventory rows have no ActiveHours, and ActiveHoursSource says Unavailable. The cause can be an Azure call that failed, missing access, or a capacity state that does not show whether it ran. If access is missing, give the signed-in identity Reader on the subscription (see README, Microsoft Fabric capacities)." -f $NoHours.Count, $Tmp.Count) -Severity 'Warning'
+        }
+
         # One line for the person running the tool when Airflow settings could not be read (counts only, no names).
         $Missed = @($Tmp | Where-Object { $_.AirflowStatus -notin @('Collected', 'NoAirflowJobs') })
         if ($Missed.Count -gt 0 -and (Get-Command -Name Write-Log -ErrorAction SilentlyContinue))
