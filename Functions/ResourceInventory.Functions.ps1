@@ -1253,17 +1253,25 @@ function Compress-RdaReportArchive
 # Get-UsageAggregates gives Marketplace usage at most as bare rows, with a meter ID
 # and no category, offer, plan or tags, so Claude and other partner models come
 # from the Microsoft.Consumption/marketplaces API. Claude consumption-unit records
-# name their model and token type only in their tags.
+# name their model and token type only in their tags. $null for a record without a
+# meter id, unless -AllowNoMeterId is given: its row then has an empty MeterId, and
+# a MeterName that ends where the meter id goes (Complete-MarketplaceWaitingRow).
 function ConvertTo-MarketplaceConsumptionRow
 {
     param(
         [Parameter(Mandatory)] $Record,
         [hashtable] $DeploymentSkus = @{},
-        [switch] $Obfuscate
+        [switch] $Obfuscate,
+        [switch] $AllowNoMeterId
     )
 
     $Properties = $Record.properties
-    if ([string]::IsNullOrWhiteSpace($Properties.meterId)) { return $null }
+    $MeterId = [string]$Properties.meterId
+    if ([string]::IsNullOrWhiteSpace($MeterId))
+    {
+        if (-not $AllowNoMeterId.IsPresent) { return $null }
+        $MeterId = ''
+    }
 
     $Tags = [ordered]@{}
     if ($null -ne $Record.tags)
@@ -1306,8 +1314,8 @@ function ConvertTo-MarketplaceConsumptionRow
     [PSCustomObject]@{
         InstanceData       = $InstanceData | ConvertTo-Json -Compress -Depth 5
         MeterCategory      = 'SaaS'
-        MeterId            = [string]$Properties.meterId
-        MeterName          = ('{0} - {1} - {2}' -f $OfferName, $Properties.planName, $Properties.meterId)
+        MeterId            = $MeterId
+        MeterName          = ('{0} - {1} - {2}' -f $OfferName, $Properties.planName, $MeterId)
         MeterRegion        = ''
         MeterSubCategory   = $OfferName
         Quantity           = $Properties.consumedQuantity
@@ -1495,7 +1503,7 @@ function Get-FoundryAccountDetails
         }
         catch
         {
-            Write-Log -Message ("Marketplace consumption: could not read the Foundry account {0}, so its region or deployment types are left blank: {1}" -f $AccountId, $_.Exception.Message) -Severity 'Warning'
+            Write-Log -Message ("Marketplace consumption: could not read the Foundry account {0}, so its region or deployment types can be left blank: {1}" -f $AccountId, $_.Exception.Message) -Severity 'Warning'
         }
     }
 
@@ -1542,7 +1550,12 @@ function Test-MarketplaceOfferUnsupported
 # usage rows are kept by (Test-ConsumptionResourceUriInResourceGroup), and only
 # the Foundry accounts of the records kept are read (Test-FoundryAccountId).
 # Each row also carries RawResourceId and UsageDay (Get-ConsumptionUsageDay),
-# which are not written to the file.
+# which are not written to the file. After a good read $Outcome also has
+# RecordsRead, the number of records kept; PlanCharges, how many of them are
+# monthly plan charges (isRecurringCharge, no meter id), which have no usage; and
+# Waiting, the rows of the other records without a meter id, which are not
+# returned: they are written in place of their usage rows (New-MarketplaceMatcher).
+# https://learn.microsoft.com/en-us/rest/api/consumption/marketplaces/list
 function Get-MarketplaceConsumptionRows
 {
     param(
@@ -1573,9 +1586,17 @@ function Get-MarketplaceConsumptionRows
 
         $Accounts = Get-FoundryAccountDetails -AccountIds @($Kept | ForEach-Object { [string]$_.properties.instanceId } | Where-Object { Test-FoundryAccountId -ResourceId $_ })
         $Rows = [System.Collections.Generic.List[object]]::new()
+        $Waiting = [System.Collections.Generic.List[object]]::new()
+        $PlanCharges = 0
         foreach ($Record in $Kept)
         {
-            $Row = ConvertTo-MarketplaceConsumptionRow -Record $Record -DeploymentSkus $Accounts.DeploymentSkus -Obfuscate:$Obfuscate.IsPresent
+            $NoMeterId = [string]::IsNullOrWhiteSpace([string]$Record.properties.meterId)
+            if ($NoMeterId -and $Record.properties.isRecurringCharge -eq $true)
+            {
+                $PlanCharges++
+                continue
+            }
+            $Row = ConvertTo-MarketplaceConsumptionRow -Record $Record -DeploymentSkus $Accounts.DeploymentSkus -Obfuscate:$Obfuscate.IsPresent -AllowNoMeterId
             if ($null -eq $Row) { continue }
 
             $Row | Add-Member -MemberType NoteProperty -Name RawResourceId -Value $Row.ResourceId
@@ -1589,19 +1610,15 @@ function Get-MarketplaceConsumptionRows
                 $Row.InstanceData = $Instance | ConvertTo-Json -Compress -Depth 5
             }
 
-            if ($Obfuscate.IsPresent -and -not [string]::IsNullOrEmpty($Row.ResourceId))
+            # Masked when its usage row is found (Complete-MarketplaceWaitingRow), so
+            # a record that is not written adds no name to the dictionary.
+            if ($NoMeterId)
             {
-                $RawUri = $Row.ResourceId
-                if (-not $ResourceIdDictionary.ContainsKey($RawUri))
-                {
-                    $ResourceIdDictionary[$RawUri] = Get-ObfuscatedResourceId -ResourceId $RawUri
-                }
-                $Row.ResourceId = $ResourceIdDictionary[$RawUri]
-                $Instance = $Row.InstanceData | ConvertFrom-Json
-                $Instance.'Microsoft.Resources'.ResourceUri = $Row.ResourceId
-                $Row.InstanceData = $Instance | ConvertTo-Json -Compress -Depth 5
+                $Waiting.Add($Row)
+                continue
             }
 
+            Protect-MarketplaceConsumptionRow -Row $Row
             $Rows.Add($Row)
         }
     }
@@ -1620,8 +1637,31 @@ function Get-MarketplaceConsumptionRows
         return , [System.Collections.Generic.List[object]]::new()
     }
 
-    Write-Log -Message ("Marketplace records found: {0}..." -f $Rows.Count) -Severity 'Info'
+    $Outcome['RecordsRead'] = $Kept.Count
+    $Outcome['PlanCharges'] = $PlanCharges
+    $Outcome['Waiting'] = $Waiting
+    Write-Log -Message ("Marketplace records found: {0}..." -f $Kept.Count) -Severity 'Info'
     return , $Rows
+}
+
+# Masks the resource id of the Marketplace row $Row in a -Obfuscate run, through
+# the run's dictionary; the row is left as it is in a plain run and when it has no
+# id.
+function Protect-MarketplaceConsumptionRow
+{
+    param([Parameter(Mandatory)] $Row)
+
+    if (-not $Obfuscate.IsPresent -or [string]::IsNullOrEmpty($Row.ResourceId)) { return }
+
+    $RawUri = $Row.ResourceId
+    if (-not $ResourceIdDictionary.ContainsKey($RawUri))
+    {
+        $ResourceIdDictionary[$RawUri] = Get-ObfuscatedResourceId -ResourceId $RawUri
+    }
+    $Row.ResourceId = $ResourceIdDictionary[$RawUri]
+    $Instance = $Row.InstanceData | ConvertFrom-Json
+    $Instance.'Microsoft.Resources'.ResourceUri = $Row.ResourceId
+    $Row.InstanceData = $Instance | ConvertTo-Json -Compress -Depth 5
 }
 
 # The UTC day, as yyyy-MM-dd, that the usage time $Value starts on: a
@@ -1657,6 +1697,177 @@ function Get-MarketplaceUsageKey
     param([string] $ResourceId, [string] $MeterId, [string] $Day = '')
 
     return ('{0}|{1}|{2}' -f $ResourceId, $MeterId, $Day).ToLowerInvariant()
+}
+
+# The amount $Value as text to compare by: the number to 15 digits, so the same
+# amount gives the same text whether it came as a [decimal], a [double], a whole
+# number or text. '' when $Value is not a number.
+function Get-MarketplaceAmountText
+{
+    param($Value)
+
+    if ($null -eq $Value -or [string]::IsNullOrWhiteSpace([string]$Value)) { return '' }
+    $Number = $Value -as [double]
+    if ($null -eq $Number) { return '' }
+    return $Number.ToString('G15', [cultureinfo]::InvariantCulture)
+}
+
+# What the usage pages are matched against: the Marketplace rows with a meter id
+# ($Rows) and the rows of the records Azure sent without one ($Waiting).
+# A waiting row takes its meter id from a bare usage row (no MeterCategory) of the
+# same resource, UTC day and amount, and is written in its place; each waiting row
+# and each bare row is used once. Waiting rows with the same resource, day and
+# amount that differ in anything else that is written, such as the plan, are not
+# matched, as nothing tells which of them a bare row is.
+#   UsageKeys      the keys (Get-MarketplaceUsageKey) of the rows with a meter id
+#   WaitingRows    the waiting rows by resource, day and amount
+#   WaitingGroups  each resource and day that has a record without a meter id
+#   MeteredRows    in those groups, the rows with a meter id by key and amount
+#   KeptKeys       in those groups, the usage keys that have both a bare row and a row
+#                  with a meter id: their usage is what the bare rows hold
+function New-MarketplaceMatcher
+{
+    param([object[]] $Rows, [object[]] $Waiting)
+
+    $Matcher = @{
+        UsageKeys     = [System.Collections.Generic.HashSet[string]]::new()
+        WaitingRows   = @{}
+        WaitingGroups = [System.Collections.Generic.HashSet[string]]::new()
+        MeteredRows   = @{}
+        KeptKeys      = [System.Collections.Generic.HashSet[string]]::new()
+    }
+
+    foreach ($Row in $Waiting)
+    {
+        if ([string]::IsNullOrEmpty($Row.RawResourceId) -or [string]::IsNullOrEmpty($Row.UsageDay)) { continue }
+        $Group = Get-MarketplaceUsageKey -ResourceId $Row.RawResourceId -Day $Row.UsageDay
+        $null = $Matcher.WaitingGroups.Add($Group)
+        $Amount = Get-MarketplaceAmountText -Value $Row.Quantity
+        if ($Amount -eq '') { continue }
+        $Key = '{0}|{1}' -f $Group, $Amount
+        if (-not $Matcher.WaitingRows.ContainsKey($Key)) { $Matcher.WaitingRows[$Key] = [System.Collections.Generic.Queue[object]]::new() }
+        $Matcher.WaitingRows[$Key].Enqueue($Row)
+    }
+    foreach ($Key in @($Matcher.WaitingRows.Keys))
+    {
+        $Written = @($Matcher.WaitingRows[$Key] | ForEach-Object { $_ | Select-Object -Property * -ExcludeProperty Quantity, UsageStartTime, UsageEndTime, InstanceData, ResourceId, RawResourceId | ConvertTo-Json -Compress })
+        if (@($Written | Select-Object -Unique).Count -gt 1) { $Matcher.WaitingRows.Remove($Key) }
+    }
+
+    foreach ($Row in $Rows)
+    {
+        $UsageKey = Get-MarketplaceUsageKey -ResourceId $Row.RawResourceId -MeterId $Row.MeterId -Day $Row.UsageDay
+        $null = $Matcher.UsageKeys.Add($UsageKey)
+        if (-not $Matcher.WaitingGroups.Contains((Get-MarketplaceUsageKey -ResourceId $Row.RawResourceId -Day $Row.UsageDay))) { continue }
+        $Key = '{0}|{1}' -f $UsageKey, (Get-MarketplaceAmountText -Value $Row.Quantity)
+        if (-not $Matcher.MeteredRows.ContainsKey($Key)) { $Matcher.MeteredRows[$Key] = [System.Collections.Generic.Queue[object]]::new() }
+        $Matcher.MeteredRows[$Key].Enqueue($Row)
+    }
+
+    return $Matcher
+}
+
+# What becomes of one bare usage row: Keep is $false when a Marketplace row with a
+# meter id covers it; Row is the waiting row to write in its place, else $null.
+# A row with a meter id covers every bare row of its resource, meter and day, except
+# in a group that also has records without a meter id: there it covers one bare row
+# of the same amount, so the bare row of a waiting record is not left out for it.
+function Select-MarketplaceMatch
+{
+    param(
+        [Parameter(Mandatory)] [hashtable] $Matcher,
+        [string] $ResourceId,
+        [string] $MeterId,
+        [string] $Day,
+        $Quantity
+    )
+
+    $UsageKey = Get-MarketplaceUsageKey -ResourceId $ResourceId -MeterId $MeterId -Day $Day
+    $Covered = $Matcher.UsageKeys.Contains($UsageKey)
+    $Group = Get-MarketplaceUsageKey -ResourceId $ResourceId -Day $Day
+    if (-not $Matcher.WaitingGroups.Contains($Group)) { return [pscustomobject]@{ Keep = -not $Covered; Row = $null } }
+
+    # The usage of this key is what its bare rows hold, whatever becomes of this one.
+    if ($Covered) { $null = $Matcher.KeptKeys.Add($UsageKey) }
+    $Amount = Get-MarketplaceAmountText -Value $Quantity
+    $Metered = $Matcher.MeteredRows['{0}|{1}' -f $UsageKey, $Amount]
+    if ($null -ne $Metered -and $Metered.Count -gt 0)
+    {
+        $null = $Metered.Dequeue()
+        return [pscustomobject]@{ Keep = $false; Row = $null }
+    }
+    $Waiting = $Matcher.WaitingRows['{0}|{1}' -f $Group, $Amount]
+    if ($null -ne $Waiting -and $Waiting.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($MeterId))
+    {
+        return [pscustomobject]@{ Keep = $false; Row = $Waiting.Dequeue() }
+    }
+    return [pscustomobject]@{ Keep = $true; Row = $null }
+}
+
+# Fills the waiting row $Row from $UsageRow, the bare usage row it is written in
+# place of: its meter id, its quantity and its times, so the file holds the values
+# Azure gave there; and its region ($Location) when the account gave none. Then
+# masks it in a -Obfuscate run.
+function Complete-MarketplaceWaitingRow
+{
+    param(
+        [Parameter(Mandatory)] $Row,
+        [Parameter(Mandatory)] $UsageRow,
+        [string] $Location
+    )
+
+    $Row.MeterId = [string]$UsageRow.MeterId
+    $Row.MeterName += $Row.MeterId
+    $Row.Quantity = $UsageRow.Quantity
+    foreach ($Column in 'UsageStartTime', 'UsageEndTime')
+    {
+        $Time = $UsageRow.$Column
+        # Written as every usage row of the CSV is: the invariant culture, no time-zone
+        # conversion.
+        $Row.$Column = if ($Time -is [datetime]) { $Time.ToString('M/d/yyyy h:mm:ss tt', [cultureinfo]::InvariantCulture) } else { $Time }
+    }
+    if ([string]::IsNullOrEmpty($Row.ResourceLocation) -and -not [string]::IsNullOrEmpty($Location))
+    {
+        $Row.ResourceLocation = $Location
+        $Instance = $Row.InstanceData | ConvertFrom-Json
+        $Instance.'Microsoft.Resources'.Location = $Location
+        $Row.InstanceData = $Instance | ConvertTo-Json -Compress -Depth 5
+    }
+    Protect-MarketplaceConsumptionRow -Row $Row
+}
+
+# The rows with a meter id to write after the last usage page: all of $Rows, except
+# one that found no bare row of its amount while the pages have another bare row of
+# its key (KeptKeys), as the file then holds the usage of that key without it.
+function Get-MarketplaceRowsToWrite
+{
+    param([Parameter(Mandatory)] [hashtable] $Matcher, [object[]] $Rows)
+
+    $Left = @($Matcher.MeteredRows.Values | ForEach-Object { $_ })
+    return @(foreach ($Row in $Rows)
+        {
+            if ($Matcher.KeptKeys.Count -gt 0 -and
+                $Matcher.KeptKeys.Contains((Get-MarketplaceUsageKey -ResourceId $Row.RawResourceId -MeterId $Row.MeterId -Day $Row.UsageDay)) -and
+                @($Left | Where-Object { [object]::ReferenceEquals($_, $Row) }).Count -gt 0) { continue }
+            $Row
+        })
+}
+
+# The line on what became of the $Read Marketplace records of $Name: how many were
+# written and why the others were not. With -Stopped, how many were written when the
+# usage pull stopped.
+function Get-MarketplaceUsageSummary
+{
+    param([string] $Name, [int] $Read, [int] $Written, [int] $PlanCharges, [switch] $Stopped)
+
+    $Text = 'Marketplace usage of {0}: {1} record(s) read, {2} written' -f $Name, $Read, $Written
+    if ($Stopped.IsPresent) { return ($Text + ' before the usage pull stopped.') }
+    $NotWritten = $Read - $Written
+    if ($NotWritten -le 0) { return ($Text + '.') }
+    $NoMatch = $NotWritten - $PlanCharges
+    $Text += ', {0} not written: {1} monthly plan charge(s), {2} with no matching usage row.' -f $NotWritten, $PlanCharges, $NoMatch
+    if ($NoMatch -gt 0) { $Text += ' This is normal on the last day, when the usage rows can hold only part of the day: a usage row Azure sent for such a record stays in the file as it came.' }
+    return $Text
 }
 
 function Export-MarketplaceConsumption

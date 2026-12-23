@@ -3022,18 +3022,17 @@ function ExecuteInventoryProcessing()
             # How the Marketplace read ended (Get-MarketplaceConsumptionRows): a failed
             # read leaves this subscription's consumption incomplete, below. It is read
             # before the usage pages, so a bare usage row of the same usage can be left
-            # out, and written after them.
+            # out, and written after them. A record without a meter id is written in the
+            # usage pages, in place of its bare usage row (New-MarketplaceMatcher).
             $MarketplaceRead = @{}
             $MarketplaceRows = @()
-            $MarketplaceUsageKeys = [System.Collections.Generic.HashSet[string]]::new()
+            $MarketplaceMatcher = $null
+            $MarketplaceWritten = 0
 
             try
             {
                 $MarketplaceRows = Get-MarketplaceConsumptionRows -SubscriptionId $sub.Id -SubscriptionName $sub.Name -Start $ReportedStartTime -End $ReportedEndTime -Outcome $MarketplaceRead
-                foreach ($MarketplaceRow in $MarketplaceRows)
-                {
-                    $null = $MarketplaceUsageKeys.Add((Get-MarketplaceUsageKey -ResourceId $MarketplaceRow.RawResourceId -MeterId $MarketplaceRow.MeterId -Day $MarketplaceRow.UsageDay))
-                }
+                $MarketplaceMatcher = New-MarketplaceMatcher -Rows $MarketplaceRows -Waiting $MarketplaceRead['Waiting']
 
                 do
                 {
@@ -3160,6 +3159,7 @@ function ExecuteInventoryProcessing()
                     $NegativeQuantityThisPage = 0
                     $EmptyMeterIdThisPage = 0
                     $EmptyResourceIdThisPage = 0
+                    $MarketplaceThisPage = 0
 
                     for ($Item = 0; $Item -lt $UsageDataExport.Count; $Item++)
                     {
@@ -3203,10 +3203,20 @@ function ExecuteInventoryProcessing()
                             }
                         }
 
-                        if ($MarketplaceUsageKeys.Count -gt 0 -and [string]::IsNullOrEmpty($UsageDataExport[$Item].MeterCategory) -and
-                            $MarketplaceUsageKeys.Contains((Get-MarketplaceUsageKey -ResourceId $InstanceInfo.'Microsoft.Resources'.resourceUri -MeterId $UsageDataExport[$Item].MeterId -Day (Get-ConsumptionUsageDay -Value $UsageDataExport[$Item].UsageStartTime))))
+                        $UsageQuantity = $UsageDataExport[$Item].Quantity
+                        $IsNegative = ($UsageQuantity -is [ValueType] -and $UsageQuantity -lt 0) -or ($UsageQuantity -is [string] -and $UsageQuantity.StartsWith('-'))
+
+                        if (($MarketplaceMatcher.UsageKeys.Count + $MarketplaceMatcher.WaitingRows.Count) -gt 0 -and [string]::IsNullOrEmpty($UsageDataExport[$Item].MeterCategory))
                         {
-                            continue
+                            $MarketplaceMatch = Select-MarketplaceMatch -Matcher $MarketplaceMatcher -ResourceId $UsageResource.resourceUri -MeterId $UsageDataExport[$Item].MeterId -Day (Get-ConsumptionUsageDay -Value $UsageDataExport[$Item].UsageStartTime) -Quantity $UsageDataExport[$Item].Quantity
+                            if ($null -ne $MarketplaceMatch.Row)
+                            {
+                                Complete-MarketplaceWaitingRow -Row $MarketplaceMatch.Row -UsageRow $UsageDataExport[$Item] -Location $UsageResource.location
+                                $NewUsageDataExport.Add($MarketplaceMatch.Row) | Out-Null
+                                $MarketplaceThisPage++
+                                if ($IsNegative) { $NegativeQuantityThisPage++ }
+                            }
+                            if (-not $MarketplaceMatch.Keep) { continue }
                         }
 
                         # The clock value as Get-UsageAggregates returned it, no time-zone conversion.
@@ -3215,8 +3225,7 @@ function ExecuteInventoryProcessing()
                         # negative quantity, an empty MeterId or an empty ResourceId is not
                         # counted: it is counted here, to be named. The ResourceId is read before masking, which
                         # writes a stand-in for an empty one.
-                        $UsageQuantity = $UsageRecord.Quantity
-                        if (($UsageQuantity -is [ValueType] -and $UsageQuantity -lt 0) -or ($UsageQuantity -is [string] -and $UsageQuantity.StartsWith('-'))) { $NegativeQuantityThisPage++ }
+                        if ($IsNegative) { $NegativeQuantityThisPage++ }
                         if ([string]::IsNullOrEmpty([string]$UsageRecord.MeterId)) { $EmptyMeterIdThisPage++ }
                         if ([string]::IsNullOrEmpty([string]$UsageResource.resourceUri)) { $EmptyResourceIdThisPage++ }
                         $StartText = $UsageRecord.UsageStartTime
@@ -3296,6 +3305,7 @@ function ExecuteInventoryProcessing()
                     $NegativeQuantityThisSub += $NegativeQuantityThisPage
                     $EmptyMeterIdThisSub += $EmptyMeterIdThisPage
                     $EmptyResourceIdThisSub += $EmptyResourceIdThisPage
+                    $MarketplaceWritten += $MarketplaceThisPage
 
                     $MorePages = ('ContinuationToken' -in $UsageData.psobject.properties.name -and $UsageData.ContinuationToken)
                     if ($MorePages -and $ConsumptionPageIndex -ge $MaxPages)
@@ -3324,7 +3334,12 @@ function ExecuteInventoryProcessing()
                     }
                 } while ($MorePages)
 
-                $ConsumptionRecordsThisSub += Export-MarketplaceConsumption -Rows $MarketplaceRows
+                $MarketplaceAfterPages = Export-MarketplaceConsumption -Rows @(Get-MarketplaceRowsToWrite -Matcher $MarketplaceMatcher -Rows $MarketplaceRows)
+                $ConsumptionRecordsThisSub += $MarketplaceAfterPages
+                if ($MarketplaceRead['RecordsRead'] -gt 0)
+                {
+                    Write-Log -Message (Get-MarketplaceUsageSummary -Name $sub.Name -Read $MarketplaceRead['RecordsRead'] -Written ($MarketplaceWritten + $MarketplaceAfterPages) -PlanCharges $MarketplaceRead['PlanCharges']) -Severity 'Info'
+                }
             }
             catch
             {
@@ -3341,6 +3356,10 @@ function ExecuteInventoryProcessing()
                 if ($CheckFailed) { $ConsumptionFailureMessage += ' ' + $CutAdvice }
                 $ConsumptionFailureFacts = (Get-RdaErrorFacts $_)
                 Write-Log -Message ("Consumption query failed for {0}: {1}" -f $sub.Name, $ConsumptionFailureMessage) -Severity 'Warning'
+                if ($MarketplaceRead['RecordsRead'] -gt 0)
+                {
+                    Write-Log -Message (Get-MarketplaceUsageSummary -Name $sub.Name -Read $MarketplaceRead['RecordsRead'] -Written $MarketplaceWritten -Stopped) -Severity 'Info'
+                }
             }
             # The Marketplace usage of a failed read is missing from the file, so the
             # subscription's consumption is incomplete, as after a failed usage page. A

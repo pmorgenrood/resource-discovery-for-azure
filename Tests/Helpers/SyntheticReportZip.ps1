@@ -201,11 +201,13 @@ function New-RdaSyntheticReportZip
     # MeterId, and a last one no InstanceData (so an empty ResourceId): rows whose
     # usage is not counted.
     # -Marketplace: the Marketplace usage API gives one Claude record of a Foundry account
-    # (and one record with no meter), and the usage pages give the same usage once more as
-    # a row with only a meter id.
+    # (and one monthly plan charge, which has no meter), and the usage pages give the same
+    # usage once more as a row with only a meter id.
+    # -NoMeterId, with -Marketplace: the Claude record has no meter id and no tags, and the
+    # amount of that usage row; the monthly plan charge stands on a SaaS resource.
     # -ReportName: the run's -ReportName (ResourcesReport when not given), which names
     # its folder, its report zip and every file of it.
-    param([string]$RepoRoot, [string]$TestsRoot, [switch]$Plain, [switch]$DroppedRows, [switch]$Marketplace, [string]$ReportName)
+    param([string]$RepoRoot, [string]$TestsRoot, [switch]$Plain, [switch]$DroppedRows, [switch]$Marketplace, [switch]$NoMeterId, [string]$ReportName)
 
     $WorkDir = Join-Path ([System.IO.Path]::GetTempPath()) ('RdaSyntheticReport_' + $PID + '_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
     $Tree = Join-Path $WorkDir 'tree'
@@ -238,7 +240,7 @@ Export-ModuleMember -Function Get-AzMetric
 
     $Harness = Join-Path $WorkDir 'run.ps1'
     @'
-param([string]$Tree, [string]$Out, [string]$Modules, [string]$StandIns, [switch]$Plain, [switch]$DroppedRows, [switch]$Marketplace, [string]$ReportName)
+param([string]$Tree, [string]$Out, [string]$Modules, [string]$StandIns, [switch]$Plain, [switch]$DroppedRows, [switch]$Marketplace, [switch]$NoMeterId, [string]$ReportName)
 $PSStyle.OutputRendering = 'PlainText'
 $env:PSModulePath = $Modules + [System.IO.Path]::PathSeparator + $env:PSModulePath
 $Global:RdaSessionInitialized = $true
@@ -421,11 +423,18 @@ function global:Invoke-AzRestMethod
     {
         $Offer = 'Claude in Microsoft Foundry (Anthropic hosted)'
         $Plan = 'claude-ccu-anthropic-hosted-plan'
+        if ($NoMeterId)
+        {
+            return (& $Json @{ value = @(
+                        @{ properties = @{ offerName = $Offer; planName = $Plan; unitOfMeasure = 'per 1 ccu'; consumedQuantity = 24; isRecurringCharge = $false; usageStart = '2026-10-01T00:00:00.0000000Z'; usageEnd = '2026-10-01T23:59:59.0000000Z'; instanceId = $FoundryId } }
+                        @{ properties = @{ planName = $Plan; consumedQuantity = 1; isRecurringCharge = $true; usageStart = '2026-10-01T00:00:00.0000000Z'; usageEnd = '2026-10-01T23:59:59.0000000Z'; instanceId = "$Base/Microsoft.SaaS/resources/saas-demo" } }
+                    ) })
+        }
         return (& $Json @{ value = @(
                     @{ tags = [ordered]@{ deployment = 'dep-claude-demo'; model = 'claude-sonnet-5'; usage_type = 'input-tokens'; owner = 'team-demo' }
                         properties = @{ meterId = 'claude-consumption-units'; offerName = $Offer; planName = $Plan; unitOfMeasure = 'per 1 ccu'; consumedQuantity = 868.081; usageStart = '2026-10-01T00:00:00.0000000Z'; usageEnd = '2026-10-01T23:59:59.0000000Z'; instanceId = $FoundryId } }
                     @{ tags = $null
-                        properties = @{ meterId = ''; offerName = $Offer; planName = $Plan; unitOfMeasure = ''; consumedQuantity = 1; usageStart = '2026-10-01T00:00:00.0000000Z'; usageEnd = '2026-10-31T23:59:59.0000000Z'; instanceId = $FoundryId } }
+                        properties = @{ meterId = ''; offerName = $Offer; planName = $Plan; unitOfMeasure = ''; consumedQuantity = 1; isRecurringCharge = $true; usageStart = '2026-10-01T00:00:00.0000000Z'; usageEnd = '2026-10-31T23:59:59.0000000Z'; instanceId = $FoundryId } }
                 ) })
     }
     if ($Marketplace -and $Target -match '/accounts/foundry-demo/deployments\?') { return (& $Json @{ value = @(@{ name = 'dep-claude-demo'; sku = @{ name = 'GlobalStandard' } }) }) }
@@ -449,6 +458,7 @@ exit $LASTEXITCODE
     if ($Plain) { $ArgList += '-Plain' }
     if ($DroppedRows) { $ArgList += '-DroppedRows' }
     if ($Marketplace) { $ArgList += '-Marketplace' }
+    if ($NoMeterId) { $ArgList += '-NoMeterId' }
     if ($ReportName) { $ArgList += @('-ReportName', $ReportName) }
     $Console = @(& $Pwsh @ArgList 2>&1 | ForEach-Object { [string]$_ })
     $Exit = $LASTEXITCODE

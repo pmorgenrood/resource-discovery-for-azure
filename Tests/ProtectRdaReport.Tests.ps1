@@ -3445,6 +3445,64 @@ Describe 'Protect-RdaReport.ps1 masks a Marketplace row as a live -Obfuscate run
     }
 }
 
+Describe 'Protect-RdaReport.ps1 masks the row of a Marketplace record without a meter id as a live -Obfuscate run writes it' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot 'Helpers/SyntheticReportZip.ps1')
+        $script:PlainNm = New-RdaSyntheticReportZip -RepoRoot $script:RepoRoot -TestsRoot $PSScriptRoot -Plain -Marketplace -NoMeterId
+        $script:LiveNm = New-RdaSyntheticReportZip -RepoRoot $script:RepoRoot -TestsRoot $PSScriptRoot -Marketplace -NoMeterId
+        $script:Work = Join-Path ([IO.Path]::GetTempPath()) ('RdaProtectNm_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory -Path $script:Work | Out-Null
+        $Out = Join-Path $script:Work 'masked'
+        $script:NmRun = script:Invoke-Protect -Path $script:PlainNm.ZipPath -Out $Out
+        $Folder = @(Get-ChildItem -LiteralPath $Out -Directory -ErrorAction SilentlyContinue)[0]
+        $script:NmZip = if ($null -ne $Folder) { @(Get-ChildItem -LiteralPath $Folder.FullName -Filter 'ResourcesReport_*.zip')[0].FullName } else { $null }
+        # The lines of the consumption CSV of a report zip.
+        $script:CsvLines = {
+            param([string]$Zip)
+            $M = script:Read-Zip $Zip
+            @($M[@($M.Keys | Where-Object { $_ -like 'Consumption_*.csv' })[0]] -split "`r?`n" | Where-Object { $_ -ne '' })
+        }
+    }
+    AfterAll {
+        Remove-RdaTestReportZip $script:PlainNm
+        Remove-RdaTestReportZip $script:LiveNm
+        if ($script:Work) { Remove-Item -LiteralPath $script:Work -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
+    It 'has the row in the plain report in place of the row with only a meter id, its tags and deployment type empty' {
+        $script:PlainNm.Exit | Should -Be 0 -Because $script:PlainNm.Console
+        $Rows = @((& $script:CsvLines $script:PlainNm.ZipPath) | ConvertFrom-Csv)
+        $Claude = @($Rows | Where-Object { $_.MeterId -ceq 'claude-consumption-units' })
+        $Claude.Count | Should -Be 1
+        $Claude[0].MeterCategory | Should -BeExactly 'SaaS'
+        $Claude[0].MeterName | Should -BeExactly 'Claude in Microsoft Foundry (Anthropic hosted) - claude-ccu-anthropic-hosted-plan - claude-consumption-units'
+        $Claude[0].Quantity | Should -BeExactly '24'
+        $Claude[0].UsageStartTime | Should -BeExactly $Rows[0].UsageStartTime
+        $Claude[0].UsageEndTime | Should -BeExactly $Rows[0].UsageEndTime
+        $Claude[0].Tags | Should -BeExactly ''
+        $Claude[0].DeploymentSku | Should -BeExactly ''
+        $script:PlainNm.Console | Should -Match ([regex]::Escape('2 record(s) read, 1 written, 1 not written: 1 monthly plan charge(s), 0 with no matching usage row.'))
+    }
+
+    It 'gives the same bytes on every line of the consumption file, tokens aside, and no real name' {
+        $script:LiveNm.Exit | Should -Be 0 -Because $script:LiveNm.Console
+        $script:NmRun.ExitCode | Should -Be 0 -Because ($script:NmRun.Text -join ' | ')
+        $T = (Get-RdaTokenPattern).TrimStart('^').TrimEnd('$')
+        $Live = & $script:CsvLines $script:LiveNm.ZipPath
+        $Offline = & $script:CsvLines $script:NmZip
+        $Offline.Count | Should -Be $Live.Count -Because 'both files hold the same rows'
+        for ($L = 0; $L -lt $Live.Count; $L++)
+        {
+            ($Offline[$L] -replace $T, '<t>') | Should -BeExactly ($Live[$L] -replace $T, '<t>') -Because ('offline = live on line {0} of the consumption file' -f ($L + 1))
+        }
+        @($Live | ConvertFrom-Csv | Where-Object { $_.MeterCategory -ceq 'SaaS' }).Count | Should -Be 1
+        foreach ($Text in ($Live -join "`n"), ($Offline -join "`n"))
+        {
+            foreach ($Real in 'foundry-demo', 'rg-demo', 'saas-demo', '12345678-1234-1234-1234-123456789012') { $Text.Contains($Real) | Should -BeFalse -Because "'$Real' is a real value" }
+        }
+    }
+}
+
 # A run names its folder and every file after its -ReportName, ResourcesReport when it is not given
 # (ResourceInventory.ps1: the folder <Name><stamp> is $Global:FolderName, <Name>_<stamp>.zip and .html and
 # Inventory_/Metrics_/Consumption_<Name>_<stamp>.* are set in InitializeInventoryProcessing, the page title is

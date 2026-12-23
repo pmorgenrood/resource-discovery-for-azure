@@ -133,6 +133,135 @@ Describe 'Get-MarketplaceUsageKey' {
     }
 }
 
+Describe 'Marketplace records without a meter id' {
+    BeforeAll {
+        # A waiting row, or a row with a meter id, as Get-MarketplaceConsumptionRows makes it.
+        function script:New-ListRow
+        {
+            param([string]$MeterId = '', $Quantity, [string]$Plan = 'claude-ccu-anthropic-hosted-plan', [string]$Resource = $script:AccountId, [string]$Day = '2026-11-21')
+            $Record = New-MarketplaceRecord -MeterId $MeterId -Quantity 0 -Tags $null
+            $Record.properties.consumedQuantity = $Quantity
+            $Record.properties.planName = $Plan
+            $Record.properties.instanceId = $Resource
+            $Row = ConvertTo-MarketplaceConsumptionRow -Record $Record -AllowNoMeterId
+            $Row | Add-Member -MemberType NoteProperty -Name RawResourceId -Value $Resource
+            $Row | Add-Member -MemberType NoteProperty -Name UsageDay -Value $Day
+            $Row
+        }
+        # What the file holds after bare usage rows of the amounts $Bare: 'bare <amount>',
+        # 'waiting <amount>' or 'metered <amount>' for each row, in the order written.
+        function script:Get-Written
+        {
+            param([object[]]$Metered, [object[]]$Waiting, [object[]]$Bare, [string]$MeterId = 'claude-consumption-units', [string]$Resource = $script:AccountId.ToLowerInvariant(), [string]$Day = '2026-11-21')
+            $Matcher = New-MarketplaceMatcher -Rows $Metered -Waiting $Waiting
+            foreach ($Amount in $Bare)
+            {
+                $Match = Select-MarketplaceMatch -Matcher $Matcher -ResourceId $Resource -MeterId $MeterId -Day $Day -Quantity $Amount
+                if ($null -ne $Match.Row) { 'waiting ' + (Get-MarketplaceAmountText -Value $Match.Row.Quantity) }
+                if ($Match.Keep) { 'bare ' + (Get-MarketplaceAmountText -Value $Amount) }
+            }
+            foreach ($Row in (Get-MarketplaceRowsToWrite -Matcher $Matcher -Rows $Metered)) { 'metered ' + (Get-MarketplaceAmountText -Value $Row.Quantity) }
+        }
+    }
+
+    It 'gives such a record a row only with -AllowNoMeterId, its name open for the meter id' {
+        $Record = New-MarketplaceRecord -MeterId '' -Quantity 12.5 -Tags $null
+        ConvertTo-MarketplaceConsumptionRow -Record $Record | Should -BeNullOrEmpty
+        $Row = ConvertTo-MarketplaceConsumptionRow -Record $Record -AllowNoMeterId
+
+        $Row.MeterId | Should -BeExactly ''
+        $Row.MeterName | Should -BeExactly 'Claude in Microsoft Foundry (Anthropic hosted) - claude-ccu-anthropic-hosted-plan - '
+        $Row.MeterSubCategory | Should -BeExactly 'Claude in Microsoft Foundry (Anthropic hosted)'
+        $Row.Unit | Should -BeExactly 'per 1 ccu'
+        $Row.Tags | Should -BeExactly ''
+        $Row.DeploymentSku | Should -BeExactly ''
+    }
+
+    It 'writes a waiting record in place of one bare row of its resource, day and amount: <Case>' -ForEach @(
+        @{ Case = 'one of each'; Waiting = @(12.5); Bare = @(12.5); Expected = 'waiting 12.5' }
+        @{ Case = 'a decimal in the usage and a double in the list'; Waiting = @([double]1114.6764); Bare = @([decimal]1114.6764); Expected = 'waiting 1114.6764' }
+        @{ Case = 'a whole number and a decimal with zeros'; Waiting = @([long]24); Bare = @([decimal]::Parse('24.000', [cultureinfo]::InvariantCulture)); Expected = 'waiting 24' }
+        @{ Case = 'two alike are two pairs'; Waiting = @(5.5, 5.5); Bare = @(5.5, 5.5); Expected = 'waiting 5.5, waiting 5.5' }
+        @{ Case = 'a third bare row of the amount stays'; Waiting = @(5.5, 5.5); Bare = @(5.5, 5.5, 5.5); Expected = 'waiting 5.5, waiting 5.5, bare 5.5' }
+        @{ Case = 'a second record of the amount has no row'; Waiting = @(5.5, 5.5); Bare = @(5.5); Expected = 'waiting 5.5' }
+        @{ Case = 'another amount stays'; Waiting = @(868.081); Bare = @(342.012); Expected = 'bare 342.012' }
+        @{ Case = 'an amount that differs only by rounding stays'; Waiting = @(1.23456789); Bare = @(1.2345679); Expected = 'bare 1.2345679' }
+        @{ Case = 'a record with no amount matches none'; Waiting = @($null); Bare = @($null, 0); Expected = 'bare , bare 0' }
+    ) {
+        $Rows = @($Waiting | ForEach-Object { New-ListRow -Quantity $_ })
+        (Get-Written -Waiting $Rows -Bare $Bare) -join ', ' | Should -BeExactly $Expected
+    }
+
+    It 'leaves a bare row of <Case> as it is' -ForEach @(
+        @{ Case = 'another day'; With = @{ Day = '2026-11-20' } }
+        @{ Case = 'another resource'; With = @{ Resource = '/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-ai/providers/microsoft.cognitiveservices/accounts/foundry-2' } }
+        @{ Case = 'no meter id'; With = @{ MeterId = '' } }
+        @{ Case = 'no resource'; With = @{ Resource = '' } }
+    ) {
+        (Get-Written -Waiting @((New-ListRow -Quantity 12.5), (New-ListRow -Quantity 12.5 -Resource '')) -Bare @(12.5) @With) -join ', ' | Should -BeExactly 'bare 12.5'
+    }
+
+    It 'writes none of the records of one amount when they name different plans' {
+        $Waiting = @((New-ListRow -Quantity 5.5), (New-ListRow -Quantity 5.5 -Plan 'another-plan'), (New-ListRow -Quantity 7))
+        (Get-Written -Waiting $Waiting -Bare @(5.5, 5.5, 7)) -join ', ' | Should -BeExactly 'bare 5.5, bare 5.5, waiting 7'
+    }
+
+    It 'keeps each usage once when a day has records with and without a meter id: <Case>' -ForEach @(
+        @{ Case = 'the row of the record with a meter id first'; Metered = @(5); Waiting = @(7); Bare = @(5, 7); Expected = 'waiting 7, metered 5' }
+        @{ Case = 'the row of the waiting record first'; Metered = @(5); Waiting = @(7); Bare = @(7, 5); Expected = 'waiting 7, metered 5' }
+        @{ Case = 'both of one amount'; Metered = @(5); Waiting = @(5); Bare = @(5, 5); Expected = 'waiting 5, metered 5' }
+        @{ Case = 'both of one amount and one bare row'; Metered = @(5); Waiting = @(5); Bare = @(5); Expected = 'metered 5' }
+        @{ Case = 'a bare row of neither amount stays, and the record with a meter id is not written beside it'; Metered = @(5); Waiting = @(7); Bare = @(4, 7); Expected = 'bare 4, waiting 7' }
+        @{ Case = 'the record with a meter id has no bare row yet'; Metered = @(5); Waiting = @(7); Bare = @(7); Expected = 'waiting 7' }
+        @{ Case = 'the usage pages have no bare row of that day yet'; Metered = @(5); Waiting = @(7); Bare = @(); Expected = 'metered 5' }
+        @{ Case = 'the waiting record has the amount of the bare row of a record that lists more'; Metered = @(5.5); Waiting = @(5); Bare = @(5); Expected = 'waiting 5' }
+        @{ Case = 'two records with a meter id and a bare row of the first'; Metered = @(5, 6); Waiting = @(7); Bare = @(5); Expected = 'metered 5' }
+        @{ Case = 'two records with a meter id and a bare row of the second, beside the row of the waiting record'; Metered = @(6, 5); Waiting = @(7); Bare = @(5, 7); Expected = 'waiting 7, metered 5' }
+        @{ Case = 'two records with a meter id, each with its bare row'; Metered = @(5, 6); Waiting = @(7); Bare = @(6, 7, 5); Expected = 'waiting 7, metered 5, metered 6' }
+        @{ Case = 'one of two records with a meter id finds its row'; Metered = @(5, 6); Waiting = @(7); Bare = @(5, 6.5, 7); Expected = 'bare 6.5, waiting 7, metered 5' }
+    ) {
+        $MeteredRows = @($Metered | ForEach-Object { New-ListRow -MeterId 'claude-consumption-units' -Quantity $_ })
+        $WaitingRows = @($Waiting | ForEach-Object { New-ListRow -Quantity $_ })
+        (Get-Written -Metered $MeteredRows -Waiting $WaitingRows -Bare $Bare) -join ', ' | Should -BeExactly $Expected
+    }
+
+    It 'lets a record with a meter id cover each bare row of its key on a day with no other record' {
+        $Metered = @(New-ListRow -MeterId 'claude-consumption-units' -Quantity 5)
+        $Waiting = @(New-ListRow -Quantity 7 -Day '2026-11-20')
+        (Get-Written -Metered $Metered -Waiting $Waiting -Bare @(5, 4, 3)) -join ', ' | Should -BeExactly 'metered 5'
+    }
+
+    It 'takes a record without a meter id as <Kind> when isRecurringCharge is <Case>' -ForEach @(
+        @{ Case = 'not there'; Json = ''; Kind = 'usage'; Plan = 0 }
+        @{ Case = 'false'; Json = ',"isRecurringCharge":false'; Kind = 'usage'; Plan = 0 }
+        @{ Case = 'the text "false"'; Json = ',"isRecurringCharge":"false"'; Kind = 'usage'; Plan = 0 }
+        @{ Case = 'null'; Json = ',"isRecurringCharge":null'; Kind = 'usage'; Plan = 0 }
+        @{ Case = 'true'; Json = ',"isRecurringCharge":true'; Kind = 'a monthly plan charge'; Plan = 1 }
+        @{ Case = 'the text "true"'; Json = ',"isRecurringCharge":"true"'; Kind = 'a monthly plan charge'; Plan = 1 }
+    ) {
+        Mock Write-Log { }
+        $script:Content = '{"value":[{"properties":{"offerName":"o","planName":"p","unitOfMeasure":"per 1 ccu","consumedQuantity":1,"usageStart":"2026-11-21T00:00:00.0000000Z","usageEnd":"2026-11-21T23:59:59.0000000Z","instanceId":"/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-ai/providers/Microsoft.SaaS/resources/saas-1"' + $Json + '}}]}'
+        Mock Invoke-AzRestMethod { [pscustomobject]@{ StatusCode = 200; Content = $script:Content } }
+        $Outcome = @{}
+        $Rows = Get-MarketplaceConsumptionRows -SubscriptionId '00000000-0000-0000-0000-000000000001' -SubscriptionName 'Test' -Start '2026-11-01' -End '2026-12-01' -Outcome $Outcome
+
+        $Rows.Count | Should -Be 0
+        $Outcome['RecordsRead'] | Should -Be 1
+        $Outcome['PlanCharges'] | Should -Be $Plan
+        $Outcome['Waiting'].Count | Should -Be (1 - $Plan)
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Info' -and $Message -ceq 'Marketplace records found: 1...' }
+    }
+
+    It 'says what became of the records: <Expected>' -ForEach @(
+        @{ With = @{ Read = 3; Written = 3 }; Expected = 'Marketplace usage of Alpha: 3 record(s) read, 3 written.' }
+        @{ With = @{ Read = 16; Written = 12; PlanCharges = 4 }; Expected = 'Marketplace usage of Alpha: 16 record(s) read, 12 written, 4 not written: 4 monthly plan charge(s), 0 with no matching usage row.' }
+        @{ With = @{ Read = 4; Written = 1; PlanCharges = 1 }; Expected = 'Marketplace usage of Alpha: 4 record(s) read, 1 written, 3 not written: 1 monthly plan charge(s), 2 with no matching usage row. This is normal on the last day, when the usage rows can hold only part of the day: a usage row Azure sent for such a record stays in the file as it came.' }
+        @{ With = @{ Read = 4; Written = 1; PlanCharges = 1; Stopped = $true }; Expected = 'Marketplace usage of Alpha: 4 record(s) read, 1 written before the usage pull stopped.' }
+    ) {
+        Get-MarketplaceUsageSummary -Name 'Alpha' @With | Should -BeExactly $Expected
+    }
+}
+
 Describe 'Export-MarketplaceConsumption file bytes' {
     BeforeAll {
         $script:CsvPathBefore = $Global:ConsumptionFileCsv

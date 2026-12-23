@@ -18,7 +18,10 @@ Per subscription, the collector:
 - Sets the time window to the **last 31 days, ending at the start of yesterday**
   (`ReportedStartTime = today − 31 days`, `ReportedEndTime = yesterday`, both
   floored to midnight), where today is the UTC date of the run, so every host
-  collects the same days for the same moment.
+  collects the same days for the same moment. The window is by
+  [the time Azure recorded the usage](https://learn.microsoft.com/en-us/powershell/module/az.billing/get-usageaggregates),
+  not the time of use, so the first and the last day in the file can hold only
+  part of that day's usage.
 - Requests **`Daily`** aggregation granularity with **`ShowDetails = $true`**
   (so per-resource instance data is included).
 - Pages through the results using the API's **`ContinuationToken`** until there
@@ -32,36 +35,66 @@ Per subscription, the collector:
 a meter ID, and no category, name, unit, offer, plan or tags, so models sold
 through Marketplace, such as Anthropic Claude in Microsoft Foundry, can't be told
 apart there. Before the usage pages of a subscription, RDA reads the same window
-from the **`Microsoft.Consumption/marketplaces`** API; after the usage pages, it
-appends one row per Marketplace usage record:
+from the **`Microsoft.Consumption/marketplaces`** API, and writes a row for the
+Marketplace usage:
 
 - `MeterCategory` is `SaaS`, `MeterSubCategory` is the offer name, and `MeterName`
   is `<offer> - <plan> - <meter>`.
-- `MeterId` is the Marketplace meter ID, such as `claude-consumption-units`.
+- `MeterId` is the Marketplace meter ID, such as `claude-consumption-units`. Azure
+  can leave it out of a record; it is then the meter ID of the bare usage row of
+  the same usage (below).
 - `ResourceId` is the resource the usage belongs to (for Claude, the Foundry
-  account). `ResourceLocation` is the region of a Foundry account, and is empty for
-  any other resource.
+  account). `ResourceLocation` is the region of a Foundry account. For any other
+  resource it is empty, or the region the bare usage row gives when the record has no
+  meter ID.
 - `Tags` holds the record's tags as JSON. Claude consumption-unit records name the
   model and token type only there, for example
   `{"model":"claude-sonnet-5","usage_type":"input-tokens"}`.
 - `DeploymentSku` is the type of the model deployment the `deployment` tag names,
   such as `GlobalStandard` or `DataZoneStandard`, read from the Foundry account.
 
+When Azure sends Marketplace usage without tags, the row has its offer, plan and
+unit, and `Tags` and `DeploymentSku` stay empty.
+
 RDA reads the region and model deployments only of a Foundry account
 (`Microsoft.CognitiveServices/accounts`) that a kept record names. With
 `-ResourceGroup`, a Marketplace record is kept by the same test as a usage row: the
-resource group in its resource ID must be the one given. While it writes the usage
-pages, RDA skips a bare usage row (no category) when a Marketplace row covers the
-same resource, meter and day (the UTC day the usage starts), so the usage isn't
-counted twice; a bare row of a day with no Marketplace row is kept. Records without
-a meter, such as the monthly plan subscription, are skipped.
+resource group in its resource ID must be the one given.
 
-The Marketplace rows are written after the last usage page. So a pull that stops
-before that (a usage page that still fails after its retries, the page limit, a
-next-page marker sent twice, or a pull that Azure ended early, below) writes no Marketplace row, while the pages it
-wrote already leave out the bare rows those Marketplace rows cover: that usage is
-in the file in neither form. Such a pull reports the subscription's consumption
-INCOMPLETE, and the next run reads the subscription again whole.
+The file holds each usage once, as a Marketplace row or as the bare usage row (no
+category). How a record finds its bare row depends on its meter ID:
+
+- **A record with a meter ID** is written after the last usage page. While it writes
+  the usage pages, RDA skips a bare usage row when such a record covers the same
+  resource, meter and day (the UTC day the usage starts); a bare row of a day with
+  no such record is kept.
+- **A record without a meter ID** is written in place of the bare usage row with the
+  same resource, day and quantity, with that row's meter ID, quantity and times. Each
+  record and each bare row is used once. A record that finds no such row is not
+  written, and a bare row of another quantity stays. So usage of the last day can stay
+  without a category: the file can hold only part of that day, while the record has the
+  whole day. The bare rows stay too when two records of the same resource, day and
+  quantity name different plans, as nothing tells which row is whose.
+- **On a day when one resource has records of both kinds**, a record with a meter ID
+  covers only a bare row of its own quantity. When it finds none, and the usage pages
+  have another bare row of its resource, meter and day, the record is not written.
+- **A monthly plan charge** (`isRecurringCharge`, no meter ID) is not usage and is not
+  written.
+
+The log says how many records were read and written, and why the others were not:
+
+```text
+Marketplace records found: 16...
+Marketplace usage of <subscription>: 16 record(s) read, 12 written, 4 not written: 4 monthly plan charge(s), 0 with no matching usage row.
+```
+
+A pull can stop before its last page: a usage page that still fails after its
+retries, the page limit, a next-page marker sent twice, or a pull that Azure ended
+early (below). The records with a meter ID are then not written, while the pages in
+the file already leave out the bare rows they cover: that usage is in the file in
+neither form. The usage of records without a meter ID is in the pages written, once.
+Such a pull reports the subscription's consumption INCOMPLETE, and the next run
+reads the subscription again whole.
 
 Each Marketplace page, and each read of a Foundry account, has the time limit,
 network wait and retries listed in
@@ -212,8 +245,8 @@ returned and these five are empty.
 | `ConsumptionMeter` | `InstanceData.Microsoft.Resources.additionalInfo.ConsumptionMeter` | Meter identifier from the resource's additional info (may be empty). |
 | `ReservationId` | `additionalInfo.ReservationId` | Reservation the usage was applied to, if any. Under `-Obfuscate` it holds its own token, one per reservation, which Reveal gives back with `-Fields FreeText`. |
 | `ReservationOrderId` | `additionalInfo.ReservationOrderId` | Reservation order, if any. Masked like `ReservationId`. |
-| `Tags` | Marketplace record tags | JSON of the record's tags. Under `-Obfuscate` only `model` and `usage_type` are kept. Empty on other rows. |
-| `DeploymentSku` | Foundry model deployment | Deployment type of the Marketplace usage, such as `GlobalStandard`. Empty on other rows or when the deployment can't be read. |
+| `Tags` | Marketplace record tags | JSON of the record's tags. Under `-Obfuscate` only `model` and `usage_type` are kept. Empty on other rows or when Azure sends no tags. |
+| `DeploymentSku` | Foundry model deployment | Deployment type of the Marketplace usage, such as `GlobalStandard`. Empty on other rows, when Azure sends no tags or when the deployment can't be read. |
 
 ## What is NOT included
 

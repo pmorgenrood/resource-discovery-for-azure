@@ -15,6 +15,9 @@
 # - which records are kept (-ResourceGroup by its segment), which accounts are
 #   read (Foundry accounts only, after that filter), the filter's dates in any
 #   culture, and which bare usage rows are left out (same resource, meter and day);
+# - a record without a meter id: written in place of the bare usage row of its
+#   resource, day and amount, each used once, over several pages, a pull that
+#   stops, the check after a full page and -Obfuscate;
 # - the consumption file: the header of an empty one, and the exact path.
 #
 # Offline: Azure is replaced by Pester mocks and by a stand-in
@@ -568,5 +571,359 @@ Describe 'Marketplace usage read: consumption complete or not' {
         $Entries.Count | Should -Be 1
         $Entries[0].Message | Should -BeLike "stand-in: the read stopped (stopped at consumption page 0, after 0 record(s); this subscription's consumption is INCOMPLETE)"
         $Entries[0].Complete | Should -BeFalse
+    }
+}
+
+Describe 'Marketplace usage read: records without a meter id' {
+    BeforeAll {
+        . ([scriptblock]::Create($script:PhaseText))
+        function Test-DataPlaneAuthReady { param([string]$Phase) $null = $Phase; $true }
+        function Set-AzContext { param($Subscription, $Context, $Scope) $null = $Subscription, $Context, $Scope }
+        function Get-UsageAggregates { param($ReportedStartTime, $ReportedEndTime, $AggregationGranularity, $ShowDetails, $ContinuationToken, $DefaultProfile) $null = $ReportedStartTime, $ReportedEndTime, $AggregationGranularity, $ShowDetails, $ContinuationToken, $DefaultProfile }
+
+        # A record as Azure sends it without a meter id or tags. The amount is JSON text.
+        function script:New-NoMeterRecordJson([string]$Amount, [string]$Resource = $script:AccountId, [string]$Start = '2026-11-21T00:00:00.0000000Z', [string]$End = '2026-11-21T23:59:59.0000000Z')
+        {
+            '{"properties":{"offerName":"Claude in Microsoft Foundry (Anthropic hosted)","planName":"claude-ccu-anthropic-hosted-plan","unitOfMeasure":"per 1 ccu","consumedQuantity":' + $Amount + ',"isRecurringCharge":false,"usageStart":"' + $Start + '","usageEnd":"' + $End + '","instanceId":"' + $Resource + '"}}'
+        }
+        $script:PlanCharge = '{"properties":{"planName":"claude-ccu-anthropic-hosted-plan","consumedQuantity":1,"isRecurringCharge":true,"usageStart":"2026-11-21T00:00:00.0000000Z","usageEnd":"2026-11-21T23:59:59.0000000Z","instanceId":"/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-ai/providers/Microsoft.SaaS/resources/saas-1"}}'
+
+        # Usage rows as Get-UsageAggregates gives them, times of kind Utc: the bare row of
+        # Marketplace usage, and a row of a virtual machine.
+        function script:New-UsageRow([decimal]$Quantity, [string]$Category = '', [string]$Day = '2026-11-21')
+        {
+            $Start = [datetime]::SpecifyKind([datetime]::ParseExact($Day, 'yyyy-MM-dd', [cultureinfo]::InvariantCulture), [System.DateTimeKind]::Utc)
+            $Row = New-BareUsageRow $Start
+            $Row.Properties.Quantity = $Quantity
+            if ($Category)
+            {
+                $Row.Properties.InstanceData = '{"Microsoft.Resources":{"resourceUri":"/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-ai/providers/Microsoft.Compute/virtualMachines/vm-1","location":"westus3"}}'
+                $Row.Properties.MeterCategory = $Category; $Row.Properties.MeterId = 'meter-vm'; $Row.Properties.MeterName = 'D2s v3'; $Row.Properties.Unit = '1 Hour'
+            }
+            $Row
+        }
+        # The file, row by row: category (or 'bare') and quantity.
+        function script:Get-FileRows
+        {
+            @(Import-Csv -LiteralPath $Global:ConsumptionFileCsv | ForEach-Object { '{0} {1}' -f $(if ($_.MeterCategory) { $_.MeterCategory } else { 'bare' }), $_.Quantity }) -join ', '
+        }
+        function script:Get-FailedEntries { @($Global:ConsumptionFailedSubs | Where-Object { $null -ne $_ }) }
+        $script:SaasLine = '"{""Microsoft.Resources"":{""ResourceUri"":""' + $script:AccountId + '"",""Location"":""westus3"",""additionalInfo"":{}}}","SaaS","claude-consumption-units","Claude in Microsoft Foundry (Anthropic hosted) - claude-ccu-anthropic-hosted-plan - claude-consumption-units","","Claude in Microsoft Foundry (Anthropic hosted)","{0}","per 1 ccu","11/21/2026 12:00:00 AM","11/22/2026 12:00:00 AM","' + $script:AccountId + '","westus3","","","","",""'
+    }
+
+    BeforeEach {
+        $script:SavedCulture = [System.Threading.Thread]::CurrentThread.CurrentCulture
+        $script:SavedUICulture = [System.Threading.Thread]::CurrentThread.CurrentUICulture
+        $Global:RdaNetworkDown = $false
+        $Global:Subscriptions = @([pscustomobject]@{ Id = $script:SubId; Name = 'Alpha' })
+        $Global:ConsumptionFileCsv = Join-Path $TestDrive ('nometer-{0}.csv' -f [guid]::NewGuid().ToString('N').Substring(0, 8))
+        $Global:ConsumptionRecordCount = $null
+        $Global:ConsumptionFailedSubs = $null
+        $script:SubscriptionID = $script:SubId
+        $script:ConsumptionWindow = [pscustomobject]@{ Start = [datetime]'2026-11-01'; End = [datetime]'2026-12-01' }
+        $script:ResourceGroup = $null
+        $script:Obfuscate = [switch]$false
+        $script:ResourceIdDictionary = @{}
+        $script:Records = @(New-NoMeterRecordJson '12.5')
+        # The usage pages in order; each but the last carries a next-page marker.
+        $script:Pages = @()
+        $script:PageAt = 0
+        Mock Write-Log { }
+        Mock Start-Sleep { }
+        Mock Wait-RdaNetworkRecovery { $false }
+        Mock Invoke-AzRestMethod { Get-StandInAnswer -Path $Path -Records $script:Records }
+        Mock Get-UsageAggregates {
+            $Page = $script:Pages[$script:PageAt]
+            $script:PageAt++
+            [pscustomobject]@{ UsageAggregations = @($Page); ContinuationToken = $(if ($script:PageAt -lt $script:Pages.Count) { 'marker-{0}' -f $script:PageAt } else { $null }) }
+        }
+    }
+
+    AfterEach {
+        [System.Threading.Thread]::CurrentThread.CurrentCulture = $script:SavedCulture
+        [System.Threading.Thread]::CurrentThread.CurrentUICulture = $script:SavedUICulture
+        $script:ResourceGroup = $null
+        $script:Obfuscate = [switch]$false
+    }
+
+    It 'writes the record in place of its bare usage row, with the meter id, quantity and times of that row' {
+        $script:Records = @((New-NoMeterRecordJson '12.5'), $script:PlanCharge)
+        $Bare = New-UsageRow 0
+        # The usage row's own digits stay: 12.50, where the list has 12.5.
+        $Bare.Properties.Quantity = [decimal]::Parse('12.50', [cultureinfo]::InvariantCulture)
+        $script:Pages = @(, @((New-UsageRow 1 'Virtual Machines'), $Bare, (New-UsageRow 2 'Virtual Machines')))
+
+        GetResorceConsumption
+
+        (Get-FailedEntries).Count | Should -Be 0
+        Get-FileRows | Should -BeExactly 'Virtual Machines 1, SaaS 12.50, Virtual Machines 2'
+        $Global:ConsumptionRecordCount | Should -Be 3
+        @(Get-Content -LiteralPath $Global:ConsumptionFileCsv)[2] | Should -BeExactly $script:SaasLine.Replace('{0}', '12.50')
+        $Rows = @(Import-Csv -LiteralPath $Global:ConsumptionFileCsv)
+        $Rows[1].UsageStartTime | Should -BeExactly $Rows[0].UsageStartTime
+        $Rows[1].UsageEndTime | Should -BeExactly $Rows[0].UsageEndTime
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Info' -and $Message -ceq 'Marketplace records found: 2...' }
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Info' -and $Message -ceq 'Marketplace usage of Alpha: 2 record(s) read, 1 written, 1 not written: 1 monthly plan charge(s), 0 with no matching usage row.' }
+        Should -Invoke Write-Log -Times 0 -Exactly -ParameterFilter { $Severity -eq 'Warning' }
+    }
+
+    It 'finds the bare row of a record on the last of three pages, and writes it on that page' {
+        $script:Pages = @(@(New-UsageRow 1 'Virtual Machines'), @(New-UsageRow 2 'Virtual Machines'), @((New-UsageRow 12.5), (New-UsageRow 3 'Virtual Machines')))
+
+        GetResorceConsumption
+
+        Should -Invoke Get-UsageAggregates -Times 3 -Exactly
+        Get-FileRows | Should -BeExactly 'Virtual Machines 1, Virtual Machines 2, SaaS 12.5, Virtual Machines 3'
+        $Global:ConsumptionRecordCount | Should -Be 4
+    }
+
+    It 'uses each record once over the pages: a second bare row of its amount stays' {
+        $script:Pages = @(@(New-UsageRow 12.5), @(New-UsageRow 12.5))
+
+        GetResorceConsumption
+
+        Get-FileRows | Should -BeExactly 'SaaS 12.5, bare 12.5'
+        $Global:ConsumptionRecordCount | Should -Be 2
+    }
+
+    It 'writes one usage once when a record with a meter id lists more than its usage row and a waiting record lists that row''s amount: <Case>' -ForEach @(
+        @{ Case = 'the record with a meter id first'; Turn = $false }
+        @{ Case = 'the record without a meter id first'; Turn = $true }
+    ) {
+        $script:Records = @((New-RecordJson $script:AccountId).Replace('12.5', '1.1'), (New-NoMeterRecordJson '1.0'))
+        if ($Turn) { [array]::Reverse($script:Records) }
+        $script:Pages = @(, @(New-UsageRow 1))
+
+        GetResorceConsumption
+
+        (Get-FailedEntries).Count | Should -Be 0
+        Get-FileRows | Should -BeExactly 'SaaS 1'
+        $Global:ConsumptionRecordCount | Should -Be 1
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Message -like 'Marketplace usage of Alpha: 2 record(s) read, 1 written, 1 not written: 0 monthly plan charge(s), 1 with no matching usage row.*' }
+    }
+
+    It 'writes only the record of the bare row when a day has two records with a meter id and one without: <Case>' -ForEach @(
+        @{ Case = 'the record of the bare row first'; Turn = $false }
+        @{ Case = 'the record of the bare row last'; Turn = $true }
+    ) {
+        $script:Records = @((New-RecordJson $script:AccountId).Replace('12.5', '5'), (New-RecordJson $script:AccountId).Replace('12.5', '6'), (New-NoMeterRecordJson '7'))
+        if ($Turn) { [array]::Reverse($script:Records) }
+        $script:Pages = @(, @(New-UsageRow 5))
+
+        GetResorceConsumption
+
+        (Get-FailedEntries).Count | Should -Be 0
+        Get-FileRows | Should -BeExactly 'SaaS 5'
+        $Global:ConsumptionRecordCount | Should -Be 1
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Message -like 'Marketplace usage of Alpha: 3 record(s) read, 1 written, 2 not written: 0 monthly plan charge(s), 2 with no matching usage row.*' }
+    }
+
+    It 'counts a refund written in place of its bare row in the negative Quantity warning' {
+        $script:Records = @((New-NoMeterRecordJson '-2.5'), (New-NoMeterRecordJson '7'))
+        $script:Pages = @(, @((New-UsageRow -2.5), (New-UsageRow 7), (New-UsageRow -1 'Virtual Machines')))
+
+        GetResorceConsumption
+
+        (Get-FailedEntries).Count | Should -Be 0
+        Get-FileRows | Should -BeExactly 'SaaS -2.5, SaaS 7, Virtual Machines -1'
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Warning' -and $Message -like 'Consumption for Alpha: 2 written row(s) have a negative Quantity, 0 an empty MeterId and 0 an empty ResourceId.*' }
+    }
+
+    It 'keeps the day of a record whose time names an offset, on a host in <Zone>' -Skip:$IsWindows -ForEach @(
+        @{ Zone = 'America/Los_Angeles' }
+        @{ Zone = 'Pacific/Auckland' }
+        @{ Zone = 'Etc/UTC' }
+    ) {
+        # ConvertFrom-Json gives a time with an offset as one of kind Local.
+        $script:Records = @(New-NoMeterRecordJson '12.5' -Start '2026-11-21T00:00:00+00:00' -End '2026-11-21T23:59:59+00:00')
+        $script:Pages = @(, @((New-UsageRow 12.5), (New-UsageRow 12.5 -Day '2026-11-20'), (New-UsageRow 1 'Virtual Machines')))
+        $Saved = $env:TZ
+        try
+        {
+            $env:TZ = $Zone
+            [System.TimeZoneInfo]::ClearCachedData()
+            ($script:Records[0] | ConvertFrom-Json).properties.usageStart.Kind | Should -Be 'Local'
+            GetResorceConsumption
+        }
+        finally
+        {
+            if ($null -eq $Saved) { Remove-Item -Path 'Env:TZ' -ErrorAction SilentlyContinue } else { $env:TZ = $Saved }
+            [System.TimeZoneInfo]::ClearCachedData()
+        }
+
+        Get-FileRows | Should -BeExactly 'SaaS 12.5, bare 12.5, Virtual Machines 1'
+        @(Get-Content -LiteralPath $Global:ConsumptionFileCsv)[1] | Should -BeExactly $script:SaasLine.Replace('{0}', '12.5')
+        $Rows = @(Import-Csv -LiteralPath $Global:ConsumptionFileCsv)
+        $Rows[0].UsageStartTime | Should -BeExactly $Rows[2].UsageStartTime
+        $Rows[0].UsageEndTime | Should -BeExactly $Rows[2].UsageEndTime
+        $Rows[1].UsageStartTime | Should -BeExactly '11/20/2026 12:00:00 AM'
+    }
+
+    It 'keeps the bare row of a day the usage pages hold only in part, and says the record was not written' {
+        $script:Records = @(New-NoMeterRecordJson '868.081')
+        $script:Pages = @(, @(New-UsageRow 342.012))
+
+        GetResorceConsumption
+
+        (Get-FailedEntries).Count | Should -Be 0
+        Get-FileRows | Should -BeExactly 'bare 342.012'
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Info' -and $Message -ceq 'Marketplace usage of Alpha: 1 record(s) read, 0 written, 1 not written: 0 monthly plan charge(s), 1 with no matching usage row. This is normal on the last day, when the usage rows can hold only part of the day: a usage row Azure sent for such a record stays in the file as it came.' }
+        Should -Invoke Write-Log -Times 0 -Exactly -ParameterFilter { $Severity -eq 'Warning' }
+    }
+
+    It 'holds each usage once when the pull stops after its first page' {
+        $script:Records = @((New-NoMeterRecordJson '12.5'), (New-NoMeterRecordJson '7'))
+        Mock Get-UsageAggregates {
+            if ($ContinuationToken) { throw (New-TestStatusHttpException -Message 'stand-in: usage refused' -Status Forbidden) }
+            [pscustomobject]@{ UsageAggregations = @((New-UsageRow 12.5), (New-UsageRow 3)); ContinuationToken = 'marker-1' }
+        }
+
+        GetResorceConsumption
+
+        Get-FileRows | Should -BeExactly 'SaaS 12.5, bare 3'
+        $Entries = Get-FailedEntries
+        $Entries.Count | Should -Be 1
+        $Entries[0].Complete | Should -BeFalse
+        $Entries[0].RecordsCollected | Should -Be 2
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Message -ceq 'Marketplace usage of Alpha: 2 record(s) read, 1 written before the usage pull stopped.' }
+    }
+
+    It 'counts nothing of a page that could not be written' {
+        $script:Pages = @(, @(New-UsageRow 12.5))
+        Mock Export-Csv { throw 'stand-in: disk full' }
+
+        GetResorceConsumption
+
+        (Get-FailedEntries)[0].RecordsCollected | Should -Be 0
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Message -ceq 'Marketplace usage of Alpha: 1 record(s) read, 0 written before the usage pull stopped.' }
+    }
+
+    It 'writes nothing of the check after a full last page' {
+        $script:LastDay = @((New-UsageRow 12.5), (New-UsageRow 4 'Virtual Machines'))
+        $script:FullPage = @(@(for ($I = 0; $I -lt 998; $I++) { New-UsageRow 1 'Virtual Machines' '2026-11-20' }) + $script:LastDay)
+        # The check gives the rows of the last day read once more; the record has a twin
+        # that the check must not use up or write.
+        $script:Records = @((New-NoMeterRecordJson '12.5'), (New-NoMeterRecordJson '12.5'))
+        Mock Get-UsageAggregates {
+            $Rows = if ($ReportedStartTime -eq $script:ConsumptionWindow.Start) { $script:FullPage } else { $script:LastDay }
+            [pscustomobject]@{ UsageAggregations = @($Rows); ContinuationToken = $null }
+        }
+
+        GetResorceConsumption
+
+        (Get-FailedEntries).Count | Should -Be 0
+        Should -Invoke Get-UsageAggregates -Times 2 -Exactly
+        $Rows = @(Import-Csv -LiteralPath $Global:ConsumptionFileCsv)
+        $Rows.Count | Should -Be 1000
+        @($Rows | Where-Object { $_.Quantity -ceq '12.5' }).Count | Should -Be 1
+        $Rows[998].MeterCategory | Should -BeExactly 'SaaS'
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Message -like 'Marketplace usage of Alpha: 2 record(s) read, 1 written, 1 not written: *' }
+    }
+
+    It 'takes the usage and the records of the -ResourceGroup only' {
+        $script:ResourceGroup = 'rg-ai'
+        $Other = '/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-other/providers/Microsoft.CognitiveServices/accounts/foundry-2'
+        $script:Records = @((New-NoMeterRecordJson '12.5'), (New-NoMeterRecordJson '8' -Resource $Other))
+        $OtherRow = New-UsageRow 8
+        $OtherRow.Properties.InstanceData = '{"Microsoft.Resources":{"resourceUri":"' + $Other + '","location":"westus3"}}'
+        $script:Pages = @(, @($OtherRow, (New-UsageRow 12.5)))
+
+        GetResorceConsumption
+
+        Get-FileRows | Should -BeExactly 'SaaS 12.5'
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Message -ceq 'Marketplace usage of Alpha: 1 record(s) read, 1 written.' }
+        Should -Invoke Invoke-AzRestMethod -Times 0 -Exactly -ParameterFilter { $Path -like '*foundry-2*' }
+    }
+
+    It 'takes the region of the usage row when the account gives none' {
+        Mock Invoke-AzRestMethod -ParameterFilter { $Path -like '*/accounts/*' } { [pscustomobject]@{ StatusCode = 403; Content = '{"error":{"code":"AuthorizationFailed","message":"stand-in"}}' } }
+        $script:Pages = @(, @(New-UsageRow 12.5))
+
+        GetResorceConsumption
+
+        (Get-FailedEntries).Count | Should -Be 0
+        @(Get-Content -LiteralPath $Global:ConsumptionFileCsv)[1] | Should -BeExactly $script:SaasLine.Replace('{0}', '12.5')
+    }
+
+    It 'masks the row under -Obfuscate, and adds no name of a record that is not written' {
+        function Get-ObfuscatedResourceId { param([string]$ResourceId) 'masked-{0}' -f $ResourceId.Length }
+        $script:Obfuscate = [switch]$true
+        $NotWritten = '/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-ai/providers/Microsoft.CognitiveServices/accounts/foundry-not-in-the-bill'
+        $script:Records = @((New-NoMeterRecordJson '12.5'), (New-NoMeterRecordJson '9' -Resource $NotWritten))
+        $script:Pages = @(, @(New-UsageRow 12.5))
+
+        GetResorceConsumption
+
+        (Get-FailedEntries).Count | Should -Be 0
+        $Text = Get-Content -LiteralPath $Global:ConsumptionFileCsv -Raw
+        $Text | Should -Not -Match 'foundry-1|rg-ai'
+        $Rows = @($Text | ConvertFrom-Csv)
+        $Rows.Count | Should -Be 1
+        $Masked = 'masked-{0}' -f $script:AccountId.Length
+        $Rows[0].ResourceId | Should -BeExactly $Masked
+        ($Rows[0].InstanceData | ConvertFrom-Json).'Microsoft.Resources'.ResourceUri | Should -BeExactly $Masked
+        @($script:ResourceIdDictionary.Keys) | Should -Be @($script:AccountId)
+    }
+
+    It 'says nothing more of a subscription with no Marketplace record' {
+        $script:Records = @()
+        $script:Pages = @(, @(New-UsageRow 12.5))
+
+        GetResorceConsumption
+
+        Get-FileRows | Should -BeExactly 'bare 12.5'
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Message -ceq 'Marketplace records found: 0...' }
+        Should -Invoke Write-Log -Times 0 -Exactly -ParameterFilter { $Message -like 'Marketplace usage of*' }
+    }
+}
+
+Describe 'Marketplace usage read: records with a meter id only' {
+    BeforeAll {
+        . ([scriptblock]::Create($script:PhaseText))
+        function Test-DataPlaneAuthReady { param([string]$Phase) $null = $Phase; $true }
+        function Set-AzContext { param($Subscription, $Context, $Scope) $null = $Subscription, $Context, $Scope }
+        function Get-UsageAggregates { param($ReportedStartTime, $ReportedEndTime, $AggregationGranularity, $ShowDetails, $ContinuationToken, $DefaultProfile) $null = $ReportedStartTime, $ReportedEndTime, $AggregationGranularity, $ShowDetails, $ContinuationToken, $DefaultProfile }
+    }
+
+    It 'writes these bytes: the bare rows of a covered day left out whatever their amount, the records after the last page' {
+        $SavedCulture = [System.Threading.Thread]::CurrentThread.CurrentCulture
+        $SavedUICulture = [System.Threading.Thread]::CurrentThread.CurrentUICulture
+        $Global:RdaNetworkDown = $false
+        $Global:Subscriptions = @([pscustomobject]@{ Id = $script:SubId; Name = 'Alpha' })
+        $Global:ConsumptionFileCsv = Join-Path $TestDrive 'metered-only.csv'
+        $Global:ConsumptionRecordCount = $null
+        $Global:ConsumptionFailedSubs = $null
+        $script:SubscriptionID = $script:SubId
+        $script:ConsumptionWindow = [pscustomobject]@{ Start = [datetime]'2026-11-01'; End = [datetime]'2026-12-01' }
+        $script:ResourceGroup = $null
+        $script:Obfuscate = [switch]$false
+        $script:ResourceIdDictionary = @{}
+        Mock Write-Log { }
+        Mock Invoke-AzRestMethod { Get-StandInAnswer -Path $Path -Records @((New-RecordJson $script:AccountId), (New-RecordJson $script:AccountId 'dep-1').Replace('12.5', '30')) }
+        Mock Get-UsageAggregates {
+            $Partial = New-BareUsageRow ([datetime]'2026-11-21')
+            $Partial.Properties.Quantity = [decimal]3.25
+            [pscustomobject]@{ UsageAggregations = @((New-BareUsageRow ([datetime]'2026-11-20')), $Partial, (New-BareUsageRow ([datetime]'2026-11-21'))); ContinuationToken = $null }
+        }
+        try { GetResorceConsumption }
+        finally
+        {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = $SavedCulture
+            [System.Threading.Thread]::CurrentThread.CurrentUICulture = $SavedUICulture
+        }
+
+        $Info = '{""ConsumptionMeter"":"""",""ImageType"":"""",""AHB"":"""",""vCores"":0,""VCPUs"":0,""ServiceType"":"""",""ResourceCategory"":"""",""Edition"":"""",""LicenseType"":"""",""HostLicenseType"":"""",""OS"":"""",""IsVM"":"""",""NumberOfCores"":0,""NumberOfLogicalProcessors"":0,""SLO"":"""",""ServerSku"":"""",""ServerEdition"":"""",""IsHAEnabled"":""""}'
+        $Id = $script:AccountId
+        $Lower = $Id.ToLowerInvariant()
+        $Saas = '"{""Microsoft.Resources"":{""ResourceUri"":""' + $Id + '"",""Location"":""westus3"",""additionalInfo"":{}}}","SaaS","claude-consumption-units","Claude in Microsoft Foundry (Anthropic hosted) - claude-ccu-anthropic-hosted-plan - claude-consumption-units","","Claude in Microsoft Foundry (Anthropic hosted)","<amount>","per 1 ccu","11/21/2026 12:00:00 AM","11/21/2026 11:59:59 PM","' + $Id + '","westus3","","","","{<tag>""model"":""claude-sonnet-5"",""usage_type"":""input-tokens""}",""'
+        $Expected = @(
+            '"InstanceData","MeterCategory","MeterId","MeterName","MeterRegion","MeterSubCategory","Quantity","Unit","UsageStartTime","UsageEndTime","ResourceId","ResourceLocation","ConsumptionMeter","ReservationId","ReservationOrderId","Tags","DeploymentSku"'
+            '"{""Microsoft.Resources"":{""ResourceUri"":""' + $Lower + '"",""Location"":""westus3"",""additionalInfo"":' + $Info + '}}","","claude-consumption-units","","","","12.5","","11/20/2026 12:00:00 AM","11/21/2026 12:00:00 AM","' + $Lower + '","westus3",,,,,'
+            $Saas.Replace('<amount>', '12.5').Replace('<tag>', '')
+            $Saas.Replace('<amount>', '30').Replace('<tag>', '""deployment"":""dep-1"",')
+        )
+        [System.IO.File]::ReadAllText($Global:ConsumptionFileCsv) | Should -BeExactly (($Expected -join [Environment]::NewLine) + [Environment]::NewLine)
+        $Global:ConsumptionRecordCount | Should -Be 3
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Message -ceq 'Marketplace records found: 2...' }
     }
 }
