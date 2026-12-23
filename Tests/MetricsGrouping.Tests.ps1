@@ -113,7 +113,7 @@ function Get-AzMetric
         'Throttled' { throw "Operation returned an invalid status code 'TooManyRequests'" }
         'NotFound' { throw "Operation returned an invalid status code 'NotFound'" }
         # Get-AzMetric's own text around the exception it wraps: that exception's whole text, stack trace included.
-        'WrappedWithStackTrace' { throw [System.Management.Automation.PSInvalidOperationException]::new("Exception type: HttpRequestException, Message: System.Net.Http.HttpRequestException: Operation returned an invalid status code 'ServiceUnavailable'`n   at Microsoft.Azure.Management.Monitor.MetricsOperations.ListWithHttpMessagesAsync()`n   at Microsoft.Azure.Commands.Insights.MonitorCmdletBase.ExecuteCmdlet(), Code: Null, Status code:Null, Reason phrase: Null", [System.Net.Http.HttpRequestException]::new("Operation returned an invalid status code 'ServiceUnavailable'", $null, [System.Net.HttpStatusCode]::ServiceUnavailable)) }
+        'WrappedWithStackTrace' { throw [System.Management.Automation.PSInvalidOperationException]::new("Exception type: HttpRequestException, Message: System.Net.Http.HttpRequestException: Operation returned an invalid status code 'ServiceUnavailable'`n   at Microsoft.Azure.Management.Monitor.MetricsOperations.ListWithHttpMessagesAsync()`n   at Microsoft.Azure.Commands.Insights.MonitorCmdletBase.ExecuteCmdlet(), Code: Null, Status code:Null, Reason phrase: Null", (New-TestStatusHttpException -Message "Operation returned an invalid status code 'ServiceUnavailable'" -Status ServiceUnavailable)) }
     }
     # RDA_TEST_METRIC_SINGLE_ERROR makes every single-name request fail in a chosen way.
     switch ($(if ($Names.Count -eq 1) { $env:RDA_TEST_METRIC_SINGLE_ERROR } else { '' }))

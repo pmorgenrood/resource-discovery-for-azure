@@ -28,6 +28,7 @@ BeforeAll {
     $script:RepoRoot = Split-Path $PSScriptRoot -Parent
     . (Join-Path $script:RepoRoot 'Functions/Common.Functions.ps1')
     . (Join-Path $script:RepoRoot 'Functions/ResourceInventory.Functions.ps1')
+    . (Join-Path $PSScriptRoot 'Helpers/StatusHttpException.ps1')
 
     # The kill switch would run the stand-in inline; the time limit needs the pool.
     $script:SavedBoundedCalls = $env:RDA_BOUNDED_CALLS
@@ -490,7 +491,7 @@ Describe 'Marketplace usage read: consumption complete or not' {
     }
 
     It 'keeps a failed usage page and a failed Marketplace read in one entry' {
-        Mock Get-UsageAggregates { throw [System.Net.Http.HttpRequestException]::new('stand-in: usage refused', $null, [System.Net.HttpStatusCode]::Forbidden) }
+        Mock Get-UsageAggregates { throw (New-TestStatusHttpException -Message 'stand-in: usage refused' -Status Forbidden) }
         Mock Invoke-AzRestMethod { [pscustomobject]@{ StatusCode = 503; Content = '{"error":{"code":"ServiceUnavailable","message":"stand-in"}}' } }
 
         GetResorceConsumption

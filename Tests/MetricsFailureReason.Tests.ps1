@@ -11,6 +11,7 @@ BeforeAll {
     $Repo = Split-Path $PSScriptRoot -Parent
     # Test-RdaNetworkFailure, which the runspace is given, reads a network failure.
     . (Join-Path $Repo 'Functions/Common.Functions.ps1')
+    . (Join-Path $PSScriptRoot 'Helpers/StatusHttpException.ps1')
     $Source = Get-Content -LiteralPath (Join-Path $Repo 'Extension/Metrics.ps1') -Raw
     $Tokens = $null; $Errors = $null
     $Ast = [System.Management.Automation.Language.Parser]::ParseInput($Source, [ref]$Tokens, [ref]$Errors)
@@ -45,11 +46,11 @@ Describe 'Get-MetricFailureReason' {
 
     It 'reads the HTTP status of <Case> as <Want>' -ForEach @(
         @{ Case = 'a Get-AzMetric message'; Make = { [System.Exception]::new("Operation returned an invalid status code 'InternalServerError'") }; Want = 'server error' }
-        @{ Case = 'a 503 status code'; Make = { [System.Net.Http.HttpRequestException]::new('unavailable', $null, [System.Net.HttpStatusCode]::ServiceUnavailable) }; Want = 'server error' }
-        @{ Case = 'a 401 status code'; Make = { [System.Net.Http.HttpRequestException]::new('no', $null, [System.Net.HttpStatusCode]::Unauthorized) }; Want = 'sign-in refused' }
+        @{ Case = 'a 503 status code'; Make = { New-TestStatusHttpException -Message 'unavailable' -Status ServiceUnavailable }; Want = 'server error' }
+        @{ Case = 'a 401 status code'; Make = { New-TestStatusHttpException -Message 'no' -Status Unauthorized }; Want = 'sign-in refused' }
         @{ Case = 'a 403 message'; Make = { [System.Exception]::new("Operation returned an invalid status code 'Forbidden'") }; Want = 'access refused' }
-        @{ Case = 'a 409 status code'; Make = { [System.Net.Http.HttpRequestException]::new('conflict', $null, [System.Net.HttpStatusCode]::Conflict) }; Want = 'HTTP 409' }
-        @{ Case = 'a 500 that wraps a 404'; Make = { [System.Net.Http.HttpRequestException]::new('failed', [System.Net.Http.HttpRequestException]::new('gone', $null, [System.Net.HttpStatusCode]::NotFound), [System.Net.HttpStatusCode]::InternalServerError) }; Want = 'server error' }
+        @{ Case = 'a 409 status code'; Make = { New-TestStatusHttpException -Message 'conflict' -Status Conflict }; Want = 'HTTP 409' }
+        @{ Case = 'a 500 that wraps a 404'; Make = { New-TestStatusHttpException -Message 'failed' -Status InternalServerError -Inner (New-TestStatusHttpException -Message 'gone' -Status NotFound) }; Want = 'server error' }
     ) {
         Get-Reason @{ Exception = (& $Make) } | Should -BeExactly $Want
     }
