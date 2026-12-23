@@ -561,8 +561,10 @@ $StreamSummaryCompletedIds = @()
 # Streams whose summary file is missing or could not be read: { StreamId;
 # SubCount; Reason = 'Missing' or 'Unreadable' }. Their subscriptions are not
 # confirmed (exit 2), but they are not counted or named as failed
-# subscriptions.
+# subscriptions: the end of the run names them as not confirmed, from the
+# streams' entries in $StreamSummaries (set in the parallel branch).
 $UnreadableStreamSummaries = @()
+$StreamSummaries = @()
 
 # Per-subscription metrics-phase auth health, aggregated across the whole run.
 # This is the metrics counterpart to $Global:ConsumptionFailedSubs and works the
@@ -4203,6 +4205,7 @@ if (@($UncarriedSkipped).Count -gt 0)
 # The counts of the lines below then include these rows.
 $GoneRecordRows = @(Get-UnconfirmedReportRows -Records $UnconfirmedStreamReports -CompletedIds (Get-Variable -Name AllCompletedFromStreams -ValueOnly -ErrorAction SilentlyContinue) -SuccessIds @($SubResourceCounts | ForEach-Object { [string]$_.Id }) -InventoryRoot $InventoryRoot)
 $VerifyRows = @(@($SubResourceCounts) + @($GoneRecordRows))
+$UnconfirmedSubs = @(Get-UnconfirmedStreamSubscription -UnreadableStreams $UnreadableStreamSummaries -StreamSummaries $StreamSummaries)
 # Each record row is an expected zip, like a success row, so the expected and
 # found counts of the lines below count the same rows.
 $ExpectedZipCount = @($SubResourceCounts).Count + $CarriedReports.Count + $GoneRecordRows.Count
@@ -4352,12 +4355,13 @@ if ($ExpectedZipCount -gt 0)
         # Count only: each failed subscription already has its ERROR line
         # above, or its stream's FATAL line when the stream did not start. A
         # stream with a missing or unreadable summary is not in this count;
-        # the Exit code lines below name it.
+        # its own line and the Exit code lines below name it.
         $GapSubscriptionsFailed = @($FailedSubscriptions | Where-Object { $null -ne $_ }).Count -gt 0
         if ($GapSubscriptionsFailed)
         {
             Write-Host ("Subscriptions Failed:    {0} (see the ERROR and FATAL lines above)" -f $FailedSubscriptions.Count) -ForegroundColor Red
         }
+        Write-UnreadableStreamSummary -UnreadableStreams $UnreadableStreamSummaries -Unconfirmed $UnconfirmedSubs -ZipText 'no consolidated zip was made'
         Write-Host ""
         $GapConsumptionIncomplete = @(Get-ConsumptionIncompleteEntries -Entries $Global:ConsumptionFailedSubs).Count -gt 0
         $GapMetricsIncomplete = @(Get-MetricsIncompleteEntries -Entries $Global:MetricsFailedSubs).Count -gt 0
@@ -4399,6 +4403,7 @@ if (@($UncarriedSkipped).Count -gt 0)
     {
         Write-Host ("Subscriptions Failed:    {0} (see the ERROR and FATAL lines above)" -f $FailedSubscriptions.Count) -ForegroundColor Red
     }
+    Write-UnreadableStreamSummary -UnreadableStreams $UnreadableStreamSummaries -Unconfirmed $UnconfirmedSubs -ZipText 'no consolidated zip was made'
     Write-Host ("Resume State:            {0}" -f $ResumeStateFile) -ForegroundColor Yellow
     if ($WrapperTranscriptStarted)
     {
@@ -5128,11 +5133,7 @@ if ($UnreadableStreamSummaries.Count -gt 0)
     # consolidated zip, but the run cannot confirm them. With no zip made,
     # it says so, as the Exit code lines do.
     $UnreadableZipText = if ($null -ne $OuterZipFile -and (Test-Path -LiteralPath $OuterZipFile)) { 'check the consolidated zip' } else { 'no consolidated zip was made' }
-    foreach ($U in $UnreadableStreamSummaries)
-    {
-        $Heading = if ($U.Reason -eq 'Missing') { 'Stream Summary Missing:   ' } else { 'Stream Summary Unreadable:' }
-        Write-Host ("{0} stream-{1} ({2} subscription(s) not confirmed; {3})" -f $Heading, $U.StreamId, $U.SubCount, $UnreadableZipText) -ForegroundColor Red
-    }
+    Write-UnreadableStreamSummary -UnreadableStreams $UnreadableStreamSummaries -Unconfirmed $UnconfirmedSubs -ZipText $UnreadableZipText
     Write-Host ("Resume State:            {0}" -f $ResumeStateFile) -ForegroundColor Yellow
     if ($ContinueUnsafe) { Write-Host ("Start a new run to collect them: {0}. It collects every subscription: {1}." -f $FreshCommand, (Get-FreshOnlyReason)) -ForegroundColor Yellow }
     else { Write-Host "Re-run with -Resume to collect any subscription of that stream that did not complete." -ForegroundColor Yellow }
@@ -5277,6 +5278,7 @@ if ($null -ne $OuterZipFile -and (Test-Path -LiteralPath $OuterZipFile))
             -ConsumptionFailedSubs $Global:ConsumptionFailedSubs `
             -RetryLimited $RetryLimited `
             -RetryNotListed $RetryNotListed `
+            -UnconfirmedSubs $UnconfirmedSubs `
             -MissingReportCount $MissingReportCount -MissingReports $MissingReports `
             -CoverageLines $CoverageLines `
             -MetricsOffSubs $MetricsOffSubs `

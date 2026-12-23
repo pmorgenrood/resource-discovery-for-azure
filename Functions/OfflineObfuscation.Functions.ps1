@@ -1439,6 +1439,7 @@ function ConvertFrom-RdaRunSummaryText
         'Consumption failed subscriptions (detail):'                                                                     = 'Health Consumption failed subs'
         'Metrics turned off subscriptions (detail; -SkipMetrics part way through the run, so their reports have no metrics; the others keep theirs):' = 'Health Metrics turned off subs'
         'Not Listed (detail):'                                                                                           = 'Not Listed'
+        'Not confirmed (detail):'                                                                                        = 'Not confirmed'
     }
     # The heads an earlier build wrote for the same lists (case for case), read as the heads above, so the
     # bundle of a run of that build can still be masked.
@@ -1662,7 +1663,7 @@ function ConvertFrom-RdaRunSummaryText
         $N = [int]$Counts[$Detail[$H]]
         if ($N -gt 0 -and (-not $DetailListed.ContainsKey($H) -or $DetailListed[$H] -lt $N)) { throw 'the run summary is cut off: a detail list holds fewer entries than its count' }
     }
-    if ($DetailListed.ContainsKey('Not Listed (detail):') -and [int]$Counts['Not Listed'] -eq 0) { throw 'the run summary is cut off: a detail list has no count line' }
+    foreach ($Name in 'Not Listed', 'Not confirmed') { if ($DetailListed.ContainsKey("$Name (detail):") -and [int]$Counts[$Name] -eq 0) { throw 'the run summary is cut off: a detail list has no count line' } }
     if ($Coverage.Count -gt 1)
     {
         $Stated = [int]($Coverage[1] -replace '^(\d+) .*$', '$1')
@@ -1775,6 +1776,7 @@ function ConvertFrom-RdaRunSummaryText
     $A.MissingReports = @(& $Count $AtLimitMissing { param($i) [pscustomobject]@{ Name = 'entry'; Id = ('limit-{0}' -f $i) } })
     $A.MissingReportCount = [int]$Counts['Report missing'] + $AtLimitMissing
     $A.RetryNotListed = @(& $Count $Counts['Not Listed'] $Plain)
+    $A.UnconfirmedSubs = @(& $Count $Counts['Not confirmed'] $Plain)
     $A.ConsumptionRecordCount = [int]$Counts['Health Consumption records collected']
     $A.CollectorFailures = & $Count $Counts['Health Collector failures'] $Plain
     # The VM sizes count is written only when above 0 (a log without it has none).

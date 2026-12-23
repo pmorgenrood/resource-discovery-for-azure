@@ -297,6 +297,42 @@ Describe 'Get-WrapperExitCode' {
         )
     }
 
+    It 'Names each subscription a stream with no readable summary had to collect in this run, by name and id' {
+        $Unreadable = @([pscustomobject]@{ StreamId = 0; SubCount = 1; Reason = 'Missing' }, [pscustomobject]@{ StreamId = 2; SubCount = 2; Reason = 'Unreadable' })
+        $Streams = @(
+            # Sub A of stream 0 was completed before this run, so the stream had only Sub D to collect.
+            [pscustomobject]@{ StreamId = 0; ExpectedIds = @('id-d'); Subs = @([pscustomobject]@{ Id = 'id-a'; Name = 'Sub A' }, [pscustomobject]@{ Id = 'id-d'; Name = 'Sub D' }) }
+            [pscustomobject]@{ StreamId = 1; ExpectedIds = @('id-b'); Subs = @([pscustomobject]@{ Id = 'id-b'; Name = 'Sub B' }) }
+            [pscustomobject]@{ StreamId = 2; ExpectedIds = @('id-c', 'id-e'); Subs = @([pscustomobject]@{ Id = 'id-c'; Name = 'Sub C' }, [pscustomobject]@{ Id = 'id-e'; Name = 'Sub E' }) }
+        )
+        $Subs = @(Get-UnconfirmedStreamSubscription -UnreadableStreams $Unreadable -StreamSummaries $Streams)
+        @($Subs | ForEach-Object { '{0} {1} {2}' -f $_.StreamId, $_.Name, $_.Id }) | Should -Be @('0 Sub D id-d', '2 Sub C id-c', '2 Sub E id-e')
+        @(Get-UnconfirmedStreamSubscription -UnreadableStreams @() -StreamSummaries $Streams).Count | Should -Be 0
+        @(Write-UnreadableStreamSummary -UnreadableStreams $Unreadable -Unconfirmed $Subs -ZipText 'check the consolidated zip' 6>&1 | ForEach-Object { [string]$_ }) | Should -Be @(
+            'Stream Summary Missing:    stream-0 (1 subscription(s) not confirmed; check the consolidated zip)'
+            '    - Sub D (id-d)'
+            'Stream Summary Unreadable: stream-2 (2 subscription(s) not confirmed; check the consolidated zip)'
+            '    - Sub C (id-c)'
+            '    - Sub E (id-e)'
+        )
+    }
+
+    It 'Names them at each stop that comes before the summary too' {
+        $Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path (Split-Path $PSScriptRoot -Parent) 'Run-AllSubscriptions.ps1'), [ref]$null, [ref]$null)
+        $Calls = { param($Name) @($Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.CommandAst] -and $N.GetCommandName() -eq $Name }, $true)) }
+        $Gap = @(& $Calls 'Get-WrapperExitCodeSummary' | Where-Object { $_.Extent.Text -match '-VerificationGap \$true' })
+        $Gap.Count | Should -Be 2
+        $Named = @(& $Calls 'Write-UnreadableStreamSummary')
+        $Named.Count | Should -Be 3
+        $Common = '-UnreadableStreams $UnreadableStreamSummaries -Unconfirmed $UnconfirmedSubs -ZipText '
+        foreach ($Index in 0, 1)
+        {
+            $Named[$Index].Extent.Text | Should -BeExactly ("Write-UnreadableStreamSummary $Common'no consolidated zip was made'")
+            $Gap[$Index].Extent.StartLineNumber - $Named[$Index].Extent.StartLineNumber | Should -BeIn (1..12)
+        }
+        $Named[2].Extent.Text | Should -BeExactly ("Write-UnreadableStreamSummary $Common" + '$UnreadableZipText')
+    }
+
     It 'Get-WrapperExitCodeSummary describes the verification-gap stop (auth <Auth>, collectors <Collectors>, failed <Failed>)' -ForEach @(
         @{ Auth = $false; Collectors = $false; Failed = $false; Also = @() }
         @{ Auth = $true; Collectors = $false; Failed = $false; Also = @('Exit code 2 takes priority over exit code 3, which this run also has: Metrics and/or Consumption were skipped for a sign-in problem.') }

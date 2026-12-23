@@ -1410,6 +1410,32 @@ Describe 'The run summary and the diagnostics log read back write what a -Obfusc
         { ConvertFrom-RdaRunSummaryText -Lines @($Plain -replace '^  Consumption sign-in skipped   : 2 subscription\(s\)$', '  Consumption sign-in skipped   : 2') } | Should -Throw '*not as the run writes it*'
     }
 
+    It 'Get-RunSummaryLogContent: names the subscriptions a stream left not confirmed, gives only their count under -Obfuscated, and reads the plain log back to the same count' {
+        $RunArgs = @{
+            InvocationParameters = [ordered]@{}
+            Version = '3.2.3'; StartTime = [datetime]'2026-11-13 08:00:00'; EndTime = [datetime]'2026-11-13 09:00:00'
+            Visible = 3; Eligible = 3; Processed = 3
+            UnconfirmedSubs = @([pscustomobject]@{ StreamId = 0; Name = 'Sub A'; Id = 'id-a' }, [pscustomobject]@{ StreamId = 0; Name = 'Sub C'; Id = 'id-c' })
+            ExitCodeLines = @(Get-WrapperExitCodeSummary -AuthSkipped $false -CollectorsFailed $false -UnreadableStreams @([pscustomobject]@{ StreamId = 0; SubCount = 2; Reason = 'Missing' }))
+        }
+        $CountLine = '  Not confirmed : 2 (their stream left no summary that could be read; look for their reports in this zip)'
+        $Plain = @(Get-RunSummaryLogContent @RunArgs)
+        $Plain | Should -Contain $CountLine
+        $Plain[-4..-1] | Should -Be @('', 'Not confirmed (detail):', '  - Sub A (id-a)', '  - Sub C (id-c)')
+        $RunArgs.InvocationParameters['Obfuscate'] = [switch]::Present
+        $Expected = @(Get-RunSummaryLogContent @RunArgs -Obfuscated)
+        $Expected | Should -Contain $CountLine
+        ($Expected -join "`n") | Should -Not -Match 'Sub |id-'
+        $Back = (ConvertFrom-RdaRunSummaryText -Lines $Plain).Arguments
+        @(Get-RunSummaryLogContent @Back -Obfuscated | Where-Object { $_ -notlike 'Generated (UTC)*' }) | Should -Be @($Expected | Where-Object { $_ -notlike 'Generated (UTC)*' })
+        # A log cut inside the list, and a list without its count line, are refused.
+        { ConvertFrom-RdaRunSummaryText -Lines $Plain[0..($Plain.Count - 2)] } | Should -Throw '*a detail list holds fewer entries than its count*'
+        { ConvertFrom-RdaRunSummaryText -Lines @($Plain | Where-Object { $_ -cne $CountLine }) } | Should -Throw '*a detail list has no count line*'
+        # A run with none writes no such line.
+        $RunArgs.UnconfirmedSubs = @()
+        (@(Get-RunSummaryLogContent @RunArgs) -join "`n") | Should -Not -MatchExactly 'Not confirmed'
+    }
+
     It 'Get-RunSummaryLogContent: reads back the exit 0 line of a run that skipped subscriptions as not readable, and refuses one that is not as the wrapper writes it' {
         $Line = 'Exit code 0: completed; 2 subscription(s) skipped as not readable (listed above).'
         $RunArgs = @{

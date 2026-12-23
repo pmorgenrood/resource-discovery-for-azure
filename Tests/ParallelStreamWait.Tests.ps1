@@ -129,6 +129,23 @@ Describe 'The parallel wrapper waits for every stream job to finish' {
         @($Run.Text | Where-Object { $_ -like '`[stream-*`] job ended in state *' }) | Should -Be @('[stream-0] job ended in state Failed')
         # A stream with no summary is named as not confirmed, not as failed (#66).
         @($Run.Text | Where-Object { $_ -like 'Stream Summary Missing:*stream-0 (2 subscription(s) not confirmed;*' }) | Should -HaveCount 1
+        # Then each of its subscriptions by name and id, and none of the other stream's.
+        $Why = [string[]]$Run.Text -join "`n"
+        $At = [array]::FindIndex([string[]]$Run.Text, [Predicate[string]] { param($Line) $Line -like 'Stream Summary Missing:*' })
+        @($Run.Text[($At + 1)..($At + 2)]) | Should -Be @('    - Sub A (sub-a)', '    - Sub C (sub-c)') -Because $Why
+        $Run.Text[$At + 3] | Should -BeLike 'Resume State:*' -Because $Why
+        # RunSummary.log in the consolidated zip names them too, as not confirmed and not as failed.
+        $Zip = @(Get-ChildItem -LiteralPath $script:Root -File -Filter 'AllSubscriptions_*.zip')
+        $Zip | Should -HaveCount 1 -Because $Why
+        Expand-Archive -LiteralPath $Zip[0].FullName -DestinationPath (Join-Path $script:CaseHome 'opened')
+        $Log = @(Get-Content -LiteralPath (Join-Path $script:CaseHome 'opened/RunSummary.log'))
+        $Log | Should -Contain '  Not confirmed : 2 (their stream left no summary that could be read; look for their reports in this zip)' -Because ($Log -join "`n")
+        $Log | Should -Contain '  Failed    : 0'
+        $From = [array]::IndexOf([string[]]$Log, 'Not confirmed (detail):')
+        @($Log[($From + 1)..($Log.Count - 1)]) | Should -Be @('  - Sub A (sub-a)', '  - Sub C (sub-c)') -Because ($Log -join "`n")
+        # The exit code and the retry list.
+        $Run.ExitCode | Should -Be 2
+        @(Get-FailedAttempts -Path (Get-ResumeStatePath -InventoryRoot $script:Root -Tenant $script:Tenant) -Tenant $script:Tenant | ForEach-Object { [string]$_.Id } | Sort-Object) | Should -Be @('sub-a', 'sub-c')
     }
 
     It 'does not count the current subscription when the network budget ends' {

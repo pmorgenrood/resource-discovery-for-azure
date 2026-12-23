@@ -4285,7 +4285,8 @@ function Join-CarriedReportZips
 #     RunSummary.log when a zip is made; those lines also name the sign-in
 #     skip and collector failures that 2 hides;
 #   - verification gap: the "Per-subscription output verification failed"
-#     block, the failed-subscription count if any, and the Exit code lines
+#     block, the failed-subscription count if any, the subscriptions of a
+#     stream with no readable summary, and the Exit code lines
 #     (with -VerificationGap, also naming the 3-5 condition it hides). No
 #     Summary block, no FAILED banners and no RunSummary.log (no zip).
 # Nothing inside this repo consumes the WRAPPER's exit code (it is the
@@ -6763,6 +6764,34 @@ function Get-RunReportCoverageLines
     return $Lines.ToArray()
 }
 
+# The subscriptions of each stream whose summary is missing or could not be read
+# ($UnreadableStreams), as { StreamId; Name; Id }: the ones the stream had to
+# collect in this run (ExpectedIds of its $StreamSummaries entry).
+function Get-UnconfirmedStreamSubscription
+{
+    param($UnreadableStreams = @(), $StreamSummaries = @())
+    foreach ($Unreadable in @(@($UnreadableStreams) | Where-Object { $null -ne $_ }))
+    {
+        foreach ($Stream in @(@($StreamSummaries) | Where-Object { $null -ne $_ -and [string]$_.StreamId -eq [string]$Unreadable.StreamId }))
+        {
+            foreach ($Sub in @(@($Stream.Subs) | Where-Object { $null -ne $_ -and $Stream.ExpectedIds -contains [string]$_.Id })) { [pscustomobject]@{ StreamId = $Stream.StreamId; Name = [string]$Sub.Name; Id = [string]$Sub.Id } }
+        }
+    }
+}
+
+# One line for each stream whose summary is missing or could not be read, then
+# each of its subscriptions by name and id. They are not confirmed, not failed.
+function Write-UnreadableStreamSummary
+{
+    param($UnreadableStreams = @(), $Unconfirmed = @(), [string]$ZipText)
+    foreach ($Unreadable in @(@($UnreadableStreams) | Where-Object { $null -ne $_ }))
+    {
+        $Heading = if ($Unreadable.Reason -eq 'Missing') { 'Stream Summary Missing:   ' } else { 'Stream Summary Unreadable:' }
+        Write-Host ("{0} stream-{1} ({2} subscription(s) not confirmed; {3})" -f $Heading, $Unreadable.StreamId, $Unreadable.SubCount, $ZipText) -ForegroundColor Red
+        foreach ($Sub in @(@($Unconfirmed) | Where-Object { $null -ne $_ -and [string]$_.StreamId -eq [string]$Unreadable.StreamId })) { Write-Host ("    - {0} ({1})" -f $Sub.Name, $Sub.Id) -ForegroundColor Red }
+    }
+}
+
 # Build the run-level "RunSummary.log" content for the consolidated
 # AllSubscriptions zip. Pure and deterministic apart from the generation
 # timestamp (no file I/O, no Azure calls) so it is unit-testable offline: the
@@ -6807,6 +6836,9 @@ function Get-RunSummaryLogContent
         # Retry-list entries this run's subscription listing did not show ({ Name; Id }):
         # no run can collect them while the listing leaves them out.
         $RetryNotListed = @(),
+        # Subscriptions of a stream whose summary is missing or could not be read
+        # ({ Name; Id }, Get-UnconfirmedStreamSubscription): not confirmed, not failed.
+        $UnconfirmedSubs = @(),
         # Subscriptions completed this run whose report zip is missing, so the
         # consolidated zip does not hold them: the count (some may not be
         # nameable) and the ones named ({ Name; Id }).
@@ -6881,6 +6913,7 @@ function Get-RunSummaryLogContent
     $Limited = @(@($RetryLimited) | Where-Object { $null -ne $_ })
     $MetricsOff = @(@($MetricsOffSubs) | Where-Object { $null -ne $_ })
     $NotListed = @(@($RetryNotListed) | Where-Object { $null -ne $_ })
+    $Unconfirmed = @(@($UnconfirmedSubs) | Where-Object { $null -ne $_ })
     $Missing = @(@($MissingReports) | Where-Object { $null -ne $_ })
     $MissingTotal = [math]::Max($MissingReportCount, $Missing.Count)
     # A report missing on the run that takes it to the retry limit is not
@@ -7012,6 +7045,7 @@ function Get-RunSummaryLogContent
         $AfterDelete = if ($null -ne $InvocationParameters -and @($InvocationParameters.Keys) -contains 'ResumeFailedOnly' -and ([string]$InvocationParameters['ResumeFailedOnly']) -eq 'True') { '; then run the same command without -ResumeFailedOnly: it starts a new run that collects every subscription' } else { ', so the next run collects every subscription' }
         $Lines.Add(('  Not Listed : {0} (on the retry list, but not in this run''s subscription listing, so this run could not collect them. If they are gone for good, delete the resume state files .resume-state-<key>.json and .resume-state-<key>-stream-*.json in the inventory folder to drop them; that also forgets every completion and other retry entry{1})' -f $NotListed.Count, $AfterDelete))
     }
+    if ($Unconfirmed.Count -gt 0) { $Lines.Add(('  Not confirmed : {0} (their stream left no summary that could be read; look for their reports in this zip)' -f $Unconfirmed.Count)) }
     $Lines.Add(('  0 resources - no access   : {0}' -f $NoAccess.Count))
     $Lines.Add(('  0 resources - empty       : {0}' -f $Empty.Count))
     $Lines.Add(('  0 resources - undetermined: {0}' -f $Undetermined.Count))
@@ -7190,6 +7224,12 @@ function Get-RunSummaryLogContent
             $Lines.Add('')
             $Lines.Add('Not Listed (detail):')
             foreach ($NotListedSub in $NotListed) { $Lines.Add(('  - {0} ({1})' -f [string]$NotListedSub.Name, [string]$NotListedSub.Id)) }
+        }
+        if ($Unconfirmed.Count -gt 0)
+        {
+            $Lines.Add('')
+            $Lines.Add('Not confirmed (detail):')
+            foreach ($UnconfirmedSub in $Unconfirmed) { $Lines.Add(('  - {0} ({1})' -f [string]$UnconfirmedSub.Name, [string]$UnconfirmedSub.Id)) }
         }
     }
 
