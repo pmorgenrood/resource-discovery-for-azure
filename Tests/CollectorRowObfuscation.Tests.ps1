@@ -240,6 +240,10 @@ Describe 'Masking the collector rows under -Obfuscate' {
 Describe 'Masking the collector rows keeps each row''s fields' {
     BeforeAll {
         $script:Root = Split-Path $PSScriptRoot -Parent
+        # The functions file makes the tool's Write-Log in the global scope. AfterAll takes it away again and
+        # puts back the one the session had, by its script block: the command object follows the new function.
+        $WriteLogCommand = Get-Command -Name Write-Log -CommandType Function -ErrorAction SilentlyContinue
+        $script:WriteLogBefore = if ($null -ne $WriteLogCommand) { $WriteLogCommand.ScriptBlock } else { $null }
         $FunctionsFile = Join-Path $script:Root 'Functions/ResourceInventory.Functions.ps1'
         . $FunctionsFile
         # The id shape, matched with case: every id these tests make is lower case.
@@ -294,7 +298,11 @@ Describe 'Masking the collector rows keeps each row''s fields' {
         }
     }
 
-    AfterAll { Remove-Variable -Name 'FreeTextDictionary' -Scope Global -ErrorAction SilentlyContinue }
+    AfterAll {
+        Remove-Variable -Name 'FreeTextDictionary' -Scope Global -ErrorAction SilentlyContinue
+        Remove-Item -Path 'Function:\Write-Log' -ErrorAction SilentlyContinue
+        if ($null -ne $script:WriteLogBefore) { Set-Item -Path 'Function:\global:Write-Log' -Value $script:WriteLogBefore }
+    }
 
     BeforeEach { Reset-ObfuscationState }
 
