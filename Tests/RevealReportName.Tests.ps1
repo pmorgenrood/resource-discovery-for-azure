@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 # Reveal.ps1, all-subscriptions mode, must find a report written with -ReportName. A run names its report
 # zip <ReportName>_<stamp>.zip and writes ObfuscationDictionary_<ReportName>_<stamp>.json beside it
-# (ResourceInventory.ps1:2040, :3281), ResourcesReport by default. A zip counts as a report when it is named
+# ($Global:ZipOutputFile and $Global:DictionaryFile in ResourceInventory.ps1), ResourcesReport by default. A zip counts as a report when it is named
 # ResourcesReport_* or the dictionary of its own run is beside it; a *_revealed.zip never does.
 
 BeforeAll {

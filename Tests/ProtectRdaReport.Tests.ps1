@@ -3327,9 +3327,9 @@ Describe 'Protect-RdaReport.ps1 masks a Marketplace row as a live -Obfuscate run
 }
 
 # A run names its folder and every file after its -ReportName, ResourcesReport when it is not given
-# (ResourceInventory.ps1: the folder <Name><stamp> at :933, <Name>_<stamp>.zip and .html and
-# Inventory_/Metrics_/Consumption_<Name>_<stamp>.* at :2040-2045, the page title at :3038, the dictionary
-# at :3281). A -Obfuscate run keeps the name as written; the mask of a plain report of that name keeps it so.
+# (ResourceInventory.ps1: the folder <Name><stamp> is $Global:FolderName, <Name>_<stamp>.zip and .html and
+# Inventory_/Metrics_/Consumption_<Name>_<stamp>.* are set in InitializeInventoryProcessing, the page title is
+# $ReportTitle, the dictionary $Global:DictionaryFile). A -Obfuscate run keeps the name as written; the mask of a plain report of that name keeps it so.
 Describe 'Protect-RdaReport.ps1 masks a report made with -ReportName as a run of that name masks it' {
     BeforeAll {
         . (Join-Path $PSScriptRoot 'Helpers/SyntheticReportZip.ps1')
@@ -3386,7 +3386,7 @@ Describe 'Protect-RdaReport.ps1 masks a report made with -ReportName as a run of
         # The live run's own layout.
         $LiveStamp = & $script:StampOf $script:LiveNamed.ZipPath $script:Name
         (Split-Path -Leaf $script:LiveNamed.ZipPath) | Should -BeExactly ('{0}_{1}.zip' -f $script:Name, $LiveStamp)
-        # (A run given no -OutputDirectory keeps them in its folder <Name><stamp>, ResourceInventory.ps1:933; this one was given one.)
+        # (A run given no -OutputDirectory keeps them in its folder <Name><stamp>, $Global:FolderName in ResourceInventory.ps1; this one was given one.)
         (Split-Path -Leaf $script:LiveNamed.DictionaryPath) | Should -BeExactly ('ObfuscationDictionary_{0}_{1}.json' -f $script:Name, $LiveStamp)
         # The mask's: the same, at the plain run's stamp.
         @(Get-ChildItem -LiteralPath $script:Masked.Out -Force | ForEach-Object { $_.Name }) | Should -Be @($script:Name + $script:Stamp)
