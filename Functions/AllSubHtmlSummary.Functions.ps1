@@ -1162,7 +1162,7 @@ function Get-RdaZipServiceScope
 # =============================================================================
 # New-RdaAllSubHtmlSummaryFromZip
 #
-# Receiver-side convenience: build a working aggregate summary from a
+# Works from the zip alone: build a working aggregate summary from a
 # CONSOLIDATED outer zip (AllSubscriptions_ResourcesReport_*.zip) - the artifact
 # a customer/operator hands you. That zip contains one per-subscription .zip per
 # sub (NOT extracted folders). A zip this version writes also holds a

@@ -122,8 +122,8 @@ The PII-leak / obfuscation tests (DataIntegrity PII scan, OutputCompleteness
 "no transcript/dictionary", Obfuscation, ProdNonprodPrefix, DictionaryValidation)
 assume obfuscated input. On a **non-obfuscated** zip the raw subscription paths
 and transcript are present *by design*, so those tests are EXPECTED to fail and
-are therefore not run for non-obfuscated scenarios. Only obfuscated zips are ever
-shared server-side, so this matches real usage.
+are therefore not run for non-obfuscated scenarios. Only an obfuscated zip is
+made to be shared, so only it needs these tests.
 
 ### Run it
 

@@ -862,6 +862,10 @@ Describe "Reveal-Obfuscation -All overrides -Fields and warns of lossy fields (R
             $script:AllWarnText | Should -Match 'obfuscated'
         }
 
+        It "says that the zip holds real values and who may have it" {
+            $script:AllWarnText | Should -Match 'This zip contains the real values you chose to reveal - share only with the person who asked for the report\.'
+        }
+
         It "leaves the 'obfuscated' sentinel unrecovered in the -All output" {
             $Ex = Join-Path $script:TmpDir ("allwarn_ex_" + [guid]::NewGuid().ToString('N').Substring(0, 8))
             Expand-Archive -Path $script:AllWarnOut -DestinationPath $Ex -Force

@@ -660,7 +660,7 @@ try
                 # Rule: offline = live. A row with a negative Quantity, an empty MeterId or an
                 # empty ResourceId is written byte for byte as a live -Obfuscate run writes it:
                 # unchanged, never dropped, fixed or refused.
-                # Reason: the client must not change data rows (the output contract), and a
+                # Reason: masking must not add, drop or correct data rows, and a
                 # masked report must read as the plain one does, so the offline mask
                 # may not differ from a run. Such a row's usage is not counted, so the
                 # mask counts each kind and names the rows (row number and masked id, or "no id")

@@ -22,9 +22,9 @@
         dictionary sitting next to it, runs the reveal engine on each pair (in a
         time-bounded background job so one pathological folder cannot stall the
         batch), and consolidates the revealed per-subscription zips into ONE
-        outer zip with the same shape a normal multi-subscription run produces,
-        so the ingestion server consumes it exactly like an -Obfuscate outer zip
-        - just with the chosen dimensions un-masked.
+        outer zip. It holds one report zip per subscription at its root, as the
+        outer zip of an -Obfuscate run does, just with the chosen dimensions
+        un-masked. It has no MainSummary.html and no RunSummary.log.
 
     Both modes reveal ONLY the dimensions you select (default: Subscription name
     + Resource Group); everything else stays masked. Pairing in all-mode is done
@@ -35,7 +35,7 @@
     is found too; a *_revealed.zip never is.
 
     HANDLE WITH CARE. The output contains the real values you chose to reveal.
-    Share it only with the party meant to ingest it. Dictionaries and any
+    Share it only with the person who asked for the report. Dictionaries and any
     fully-revealed output stay local.
 
 .PARAMETER InputZip
@@ -332,8 +332,8 @@ foreach ($Folder in $Folders)
     $PairedCount++
 
     # Write the revealed copy straight into staging under the ORIGINAL zip name
-    # so the consolidated outer zip matches the structure the ingestion server
-    # expects from a normal multi-subscription run.
+    # so each report in the consolidated outer zip has the name the
+    # multi-subscription run gave it.
     $OutPath = Join-Path $StagingDirectory $Zip.Name
 
     if ($Resume -and (Test-Path -LiteralPath $OutPath))
@@ -442,7 +442,7 @@ while ($Queue.Count -gt 0 -or $Running.Count -gt 0)
 
 Write-RdaProgress -Activity 'Revealing per-subscription reports' -Completed
 
-# Consolidate the revealed per-sub zips into one outer zip for upload.
+# Consolidate the revealed per-sub zips into one outer zip.
 # Exclude *.partial.zip: the single-report engine compresses to a sibling
 # .partial.zip and atomically renames it to the final name on success, so a
 # .partial.zip only ever exists if a reveal was hard-killed mid-compress. Such
@@ -492,7 +492,7 @@ if ($null -eq $ConsolidationError -and $StagedZips.Count -gt 0 -and (Test-Path -
 {
     Write-Host ("Consolidated {0} revealed report(s) into:" -f $StagedZips.Count) -ForegroundColor Green
     Write-Host ("  {0}" -f $OutputZip) -ForegroundColor Green
-    Write-Host "Upload this single zip to the ingestion server." -ForegroundColor Green
+    Write-Host "Send only this one zip, and only to the person who asked for the report: it shows the real values you chose to reveal." -ForegroundColor Green
 }
 elseif ($null -ne $ConsolidationError)
 {

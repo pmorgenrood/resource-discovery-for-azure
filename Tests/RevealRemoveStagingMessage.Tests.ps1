@@ -15,8 +15,9 @@
 # over an inventory root: clean; with -OutputZip in a folder that does not
 # exist (only the outer zip fails); with a second folder whose zip is not a
 # zip (only that folder fails); and with both. Reveal runs under en-US and
-# tr-TR, and under th-TH for the name of the staging folder. Placeholder ids
-# only; no live Azure.
+# tr-TR, and under th-TH for the name of the staging folder. The line that
+# says who may have the outer zip is printed only when that zip was built.
+# Placeholder ids only; no live Azure.
 #
 # Not run on Windows: the harness's stand-ins are written for the Unix paths.
 
@@ -103,6 +104,12 @@ Describe 'Reveal -RemoveStaging under <Culture>: <Name>' -ForEach $script:Cases 
     It 'blames the outer zip only when it could not be built' {
         $Lines = @($script:Run.Console | Where-Object { $_ -like '-RemoveStaging skipped: the outer zip could not be built*' })
         $Lines.Count | Should -Be $(if ($BadZip) { 1 } else { 0 })
+    }
+
+    It 'says who may have the outer zip only when it was built' {
+        $Lines = @($script:Run.Console | Where-Object { $_ -like 'Send *' })
+        if ($BadZip) { $Lines.Count | Should -Be 0 -Because ($Lines -join "`n") }
+        else { $Lines | Should -Be @('Send only this one zip, and only to the person who asked for the report: it shows the real values you chose to reveal.') -Because $script:Run.Text }
     }
 }
 

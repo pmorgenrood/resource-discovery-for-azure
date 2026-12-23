@@ -211,7 +211,7 @@ Function Global:Write-Log([string]$Message, [string]$Severity, [switch]$NoConsol
     # error-severity messages to a dedicated, timestamped file.
     #
     # IMPORTANT: this log is written LOCALLY ONLY and is deliberately NOT added
-    # to the obfuscated (server-bound) zip. Error-severity messages can
+    # to the report zip, which can be shared. Error-severity messages can
     # interpolate raw $_.Exception.Message text and local paths (e.g. collector
     # failures, reconnect failures, HTML-gen failures) that carry real Azure
     # identifiers the obfuscation layer never touches. Shipping this file would

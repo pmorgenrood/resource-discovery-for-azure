@@ -1403,7 +1403,7 @@ function Remove-Item
         $R = @(Invoke-InventoryRun -Name 'html-without-inventory' -Runs @($Stub) -Direct)
 
         $Output = [string]$R[0].Output
-        $R[0].Files | Should -Not -Contain 'ResourcesReport_test.zip' -Because "a zip without the inventory fails the whole upload. Output:`n$Output"
+        $R[0].Files | Should -Not -Contain 'ResourcesReport_test.zip' -Because "a zip without the inventory is no report. Output:`n$Output"
         $Output | Should -Not -Match 'Reporting Data File'
         $Output | Should -Match 'No report was written'
     }

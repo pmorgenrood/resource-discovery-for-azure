@@ -289,10 +289,10 @@ Describe "Consumption Obfuscation" {
     # NOTE: the consumption ResourceUri shape preserves the ARM path structure
     # (/subscriptions/<obf-sub>/resourcegroups/<obf-rg>/providers/<rp>/<type>/<obf-name>,
     # the same masked id the inventory gives the resource, so rows join with it)
-    # so the server-side dashboard can categorise rows by resource provider +
+    # so rows can be grouped by resource provider +
     # type. The pre-2026 behaviour replaced the whole URI with a flat token,
-    # which broke AKS / VMSS / Container Instance / Container Registry / Kusto
-    # detection on the dashboard. Tests must accept BOTH shapes:
+    # which hid the type of AKS / VMSS / Container Instance / Container Registry /
+    # Kusto rows. Tests must accept BOTH shapes:
     #   - flat: prod_<guid>            (legacy / non-ARM uris like $system)
     #   - ARM:  /subscriptions/...     (the new structure-preserving shape, every
     #           name segment a token: Get-RdaObfuscatedIdPattern)

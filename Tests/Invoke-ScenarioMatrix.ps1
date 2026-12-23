@@ -8,7 +8,7 @@
 #
 # Scenarios:
 #   1. default          - metrics + consumption, NO obfuscation (compat baseline)
-#   2. obfuscate        - metrics + consumption, -Obfuscate (server-bound shape)
+#   2. obfuscate        - metrics + consumption, -Obfuscate (masked shape)
 #   3. skipboth         - -SkipMetrics -SkipConsumption
 #   4. skipmetrics      - -SkipMetrics only
 #   5. skipconsumption  - -SkipConsumption only
@@ -19,7 +19,7 @@
 #   ONLY make sense on an -Obfuscate run. On a non-obfuscated zip the raw
 #   subscription paths/transcript ARE present by design, so those tests are
 #   EXPECTED to fail and are therefore NOT run for non-obfuscated scenarios.
-#   Only obfuscated zips are ever shared server-side, so this matches reality.
+#   Only an obfuscated zip is made to be shared, so only it needs these tests.
 #
 # This script contains NO customer data. Tenant/subscription are supplied as
 # parameters or auto-discovered from the current Az context at runtime.

@@ -2284,8 +2284,8 @@ if ($UseBatchMetrics -and -not $SkipMetrics -and $InsightsScope.Count -gt 0)
 
 # ---------------------------------------------------------------------------
 # Up-front consumption data check. Consumption was REQUESTED unless
-# -SkipConsumption was passed, and a run without usage values has no usage data for the
-# business case, so before any inventory or metrics work every subscription
+# -SkipConsumption was passed, and a run without usage values writes a report with no
+# usage data, so before any inventory or metrics work every subscription
 # this run will process must return at least one usage row with a quantity
 # above zero for the billing phase's own window (Invoke-ConsumptionDataCheck in
 # Functions/Common.Functions.ps1). Zero rows, all-zero rows, a permission
@@ -4172,8 +4172,8 @@ if (@($UncarriedSkipped).Count -gt 0)
 # wrapper consolidation, a worker that crashed after the inner script logged
 # completion but before its zip flushed, an out-of-disk-space write that the
 # inner script silently swallowed - the wrapper would silently consolidate
-# the smaller set and tell the operator everything succeeded. The downstream
-# consumer then discovers an incomplete archive days later.
+# the smaller set and tell the operator everything succeeded. Only someone who
+# counts the reports in the archive would see that it is incomplete.
 #
 # Invariant. ResourceInventory.ps1 always writes a per-sub zip on a
 # successful return, even when the sub holds zero resources (it still emits
@@ -5234,13 +5234,13 @@ $ExitCodeLines = @(Get-WrapperExitCodeSummary -AuthSkipped $AuthSkipped -Collect
 
 # --- Fold run-level extras into the consolidated bundle --------------
 # Make the single AllSubscriptions zip the customer receives self-contained.
-# It already holds the per-subscription inner zips (the ingestion payload,
+# It already holds the per-subscription inner zips (the reports,
 # left untouched); here we ADD a run-level RunSummary.log (parameters + sub
 # tally + health) and the unified MainSummary.html, plus a copy of each
 # per-subscription HTML so the summary's drill-down links resolve straight
 # out of the extracted zip. Only additive members are folded in and NO loose
-# *.json is added, so the ingestion contract (inner-zip *.json members) is
-# unchanged and nothing is double-ingested. Best-effort: any failure is a
+# *.json is added, so the report data (*.json) is in the inner zips only and
+# is there once. Best-effort: any failure is a
 # warning - the per-sub reports and the outer zip are already written.
 if ($null -ne $OuterZipFile -and (Test-Path -LiteralPath $OuterZipFile))
 {
@@ -5567,8 +5567,8 @@ if ($null -ne $BundleBuildError)
 # Final, last-thing-the-user-sees banner when a requested data phase could not
 # be collected due to authentication. Printed AFTER the summary block so it is
 # the final output on screen. Covers metrics (no -SkipMetrics) and consumption
-# (no -SkipConsumption) auth skips. The Excel sheets are intentionally NOT
-# annotated (server-side ingestion expects fixed columns); this banner is the
+# (no -SkipConsumption) auth skips. The report's data files are intentionally NOT
+# annotated (they hold collected data only); this banner is the
 # human-facing signal, and the non-zero exit below is the machine-facing one.
 # $AuthSkippedPhases is worked out above the bundle fold.
 if ($AuthSkippedPhases.Count -gt 0)

@@ -2,7 +2,7 @@
 
 How the `-Obfuscate` feature in `ResourceInventory.ps1` protects customer data,
 and how the local `Reveal.ps1` helper turns an obfuscated report
-back into an ingestible one with only the dimensions you choose un-masked.
+back into one with only the dimensions you choose un-masked.
 
 > **TL;DR**
 > - Run with `-Obfuscate` to produce a shareable report whose subscription,
@@ -14,8 +14,8 @@ back into an ingestible one with only the dimensions you choose un-masked.
 > - A report already run without `-Obfuscate` can be masked offline, with the
 >   same code and no new collection: `Protect-RdaReport.ps1`
 >   ([offline-obfuscate.md](offline-obfuscate.md)).
-> - When you want analytics on real names, run `Reveal.ps1`
->   **locally** to produce a new ingestible ZIP with only the dimensions you
+> - When you want real names in the report, run `Reveal.ps1`
+>   **locally** to produce a new ZIP with only the dimensions you
 >   select (Resource Group + Subscription by default) un-masked.
 
 ---
@@ -117,7 +117,7 @@ Otherwise it is `prod_`. `dr` is not one of the words, so a disaster recovery co
 
 ### Resource-type hints in obfuscated names
 
-To allow server-side grouping of certain managed resources, the obfuscated
+To keep certain managed resources recognisable by type, the obfuscated
 **name** (not the ID) embeds a type marker for a few cases:
 
 | Real ID contains | Obfuscated name becomes |
@@ -229,18 +229,18 @@ That is how the reveal step derives the friendly values:
 | The report **ZIP** (obfuscated) | ✅ Yes — safe to share with AWS / partners |
 | `ObfuscationDictionary_*.json` | ❌ **No — local only** |
 | The PowerShell **transcript** | ❌ **No — local only** (captures account UPN + tenant/sub IDs) |
-| A `Reveal.ps1` output ZIP | ⚠️ Only with the party meant to ingest it — it contains the dimensions you chose to reveal |
+| A `Reveal.ps1` output ZIP | ⚠️ Only with the person who asked for the report — it contains the dimensions you chose to reveal |
 
 Delete the dictionary and transcript when they are no longer needed.
 
 ---
 
-## 5. Partial reveal for server-side ingestion (`Reveal.ps1`)
+## 5. Partial reveal (`Reveal.ps1`)
 
-The analytics pipeline is: **scan → obfuscated ZIP → reveal the dimensions you
-want → re-ingest into the server → graphs / reports / UI.** `Reveal.ps1`
-is the step that turns a fully-masked ZIP into one your server can ingest with
-real names in it.
+The steps are: **scan → obfuscated ZIP → choose the dimensions you want to
+reveal → a new ZIP with those real names in it.** `Reveal.ps1` does the last
+step: it reads a fully-masked ZIP and writes a second one with real names in the
+dimensions you choose. The masked ZIP stays as it is.
 
 `Reveal.ps1` runs in one of two modes:
 
@@ -253,8 +253,8 @@ real names in it.
 In single-report mode it takes an obfuscated report ZIP + the matching
 dictionary and produces a NEW ZIP in which **only the dimensions you choose are
 un-obfuscated**, leaving everything else masked. The output keeps the **same
-filenames/structure** the `-Obfuscate` run produced, so it ingests exactly like
-an obfuscated ZIP — the server reads the same JSON members, just with (say) real
+filenames/structure** the `-Obfuscate` run produced: the same members at the
+root of the ZIP, with the same names, just with (say) real
 resource group and subscription names.
 
 It rewrites the selected dimensions' tokens across **every** text member of the
@@ -307,7 +307,7 @@ comma, or a free-text tag value) cannot corrupt the output:
 ./Reveal.ps1 -InputZip ./report.zip -DictionaryPath ./dict.json -Fields ResourceGroup,Subscription,Tag
 
 # Explicit output path
-./Reveal.ps1 -InputZip ./report.zip -DictionaryPath ./dict.json -OutputZip ./report_for_ingest.zip
+./Reveal.ps1 -InputZip ./report.zip -DictionaryPath ./dict.json -OutputZip ./report_real_names.zip
 
 # Full reveal - un-obfuscate everything the dictionary can reverse (as if -Obfuscate had not been used)
 ./Reveal.ps1 -InputZip ./report.zip -DictionaryPath ./dict.json -All
@@ -330,8 +330,8 @@ comma, or a free-text tag value) cannot corrupt the output:
   suffix).
 
 > **The output ZIP contains the real values you chose to reveal.** It is no
-> longer fully obfuscated — share it only with the party meant to ingest it. The
-> dictionary and this script stay local. Older dictionaries that predate
+> longer fully obfuscated — share it only with the person who asked for the
+> report. The dictionary and this script stay local. Older dictionaries that predate
 > `SubscriptionNameMap` reveal the subscription **GUID** instead of the name
 > (with a warning); those that predate tag obfuscation have no `TagMap`, so
 > `-Fields Tag` is skipped with a warning.
@@ -364,9 +364,10 @@ the inventory root, one folder per subscription — each holding an obfuscated
 report ZIP and its matching dictionary. Run `Reveal.ps1` with no mode parameter
 (or an explicit `-InventoryRoot`) to walk those folders, reveal each report
 against the dictionary sitting next to it, and consolidate the revealed
-per-subscription ZIPs into **one** outer ZIP shaped exactly like a normal
-multi-subscription run — so the ingestion server consumes it the same way, just
-with the chosen dimensions un-masked.
+per-subscription ZIPs into **one** outer ZIP. It holds one report ZIP per
+subscription at its root, as the outer ZIP of a multi-subscription run does, just
+with the chosen dimensions un-masked. It has no `MainSummary.html` and no
+`RunSummary.log`.
 
 A zip in a folder is its report when it is named `ResourcesReport_*`, or when the
 dictionary of its own run is beside it: a run with `-ReportName` writes
@@ -401,13 +402,13 @@ recoverable with `-Resume`.
    ```
 2. Share **only** the obfuscated report ZIP with AWS / your partner. Keep the
    dictionary and transcript local.
-3. When you want analytics on real names, reveal the dimensions you need into a
-   fresh ingestible ZIP — locally, against the matching dictionary:
+3. When you want real names in the report, reveal the dimensions you need into a
+   new ZIP — locally, against the matching dictionary:
    ```powershell
    ./Reveal.ps1 -InputZip ./ResourcesReport_2026....zip -DictionaryPath ./ObfuscationDictionary_2026....json
    ```
-   Upload that `_revealed.zip` to the ingestion server the same way you would an
-   obfuscated ZIP.
+   Send that `_revealed.zip` only to the person who asked for the report: it
+   holds the real values you chose to reveal.
 4. Delete the dictionary, transcript, and any revealed ZIP once the engagement
    no longer needs them.
 
@@ -424,7 +425,7 @@ recoverable with `-Resume`.
   It maps tokens straight back to real ARM resource IDs.
 - A `Reveal.ps1` output ZIP is **partially de-obfuscated** by design
   (it contains the dimensions you chose to reveal). Treat it like the dimensions
-  it exposes — share it only with the intended ingestion party, never on a
+  it exposes — share it only with the person who asked for the report, never on a
   public surface.
 
 *All identifiers in this document are illustrative placeholders, not real

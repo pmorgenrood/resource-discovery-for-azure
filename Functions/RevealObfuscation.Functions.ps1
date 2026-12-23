@@ -577,8 +577,8 @@ function Invoke-RdaReveal
         $OutputZipPartial = ($OutputZip -replace '\.zip$', '') + '.partial.zip'
         if (Test-Path -LiteralPath $OutputZipPartial) { Remove-Item -LiteralPath $OutputZipPartial -Force }
         # includeBaseDirectory = $false so the archive entries sit at the root
-        # (the members of $TmpRoot), matching the previous
-        # Compress-Archive -Path "$TmpRoot\*" layout the ingestion server expects.
+        # (the members of $TmpRoot), the same layout as the zip an -Obfuscate
+        # run writes.
         [System.IO.Compression.ZipFile]::CreateFromDirectory($TmpRoot, $OutputZipPartial, [System.IO.Compression.CompressionLevel]::Optimal, $false)
         [System.IO.File]::Move($OutputZipPartial, $OutputZip, $true)
         if ($EmitProgress) { Write-RdaProgress -Activity 'Revealing report' -Completed }
@@ -590,7 +590,7 @@ function Invoke-RdaReveal
         {
             Write-Host "Full reveal: all dictionary-backed dimensions restored. Fields a masked run keeps no real value for (empty, or marked 'obfuscated') are lossy and remain so; docs/obfuscation-and-unmask.md lists them." -ForegroundColor Yellow
         }
-        Write-Host "This zip contains the real values you chose to reveal - share only with the intended ingestion party."
+        Write-Host "This zip contains the real values you chose to reveal - share only with the person who asked for the report."
     }
     finally
     {

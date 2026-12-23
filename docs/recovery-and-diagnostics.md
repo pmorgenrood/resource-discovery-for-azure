@@ -189,7 +189,8 @@ Two logs help diagnose partial failures (also summarised in the README):
   auth-skips, and **consumption failures — including exactly where a consumption
   pull stopped** (`PageAtFailure` / `RecordsCollected`), so a truncated billing
   sheet is obvious rather than inferred. It is a plain `.log` (not `.json`) on
-  purpose so the ingestion pipeline treats it as an attachment, not report data.
+  purpose: it is a log to read, apart from the report data in the `.json` and
+  `.csv` files.
   A failure line never holds the error's message (it can name anything). It holds the
   collector, the subscription token and facts read from the error object: the .NET
   exception type, an HTTP status number and an Azure error code on a fixed list. The

@@ -11,8 +11,8 @@
 # asks a Flex Consumption app for its five metrics, in one request. Every other
 # function app, and any app whose plan cannot be read, keeps the two metrics as
 # before. The Flex Consumption records must have exactly the field types of the
-# other function app records: one field of another type makes the receiving
-# side drop the whole upload.
+# other function app records, so that every record in Metrics_*.json has the
+# same shape.
 #
 # Get-AzMetric runs inside ForEach-Object -Parallel and Start-ThreadJob
 # runspaces, which Pester mocks do not reach, so a stand-in Az.Monitor module is
@@ -363,7 +363,7 @@ Describe 'Metrics.ps1 Flex Consumption records keep the field types of the other
         {
             Format-FieldType $Entry | Should -Be (Format-FieldType $Existing[0]) -Because "$($Entry.Metric) must match the existing record field for field"
         }
-        # The types the receiving side expects, stated once.
+        # The types every metric record has, stated once.
         $Existing[0].Types['MetricValue'] | Should -Be 'Fraction'
         $Existing[0].Types['MetricPercentile'] | Should -Be 'Fraction'
         $Existing[0].Types['MetricCount'] | Should -Be 'Integer'

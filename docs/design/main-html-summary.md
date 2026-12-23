@@ -317,8 +317,8 @@ the existing Pester layout under `Tests/`:
    `Common.Functions.ps1` (shared, but makes it an output-affecting change to
    `Summary.ps1`). §7 recommends copy-first.
 3. **Link target** — link to the per-sub `.html` inside each report folder, or
-   to the per-sub `.zip`? HTML is more directly useful; zip is what gets shared
-   server-side. Possibly link the HTML and note the zip name.
+   to the per-sub `.zip`? HTML is more directly useful; zip is what gets
+   shared. Possibly link the HTML and note the zip name.
 4. **Naming** — `MainSummary_<stamp>.html` alongside the per-sub outputs, or
    a fixed `index.html` at the run-output root for "open this first"
    discoverability?

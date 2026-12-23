@@ -51,8 +51,8 @@ Describe "Zip File Contents" {
     It "Should not contain any unexpected file types" {
         # The report members are .html / .json / .csv. The ONLY .log permitted in
         # the shared bundle is the curated, dictionary-scrubbed Diagnostics_*.log
-        # (a human-readable troubleshooting artifact deliberately kept as .log so
-        # the ingestion pipeline does not table-ingest it). Every OTHER .log
+        # (a human-readable troubleshooting artifact deliberately kept as .log,
+        # apart from the .json and .csv report data). Every OTHER .log
         # (DebugLog_*, ErrorLog_*, Heartbeat_*) and the transcript .txt are
         # LOCAL-only and must NEVER ship - so a .log with any other name, or any
         # other unexpected extension, still fails this assertion.
