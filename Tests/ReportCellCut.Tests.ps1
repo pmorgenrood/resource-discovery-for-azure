@@ -11,6 +11,9 @@
 # split a masked token now ends after the token, and a value whose cut reaches
 # its end is shown whole. Other reports are cut at 200 characters as before.
 #
+# A list of one object is a single object in the JSON, so a resource with one tag
+# has an object where one with two tags has a list. Both show as Name=Value.
+#
 # The test renders synthetic inventories with the REAL Extension/Summary.ps1
 # and reads the cells. The masked tokens are made at runtime; no real data.
 
@@ -94,5 +97,47 @@ Describe 'Summary.ps1 cuts a long cell of a report that is not obfuscated' {
         {
             $script:Plain.Contains('<td>' + $Value.Substring(0, 200) + '...</td>') | Should -BeTrue -Because "'$($Value.Substring(0, 30))...' should be cut at 200"
         }
+    }
+}
+
+Describe 'Summary.ps1 shows a list of one object as it shows a longer list (<Kind>)' -ForEach @(
+    @{ Kind = 'a report that is not obfuscated'; Masked = $false }
+    @{ Kind = 'an obfuscated report'; Masked = $true }
+) {
+    BeforeAll {
+        $script:TagText = if ($Masked) { New-Token } else { 'demo' }
+        $script:RowNames = @(1..3 | ForEach-Object { if ($Masked) { New-Token } else { "res-$_" } })
+        $script:RowSub = if ($Masked) { New-Token } else { 'Demo Subscription' }
+        function New-Row { param([int]$N, $Tags) [ordered]@{ Name = $script:RowNames[$N]; Subscription = $script:RowSub; Tags = $Tags } }
+        $script:One = [ordered]@{ Name = 'env'; Value = $script:TagText }
+        $script:Two = @($script:One, [ordered]@{ Name = 'team'; Value = $script:TagText })
+        $script:Banner = if ($Masked) { 'privacy-banner obfuscated' } else { 'privacy-banner identifiable' }
+    }
+
+    It 'shows one tag as Name=Value beside a resource with two (<Order>)' -ForEach @(@{ Order = 'the one tag first'; First = $true }, @{ Order = 'the two tags first'; First = $false }) {
+        $Rows = if ($First) { @((New-Row 0 $script:One), (New-Row 1 $script:Two)) } else { @((New-Row 0 $script:Two), (New-Row 1 $script:One)) }
+        $Html = Get-ReportHtml @{ Demo = $Rows }
+        $Html | Should -Match $script:Banner
+        $Html.Contains('<th data-col="Tags">Tags</th>') | Should -BeTrue
+        $Html.Contains('<td>env={0}</td>' -f $script:TagText) | Should -BeTrue
+        $Html.Contains('<td>env={0}, team={0}</td>' -f $script:TagText) | Should -BeTrue
+        $Html.Contains('@{') | Should -BeFalse
+    }
+
+    It 'shows the tags when each resource has at most one' {
+        $Html = Get-ReportHtml @{ Demo = @((New-Row 0 $null), (New-Row 1 $script:One), (New-Row 2 $script:One)) }
+        $Html | Should -Match $script:Banner
+        [regex]::Matches($Html, [regex]::Escape('<td>env={0}</td>' -f $script:TagText)).Count | Should -Be 2
+    }
+
+    It 'shows a single object without a Name and a Value as a list of such objects shows it' {
+        $Html = Get-ReportHtml @{ Demo = @((New-Row 0 ([ordered]@{ Size = 'S' })), (New-Row 1 @([ordered]@{ Size = 'S' }, [ordered]@{ Size = 'M' }))) }
+        $Html.Contains('<td>@{Size=S}</td>') | Should -BeTrue
+        $Html.Contains('<td>@{Size=S}, @{Size=M}</td>') | Should -BeTrue
+    }
+
+    It 'leaves out a column that holds only such objects' {
+        $Html = Get-ReportHtml @{ Demo = @((New-Row 0 ([ordered]@{ Size = 'S' })), (New-Row 1 $null)) }
+        $Html.Contains('data-col="Tags"') | Should -BeFalse
     }
 }

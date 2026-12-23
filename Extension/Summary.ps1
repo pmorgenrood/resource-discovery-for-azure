@@ -318,6 +318,15 @@ function Get-ReportCellText
     return $Text.Substring(0, $Cut) + '...'
 }
 
+# True for a tag-style object: it has a Name and a Value.
+function Test-NameValuePair
+{
+    param($Object)
+    if ($Object -isnot [System.Management.Automation.PSCustomObject]) { return $false }
+    $Names = @($Object.PSObject.Properties.Name)
+    return (($Names -contains 'Name') -and ($Names -contains 'Value'))
+}
+
 function New-ServiceTable
 {
     param(
@@ -380,26 +389,25 @@ function New-ServiceTable
     $Remaining = $ColCounts.GetEnumerator() | Sort-Object -Property @{ Expression = 'Value'; Descending = $true }, @{ Expression = 'Key'; Descending = $false } | ForEach-Object { $_.Key }
     $Columns += $Remaining
 
-    # Drop columns that always contain a complex object - they render as
-    # "@{...}" which is noise. Detect by sampling the first non-null value.
+    # Drop columns that hold only complex objects - they render as "@{...}",
+    # which is noise. A column with one value of any other kind is kept: a
+    # list, a scalar, or a Name/Value pair (a list of one tag is a single
+    # object in the JSON, and it renders as the list does).
     $ColumnsClean = @()
     foreach ($col in $Columns)
     {
-        $Sample = $null
+        $HasObject = $false
+        $Keep = $false
         foreach ($r in $Records)
         {
             if ($null -eq $r) { continue }
             $V = $null
             try { $V = $r.$col } catch { $V = $null }
-            if ($null -ne $V) { $Sample = $V; break }
+            if ($null -eq $V) { continue }
+            $HasObject = $true
+            if ($V -isnot [System.Management.Automation.PSCustomObject] -or (Test-NameValuePair -Object $V)) { $Keep = $true; break }
         }
-        if ($null -eq $Sample) { $ColumnsClean += $col; continue }
-        if ($Sample -is [psobject] -and -not ($Sample -is [string]) -and -not ($Sample -is [int]) -and -not ($Sample -is [bool]) -and -not ($Sample -is [double]) -and -not ($Sample -is [long]) -and -not ($Sample -is [array]))
-        {
-            # Skip nested objects but keep arrays - we render arrays joined.
-            continue
-        }
-        $ColumnsClean += $col
+        if ($Keep -or -not $HasObject) { $ColumnsClean += $col }
     }
     $Columns = $ColumnsClean
 
@@ -448,9 +456,10 @@ function New-ServiceTable
             {
                 [void]$Sb.Append('<td class="empty">&mdash;</td>')
             }
-            elseif ($Val -is [array])
+            elseif ($Val -is [array] -or $Val -is [System.Management.Automation.PSCustomObject])
             {
-                # Render arrays joined. Truncate ID arrays for readability.
+                # Render arrays joined, and a single object as an array of one.
+                # Truncate ID arrays for readability.
                 $Joined = ($Val | ForEach-Object {
                         if ($null -eq $_) { return '' }
                         if ($_ -is [string]) { return [string]$_ }
@@ -458,14 +467,7 @@ function New-ServiceTable
                         # render as key=value instead of an opaque placeholder. Any
                         # other object falls back to its default string form (e.g.
                         # "@{...}") rather than "(obj)".
-                        if ($_ -is [psobject])
-                        {
-                            $ElemProps = @($_.PSObject.Properties.Name)
-                            if (($ElemProps -contains 'Name') -and ($ElemProps -contains 'Value'))
-                            {
-                                return ('{0}={1}' -f $_.Name, $_.Value)
-                            }
-                        }
+                        if (Test-NameValuePair -Object $_) { return ('{0}={1}' -f $_.Name, $_.Value) }
                         [string]$_
                     }) -join ', '
                 $Joined = Get-ReportCellText -Text $Joined -ObfuscationStatus $ObfuscationStatus
