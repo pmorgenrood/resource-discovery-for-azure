@@ -172,7 +172,9 @@ function Write-RdaProgress
 # resolves the caller's script-scope $SubscriptionID without throwing when none
 # is set. From a collector invoked via '&' that lookup may not cross the scope
 # boundary, in which case the tag is simply omitted (the debug/error log
-# filenames are already SubscriptionID-tagged, so nothing is lost).
+# filenames are already SubscriptionID-tagged, so nothing is lost). Where the
+# nearest variable of that name is a list (the -SubscriptionId of the Resource
+# Graph query functions), the running script's own $SubscriptionID gives the tag.
 #
 # Deliberately NOT baked in (kept separate on purpose):
 #   - Progress UI: that is Write-RdaProgress above (a bar, not a log line).
@@ -194,7 +196,10 @@ Function Global:Write-Log([string]$Message, [string]$Severity, [switch]$NoConsol
     # in scope (e.g. a standalone full-tenant run) - in that case no tag is added
     # and the output is byte-for-byte unchanged.
     $SubId = Get-Variable -Name 'SubscriptionID' -ValueOnly -ErrorAction SilentlyContinue
-    $SubTag = if (-not [string]::IsNullOrEmpty($SubId)) { '[{0}] ' -f $SubId.Substring(0, [Math]::Min(8, $SubId.Length)) } else { '' }
+    # A function's list parameter of that name hides the script's own value: a list is
+    # the scope of a query, not the current subscription.
+    if ($null -ne $SubId -and $SubId -isnot [string]) { $SubId = Get-Variable -Name 'SubscriptionID' -Scope Script -ValueOnly -ErrorAction Ignore }
+    $SubTag = if ($SubId -is [string] -and $SubId.Length -gt 0) { '[{0}] ' -f $SubId.Substring(0, [Math]::Min(8, $SubId.Length)) } else { '' }
     $Message = $SubTag + $Message
 
     # The two file sinks' paths, read the same way: a call before setup (a start-up check)
