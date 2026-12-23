@@ -1102,6 +1102,10 @@ function Save-CompletedSubscriptionIds
     if ($PSBoundParameters.ContainsKey('NotReadable')) { $script:RdaNotReadableForState = @{ Path = $Path; Ids = @($NotReadable) } }
     elseif ($null -ne $Given -and $Given.Path -eq $Path) { $NotReadable = @($Given.Ids) }
     else { $NotReadable = Get-NotReadableSubscriptionIds -Path $Path -Tenant $Tenant }
+    # While a run that starts over for the age of the unfinished run has not begun
+    # to collect, the file stays as that run left it ($EarlierRunHeld): the lists
+    # stay in memory, and Start-RunCollection writes them.
+    if (Get-ResumeStateRunList -Name 'EarlierRunHeld') { if ($PassThru) { return $true }; return }
     # The id of the run the per-stream state files belong to (Get-ResumeStateRunId).
     # Every save writes it, so a save that is not given it writes the script's
     # $RunId, and the per-stream files of this run keep matching.
@@ -1580,7 +1584,10 @@ function Write-StartOfRunId
         [Parameter(Mandatory = $true)][object]$Record,
         [string[]]$Ids = @(),
         $FailedAttempts = @(),
-        $Reports = @()
+        $Reports = @(),
+        # Also the retry list and the list of subscriptions skipped as not readable,
+        # for a run that kept them in memory until here (Start-RunCollection).
+        [switch]$WithLists
     )
     $State = $null
     try
@@ -1620,6 +1627,12 @@ function Write-StartOfRunId
         # (a version that keeps more lists keeps them).
         $State | Add-Member -NotePropertyName 'CompletedSubscriptionIds' -NotePropertyValue @() -Force
         $State | Add-Member -NotePropertyName 'CompletedReports' -NotePropertyValue @() -Force
+    }
+    if ($WithLists)
+    {
+        $State | Add-Member -NotePropertyName 'FailedAttempts' -NotePropertyValue @($FailedAttempts | Where-Object { $null -ne $_ }) -Force
+        $Given = Get-ResumeStateRunList -Name 'RdaNotReadableForState'
+        if ($null -ne $Given -and $Given.Path -eq $Path) { $State | Add-Member -NotePropertyName 'NotReadableSubscriptionIds' -NotePropertyValue @($Given.Ids | Where-Object { $_ }) -Force }
     }
     Add-ResumeRunRecordKeys -State $State -Record $Record -Ids @($State.CompletedSubscriptionIds)
     $State | Add-Member -NotePropertyName 'LastUpdated' -NotePropertyValue ((Get-Date).ToString('o')) -Force
@@ -2362,7 +2375,7 @@ function Resolve-RunStart
         }
         if (-not $Explicit)
         {
-            & $Say ('{0}; starting a new run. Pass -Resume to continue it anyway.' -f $What) 'Yellow'
+            & $Say ('{0}; starting a new run. The new run replaces it when it begins to collect. To continue the unfinished run instead, stop this run before that and run the same command with -Resume.' -f $What) 'Yellow'
             return (& $Decide 'New' 'too-old')
         }
         # Said once the settings check below passes, so a run it stops does
@@ -3319,13 +3332,44 @@ function Add-RoleCheckRunCount
 # the role check's failed runs are counted (Add-RoleCheckRunCount), the run's
 # record is written (Write-StartOfRunId), and the counted list is saved when the
 # check put any subscription on the retry list. Returns the retry list.
+# A run that starts over for the age of the unfinished run held that run's files
+# until here ($EarlierRunHeld). It writes its whole state in one write, and only
+# once the file holds it are that run's per-stream files removed, so a stop
+# between the two loses no record of either run.
 function Start-RunCollection
 {
     param([string]$Path, [string]$Tenant, [object]$Record, [string[]]$Ids = @(), [object]$FailedAttempts, [object]$Reports, [object]$RoleCheckAdded)
     $List = @(Add-RoleCheckRunCount -FailedAttempts $FailedAttempts -Added $RoleCheckAdded)
-    Write-StartOfRunId -Path $Path -Tenant $Tenant -Record $Record -Ids $Ids -FailedAttempts $List -Reports $Reports
+    $Held = [bool](Get-ResumeStateRunList -Name 'EarlierRunHeld')
+    $script:EarlierRunHeld = $false
+    Write-StartOfRunId -Path $Path -Tenant $Tenant -Record $Record -Ids $Ids -FailedAttempts $List -Reports $Reports -WithLists:$Held
     if (@(@($RoleCheckAdded) | Where-Object { $null -ne $_ }).Count -gt 0) { Save-CompletedSubscriptionIds -Path $Path -Tenant $Tenant -Ids $Ids -FailedAttempts $List -Reports $Reports }
+    if ($Held) { Remove-ReplacedStreamStateFiles -Path $Path -Tenant $Tenant -Record $Record -FailedAttempts $List }
     return $List
+}
+
+# The per-stream files of the unfinished run that this run replaces: removed once
+# the resume state file on disk holds this run's id and its retry list, which has
+# their entries. When it does not, or one cannot be removed, the run stops here.
+function Remove-ReplacedStreamStateFiles
+{
+    param([string]$Path, [string]$Tenant, [object]$Record, [object]$FailedAttempts)
+    $Files = @(Get-StreamResumeStateFiles -InventoryRoot (Split-Path -Path $Path -Parent) -Tenant $Tenant)
+    if ($Files.Count -eq 0) { return }
+    if ([string](Get-ResumeStateRunId -Path $Path -Tenant $Tenant) -ne [string]$Record.RunId -or -not (Test-ResumeStateSaved -Path $Path -Tenant $Tenant -FailedAttempts $FailedAttempts))
+    {
+        Write-Host ("ERROR: The resume state file {0} could not be written with the retry entries of the per-stream files of an earlier run, so they are kept. Free disk space or fix the folder, then run again. Nothing was collected (exit 1)." -f $Path) -ForegroundColor Red
+        Exit-Wrapper -Code 1
+    }
+    foreach ($File in $Files)
+    {
+        try { Remove-Item -LiteralPath $File.FullName -Force -ErrorAction Stop }
+        catch
+        {
+            Write-Host ("ERROR: Could not remove the per-stream resume state file {0} of an earlier run: {1}. Remove it, then run again. Nothing was collected (exit 1)." -f $File.FullName, $_.Exception.Message) -ForegroundColor Red
+            Exit-Wrapper -Code 1
+        }
+    }
 }
 
 # Write the retry list and the completed ids into the resume state file and
@@ -3337,6 +3381,8 @@ function Update-ResumeStateRetryList
 {
     param([string]$Path, [string]$Tenant, [string[]]$Ids, $FailedAttempts = @())
     if ([string]::IsNullOrWhiteSpace($Path)) { return }
+    # Nothing is written while the unfinished run is held, as in Save-CompletedSubscriptionIds.
+    if (Get-ResumeStateRunList -Name 'EarlierRunHeld') { return }
     $State = $null
     if (Test-Path -LiteralPath $Path -PathType Leaf)
     {

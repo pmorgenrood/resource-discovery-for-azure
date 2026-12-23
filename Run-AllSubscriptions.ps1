@@ -1339,6 +1339,12 @@ $RunRecord = New-ResumeRunRecord -Start $RunStart -StoredRun $StoredRun -StoredR
 # The record is written right before collection starts (Write-StartOfRunId) by
 # the first of the three ways the run collects.
 $RunRecordPending = $true
+# A run that starts over for the age of the unfinished run holds that run's state
+# until it begins to collect: while this is set, nothing is written into the resume
+# state file (Save-CompletedSubscriptionIds, Update-ResumeStateRetryList) and the
+# per-stream files stay, so a stop before that leaves the unfinished run whole for
+# -Resume. Start-RunCollection ends the hold.
+$EarlierRunHeld = $RunStart.Mode -eq 'New' -and $RunStart.Reason -eq 'too-old'
 
 
 
@@ -1546,6 +1552,8 @@ $IdsWithoutReports = if (Test-ResumeStateWithoutReports -Path $ResumeStateFile -
 # later run that continues finds none, and until this run writes its new id its
 # early exits compare with that.
 if (-not ($Resume -or $ResumeFailedOnly)) { $RunId = [string](Get-ResumeStateRunId -Path $ResumeStateFile -Tenant $ResumeScope) }
+# The per-stream files of a held run are that run's own, also with no resume state file.
+if ($EarlierRunHeld -and $StoredRun.RecordSource -eq 'stream') { $RunId = [string]$StoredRun.RunId }
 # A new run starts with nothing completed (see $RunRecord above); the retry
 # list and its counts are kept.
 if ($RunRecord.NewRun) { $CompletedIds = @(); $CompletedReports = @() }
@@ -1712,7 +1720,9 @@ else
     # -ResumeFailedOnly still collects that subscription. A stale file that
     # cannot be read is moved aside (Move-UnreadableStreamStateFile), as at the
     # start of -Resume. A file that cannot be moved aside or removed, or a
-    # state that cannot be saved, stops the run.
+    # state that cannot be saved, stops the run. While the unfinished run is held
+    # ($EarlierRunHeld) the entries are merged in memory only and the files stay:
+    # Start-RunCollection saves the one and removes the other.
     $StaleFailed = @()
     foreach ($StreamFile in @(Get-StreamResumeStateFiles -InventoryRoot $InventoryRoot -Tenant $ResumeScope))
     {
@@ -1761,13 +1771,13 @@ else
         }
         Save-CompletedSubscriptionIds -Path $ResumeStateFile -Tenant $ResumeScope -FailedAttempts $FailedAttempts @StaleSave
         $StaleSave.Remove('KeepStoredRun')
-        if (-not (Test-ResumeStateSaved -Path $ResumeStateFile -Tenant $ResumeScope -FailedAttempts $FailedAttempts @StaleSave))
+        if (-not $EarlierRunHeld -and -not (Test-ResumeStateSaved -Path $ResumeStateFile -Tenant $ResumeScope -FailedAttempts $FailedAttempts @StaleSave))
         {
             Write-Host ("ERROR: The resume state file {0} could not be written with the retry entries of the per-stream files of an earlier run, so they are kept. Free disk space or fix the folder, then run again. Nothing was collected (exit 1)." -f $ResumeStateFile) -ForegroundColor Red
             Exit-Wrapper -Code 1
         }
     }
-    foreach ($StreamFile in @(Get-StreamResumeStateFiles -InventoryRoot $InventoryRoot -Tenant $ResumeScope))
+    foreach ($StreamFile in @(if (-not $EarlierRunHeld) { Get-StreamResumeStateFiles -InventoryRoot $InventoryRoot -Tenant $ResumeScope }))
     {
         try { Remove-Item -LiteralPath $StreamFile.FullName -Force -ErrorAction Stop }
         catch
@@ -2202,13 +2212,13 @@ if ($ScopeForProbe.Count -gt 0)
     # save of the stop below, and in a run that goes on once more after the save of the record of subscriptions
     # skipped as not readable, which writes the retry list too. A write that failed printed its WARNING and
     # left the entry in the file, so no line says it is off the list then. An entry is named at most once in a
-    # run ($TakenOffNamed).
+    # run ($TakenOffNamed). While the unfinished run is held ($EarlierRunHeld), this run's list is the one in memory.
     $TakenOffNamed = @{}
     $SayTakenOff = {
         if ($NoRole.Removed.Count -eq 0) { return }
         $StillListedIds = @(try
             {
-                $Saved = Get-Content -LiteralPath $ResumeStateFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                $Saved = if ($EarlierRunHeld) { [pscustomobject]@{ TenantID = $ResumeScope; FailedAttempts = @($FailedAttempts) } } else { Get-Content -LiteralPath $ResumeStateFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop }
                 if ([string]$Saved.TenantID -ne $ResumeScope) { throw 'another key' }
                 @($Saved.FailedAttempts) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.Id }
             }
@@ -2503,8 +2513,8 @@ $UnconfirmedStreamReports = @()
 # every per-stream file. The new run id is written later, right before
 # collection begins (Write-StartOfRunId), so a run stopped by this check keeps
 # the earlier run's id and its per-stream files stay that run's for a later
-# -Resume.
-if (-not ($Resume -or $ResumeFailedOnly))
+# -Resume. Files of a held run stay as they are (Start-RunCollection removes them).
+if (-not ($Resume -or $ResumeFailedOnly -or $EarlierRunHeld))
 {
     $PlannedStreamCount = if ($ParallelStreams -le 1) { 1 } else { [Math]::Min($ParallelStreams, $Subscriptions.Count) }
     if ($PlannedStreamCount -ge 2)
@@ -2528,6 +2538,16 @@ $CollectStartAttemptCounts = @{}
 foreach ($StartEntry in @($FailedAttempts | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.Id) }))
 {
     $CollectStartAttemptCounts[[string]$StartEntry.Id] = Get-FailedAttemptCount -Entry $StartEntry
+}
+
+# With no subscription to collect (none is enabled), a run that holds the unfinished
+# run ends here: it has nothing to put in that run's place, so it replaces nothing.
+if ($EarlierRunHeld -and @($Subscriptions).Count -eq 0)
+{
+    Write-Host 'This run has no subscription to collect, so it ends here and writes nothing into the resume state: the unfinished run is kept as it was. Once one of its subscriptions is enabled again, the same command with -Resume continues it.' -ForegroundColor Yellow
+    if ($RetryNotListed.Count -gt 0) { Write-Host ('Exit code 2: {0} subscription(s) on the retry list are not in this run''s subscription listing (see Kept on the retry list above).' -f $RetryNotListed.Count) -ForegroundColor Yellow; Exit-Wrapper -Code 2 }
+    Write-Host 'Exit code 0: nothing to collect.' -ForegroundColor Yellow
+    Exit-Wrapper -Code 0
 }
 
 if ($ParallelStreams -le 1)

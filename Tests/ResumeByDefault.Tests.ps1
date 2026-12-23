@@ -147,6 +147,8 @@ function Get-AzSubscription
 {
     [CmdletBinding()] param($TenantId, $SubscriptionId)
     $Scenario = Get-RdaStandInScenario
+    # A listing that may be incomplete comes back with a warning.
+    if ($Scenario.ListWarning) { Write-Warning 'stand-in: a token for the tenant could not be acquired' }
     @($Scenario.Subscriptions | ForEach-Object { [pscustomobject]@{ Id = $_.Id; SubscriptionId = $_.Id; Name = $_.Name; State = $_.State; TenantId = $Scenario.Tenant } })
 }
 function Invoke-AzRestMethod
@@ -161,6 +163,8 @@ function Invoke-AzRestMethod
     if ($Path -match '^/subscriptions/([^/?]+)/providers/Microsoft\.Authorization/roleAssignments\?')
     {
         $Id = $Matches[1]
+        # The role check hangs; the marker file tells the test it started.
+        if ((Get-RdaStandInScenario).HangRoleCheck) { Set-Content -LiteralPath (Join-Path $HOME 'hang-role') -Value $PID; Start-Sleep -Seconds 600 }
         # A denied subscription: no role for the caller, as #38's read-access check reads it.
         if (@((Get-RdaStandInScenario).DeniedIds) -contains $Id) { return & $Answer 200 @{ value = @() } }
         # A subscription whose role check cannot finish holds a role whose definition cannot be read.
@@ -290,7 +294,7 @@ function global:Add-Type
     # The scenario: subscriptions by letter, and which of them fail, hang or are disabled.
     function script:Set-Scenario
     {
-        param([string[]]$Subs, [string[]]$Fail = @(), [string[]]$Hang = @(), [string[]]$Disabled = @(), [string[]]$NoZip = @(), [string[]]$ReadOnlyAfter = @(), [string]$FailReason, [switch]$BlockStateWrite, [string[]]$Denied = @(), [string[]]$RoleUnknown = @(), [switch]$ConsumptionDenied, [switch]$LoseZipOnFold, [string]$CutAfter, [int]$CutStream = 1, [string]$CutKind = 'cut short')
+        param([string[]]$Subs, [string[]]$Fail = @(), [string[]]$Hang = @(), [string[]]$Disabled = @(), [string[]]$NoZip = @(), [string[]]$ReadOnlyAfter = @(), [string]$FailReason, [switch]$BlockStateWrite, [string[]]$Denied = @(), [string[]]$RoleUnknown = @(), [switch]$ConsumptionDenied, [switch]$HangRoleCheck, [switch]$ListWarning, [switch]$LoseZipOnFold, [string]$CutAfter, [int]$CutStream = 1, [string]$CutKind = 'cut short')
         $Id = { param($L) $script:Subs[$L].Id }
         [pscustomobject]@{
             Tenant        = $script:Tenant
@@ -304,6 +308,8 @@ function global:Add-Type
             DeniedIds     = @($Denied | ForEach-Object { & $Id $_ })
             RoleUnknownIds = @($RoleUnknown | ForEach-Object { & $Id $_ })
             ConsumptionDenied = [bool]$ConsumptionDenied
+            HangRoleCheck = [bool]$HangRoleCheck
+            ListWarning   = [bool]$ListWarning
             LoseZipOnFold = [bool]$LoseZipOnFold
             CutStreamFile = $(if ($CutAfter) { [pscustomobject]@{ AfterId = (& $Id $CutAfter); Stream = $CutStream; Kind = $CutKind } } else { $null })
         } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $script:Scenario -Encoding utf8
@@ -873,7 +879,7 @@ Describe 'The age of the unfinished run' -Skip:$IsWindows {
             }
             'starts a new run'
             {
-                script:Get-StartLines $R | Should -Be @(('The unfinished run started {0}, more than 7 days ago; starting a new run. Pass -Resume to continue it anyway.' -f $Started))
+                script:Get-StartLines $R | Should -Be @(('The unfinished run started {0}, more than 7 days ago; starting a new run. The new run replaces it when it begins to collect. To continue the unfinished run instead, stop this run before that and run the same command with -Resume.' -f $Started))
                 script:Get-Collected $R | Should -Be (script:Get-Ids 'A', 'B', 'C', 'D')
                 # The earlier run's report folders and zips stay on disk.
                 foreach ($Path in $EarlierReports) { Test-Path -LiteralPath $Path | Should -BeTrue -Because ('the new run does not delete or move {0}' -f $Path) }
@@ -908,7 +914,7 @@ Describe 'The age of the unfinished run' -Skip:$IsWindows {
             $R.ExitCode | Should -Be 0
             if ($Given -eq 'none')
             {
-                script:Get-StartLines $R | Should -Be @(('{0}; starting a new run. Pass -Resume to continue it anyway.' -f $Problem))
+                script:Get-StartLines $R | Should -Be @(('{0}; starting a new run. The new run replaces it when it begins to collect. To continue the unfinished run instead, stop this run before that and run the same command with -Resume.' -f $Problem))
                 script:Get-Collected $R | Should -Be (script:Get-Ids 'A', 'B', 'C', 'D')
             }
             else
@@ -921,6 +927,284 @@ Describe 'The age of the unfinished run' -Skip:$IsWindows {
             }
             script:Read-State | Should -BeNullOrEmpty
         }
+    }
+}
+
+Describe 'A run that starts over for the age of the unfinished run leaves that run''s state as it is until it begins to collect' -Skip:$IsWindows {
+    BeforeAll {
+        # A copy of the tool without the stream worker: a run with two streams
+        # stops with exit 1 after every check, right before it collects.
+        $script:NoWorkerRoot = Join-Path $script:TestBase 'tool-no-worker'
+        Copy-Item -LiteralPath $script:ToolRoot -Destination $script:NoWorkerRoot -Recurse -Force
+        Remove-Item -LiteralPath (Join-Path $script:NoWorkerRoot 'Run-AllSubscriptions.Stream.ps1') -Force
+        $script:NoWorker = Join-Path $script:NoWorkerRoot 'Run-AllSubscriptions.ps1'
+
+        # Every resume state file, main and per stream, by name and content.
+        function script:Get-StatePrint
+        {
+            @(Get-ChildItem -LiteralPath $script:Root -Force -File | Where-Object { $_.Name -like '.resume-state*' } | Sort-Object Name | ForEach-Object { '{0} {1}' -f $_.Name, (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash })
+        }
+        # An interrupted run over A to D (A and B done) that started $Days ago.
+        function script:Invoke-OldRun
+        {
+            param([int]$Streams = 1, [double]$Days = 8)
+            script:Invoke-InterruptedRun -Streams $Streams
+            script:Set-StateKeys @{ RunStartedAt = ([datetime]::UtcNow.AddDays(-$Days).ToString('o', [cultureinfo]::InvariantCulture)) }
+        }
+        function script:Get-OverLine { param([string]$Started, [int]$Days = 7) 'The unfinished run started {0}, more than {1} days ago; starting a new run. The new run replaces it when it begins to collect. To continue the unfinished run instead, stop this run before that and run the same command with -Resume.' -f $Started, $Days }
+        function script:New-RetryEntry { param([string]$Letter, [int]$Attempts) [pscustomobject]@{ Id = $script:Subs[$Letter].Id; Name = $script:Subs[$Letter].Name; Attempts = $Attempts; LastFailedAt = '2026-01-01T00:00:00.0000000Z'; Reason = 'an earlier failure' } }
+        # The retry list of the resume state file as '<id>=<failed runs>', sorted.
+        function script:Get-RetryCounts { @((script:Read-StateFile).FailedAttempts | Where-Object { $_ } | ForEach-Object { '{0}={1}' -f $_.Id, $_.Attempts } | Sort-Object) }
+        # The lines that say the state was saved, cleared or not saved.
+        function script:Get-SavedLines { param($Run) @($Run.Text | Where-Object { $_ -match 'Resume state cleared|clean run|\bsaved\b|could not be written|persist' }) }
+        # -Resume goes on with the unfinished run and completes it; the run after it is a new run.
+        function script:Assert-OldRunGoesOn
+        {
+            script:Set-Scenario -Subs 'A', 'B', 'C', 'D'
+            $Go = script:Invoke-Wrapper -Arguments '-Resume' -Streams 1
+            $Go.ExitCode | Should -Be 0
+            @($Go.Text | Where-Object { $_ -like 'Continuing the *2 of 4 subscriptions done*' }).Count | Should -Be 1
+            script:Get-Collected $Go | Should -Be (script:Get-Ids 'C', 'D')
+            script:Get-NewestBundleReportIds | Should -Be (script:Get-Ids 'A', 'B', 'C', 'D')
+            script:Read-State | Should -BeNullOrEmpty
+            $After = script:Invoke-Wrapper -Streams 1
+            $After.ExitCode | Should -Be 0
+            script:Get-StartLines $After | Should -Be @('Starting a new run.')
+        }
+    }
+    BeforeEach { script:New-Case }
+    AfterEach { script:Write-FailedCaseRuns }
+
+    It 'stopped by the usage check, <Case>: every state file keeps its bytes, no line says the state was saved, and -Resume goes on with the unfinished run' -ForEach @(
+        @{ Case = 'with a resume state file and two per-stream files'; Main = $true; Files = 3 }
+        @{ Case = 'with two per-stream files only'; Main = $false; Files = 2 }
+    ) {
+        script:Invoke-OldRun -Streams 2
+        $Started = script:Get-StateStartText
+        if (-not $Main) { Remove-Item -LiteralPath $script:State -Force }
+        $Before = script:Get-StatePrint
+        $Before.Count | Should -Be $Files
+        script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -ConsumptionDenied
+        $R = script:Invoke-Wrapper -Streams 2
+        $R.ExitCode | Should -Be 1
+        $R.Text | Should -Contain (script:Get-OverLine $Started)
+        script:Get-Collected $R | Should -BeNullOrEmpty
+        script:Get-StatePrint | Should -Be $Before
+        script:Get-SavedLines $R | Should -BeNullOrEmpty
+        @($R.Text | Where-Object { $_ -like '*written by another run*' }) | Should -BeNullOrEmpty
+        script:Assert-OldRunGoesOn
+    }
+
+    It 'stopped right before it collects, <Case>: every state file keeps its bytes, and -Resume goes on with the unfinished run' -ForEach @(
+        @{ Case = 'after it drops a retry entry of a subscription that is gone'; Streams = 1; Gone = $true; Scenario = @{} }
+        @{ Case = 'after it drops a not readable subscription that is gone'; Streams = 1; GoneNotReadable = $true; Scenario = @{} }
+        @{ Case = 'after its role check gives no clear answer for one'; Streams = 1; Scenario = @{ RoleUnknown = @('D') } }
+        @{ Case = 'after its role check finds one not readable'; Streams = 1; Scenario = @{ Denied = @('D') } }
+        @{ Case = 'after all of these, with per-stream files too'; Streams = 2; Gone = $true; GoneNotReadable = $true; Scenario = @{ RoleUnknown = @('D'); Denied = @('A') } }
+    ) {
+        script:Invoke-OldRun -Streams $Streams
+        $Keys = @{}
+        if ($Gone) { $Keys['FailedAttempts'] = @(@((script:Read-StateFile).FailedAttempts | Where-Object { $_ }) + (script:New-RetryEntry 'F' 1)) }
+        if ($GoneNotReadable) { $Keys['NotReadableSubscriptionIds'] = @('sub-e') }
+        if ($Keys.Count -gt 0) { script:Set-StateKeys $Keys -MainOnly }
+        $Before = script:Get-StatePrint
+        script:Set-Scenario -Subs 'A', 'B', 'C', 'D' @Scenario
+        $R = script:Invoke-Wrapper -Streams 2 -Wrapper $script:NoWorker
+        $R.ExitCode | Should -Be 1
+        @($R.Text | Where-Object { $_ -like 'ERROR: parallel worker script not found at *' }).Count | Should -Be 1
+        script:Get-StatePrint | Should -Be $Before
+        script:Get-SavedLines $R | Should -BeNullOrEmpty
+        script:Assert-OldRunGoesOn
+    }
+
+    It 'killed in its role check: every state file keeps its bytes, and -Resume goes on with the unfinished run' {
+        script:Invoke-OldRun -Streams 2
+        $Before = script:Get-StatePrint
+        script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -HangRoleCheck
+        $null = script:Invoke-Wrapper -Streams 2 -EndWhen { Test-Path -LiteralPath (Join-Path $script:CaseHome 'hang-role') }
+        script:Get-StatePrint | Should -Be $Before
+        script:Assert-OldRunGoesOn
+    }
+
+    It 'a check-only run (-PreflightOnly) leaves every state file as it was, and says how a run would start' {
+        script:Invoke-OldRun -Streams 2
+        $Started = script:Get-StateStartText
+        $Before = script:Get-StatePrint
+        $R = script:Invoke-Wrapper -Arguments '-PreflightOnly' -Streams 2
+        $R.ExitCode | Should -Be 0
+        $R.Text | Should -Contain ('  A run would say: ' + (script:Get-OverLine $Started))
+        script:Get-StatePrint | Should -Be $Before
+        script:Assert-OldRunGoesOn
+    }
+
+    It 'names an entry its role check takes off the retry list once, and leaves the file as it was' {
+        script:Invoke-OldRun -Streams 1
+        $Before = script:Get-StatePrint
+        script:Get-RetryCounts | Should -Be @('sub-c=1')
+        script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -Denied 'C'
+        $R = script:Invoke-Wrapper -Streams 2 -Wrapper $script:NoWorker
+        $R.ExitCode | Should -Be 1
+        @($R.Text | Where-Object { $_ -like 'Taken off the retry list: Sub C (sub-c): the signed-in identity has no read role on it*' }).Count | Should -Be 1
+        script:Get-StatePrint | Should -Be $Before
+        script:Assert-OldRunGoesOn
+    }
+
+    It 'going on, it writes its own state in one step, removes the per-stream files, and takes the retry entries with the higher count, also one only a per-stream file holds' {
+        script:Invoke-OldRun -Streams 2
+        $OldId = [string](script:Read-StateFile).RunId
+        # C only in its stream's file, with 2 failed runs; D with 2 in the resume state file and 1 in its stream's file.
+        script:Set-StateKeys @{ FailedAttempts = @(script:New-RetryEntry 'D' 2) } -MainOnly
+        foreach ($File in @(script:Get-StreamFiles))
+        {
+            $Obj = Get-Content -LiteralPath $File.FullName -Raw | ConvertFrom-Json
+            foreach ($Entry in @($Obj.FailedAttempts | Where-Object { $_.Id -eq 'sub-c' })) { $Entry.Attempts = 2 }
+            $Obj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $File.FullName -Encoding utf8
+        }
+        script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -Hang 'A'
+        $R = script:Invoke-Wrapper -Streams 1 -EndWhen { script:Test-Hanging 'A' }
+        script:Get-StreamFiles | Should -BeNullOrEmpty
+        $New = script:Read-StateFile
+        [string]$New.RunId | Should -Not -Be $OldId
+        ([datetime]::UtcNow - ([datetime]$New.RunStartedAt).ToUniversalTime()).TotalHours | Should -BeLessThan 1
+        @($New.CompletedSubscriptionIds | Where-Object { $_ }) | Should -BeNullOrEmpty
+        script:Get-RetryCounts | Should -Be @('sub-a=1', 'sub-c=2', 'sub-d=2')
+        @($R.Text | Where-Object { $_ -like '*was moved aside to*' -or $_ -like '*written by another run*' }) | Should -BeNullOrEmpty
+        script:Set-Scenario -Subs 'A', 'B', 'C', 'D'
+        $Next = script:Invoke-Wrapper -Streams 1
+        $Next.ExitCode | Should -Be 0
+        script:Get-Collected $Next | Should -Be (script:Get-Ids 'A', 'B', 'C', 'D')
+        script:Read-State | Should -BeNullOrEmpty
+    }
+
+    It 'ended after its state is written and before the per-stream files are gone, the next run goes on with it and moves those files aside' {
+        script:Invoke-OldRun -Streams 2
+        $Old = @(script:Get-StreamFiles | ForEach-Object { @{ Path = $_.FullName; Text = (Get-Content -LiteralPath $_.FullName -Raw) } })
+        $Old.Count | Should -Be 2
+        script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -Hang 'A'
+        $null = script:Invoke-Wrapper -Streams 1 -EndWhen { script:Test-Hanging 'A' }
+        foreach ($File in $Old) { Set-Content -LiteralPath $File.Path -Value $File.Text -NoNewline -Encoding utf8 }
+        script:Get-RetryCounts | Should -Be @('sub-a=1', 'sub-c=1', 'sub-d=1')
+        script:Set-Scenario -Subs 'A', 'B', 'C', 'D'
+        $Next = script:Invoke-Wrapper -Streams 1
+        $Next.ExitCode | Should -Be 0
+        @($Next.Text | Where-Object { $_ -like 'Continuing the run started *0 of 4 subscriptions done*' }).Count | Should -Be 1
+        @($Next.Text | Where-Object { $_ -like '*was moved aside to *' }).Count | Should -Be 2
+        script:Get-Collected $Next | Should -Be (script:Get-Ids 'A', 'B', 'C', 'D')
+        script:Get-StreamFiles | Should -BeNullOrEmpty
+        script:Read-State | Should -BeNullOrEmpty
+    }
+
+    It 'whose state cannot be written stops with exit 1 and leaves the unfinished run whole: its per-stream files hold <Case>' -ForEach @(
+        @{ Case = 'retry entries'; Retry = $true }
+        @{ Case = 'completed subscriptions only'; Retry = $false }
+    ) {
+        script:Invoke-OldRun -Streams 2
+        if (-not $Retry)
+        {
+            foreach ($File in @(script:Get-StreamFiles))
+            {
+                $Obj = Get-Content -LiteralPath $File.FullName -Raw | ConvertFrom-Json
+                $Obj.FailedAttempts = @()
+                $Obj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $File.FullName -Encoding utf8
+            }
+        }
+        $Before = script:Get-StatePrint
+        script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -BlockStateWrite
+        $R = script:Invoke-Wrapper -Streams 2
+        $R.ExitCode | Should -Be 1
+        $R.Text | Should -Contain ('ERROR: The resume state file {0} could not be written with the retry entries of the per-stream files of an earlier run, so they are kept. Free disk space or fix the folder, then run again. Nothing was collected (exit 1).' -f $script:State)
+        script:Get-Collected $R | Should -BeNullOrEmpty
+        script:Get-StatePrint | Should -Be $Before
+        script:Assert-OldRunGoesOn
+    }
+
+    It 'with a per-stream file that is not the right shape prints no warning about it, removes it and ends clean' {
+        script:Invoke-OldRun -Streams 2
+        $File = @(script:Get-StreamFiles | Sort-Object Name)[1]
+        $Obj = Get-Content -LiteralPath $File.FullName -Raw | ConvertFrom-Json
+        $Obj.Completed = 'sub-b'
+        $Obj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $File.FullName -Encoding utf8
+        $R = script:Invoke-Wrapper -Streams 2
+        $R.ExitCode | Should -Be 0
+        script:Get-StreamWarningLines $R | Should -BeNullOrEmpty
+        script:Get-Collected $R | Should -Be (script:Get-Ids 'A', 'B', 'C', 'D')
+        script:Get-StreamLikeFiles | Should -BeNullOrEmpty
+        script:Read-State | Should -BeNullOrEmpty
+    }
+
+    It 'the same for an unfinished run <Case>: a stop before it collects leaves the state as it was, and -Resume goes on' -ForEach @(
+        @{ Case = 'past an age limit set by hand (-ResumeMaxAgeDays 3)'; Days = 4; Arguments = @('-ResumeMaxAgeDays', '3'); Line = 'The unfinished run started {0}, more than 3 days ago' }
+        @{ Case = 'whose start time is in the future'; Days = -3; Arguments = @(); Line = 'The resume state file records a start time in the future for the unfinished run ({0}), so its age is not known' }
+        @{ Case = 'whose start time cannot be read'; Days = 0; Text = 'yesterday'; Arguments = @(); Line = 'The start time of the unfinished run cannot be read from the resume state file (it is not a date), so its age is not known' }
+    ) {
+        script:Invoke-OldRun -Streams 2 -Days $Days
+        $Started = script:Get-StateStartText
+        if ($Text) { script:Set-StateKeys @{ RunStartedAt = $Text } }
+        $Before = script:Get-StatePrint
+        script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -ConsumptionDenied
+        $R = script:Invoke-Wrapper -Arguments $Arguments -Streams 2
+        $R.ExitCode | Should -Be 1
+        $R.Text | Should -Contain (($Line -f $Started) + '; starting a new run. The new run replaces it when it begins to collect. To continue the unfinished run instead, stop this run before that and run the same command with -Resume.')
+        script:Get-StatePrint | Should -Be $Before
+        script:Assert-OldRunGoesOn
+    }
+
+    Context 'It collects nothing: <Case>' -ForEach @(
+        @{ Case = 'no subscription is enabled'; Scenario = @{ Disabled = @('A', 'B', 'C', 'D') }; Code = 0; KeptLines = 1 }
+        @{ Case = 'the role check leaves out every subscription'; Scenario = @{ RoleUnknown = @('A', 'B', 'C', 'D') }; Code = 1; KeptLines = 0 }
+    ) {
+        BeforeEach {
+            $script:KeptLine = 'This run has no subscription to collect, so it ends here and writes nothing into the resume state: the unfinished run is kept as it was. Once one of its subscriptions is enabled again, the same command with -Resume continues it.'
+            script:Invoke-OldRun -Streams 2
+            script:Set-StateKeys @{ FailedAttempts = @(script:New-RetryEntry 'C' 2) } -MainOnly
+            $script:OverLine = script:Get-OverLine (script:Get-StateStartText)
+            $script:Before = script:Get-StatePrint
+            script:Set-Scenario -Subs 'A', 'B', 'C', 'D' @Scenario
+        }
+
+        It 'a line that names -Resume speaks of the unfinished run, the state is not cleared and no line calls the run clean' {
+            $R = script:Invoke-Wrapper -Streams 2
+            $R.ExitCode | Should -Be $Code
+            @($R.Text | Where-Object { $_ -match '-Resume\b' }) | Should -Be @($script:OverLine; if ($KeptLines -eq 1) { $script:KeptLine })
+            script:Get-SavedLines $R | Should -BeNullOrEmpty
+            script:Get-StatePrint | Should -Be $script:Before
+            script:Assert-OldRunGoesOn
+        }
+
+        It 'no line promises a retry list for a later run, and the file keeps the entries and counts of the unfinished run' {
+            $R = script:Invoke-Wrapper -Streams 1
+            $R.ExitCode | Should -Be $Code
+            @($R.Text | Where-Object { $_ -match 'Pending Retries|Retry Limit Reached|on the retry list|-ResumeFailedOnly to' }) | Should -BeNullOrEmpty
+            script:Get-RetryCounts | Should -Be @('sub-c=2')
+        }
+
+        It 'the next run starts over and says so again, counts no failed run, and the run after it collects every subscription' {
+            foreach ($N in 1, 2)
+            {
+                $R = script:Invoke-Wrapper -Streams $N
+                $R.ExitCode | Should -Be $Code
+                script:Get-StartLines $R | Should -Be @($script:OverLine)
+                script:Get-StatePrint | Should -Be $script:Before
+            }
+            script:Set-Scenario -Subs 'A', 'B', 'C', 'D'
+            $R = script:Invoke-Wrapper -Streams 1
+            $R.ExitCode | Should -Be 0
+            script:Get-StartLines $R | Should -Be @($script:OverLine)
+            script:Get-Collected $R | Should -Be (script:Get-Ids 'A', 'B', 'C', 'D')
+            script:Read-State | Should -BeNullOrEmpty
+            script:Get-StreamFiles | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'with no subscription enabled and a retry entry a listing with warnings does not show, it ends with exit 2 and keeps the state' {
+        script:Invoke-OldRun -Streams 1
+        script:Set-StateKeys @{ FailedAttempts = @(script:New-RetryEntry 'F' 1) } -MainOnly
+        $Before = script:Get-StatePrint
+        script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -Disabled 'A', 'B', 'C', 'D' -ListWarning
+        $R = script:Invoke-Wrapper -Streams 1
+        $R.ExitCode | Should -Be 2
+        $R.Text | Should -Contain 'Exit code 2: 1 subscription(s) on the retry list are not in this run''s subscription listing (see Kept on the retry list above).'
+        script:Get-StatePrint | Should -Be $Before
     }
 }
 
@@ -2394,7 +2678,7 @@ Describe 'The run record in every per-stream state file' -Skip:$IsWindows {
         script:Clear-Calls
         $R2 = script:Invoke-Wrapper -Streams 1
         $R2.ExitCode | Should -Be 0
-        $R2.Text | Should -Contain ('The unfinished run started {0}, more than 7 days ago; starting a new run. Pass -Resume to continue it anyway.' -f $Started)
+        $R2.Text | Should -Contain ('The unfinished run started {0}, more than 7 days ago; starting a new run. The new run replaces it when it begins to collect. To continue the unfinished run instead, stop this run before that and run the same command with -Resume.' -f $Started)
         @($R2.Text | Where-Object { $_ -like 'ERROR: This run stops here*' -or $_ -like 'Recovered per-stream state*' }) | Should -BeNullOrEmpty
         script:Get-Collected $R2 | Should -Be (script:Get-Ids 'A', 'B', 'C', 'D')
         @(script:Get-Calls | Where-Object { $_ -notlike '*|Obfuscate=False|*' }) | Should -BeNullOrEmpty
@@ -2456,7 +2740,7 @@ Describe 'The run record in every per-stream state file' -Skip:$IsWindows {
         script:Clear-Calls
         $R1 = script:Invoke-Wrapper -Streams 1
         $R1.ExitCode | Should -Be 0
-        script:Get-StartLines $R1 | Should -Be @(('The unfinished run started {0}, more than 7 days ago; starting a new run. Pass -Resume to continue it anyway.' -f $Started))
+        script:Get-StartLines $R1 | Should -Be @(('The unfinished run started {0}, more than 7 days ago; starting a new run. The new run replaces it when it begins to collect. To continue the unfinished run instead, stop this run before that and run the same command with -Resume.' -f $Started))
         @($R1.Text | Where-Object { $_ -like 'ERROR: This run stops here*' -or $_ -like 'Recovered per-stream state*' }) | Should -BeNullOrEmpty
         script:Get-Collected $R1 | Should -Be (script:Get-Ids 'A', 'B', 'C', 'D')
         @(script:Get-Calls | Where-Object { $_ -notlike '*|SkipMetrics=False|*' }) | Should -BeNullOrEmpty
