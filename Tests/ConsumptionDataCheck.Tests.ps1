@@ -56,10 +56,12 @@ BeforeAll {
         [pscustomobject]@{ StatusCode = 200; Content = (@{ data = $Rows } | ConvertTo-Json -Depth 4) }
     }
 
+    # The status is there on PowerShell 7.0 too (Helpers/StatusHttpException.ps1).
+    . (Join-Path $PSScriptRoot 'Helpers/StatusHttpException.ps1')
     function New-StatusException
     {
         param([string]$Message, [System.Net.HttpStatusCode]$Status)
-        [System.Net.Http.HttpRequestException]::new($Message, $null, $Status)
+        New-TestStatusHttpException -Message $Message -Status $Status
     }
 
     # Shaped like Hyak.Common.CloudException: status under .Response.StatusCode.

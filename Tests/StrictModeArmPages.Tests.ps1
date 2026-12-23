@@ -16,6 +16,7 @@
 
 BeforeAll {
     . (Join-Path (Split-Path $PSScriptRoot -Parent) 'Functions/Common.Functions.ps1')
+    . (Join-Path $PSScriptRoot 'Helpers/StatusHttpException.ps1')
     function global:Invoke-AzRestMethod { param([string]$Method, [string]$Path, [string]$Payload) $script:ArmAnswer }
 }
 
@@ -51,7 +52,7 @@ Describe 'Reading a failed call''s status under Set-StrictMode -Version Latest' 
     AfterEach { Set-StrictMode -Off }
 
     It 'reads the status of an exception that has no Response, and none from one that has neither' {
-        $Http = [System.Net.Http.HttpRequestException]::new('HTTP 429', $null, [System.Net.HttpStatusCode]::TooManyRequests)
+        $Http = New-TestStatusHttpException -Message 'HTTP 429' -Status TooManyRequests
         Get-ConsumptionErrorStatusCode -Exception $Http | Should -Be 429
         Get-ConsumptionErrorStatusCode -Exception ([System.IO.IOException]::new('Error while copying content to a stream.')) | Should -BeNullOrEmpty
         Get-ConsumptionErrorStatusCode -Exception ([System.Exception]::new('outer', $Http)) | Should -Be 429
