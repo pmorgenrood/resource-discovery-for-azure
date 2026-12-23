@@ -1164,7 +1164,7 @@ function Test-RdaMaskedSlot
             if ($T -notmatch $TokenRegex) { [void]$Bad.Add($F); continue }
             # What is left once the tokens are out may hold only Azure's words: a masked id's
             # namespace and type words, and the fixed words of a shape-kept name. Each part of
-            # a name slot (cut on - _ . as mask-keep-shape.md cuts a name) must be no real value.
+            # a name slot (cut on - _ .) must be no real value.
             $Segments = ($T -replace $TokenRegex, '').Split('/')
             $Providers = -1
             for ($Pi = 0; $Pi -lt $Segments.Count; $Pi++) { if ($Segments[$Pi] -ieq 'providers') { $Providers = $Pi; break } }

@@ -124,7 +124,7 @@ everything" question is answered on the same page:
 | `$Global:MetricsFailedSubs` | metrics phase auth issues | amber note (per-sub) |
 | `$Global:CollectorFailures` | per-(sub, collector) throws | amber note grouped by sub |
 
-These are the approved health globals (see steering `anti-patterns.md`); the
+The run already keeps these health records; the
 main summary only READS them — it introduces no new globals.
 
 ## 6. Obfuscation handling

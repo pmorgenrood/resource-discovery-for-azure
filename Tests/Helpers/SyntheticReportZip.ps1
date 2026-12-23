@@ -50,17 +50,18 @@ function Get-RdaTokenPattern
     '^(prod|nonprod)_(databricks_|aks_|vmss_)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 }
 
-# The masked id shape the output contract asks for, for the zip-backed tests:
+# The contract shape: the masked id of a resource in a resource group, for the zip-backed tests:
 #   /subscriptions/<sub tok>/resourcegroups/<rg tok>/providers/<ns>/<type>/<name tok>[/<type>/<name tok>...]
 # Subscription and resource group tokens are prod_/nonprod_ + GUID (an AKS
 # node group keeps its mc_ hint), name tokens may carry the databricks_/aks_/
-# vmss_ hint, provider and type segments stay as written. Shapes the contract
-# does not allow are accepted only by name, so a test says which it lets in:
-#   -AllowParked          G1: the Service Bus '$system' namespace name kept
-#                         as written; G2: a subscription-scope id with no
-#                         resourcegroups segment. Both parked with the owner.
-#   -AllowMetricFallback  F2: the metric fallback's own sub_/rg_ tokens
-#                         (Extension/Metrics.ps1), until it uses the shared ones.
+# vmss_ hint, provider and type segments stay as written. Other shapes
+# are accepted only by name, so a test says which it lets in:
+#   -AllowParked          a Service Bus namespace, topic or queue id that keeps
+#                         the fixed name '$system' as written; and a
+#                         subscription-scope id, which has no resourcegroups segment.
+#   -AllowMetricFallback  an id whose subscription and resource group tokens hold
+#                         sub_ and rg_ (prod_sub_<guid>, prod_rg_<guid>), as the
+#                         metric step of older runs wrote them.
 function Get-RdaContractIdPattern
 {
     param([switch]$AllowParked, [switch]$AllowMetricFallback)
@@ -71,7 +72,7 @@ function Get-RdaContractIdPattern
     $Shapes = @('^/subscriptions/' + $P + $Guid + '/resourcegroups/' + $P + '(?:mc_)?' + $Guid + $Providers + '$')
     if ($AllowParked)
     {
-        # G1: '$system' in any name slot of a Service Bus namespace id (the
+        # '$system' in any name slot of a Service Bus namespace id (the
         # namespace itself, or a topic or queue under it), at least once.
         $SbName = '(?:' + $P + $Guid + '|\$system)'
         $Shapes += '^/subscriptions/' + $P + $Guid + '/resourcegroups/' + $P + $Guid + '/providers/microsoft\.servicebus/namespaces/' + $SbName + '(?:/[a-z][a-z0-9.]*/' + $SbName + ')*$'

@@ -2441,7 +2441,7 @@ Describe 'The recovery line after an interrupted parallel run' -Skip:$IsWindows 
         @(script:Get-StreamLikeFiles) | Should -BeNullOrEmpty
         # Those older files record no report for A and B, so -Resume cannot
         # carry them: a missing report stops the run before its consolidated
-        # zip (ruling 1) and puts A and B back on the retry list. The next
+        # zip and puts A and B back on the retry list. The next
         # -Resume collects them and ends clean.
         $R.ExitCode | Should -Be 2
         @($R.Text | Where-Object { $_ -like '*= FAILED (earlier report not carried) =*' }).Count | Should -Be 1

@@ -4,8 +4,8 @@
 # Offline tests of Get-RdaContractIdPattern (Tests/Helpers/SyntheticReportZip.ps1),
 # the masked id shape the zip-backed tests check inventory ids, cross-
 # references, metric ids and ResourceIdMap keys against. The contract shape
-# is the only one taken by default; the parked G1/G2 shapes and the metric
-# fallback's sub_/rg_ tokens (F2) only when a test names them.
+# is the only one taken by default; an id with the fixed name '$system', a
+# subscription-scope id and an id with sub_/rg_ tokens only when a test names them.
 #
 # Run with: Invoke-Pester ./Tests/ContractIdPattern.Tests.ps1 -Output Detailed
 # =============================================================================

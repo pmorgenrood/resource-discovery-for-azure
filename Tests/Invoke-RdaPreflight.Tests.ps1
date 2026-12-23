@@ -685,7 +685,7 @@ Describe 'Read access of the Azure CLI sign-in' {
     }
 }
 
-Describe 'Round 3: resource-group Reader, paged replies, a subscription of another tenant' {
+Describe 'resource-group Reader, paged replies, a subscription of another tenant' {
     AfterEach { Remove-Item -Path 'Function:\az' -ErrorAction SilentlyContinue }
 
     It 'warns, not stops, when only a resource group can be read (Az PowerShell)' {
@@ -829,7 +829,7 @@ Describe 'End notes about the current release' {
     }
 }
 
-Describe 'Round 6: replies that are not conclusive' {
+Describe 'replies that are not conclusive' {
     AfterEach { Remove-Item -Path 'Function:\az' -ErrorAction SilentlyContinue }
 
     It 'Az PowerShell: <Case> gives unknown' -TestCases @(

@@ -2766,7 +2766,7 @@ function Read-StreamResumeStateFile
             if ($null -eq $Entry) { continue }
             if ($Entry -isnot [System.Management.Automation.PSCustomObject] -or -not $Entry.PSObject.Properties['Id'] -or $Entry.Id -isnot [string] -or $Entry.Id -eq '') { return $null }
             # ConvertFrom-Json turns an ISO 8601 date text into a [datetime]; any
-            # other text must parse the way the [datetime] cast does (as afo).
+            # other text must parse the way the [datetime] cast does.
             $When = [datetime]::MinValue
             $At = if ($Entry.PSObject.Properties['LastFailedAt']) { $Entry.LastFailedAt } else { $null }
             if ($At -isnot [datetime] -and -not ($At -is [string] -and [datetime]::TryParse($At, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$When))) { return $null }
@@ -2795,7 +2795,6 @@ function Read-StreamResumeStateFile
 # startup, where the caller stops with exit 1 before any file is folded in;
 # with -AtRunEnd it prints the notice and the wrapper ends the run with exit 1
 # in place of 0 and 3-5 (exit 2 keeps its code).
-# (The form of all-fixes-optimized 5f552f76.)
 function Move-UnreadableStreamStateFile
 {
     param(

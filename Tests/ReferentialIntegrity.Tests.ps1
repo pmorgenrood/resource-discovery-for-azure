@@ -51,8 +51,8 @@ BeforeAll {
     # type segments stay as written. Used to prove that a cross-reference /
     # cached metric value is a masked ID, never a raw id or a flat token.
     # Inventory ids and their cross-references: the contract shape only
-    # (Get-RdaContractIdPattern). Metric fallback ids also take the fallback's
-    # own sub_/rg_ tokens (F2), by name.
+    # (Get-RdaContractIdPattern). Metric fallback ids may also have
+    # sub_/rg_ tokens, by name.
     $script:MaskedIdPattern = Get-RdaContractIdPattern
     $script:MetricFallbackIdPattern = Get-RdaContractIdPattern -AllowMetricFallback
 }
@@ -146,7 +146,7 @@ Describe "Consumption to Inventory Cross-Reference" {
         $Checked = 0
         # Every masked consumption id is in the dictionary: an id the run
         # did not record would be a second, unjoinable id for its resource.
-        # The parked 'obfuscated' sentinel for an empty resource id is the
+        # 'obfuscated', the masked value of an empty resource id, is the
         # one value that is not.
         $Unknown = @($script:ConsumptionCsv | Where-Object { -not [string]::IsNullOrEmpty($_.ResourceId) -and $_.ResourceId -ne 'obfuscated' -and -not $RealOf.ContainsKey($_.ResourceId) } | ForEach-Object { $_.ResourceId } | Select-Object -Unique)
         $Unknown | Should -BeNullOrEmpty -Because 'every consumption ResourceId is a masked id the dictionary records'

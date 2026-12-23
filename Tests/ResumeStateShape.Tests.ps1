@@ -1058,8 +1058,8 @@ Describe 'Wrapper end to end: a wrong-shaped resume state file' -Skip:$IsWindows
         script:Get-Collected $R1 | Should -Be (script:Get-Ids 'B', 'C')
         @($R1.Text | Where-Object { $_ -like '*were written by another run*' }) | Should -BeNullOrEmpty
         # The per-stream file records no report for A, so A's report cannot be
-        # carried: a missing report stops the run before its consolidated zip
-        # (ruling 1), and A goes back on the retry list. Only the resume state
+        # carried: a missing report stops the run before its consolidated zip,
+        # and A goes back on the retry list. Only the resume state
         # file is left; the per-stream file was folded in and removed.
         $R1.ExitCode | Should -Be 2
         @($R1.Text | Where-Object { $_ -like '  - Sub A (sub-a): *' }).Count | Should -Be 1
@@ -1099,7 +1099,7 @@ Describe 'Wrapper end to end: a wrong-shaped resume state file' -Skip:$IsWindows
         $R2.Text | Should -Contain 'Skipping (already completed): Sub A (sub-a)'
         script:Get-Collected $R2 | Should -Be (script:Get-Ids 'B', 'C')
         # The per-stream file records no report for A, so A's report cannot be
-        # carried: the run stops before its consolidated zip (ruling 1) with A
+        # carried: the run stops before its consolidated zip with A
         # back on the retry list, and the next -Resume collects A and ends clean.
         $R2.ExitCode | Should -Be 2
         @($R2.Text | Where-Object { $_ -like '  - Sub A (sub-a): *' }).Count | Should -Be 1

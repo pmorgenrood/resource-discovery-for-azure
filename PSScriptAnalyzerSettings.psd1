@@ -1,6 +1,6 @@
 @{
     # PSScriptAnalyzer settings for Resource Discovery for Azure.
-    # Keep in sync with .kiro/steering/powershell-style.md.
+    # The CI workflow .github/workflows/psscriptanalyzer.yml runs with this file.
     #
     # Run locally:
     #   Invoke-ScriptAnalyzer -Path <file-or-folder> -Settings ./PSScriptAnalyzerSettings.psd1 -Recurse
@@ -49,8 +49,8 @@
         # and per-phase health globals ($Global:ResourceIdDictionary,
         # $Global:ResourceNameDictionary, $Global:ConsumptionFailedSubs,
         # $Global:MetricsFailedSubs, $Global:CollectorFailures, etc.) are the
-        # established, documented cross-collector state-sharing mechanism for
-        # this tool (see .kiro/steering/project-architecture.md). Collectors
+        # established cross-collector state-sharing mechanism for
+        # this tool. Collectors
         # read these globals by design; there is no accidental global leakage
         # (Services/* declare none). Flagging every read/write of the sanctioned
         # globals is pure noise here, so the rule is excluded rather than

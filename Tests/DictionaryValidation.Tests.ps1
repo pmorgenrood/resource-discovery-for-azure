@@ -35,8 +35,8 @@ BeforeAll {
     # token, so a real name left in any of them fails. Name tokens may carry
     # the databricks_/aks_/vmss_ type hint; provider and type segments stay as written.
     $MaskedGuid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
-    # The shapes only the parked G1/G2 ids and the metric fallback (F2) write
-    # are let in by name (Get-RdaContractIdPattern); nothing else is.
+    # An id with the fixed name '$system', a subscription-scope id and an id with
+    # sub_/rg_ tokens are let in by name (Get-RdaContractIdPattern); nothing else is.
     $script:MaskedIdPattern = Get-RdaContractIdPattern -AllowParked -AllowMetricFallback
     # Any masked token anywhere in a value; a real Azure ID never holds one.
     $script:MaskedTokenPattern = '(^|/)(prod|nonprod)_[a-z_]*' + $MaskedGuid + '(/|$)'

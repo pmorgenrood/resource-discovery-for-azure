@@ -250,11 +250,9 @@ function Get-ObfuscationSubscriptionIndex
 # segment is empty or '$system'); any other '/providers/...' value gets one
 # flat token. The seed check asks the same, so it treats a seeded value the
 # way this run would write it.
-# Why the shape is kept: a tenant-scope id has no subscription, so masking
-# must not invent one; masking keeps the real id's shape (mask-keep-shape.md).
-# Open for the owner (Peter) to confirm: the output contract's line "every
-# masked id is /subscriptions/..." does not cover these ids. Changing this
-# shape is an output change.
+# Why the shape is kept: a tenant-scope id has no subscription, so its masked
+# id has none either and keeps the path of the real one. Changing this shape
+# is an output change.
 function Test-RdaTenantScopeIdMaskable
 {
     param([string]$ResourceId)
@@ -289,12 +287,10 @@ function Get-ObfuscatedResourceId
     # its own path, every name segment masked as below, but only when every
     # name segment can be a token: each type has a name, and no segment is
     # empty or the fixed name '$system'. Any other '/providers/...' value
-    # gets one flat token, as before (not changed here).
-    # Why the shape is kept: the real id has no subscription, so masking must
-    # not invent one. Masking keeps the shape of the real id (mask-keep-shape.md).
-    # Open for the owner (Peter) to confirm: rdfa-output-contract.md says every
-    # masked id is /subscriptions/..., which does not cover these tenant-scope
-    # ids, since they have no subscription. Changing this shape is an output change.
+    # gets one flat token.
+    # Why the shape is kept: the real id has no subscription, so its masked id
+    # has none either and keeps the path of the real one. Changing this shape
+    # is an output change.
     $IsTenantScope = Test-RdaTenantScopeIdMaskable -ResourceId $ResourceId
     if ($IsTenantScope)
     {

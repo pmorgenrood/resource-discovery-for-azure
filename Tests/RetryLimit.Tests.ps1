@@ -771,8 +771,8 @@ Describe 'Retry limit on the parallel path' {
         # Moved aside, kept for the user; the next -ResumeFailedOnly does not see it.
         Test-Path -LiteralPath $Bad | Should -BeFalse
         @(Get-ChildItem -LiteralPath $script:Root -Force -Filter '.resume-state-e3b98a4da31a-stream-0.json.unreadable-*').Count | Should -Be 1
-        # #38 names a moved-aside file once, in the run that moved it (#68 named it
-        # with exit 2 on every run until it was fixed; see REBUILD.md).
+        # A moved-aside file is named once, in the run that moved it; the next
+        # run ends with exit 0.
         $R3 = script:Invoke-Run -Subs @($script:A, $script:B) -ResumeFailedOnly
         $R3.ExitCode | Should -Be 0
     }

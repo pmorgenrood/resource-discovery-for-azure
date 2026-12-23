@@ -564,7 +564,7 @@ Describe 'Sequential path, end to end: interrupted run, then -Resume' {
         (Get-Content -LiteralPath $Post.Result.MainSummaryFile -Raw) | Should -Match 'sub-a'
     }
 
-    # Ruling 1: a report the run cannot carry is a missing report, so the run
+    # A report the run cannot carry is a missing report, so the run
     # stops with exit 2 before the consolidated zip, names it, and puts it
     # back on the retry list for the next run.
     It 'a skipped subscription whose recorded zip is gone is named, the gate does not say OK, and the run stops with exit 2 before the consolidated zip' {

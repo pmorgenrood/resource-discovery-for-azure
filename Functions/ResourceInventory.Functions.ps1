@@ -123,8 +123,8 @@ function Global:Test-RdaSiteTime([string]$Text)
     $Text -cmatch '^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]{1,7})?)?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})?\z' -and [DateTimeOffset]::TryParse($Text, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref]$D)
 }
 
-# The masked form of an App Service's siteProperties under -Obfuscate (an owner call,
-# 2026-11-14, mask-keep-shape.md): keys, null and empty values, numbers and booleans are
+# The masked form of an App Service's siteProperties under -Obfuscate:
+# keys, null and empty values, numbers and booleans are
 # kept, and a time; in each text value only Azure's own words in their place and short ASCII
 # numbers (up to 6 digits) where Azure writes one (a runtime version after '|', an image tag,
 # a registry port; anywhere else, an app setting's value too, a number can be the customer's) are kept,

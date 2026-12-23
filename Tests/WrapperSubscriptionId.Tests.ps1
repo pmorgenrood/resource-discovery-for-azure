@@ -1113,7 +1113,7 @@ Describe 'Run-AllSubscriptions.ps1 -PreflightOnly reads the state a run would re
         @($R.Text | Where-Object { $_ -like '*every subscription*' }) | Should -BeNullOrEmpty
     }
 
-    # #38's design (conductor ruling): a per-stream file that is not the right
+    # A per-stream file that is not the right
     # shape is moved aside and its records are not used; the run goes on.
     It '-ResumeFailedOnly with a per-stream state file that is not the right shape: the preflight names the move a run would make and leaves the file in place; the run moves it aside' {
         script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -Fail 'B' -Hang 'C', 'D'

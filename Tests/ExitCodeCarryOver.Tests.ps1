@@ -1077,7 +1077,7 @@ function Get-UsageAggregates
         $Run = Invoke-CarryOverRun -Subs @($script:SubA, $script:SubB, $script:SubC) -Streams 2 -CorruptStreamSummary -Resume -Stream0Completed @($script:SubA.Id)
         $Run.Console | Should -Match 'Skipping \(already completed\): Sub A' -Because $Run.Console
         # Stream-0's resume file records no report for Sub A, so it cannot be
-        # carried: under ruling 1 a missing report stops the run with exit 2
+        # carried: a missing report stops the run with exit 2
         # before the consolidated zip (no zip, RunSummary.log or MainSummary),
         # and the Exit code lines still name only the subscription stream-0
         # ran this time as not confirmed.
@@ -1098,8 +1098,8 @@ function Get-UsageAggregates
         # its autosave could not be turned off): its subscriptions are failed and stay on the retry list.
         $Run.Console | Should -Match ([regex]::Escape('Its subscriptions are reported as failed and stay on the retry list; the end of the run says how to collect them.')) -Because $Run.Console
         $Run.Console | Should -Match '\[stream-1\] done: Sub C' -Because $Run.Console
-        # Sub A has no report to carry (the earlier run is not there): under
-        # ruling 1 that is a missing report, so the run stops with exit 2
+        # Sub A has no report to carry (the earlier run is not there):
+        # that is a missing report, so the run stops with exit 2
         # before the consolidated zip (no zip, RunSummary.log or MainSummary).
         # Sub A is named for its earlier report that is not carried, not as a
         # failed subscription; only Sub B is counted as failed.
@@ -1556,7 +1556,7 @@ function Get-UsageAggregates
         $Run.Console | Should -Match 'Skipping \(already completed\): Sub A' -Because $Run.Console
         $Run.Console | Should -Match '\[stream-0\] ERROR: summary file .+ is not this run''s summary of stream 0' -Because $Run.Console
         # Sub A's report cannot be carried (the resume file records none), so
-        # the run stops before the consolidated zip (ruling 1).
+        # the run stops before the consolidated zip.
         $Run.Console | Should -Match ([regex]::Escape('Exit code 2: the summary of stream 0 could not be read; its 1 subscription(s) are not confirmed; no consolidated zip was made.')) -Because $Run.Console
         $Run.ZipCount | Should -Be 0 -Because $Run.Console
         $Run.StateKept | Should -BeTrue -Because $Run.Console
@@ -1745,12 +1745,9 @@ function Get-UsageAggregates
         $Done.StateKept | Should -BeFalse -Because $Done.Console
     }
 
-    # #66 removed every stream resume state file a clean run read, also when
-    # the resume state could not be written, and named the kept ones with
-    # "kept N stream resume state file(s)". The combined script keeps #38's
-    # way (see REBUILD.md, "#66 behaviour left out"): a file whose records the
+    # A stream resume state file whose records the
     # resume state on disk does not hold is kept and named, the run ends with
-    # exit 2, and the next run reads it back. #66's summary-only file stays.
+    # exit 2, and the next run reads it back.
     It 'two streams: a clean run whose stream cannot write its state and whose resume state cannot be written keeps the stream resume state files, names them and ends with exit 2; the next plain run reads them back and clears them, and the run after skips nothing' {
         # Stream 0 cannot write its state file, so it does not collect Sub A
         # (its write-ahead count cannot be saved, #68); the resume state cannot
@@ -2039,8 +2036,7 @@ function Get-UsageAggregates
         # Sub B and Sub C were never collected, so -ResumeFailedOnly keeps the
         # state for a later -Resume to collect them, and the stream state file
         # it folded in stays with it (#38). The run after this one folds that
-        # file in again and retries Sub A again: see REBUILD.md, "#66
-        # behaviour left out", so that step of #66's case is left out.
+        # file in again and retries Sub A again, so this case ends here.
         $Retry.StateKept | Should -BeTrue -Because $Retry.Console
     }
 
@@ -2690,9 +2686,8 @@ function Get-UsageAggregates
         $Run.ExitCode | Should -Be 0 -Because $Run.Console
     }
 
-    # #66 ran from a home or a tool folder whose path holds [ and ]; the
-    # combined script keeps #61's stop on [ ] * or ? instead (see REBUILD.md,
-    # "#66 behaviour left out"). These cases check that stop.
+    # The script stops when the path of its home or tool folder holds
+    # [ ] * or ?. These cases check that stop.
     It '<Case>: a home whose path holds [ and ] stops the run with exit 1 at its start, naming the folder, and leaves the kept stream state file as it was' -ForEach @(
         @{ Case = 'sequential'; Streams = 1 }
         @{ Case = 'two streams'; Streams = 2 }
