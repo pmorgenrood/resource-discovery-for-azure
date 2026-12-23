@@ -368,6 +368,14 @@ Describe 'The estimate, printed or skipped' {
         $Line | Should -BeExactly 'Metrics: about 1,230 Azure Monitor requests in 2 subscriptions (largest: 1,200). Add -UseBatchMetrics to send about 25.'
     }
 
+    It 'counts SQL databases under a caller''s Set-StrictMode too' {
+        # The stand-in of a database has no SKU and no properties.currentSku.
+        Mock Invoke-AzRestMethod { New-GraphAnswer -Rows ([ordered]@{ 'sub-a' = @('7|westeurope|microsoft.sql/servers/databases|0|0|v12.0,user', '3|northeurope|microsoft.sql/servers/databases|0|0|v12.0,user,vcore') }) }
+        $Estimate = & { Set-StrictMode -Version Latest; Get-RdaMetricsRequestEstimate -SubscriptionIds 'sub-a' -MetricsScript $script:MetricsScript }
+        $Estimate.Skipped | Should -BeNullOrEmpty
+        @($Estimate.Subscriptions | ForEach-Object { '{0}:{1}:{2}' -f $_.SubscriptionId, $_.Requests, $_.BatchRequests }) | Should -Be @('sub-a:40:8')
+    }
+
     It 'prints no line and one Write-Verbose line, and throws nothing, when the query <Name>' -ForEach @(
         @{ Name = 'throws'; Answer = { throw [System.InvalidOperationException]::new("the call failed`nwith a second line") }; Why = 'its request count could not be read (InvalidOperationException)' }
         @{ Name = 'throws a time-out error'; Answer = { throw [System.TimeoutException]::new('Invoke-AzRestMethod did not answer within 120 s') }; Why = 'its request count could not be read (TimeoutException)' }

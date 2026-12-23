@@ -366,6 +366,50 @@ Describe 'Metrics.ps1 Azure Monitor requests per resource' {
 
         @($Run.Records | ForEach-Object { $_.Metric } | Sort-Object) | Should -Be @('allocated_data_storage', 'cpu_percent', 'dtu_limit', 'dtu_used', 'log_write_percent', 'physical_data_read_percent', 'storage', 'storage_percent')
     }
+
+    It 'does not ask a Hyperscale database (known by <Case>) for storage_percent' -ForEach @(
+        @{ Case = 'its SKU tier'; Sku = @{ tier = 'Hyperscale' }; CurrentSku = $null }
+        @{ Case = 'the tier of its current SKU'; Sku = $null; CurrentSku = @{ tier = 'Hyperscale' } }
+        @{ Case = 'an SKU name that starts with HS_'; Sku = @{ name = 'HS_Gen5' }; CurrentSku = $null }
+    ) {
+        $Hs = New-TestResource -Type 'microsoft.sql/servers/databases' -Provider 'Microsoft.Sql/servers/sql-test/databases' -Name 'db-hs' -Kind 'v12.0,user,vcore'
+        if ($Sku) { $Hs | Add-Member -NotePropertyName sku -NotePropertyValue ([pscustomobject]$Sku) }
+        if ($CurrentSku) { $Hs | Add-Member -NotePropertyName properties -NotePropertyValue ([pscustomobject]@{ currentSku = [pscustomobject]$CurrentSku }) }
+        # Azure rejects storage_percent for a Hyperscale database.
+        $Run = Invoke-MetricsRun -Resources @($Hs) -RunName ('sql-hs-' + ($Case -replace '\W', '')) -Invalid 'db-hs|storage_percent'
+
+        @($Run.Calls | Where-Object { @($_.MetricName) -contains 'storage_percent' }).Count | Should -Be 0
+        $Daily = @($Run.Calls | Where-Object { $_.AggregationType -eq 'Maximum' -and $_.TimeGrain -eq '1.00:00:00' })
+        $Daily.Count | Should -Be 1
+        @($Daily[0].MetricName | Sort-Object) | Should -Be @('cpu_limit', 'storage')
+        @($Run.Records | ForEach-Object { $_.Metric } | Sort-Object) | Should -Be @('allocated_data_storage', 'cpu_limit', 'cpu_percent', 'cpu_used', 'log_write_percent', 'physical_data_read_percent', 'storage')
+        @($Run.Records | Where-Object { $_.MetricError }).Count | Should -Be 0
+    }
+
+    It 'still asks a General Purpose vCore database for storage_percent' {
+        $Gp = New-TestResource -Type 'microsoft.sql/servers/databases' -Provider 'Microsoft.Sql/servers/sql-test/databases' -Name 'db-gp' -Kind 'v12.0,user,vcore'
+        $Gp | Add-Member -NotePropertyName sku -NotePropertyValue ([pscustomobject]@{ name = 'GP_Gen5'; tier = 'GeneralPurpose' })
+        $Gp | Add-Member -NotePropertyName properties -NotePropertyValue ([pscustomobject]@{ currentSku = [pscustomobject]@{ name = 'GP_Gen5'; tier = 'GeneralPurpose' } })
+        $Run = Invoke-MetricsRun -Resources @($Gp) -RunName 'sql-gp'
+
+        $Daily = @($Run.Calls | Where-Object { $_.AggregationType -eq 'Maximum' -and $_.TimeGrain -eq '1.00:00:00' })
+        $Daily.Count | Should -Be 1
+        @($Daily[0].MetricName | Sort-Object) | Should -Be @('cpu_limit', 'storage', 'storage_percent')
+        @($Run.Records | ForEach-Object { $_.Metric } | Sort-Object) | Should -Be @('allocated_data_storage', 'cpu_limit', 'cpu_percent', 'cpu_used', 'log_write_percent', 'physical_data_read_percent', 'storage', 'storage_percent')
+        @($Run.Records | Where-Object { $_.MetricError }).Count | Should -Be 0
+    }
+
+    It 'asks a database in an elastic pool whose row has no current SKU for storage_percent, under a caller''s Set-StrictMode' {
+        # The row of a database in an elastic pool: an SKU, and properties with no currentSku.
+        $Pooled = New-TestResource -Type 'microsoft.sql/servers/databases' -Provider 'Microsoft.Sql/servers/sql-test/databases' -Name 'db-pooled' -Kind 'v12.0,user'
+        $Pooled | Add-Member -NotePropertyName sku -NotePropertyValue ([pscustomobject]@{ name = 'ElasticPool'; tier = 'Standard' })
+        $Pooled | Add-Member -NotePropertyName properties -NotePropertyValue ([pscustomobject]@{ elasticPoolId = '/subscriptions/{0}/resourceGroups/rg-metrics-test/providers/Microsoft.Sql/servers/sql-test/elasticPools/pool-test' -f $script:SubscriptionId })
+        $Run = & { Set-StrictMode -Version Latest; Invoke-MetricsRun -Resources @($Pooled) -RunName 'sql-pooled-strict' }
+
+        @($Run.Calls | Where-Object { @($_.MetricName) -contains 'storage_percent' }).Count | Should -Be 1
+        @($Run.Records | ForEach-Object { $_.Metric } | Sort-Object) | Should -Be @('allocated_data_storage', 'cpu_percent', 'dtu_limit', 'dtu_used', 'log_write_percent', 'physical_data_read_percent', 'storage', 'storage_percent')
+        @($Run.Records | Where-Object { $_.MetricError }).Count | Should -Be 0
+    }
 }
 
 Describe 'Metrics.ps1 metric grouping key' {
