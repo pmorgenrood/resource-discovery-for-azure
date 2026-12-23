@@ -693,7 +693,12 @@ Describe 'Consumption phase (GetResorceConsumption in ResourceInventory.ps1)' {
         GetResorceConsumption
         @($Global:ConsumptionFailedSubs).Count | Should -Be 1
         $Message = $Global:ConsumptionFailedSubs[0].Message
-        $Message | Should -Match 'Run the same command again to read it again; with Run-AllSubscriptions\.ps1, run the same command again \(without -Fresh\), and a subscription that fails 3 runs in a row is not collected again by a run that continues \(Retry Limit Reached\), and the run says so\.'
+        $Message | Should -Match 'Run the same command again to read it again; with Run-AllSubscriptions\.ps1, run the command the end of the run names, and a subscription that fails 3 runs in a row is not collected again by a run that continues \(Retry Limit Reached\), and the run says so\.'
+        # The advice is the same in every run (ResourceInventory.ps1 takes no -Fresh), and the
+        # wrapper prints it as it is under Consumption Failures. When a run that continues is
+        # not safe, the end of the run names only -Fresh, so the advice names no switch of the
+        # wrapper.
+        $Message | Should -Not -Match 'without -Fresh'
         # The same rule as the wrapper's own line (Get-ConsumptionFailedAdvice) and limit (Get-RetryLimitedAttempts).
         $Wrapper = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'Functions/RunAllSubscriptions.Functions.ps1') -Raw
         $Wrapper | Should -Match ([regex]::Escape('A subscription that fails 3 runs in a row is not collected again by a run that continues this one (Retry Limit Reached)'))
