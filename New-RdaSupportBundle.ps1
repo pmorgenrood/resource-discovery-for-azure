@@ -10,7 +10,9 @@
 
       logs/         RunAllSubscriptions_transcript_*.txt, RunAllSubscriptions_failures_*.log,
                     RunAllSubscriptions_diagnostics_*.log, DebugLog_*.log and ErrorLog_*.log
-                    at the top of the inventory folder
+                    at the top of the inventory folder; also the Transcript_Log_*.txt,
+                    Diagnostics_*.log, DebugLog_*.log and ErrorLog_*.log of a direct
+                    ResourceInventory.ps1 run whose -OutputDirectory is that folder
       logs/<folder> Transcript_Log_*.txt, Diagnostics_*.log, DebugLog_*.log and ErrorLog_*.log
                     in each report folder one level down (named <report name><stamp>,
                     as the tool makes it), whose names carry that stamp
@@ -41,8 +43,9 @@
     dictionary. Files and folders whose name says they can hold a sign-in (the
     Az context copies a parallel run writes, token caches, keys, credential
     files) are listed by name (a file also by size and time) and never opened
-    (in a report folder's name and its logs' names, the report name, often a
-    company's, may hold words such as pass, cert or auth);
+    (in a report folder's name, and in the names of its logs and of a direct run's
+    logs at the top, the report name, often a company's, may hold words such as
+    pass, cert or auth);
     such folders are not entered (on Linux and macOS find(1) reads the types of
     their entries to find named pipes, and opens nothing; without a working
     find(1) the script stops). A file whose name is
@@ -74,6 +77,9 @@
 .PARAMETER InventoryRoot
     The inventory folder of the run. Default: the folder Run-AllSubscriptions.ps1
     writes to ($HOME/InventoryReports, or C:\InventoryReports on Windows).
+    For a direct ResourceInventory.ps1 run with -OutputDirectory, give that
+    folder: its logs in any other folder are listed, not copied, and the script
+    says how many it left out.
 
 .PARAMETER SinceTime
     Only take files last written at or after this time (to keep to one run).
@@ -86,6 +92,11 @@
 
 .EXAMPLE
     pwsh -NoProfile -File .\New-RdaSupportBundle.ps1 -OutputPath C:\RdaSupport -InventoryRoot D:\InventoryReports
+
+.EXAMPLE
+    pwsh -NoProfile -File ./New-RdaSupportBundle.ps1 -OutputPath ~/RdaSupport -InventoryRoot /data/rda-out
+
+    The logs of a direct run made with ResourceInventory.ps1 -OutputDirectory /data/rda-out.
 #>
 param(
     [Parameter(Mandatory = $true)][string]$OutputPath,
@@ -106,8 +117,9 @@ $IgnoreCase = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Sy
 # A resume or lock file of the exact shape the tool writes is taken before this check, whatever its tenant part
 # spells (an older version named them with the tenant domain).
 # A report folder (<report name><stamp>, at the top) and the logs the tool writes in it carry the report name, which
-# is often the company's (README.md tells users to pass -ReportName "YourCompanyName"): for them only these words
-# count, not pass, cred, cert, auth, private, token or key(s), which ordinary names hold too (Test-RdaSignInName).
+# is often the company's (README.md tells users to pass -ReportName "YourCompanyName"), and so do the logs a direct
+# run writes at the top: for them only these words count, not pass, cred, cert, auth, private, token or key(s), which
+# ordinary names hold too (Test-RdaSignInName).
 $StrongSecretPattern = 'azcontext|azureprofile|azurermcontext|msal|bearer|cookie|api.?key|keyvault|keytab|secret|^\.env|\.env\z|\.pfx\z|\.p12\z|\.pem\z|\.key\z|id_rsa|id_ed25519|id_ecdsa|\.netrc|\.gitconfig\z|kubeconfig|publishsettings|\.ssh|\.aws|\.azure|\.gnupg|\.docker|\.kube|^\.git\z|^\.config\z|identityservice'
 $SecretPattern = $StrongSecretPattern + '|token|auth|keys?(?![a-z])|cred|pass|private|cert'
 # Checked on the text of every file before it is copied, and again on every copied zip entry after: a sign-in
@@ -235,7 +247,8 @@ $RootLogPattern = '^(' + (@(
         # A -RunAllSubs run writes these at the root, and the wrapper never changes the report name.
         '(DebugLog|ErrorLog)_ResourcesReport_' + $StampPart + '_(' + $GuidPart + '|' + $StampPart + ')\.log'
         # A direct ResourceInventory.ps1 run writes its own into its -OutputDirectory, which may be the root.
-        '(DebugLog|ErrorLog)_.+_' + $StampPart + '\.log'
+        '(Diagnostics|DebugLog|ErrorLog)_.+_' + $StampPart + '\.log'
+        'Transcript_Log_.+_' + $StampPart + '\.txt'
     ) -join '|') + ')\z'
 $FolderLogPattern = '^(Transcript_Log_(?<Name>.+)_(?<Stamp>' + $StampPart + ')\.txt|(Diagnostics|DebugLog|ErrorLog)_(?<Name>.+)_(?<Stamp>' + $StampPart + ')\.log)\z'
 # A report folder is <report name><stamp> (ResourceInventory.ps1: yyyyMMddHHmmssfff and 4 hex digits of the
@@ -382,7 +395,7 @@ function Get-RdaBundleEntryProblem
     $IsSummary = ($Full -match '^run-summary/[^/]+\z') -and ($Source -cmatch $SummaryZipPattern -or $Source -cmatch $BundleFolderPattern)
     if (-not ($IsLog -or $IsResume -or $IsSummary)) { return ("an entry this script may not copy: {0}" -f $Full) }
     # A resume or lock name of the exact shape the tool writes is taken whatever its tenant part spells.
-    if (($IsLog -and (Test-RdaSignInName $Leaf -ReportNamed:($null -ne $Folder))) -or (($IsLog -or $IsResume) -and [regex]::IsMatch($Leaf, $DataPattern, $IgnoreCase)))
+    if (($IsLog -and (Test-RdaSignInName $Leaf -ReportNamed:($null -ne $Folder -or [regex]::IsMatch($Leaf, $FolderLogPattern, $IgnoreCase)))) -or (($IsLog -or $IsResume) -and [regex]::IsMatch($Leaf, $DataPattern, $IgnoreCase)))
     {
         return ("an entry whose name says it can hold a sign-in or report data: {0}" -f $Full)
     }
@@ -428,7 +441,8 @@ function Test-RdaReportLog
 }
 
 # Whether a name says it can hold a sign-in, a token or a key. -ReportNamed: a report folder at the top, or a log
-# the tool writes in one, whose report name part may be a company's name ($StrongSecretPattern).
+# the tool writes in one or a direct run writes at the top, whose report name part may be a company's name
+# ($StrongSecretPattern).
 function Test-RdaSignInName
 {
     param([string]$Name, [switch]$ReportNamed)
@@ -666,7 +680,7 @@ foreach ($Item in $Found)
     if ($Item.Rel -match '[\x00-\x1f\x7f]') { $Item.Action = 'listed, not opened (not a name the tool writes)' }
     # A resume or lock file of the exact shape the tool writes is taken whatever its tenant part spells.
     elseif ($Item.Depth -eq 0 -and $Name -cmatch $ResumePattern) { $Item.Target = 'resume/' + (ConvertTo-RdaEntryPart $Name) }
-    elseif (Test-RdaSignInName $Name -ReportNamed:($Item.Depth -eq 1 -and (Test-RdaReportLog -Folder $Item.Parent -Name $Name))) { $Item.Action = 'not read (may hold a sign-in)' }
+    elseif (Test-RdaSignInName $Name -ReportNamed:(($Item.Depth -eq 0 -and [regex]::IsMatch($Name, $FolderLogPattern, $IgnoreCase)) -or ($Item.Depth -eq 1 -and (Test-RdaReportLog -Folder $Item.Parent -Name $Name)))) { $Item.Action = 'not read (may hold a sign-in)' }
     elseif ($Item.Depth -eq 0 -and $Name -cmatch $SummaryZipPattern)
     {
         $Item.Action = 'listed, not copied'
@@ -679,6 +693,9 @@ foreach ($Item in $Found)
     elseif ($Name -match $RootLogPattern -or $Name -match $FolderLogPattern -or $Name -ceq 'RunSummary.log' -or $Name -cmatch $ToolDataPattern -or ($Item.Depth -eq 1 -and (Test-RdaReportData -Folder $Item.Parent -Name $Name)) -or (Test-RdaStagedHtml -Rel $Item.Rel)) { $Item.Action = 'listed, not copied' }
     else { $Item.Action = 'listed, not opened (not a name the tool writes)' }
 }
+# Logs with a name the tool writes, in a folder that is neither the inventory folder nor their report folder (a
+# direct run's -OutputDirectory inside it, a backup): they stay where they are, and the end of the run says so.
+$LogsLeftOut = @($Found | Where-Object { $null -ne $_.Info -and $_.Depth -gt 0 -and $null -eq $_.Target -and $_.Info.Name -match $RootLogPattern -and -not (Test-RdaSignInName $_.Info.Name -ReportNamed) }).Count
 $Transcripts = @($Found | Where-Object { $null -ne $_.Info -and $_.Depth -eq 0 -and $_.Info.Name -like 'RunAllSubscriptions_transcript_*' }).Count
 if ($Transcripts -gt 1 -and $null -eq $SinceUtc) { Write-Host ("  {0} runs' transcripts found; all runs are collected. To keep to one run, add -SinceTime '<its start time>'." -f $Transcripts) }
 
@@ -899,7 +916,8 @@ try
         'Send this zip over a private channel only. Do not post it in a public issue.'
         ''
         'In this zip:'
-        '  logs/          wrapper transcripts, failure and diagnostics logs, DebugLog and ErrorLog files,'
+        '  logs/          wrapper transcripts, failure and diagnostics logs, DebugLog and ErrorLog files, the'
+        '                 Transcript_Log and Diagnostics files of a direct run into the inventory folder itself,'
         '                 and each report folder''s (<report name><stamp>) Transcript_Log, Diagnostics, DebugLog'
         '                 and ErrorLog files that carry its stamp'
         '  resume/        resume state, run lock and stream summary files, the per-stream state files a run moved aside too'
@@ -963,6 +981,7 @@ if (-not $Done) { Stop-RdaSupportBundle ("the support bundle was not written: {0
 Write-Host ''
 Write-Host ("Support bundle written: {0}" -f $RealZip) -ForegroundColor Green
 Write-Host ("  Logs copied:            {0}" -f $Counts.Logs)
+if ($LogsLeftOut -gt 0) { Write-Host ("  Logs left out:          {0} (in a folder that is neither the inventory folder nor their own report folder, such as the -OutputDirectory of a direct run; to copy them, run this script again with that folder as -InventoryRoot; manifest.csv names them)" -f $LogsLeftOut) -ForegroundColor Yellow }
 Write-Host ("  Resume files copied:    {0}" -f $Counts.Resume)
 if ($Counts.RunSummary -gt 0) { Write-Host ("  RunSummary.log copied:  {0}" -f $Counts.RunSummary) }
 elseif ($SummaryNotCopied -gt 0) { Write-Host ("  RunSummary.log:         {0} found, none copied (see manifest.csv)" -f $SummaryNotCopied) -ForegroundColor Yellow }

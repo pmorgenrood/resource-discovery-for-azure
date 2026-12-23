@@ -847,6 +847,10 @@ These are the parameters specific to `Run-AllSubscriptions.ps1`. The wrapper for
 - Re-run to retry. If the same collector keeps failing, investigate the error message shown (it is not swallowed).
 - If 5 or more collectors fail back-to-back for the same subscription, the run stops early for that subscription — this pattern almost always means something systemic broke mid-run (auth dropped, network lost, a broken `Az` module), not a bug in one specific collector.
 
+**Sending the logs of a run when you ask for help:**
+- `pwsh -NoProfile -File ./New-RdaSupportBundle.ps1 -OutputPath ~/RdaSupport` puts the logs of finished and stopped runs in one zip, without the report data. After a direct run of `ResourceInventory.ps1` with `-OutputDirectory`, add `-InventoryRoot` with that folder.
+- The logs in the zip are not masked, even for a run with `-Obfuscate`: they hold real names and ids. Send the zip over a private channel only.
+
 ### Exit Codes (Run-AllSubscriptions.ps1)
 
 The wrapper script sets a process exit code so automation/CI can detect problems without parsing console output:

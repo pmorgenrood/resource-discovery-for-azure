@@ -1319,13 +1319,107 @@ Describe 'New-RdaSupportBundle.ps1' {
             $Root = Join-Path $script:TestRoot ('direct-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
             New-TestFile (Join-Path $Root 'DebugLog_ResourcesReport_202612022200000001a2b.log') 'direct debug log'
             New-TestFile (Join-Path $Root 'ErrorLog_ContosoReport_202612022200000001a2b.log') 'direct error log'
+            New-TestFile (Join-Path $Root 'Transcript_Log_ResourcesReport_202612022200000001a2b.txt') 'direct transcript'
+            New-TestFile (Join-Path $Root 'Diagnostics_ResourcesReport_202612022200000001a2b.log') 'direct diagnostics'
             New-TestFile (Join-Path $Root 'Inventory_ResourcesReport_202612022200000001a2b.json') 'FAKE-INVENTORY-ROW'
             New-TestFile (Join-Path $Root 'ResourcesReport_202612022200000001a2b.zip') 'FAKE-REPORT-ZIP'
             $Result = Invoke-Bundle -InventoryRoot $Root -OutputPath (New-OutputFolder)
             Get-ZipEntryText $Result.Path 'logs/DebugLog_ResourcesReport_202612022200000001a2b.log' | Should -BeExactly 'direct debug log'
             Get-ZipEntryText $Result.Path 'logs/ErrorLog_ContosoReport_202612022200000001a2b.log' | Should -BeExactly 'direct error log'
-            $Result.Logs | Should -Be 2
+            Get-ZipEntryText $Result.Path 'logs/Transcript_Log_ResourcesReport_202612022200000001a2b.txt' | Should -BeExactly 'direct transcript'
+            Get-ZipEntryText $Result.Path 'logs/Diagnostics_ResourcesReport_202612022200000001a2b.log' | Should -BeExactly 'direct diagnostics'
+            $Result.Logs | Should -Be 4
             Get-AllZipText $Result.Path | Should -Not -Match 'FAKE-INVENTORY-ROW|FAKE-REPORT-ZIP'
+        }
+
+        It 'copies a direct run''s logs at the top whose report name holds a word such as pass, auth or key (a company name), once their text is checked' {
+            $Root = Join-Path $script:TestRoot ('direct-company-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+            $Logs = @('Transcript_Log_Compass_202612022200000001a2b.txt', 'Diagnostics_Compass_202612022200000001a2b.log', 'DebugLog_AuthorityKeys_202612022200000001a2b.log', 'ErrorLog_Compass_202612022200000001a2b.log')
+            foreach ($N in $Logs) { New-TestFile (Join-Path $Root $N) ('text of ' + $N) }
+            # The text check holds for them too.
+            New-TestFile (Join-Path $Root 'DebugLog_Compass_202612022200000001a2b.log') ('sent Bearer ' + ('o' * 24))
+            # A word no company name holds, and a name that is not the tool's exact one, stay closed.
+            New-TestFile (Join-Path $Root 'DebugLog_ContosoKeyVault_202612022200000001a2b.log') 'FAKE-KEYVAULT-LOG'
+            New-TestFile (Join-Path $Root 'DebugLog_Compass.log') 'FAKE-NO-STAMP'
+            $Result = Invoke-Bundle -InventoryRoot $Root -OutputPath (New-OutputFolder)
+            foreach ($N in $Logs) { Get-ZipEntryText $Result.Path ('logs/' + $N) | Should -BeExactly ('text of ' + $N) }
+            $Result.Logs | Should -Be 4
+            $Result.Withheld | Should -Be 1
+            Get-AllZipText $Result.Path | Should -Not -Match 'FAKE-KEYVAULT-LOG|FAKE-NO-STAMP|o{24}'
+            $Manifest = @((Get-ZipEntryText $Result.Path 'manifest.csv') | ConvertFrom-Csv)
+            foreach ($N in 'DebugLog_ContosoKeyVault_202612022200000001a2b.log', 'DebugLog_Compass.log') { ($Manifest | Where-Object { $_.Path -ceq $N }).Action | Should -Be 'not read (may hold a sign-in)' -Because $N }
+        }
+
+        It 'says once, in yellow, how many logs it left in a folder that is neither the root nor a report folder, and how to take them' {
+            $Root = New-StoppedRunRoot $script:TestRoot
+            foreach ($N in 'Transcript_Log_Compass_202612022200000001a2b.txt', 'Diagnostics_Compass_202612022200000001a2b.log', 'DebugLog_Compass_202612022200000001a2b.log') { New-TestFile (Join-Path $Root ('contoso-direct/' + $N)) 'FAKE-LEFT-OUT' }
+            New-TestFile (Join-Path $Root 'contoso-direct/notes.log') 'FAKE-LEFT-OUT'
+            New-TestFile (Join-Path $Root 'contoso-direct/DebugLog_ContosoKeyVault_202612022200000001a2b.log') 'FAKE-LEFT-OUT'
+            $Records = @(& $script:ScriptPath -InventoryRoot $Root -OutputPath (New-OutputFolder) 6>&1)
+            $global:LASTEXITCODE | Should -Be 0
+            Get-AllZipText ([string]$Records[-1]) | Should -Not -Match 'FAKE-LEFT-OUT'
+            $Said = @($Records | Where-Object { $_ -is [System.Management.Automation.InformationRecord] -and [string]$_.MessageData.Message -match 'Logs left out' })
+            $Said.Count | Should -Be 1
+            [string]$Said[0].MessageData.ForegroundColor | Should -Be 'Yellow'
+            [string]$Said[0].MessageData.Message | Should -Match 'Logs left out: +3 .*run this script again with that folder as -InventoryRoot'
+            [string]$Said[0].MessageData.Message | Should -Not -Match 'contoso|compass'
+            # The way out it names: that folder as the root takes all three.
+            $Second = Invoke-Bundle -InventoryRoot (Join-Path $Root 'contoso-direct') -OutputPath (New-OutputFolder)
+            $Second.Logs | Should -Be 3
+        }
+
+        It 'says nothing of logs left out when every log of the tool was taken' {
+            $Root = New-StoppedRunRoot $script:TestRoot
+            New-TestFile (Join-Path $Root 'not-a-report/Diagnostics_notes.log') 'not a log of the tool'
+            $Printed = & $script:ScriptPath -InventoryRoot $Root -OutputPath (New-OutputFolder) 6>&1 | Out-String
+            $Printed | Should -Match 'Logs copied: +8'
+            $Printed | Should -Not -Match 'left out'
+        }
+
+        It 'copies every log under the name the tool''s own code gives it (a renamed log fails here)' {
+            # Each statement of the scripts that names a .log or .txt file is run on its own, with the values a run has,
+            # and the file it names is made at the root, where a direct run and Run-AllSubscriptions.ps1 write them.
+            $Root = Join-Path $script:TestRoot ('writers-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+            $null = [System.IO.Directory]::CreateDirectory($Root)
+            $Parse = { param($Name) [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:RepoRoot $Name), [ref]$null, [ref]$null) }
+            $GetStatement = {
+                param($Ast, [string[]]$Also)
+                $Ast.FindAll({
+                        param($A)
+                        $A -is [System.Management.Automation.Language.AssignmentStatementAst] -and ($A.Left.Extent.Text -in $Also -or
+                            @($A.Right.FindAll({ param($S) $S -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $S.Value -match '\.(log|txt)\z' }, $true)).Count -gt 0)
+                    }, $true) | Where-Object { $null -eq $_.Right.Find({ param($S) $S -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true) } | Sort-Object { $_.Extent.StartOffset }
+            }
+            $Inventory = & $Parse 'ResourceInventory.ps1'
+            $Wrapper = & $Parse 'Run-AllSubscriptions.ps1'
+            $WrapperFunctions = & $Parse 'Functions/RunAllSubscriptions.Functions.ps1'
+            $NewFile = $WrapperFunctions.Find({ param($A) $A -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $A.Name -eq 'New-RunOutputFile' }, $true)
+            $Statements = @(& $GetStatement $Inventory @('$Global:CurrentDateTime')) + @(& $GetStatement (& $Parse 'Functions/ResourceInventory.Functions.ps1') @()) + @(& $GetStatement $Wrapper @('$WrapperTranscriptStem'))
+            $Names = & {
+                . ([scriptblock]::Create($NewFile.Extent.Text))
+                $ProcDiscriminator = '1a2b'; $RunKey = '0123abcd'; $S = 1; $ReportName = 'ResourcesReport'
+                $DefaultPath = $Root + [System.IO.Path]::DirectorySeparatorChar
+                $ErrorLogDir = $DebugLogDir = $InventoryRoot = $Root
+                foreach ($SubTag in '00000000-0000-0000-0000-000000000001', $null)
+                {
+                    foreach ($Statement in $Statements)
+                    {
+                        $ErrorLogSubTag = $DebugLogSubTag = if ($SubTag) { $SubTag } else { $CurrentDateTime }
+                        . ([scriptblock]::Create(($Statement.Extent.Text -replace '\$Global:', '$')))
+                        $RunDateTime = $CurrentDateTime
+                        $Left = Get-Variable -Name ($Statement.Left.Extent.Text -replace '^\$(Global:)?', '') -ValueOnly
+                        if ($Left -match '\.(log|txt)\z') { Split-Path -Path $Left -Leaf }
+                    }
+                }
+                $null = $ErrorLogDir, $DebugLogDir, $InventoryRoot, $DefaultPath, $ReportName, $RunKey, $S, $ProcDiscriminator, $ErrorLogSubTag, $DebugLogSubTag, $RunDateTime
+            }
+            $Names = @($Names | Sort-Object -Unique)
+            # ResourceInventory.ps1 5, its functions 1, Run-AllSubscriptions.ps1 7: fewer means a name the search cannot see.
+            @($Statements | Where-Object { $_.Left.Extent.Text -notin '$Global:CurrentDateTime', '$WrapperTranscriptStem' }).Count | Should -Be 13 -Because 'a log added, or one no longer named by a .log or .txt text, needs a look here'
+            foreach ($N in $Names) { New-TestFile (Join-Path $Root $N) ('text of ' + $N) }
+            $Result = Invoke-Bundle -InventoryRoot $Root -OutputPath (New-OutputFolder)
+            foreach ($N in $Names) { Get-ZipEntryText $Result.Path ('logs/' + $N) | Should -BeExactly ('text of ' + $N) -Because $N }
+            $Result.Logs | Should -Be $Names.Count
         }
 
         It 'enters a report folder whose report name holds words such as pass or auth (a company name), and copies its logs' {
@@ -1381,6 +1475,13 @@ Describe 'New-RdaSupportBundle.ps1 last zip check' {
             ('logs/' + ((Get-LogName 'a') -replace '\.log$', '~2.log')), 'ok', 'resume/.resume-state-0000000000cc.json', '{}', 'run-summary/AllSubscriptions_ResourcesReport_2026-12-01_10-00-00.zip.RunSummary.log', 'ok',
             'run-summary/.rda-bundle-0123abcd-ab12.RunSummary.log', 'ok', ('run-summary/rda-build-' + ('0' * 32) + '.partial.RunSummary.log'), 'ok')
         @($Got | Where-Object { $null -ne $_.Problem }) | Should -BeNullOrEmpty
+    }
+
+    It 'reads the names of a direct run''s logs at the top as those of a report folder: a company''s word passes, a strong one does not' {
+        $Got = @(& $script:CheckZip @('logs/Transcript_Log_Compass_202612022200000001a2b.txt', 'ok', 'logs/Diagnostics_Compass_202612022200000001a2b~2.log', 'ok', 'logs/DebugLog_ContosoKeyVault_202612022200000001a2b.log', 'ok'))
+        $Got[0].Problem | Should -BeNullOrEmpty
+        $Got[1].Problem | Should -BeNullOrEmpty
+        $Got[2].Problem | Should -Match 'can hold a sign-in'
     }
 
     It 'tells a path inside a folder, also when the folder is a file-system root' {
