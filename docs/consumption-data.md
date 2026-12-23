@@ -86,6 +86,25 @@ pull stops there, keeps the rows written so far, and reports that subscription's
 consumption INCOMPLETE with a message naming the limit, so a paging token that
 never runs out cannot keep a run going without end.
 
+### A pull that Azure ends early
+
+The pull ends when an answer has no `ContinuationToken`. Azure can send such
+an answer too early: a full page of 1,000 rows with no next-page marker (or an
+empty answer after a full page) while it still holds usage of later days. So
+when the last page with rows was full, the phase asks for the days after the
+latest usage day it read: reported from the day after it (the window start at
+the earliest) to the window end, with the same options, and it reads that
+answer's pages until one holds a row of a later day or the pages end. These
+rows are read, never written. A row of a later day records the subscription's
+consumption INCOMPLETE (`Azure ended the usage pages early: …`), and so does a
+check that fails; the next run reads the subscription again whole (under
+`Run-AllSubscriptions.ps1`, up to its retry limit). A whole pull already holds
+every row reported in that range, none of them of a later day, so the check
+never flags a subscription whose usage ends early or arrives late. A pull
+whose last page is part-full, or whose last usage day read is the window's
+last day, asks for nothing more. The page size of 1,000 rows is what the usage
+API sends; Microsoft's documentation does not give it.
+
 ## The columns
 
 The CSV has 15 columns. Ten come straight from each usage-aggregation record;
@@ -169,7 +188,9 @@ On an obfuscated run this is surfaced in the shareable
 failed/incomplete subscriptions"**, so a truncated billing sheet is obvious in
 the shared bundle rather than something you have to infer from a suspiciously
 round row count. Subscriptions **not** listed there collected consumption
-cleanly (the loop exited because the `ContinuationToken` was exhausted).
+cleanly (the loop exited because the `ContinuationToken` was exhausted, and a
+pull that ended on a full page found no later usage; see
+[A pull that Azure ends early](#a-pull-that-azure-ends-early)).
 
 ## Recovering from a consumption crash
 
