@@ -96,6 +96,8 @@ function Get-AzMetric
             throw "Operation returned an invalid status code 'BadRequest'"
         }
     }
+    # RDA_TEST_METRIC_SERVER_ERROR_FOR lists resource names (';') whose every request fails with a server error.
+    if (@($env:RDA_TEST_METRIC_SERVER_ERROR_FOR -split ';' | Where-Object { $_ }) -contains ($ResourceId -split '/')[-1]) { throw "Operation returned an invalid status code 'InternalServerError'" }
     # RDA_TEST_METRIC_MULTI_ERROR makes every multi-name request fail in a chosen way.
     switch ($(if ($Names.Count -gt 1) { $env:RDA_TEST_METRIC_MULTI_ERROR } else { '' }))
     {
@@ -213,7 +215,7 @@ Export-ModuleMember -Function Get-AzMetric
     # diagnostics lines.
     function Invoke-MetricsRun
     {
-        param([object[]]$Resources, [string]$RunName, [string]$Invalid = '', [string]$Omit = '', [string]$MultiError = '', [string]$SingleError = '', [int]$SingleDelayMs = 0, [hashtable]$Points = @{}, [object[]]$Subscriptions = $script:Subscriptions)
+        param([object[]]$Resources, [string]$RunName, [string]$Invalid = '', [string]$Omit = '', [string]$MultiError = '', [string]$SingleError = '', [int]$SingleDelayMs = 0, [hashtable]$Points = @{}, [object[]]$Subscriptions = $script:Subscriptions, [string]$ServerErrorFor = '')
 
         $RunDir = Join-Path $TestDrive $RunName
         $CallDir = Join-Path $RunDir 'calls'
@@ -230,13 +232,15 @@ Export-ModuleMember -Function Get-AzMetric
         $env:RDA_TEST_METRIC_OMIT = $Omit
         $env:RDA_TEST_METRIC_MULTI_ERROR = $MultiError
         $env:RDA_TEST_METRIC_SINGLE_ERROR = $SingleError
+        $env:RDA_TEST_METRIC_SERVER_ERROR_FOR = $ServerErrorFor
         $env:RDA_TEST_SINGLE_DELAY_MS = $(if ($SingleDelayMs -gt 0) { [string]$SingleDelayMs } else { '' })
         $env:RDA_TEST_METRIC_POINTS = $PointsFile
         $Global:DebugLogFile = Join-Path $RunDir 'debug.log'
 
+        $Console = @()
         try
         {
-            $null = & $script:MetricsScript -Subscriptions $Subscriptions -Resources $Resources -Task 'Processing' -ConcurrencyLimit 16 -FilePath (Join-Path $RunDir 'Metrics_test') -Obfuscate $false *>&1
+            $Console = & $script:MetricsScript -Subscriptions $Subscriptions -Resources $Resources -Task 'Processing' -ConcurrencyLimit 16 -FilePath (Join-Path $RunDir 'Metrics_test') -Obfuscate $false *>&1
         }
         finally
         {
@@ -252,6 +256,8 @@ Export-ModuleMember -Function Get-AzMetric
             Files      = $Files
             Records    = @($Files | ForEach-Object { $_.Records })
             DebugLines = @(if (Test-Path -LiteralPath (Join-Path $RunDir 'debug.log')) { Get-Content -LiteralPath (Join-Path $RunDir 'debug.log') })
+            # The console lines, without the tag Write-Log puts before a line (the start of the subscription id).
+            Console    = @($Console | ForEach-Object { ([string]$_) -replace '^\[[^\]]*\] ', '' })
         }
     }
 
@@ -274,7 +280,7 @@ Export-ModuleMember -Function Get-AzMetric
 AfterAll {
     $env:PSModulePath = $script:OriginalModulePath
     $Global:DebugLogFile = $script:OriginalDebugLogFile
-    Remove-Item -Path 'Env:RDA_TEST_METRIC_CALL_DIR', 'Env:RDA_TEST_METRIC_INVALID', 'Env:RDA_TEST_METRIC_OMIT', 'Env:RDA_TEST_METRIC_MULTI_ERROR', 'Env:RDA_TEST_METRIC_SINGLE_ERROR', 'Env:RDA_TEST_SINGLE_DELAY_MS', 'Env:RDA_TEST_METRIC_POINTS' -ErrorAction SilentlyContinue
+    Remove-Item -Path 'Env:RDA_TEST_METRIC_CALL_DIR', 'Env:RDA_TEST_METRIC_INVALID', 'Env:RDA_TEST_METRIC_OMIT', 'Env:RDA_TEST_METRIC_MULTI_ERROR', 'Env:RDA_TEST_METRIC_SINGLE_ERROR', 'Env:RDA_TEST_METRIC_SERVER_ERROR_FOR', 'Env:RDA_TEST_SINGLE_DELAY_MS', 'Env:RDA_TEST_METRIC_POINTS' -ErrorAction SilentlyContinue
 }
 
 Describe 'Metrics.ps1 Azure Monitor requests per resource' {
@@ -829,9 +835,10 @@ Describe 'Metrics.ps1 subscriptions whose single-metric request still fails afte
 
 Describe 'Metrics.ps1 requests Azure Monitor answers with NotFound (404)' {
     # A 404 cannot turn into data on a retry: the resource is gone (or being deleted) or is not
-    # in this subscription. It used to take all 4 attempts and their backoff (~100 s per request
-    # on a live run); it now ends after 1. The records, the incomplete entry and the exit code
-    # stay as they were: a 404 is still an Error and still makes the subscription incomplete.
+    # in this subscription. It ends after 1 attempt, not 4 with their backoff (~100 s per
+    # request on a live run). Its records are errors, as for any failed request; the resource
+    # is gone, not failed, so it does not make the subscription metrics incomplete. A
+    # subscription of which two or more resources were asked for and none was found is.
     BeforeAll {
         $script:NotFoundVm = New-TestResource -Type 'microsoft.compute/virtualmachines' -Provider 'Microsoft.Compute/virtualMachines' -Name 'vm-notfound'
         $script:NotFoundDisk = New-TestDisk -Name 'disk-notfound'
@@ -869,16 +876,109 @@ Describe 'Metrics.ps1 requests Azure Monitor answers with NotFound (404)' {
         }
     }
 
-    It 'still records the subscription as metrics incomplete, with the same entry as a server error' {
-        $null = Invoke-MetricsRun -Resources @($script:NotFoundDisk) -RunName 'notfound-incomplete' -MultiError 'NotFound'
-        $NotFoundEntries = @($Global:MetricsFailedSubs)
-        $Global:MetricsFailedSubs = @()
-        $null = Invoke-MetricsRun -Resources @($script:NotFoundDisk) -RunName 'notfound-incomplete-5xx' -MultiError 'ServerError'
-        $ServerErrorEntries = @($Global:MetricsFailedSubs)
+    It 'does not record the subscription as metrics incomplete for a resource gone since discovery (<Shape>), as it does for a server error' -ForEach @(
+        @{ Shape = 'grouped'; Multi = 'NotFound'; Single = '' }
+        @{ Shape = 'single'; Multi = ''; Single = 'NotFound' }
+        @{ Shape = 'single, HTTP 404'; Multi = ''; Single = 'Status404' }
+        # The grouped request is rejected, and each of its metrics, asked for on its own, is not found.
+        @{ Shape = 'a metric of a rejected group'; Multi = 'BadRequest'; Single = 'NotFound' }
+    ) {
+        $Resource = if ($Shape -in 'grouped', 'a metric of a rejected group') { $script:NotFoundDisk } else { $script:NotFoundVm }
+        $Run = Invoke-MetricsRun -Resources @($Resource) -RunName ('notfound-gone-' + ($Shape -replace '\W', '')) -MultiError $Multi -SingleError $Single
+        @($Global:MetricsFailedSubs).Count | Should -Be 0
+        @($Run.DebugLines | Where-Object { $_ -match 'Not found by Azure Monitor \(HTTP 404, not retried\): 1 resource\(s\), most likely deleted or moved after discovery\.' }).Count | Should -Be 1
+        @($Run.DebugLines | Where-Object { $_ -match 'Metrics incomplete' }).Count | Should -Be 0 -Because ($Run.DebugLines -join "`n")
 
-        $NotFoundEntries.Count | Should -Be 1
-        $NotFoundEntries[0].Complete | Should -BeFalse
-        ($NotFoundEntries | ConvertTo-Json -Depth 5 -Compress) | Should -Be ($ServerErrorEntries | ConvertTo-Json -Depth 5 -Compress)
+        $Global:MetricsFailedSubs = @()
+        $null = Invoke-MetricsRun -Resources @($script:NotFoundDisk) -RunName ('notfound-gone-5xx-' + ($Shape -replace '\W', '')) -MultiError 'ServerError'
+        @($Global:MetricsFailedSubs).Count | Should -Be 1
+        $Global:MetricsFailedSubs[0].Complete | Should -BeFalse
+    }
+
+    It 'still records the subscription as metrics incomplete when another resource of it failed after its retries' {
+        # The gone disk's 404 and another disk's server errors: the entry counts the failed one only.
+        $Other = New-TestDisk -Name 'disk-5xx'
+        $null = Invoke-MetricsRun -Resources @($script:NotFoundDisk, $Other) -RunName 'notfound-and-5xx' -MultiError 'NotFound' -ServerErrorFor 'disk-5xx'
+        @($Global:MetricsFailedSubs).Count | Should -Be 1
+        $Global:MetricsFailedSubs[0].Message | Should -Match '^Azure Monitor requests for 1 resource\(s\) still failed after their retries '
+    }
+
+    # Resources are counted, not requests or metrics: each disk has 4 metrics (in one request,
+    # or in 5 requests after a rejected group), each VM 2 metrics in 2 requests.
+    It 'records the subscription as metrics incomplete when none of the 2 resources asked for is found (<Shape>)' -ForEach @(
+        @{ Shape = 'grouped'; Multi = 'NotFound'; Single = '' }
+        @{ Shape = 'single'; Multi = ''; Single = 'NotFound' }
+        @{ Shape = 'single, HTTP 404'; Multi = ''; Single = 'Status404' }
+        @{ Shape = 'metrics of rejected groups'; Multi = 'BadRequest'; Single = 'NotFound' }
+    ) {
+        $Resources = if ($Shape -in 'grouped', 'metrics of rejected groups') { @($script:NotFoundDisk, (New-TestDisk -Name 'disk-notfound-2')) }
+        else { @($script:NotFoundVm, (New-TestResource -Type 'microsoft.compute/virtualmachines' -Provider 'Microsoft.Compute/virtualMachines' -Name 'vm-notfound-2')) }
+        $Run = Invoke-MetricsRun -Resources $Resources -RunName ('notfound-all-' + ($Shape -replace '\W', '')) -MultiError $Multi -SingleError $Single
+
+        $Entries = @($Global:MetricsFailedSubs)
+        $Entries.Count | Should -Be 1
+        $Entries[0].Id | Should -Be $script:SubscriptionId
+        $Entries[0].Name | Should -Be 'test-subscription'
+        $Entries[0].Complete | Should -BeFalse
+        $Entries[0].ReportFolder | Should -Be 'ResourcesReport_notfound'
+        $Entries[0].Message | Should -Be 'Azure Monitor found none of the 2 resources it was asked for (HTTP 404); their metrics are recorded as errors.'
+        @($Run.DebugLines | Where-Object { $_ -like '*Metrics incomplete for 1 subscription(s): Azure Monitor found none of the 2 resources*' }).Count | Should -Be 1
+        @($Run.Records | Where-Object { -not $_.MetricError }).Count | Should -Be 0
+    }
+
+    It 'does not record it when 1 of the 2 resources asked for is found' {
+        # The disk's grouped request is not found; the VM's single-metric requests are answered.
+        $Run = Invoke-MetricsRun -Resources @($script:NotFoundDisk, $script:NotFoundVm) -RunName 'notfound-one-of-two' -MultiError 'NotFound'
+        @($Global:MetricsFailedSubs).Count | Should -Be 0
+        @($Run.Records | Where-Object { $_.MetricError }).Count | Should -Be 4
+        @($Run.Records | Where-Object { -not $_.MetricError }).Count | Should -Be 2
+    }
+
+    # One line on the console, with the number of resources and no name.
+    It 'says once on the console how many resources were not found (<Count>)' -ForEach @(
+        @{ Count = 1; Line = '1 resource not found by Azure Monitor (HTTP 404), most likely deleted or moved after discovery; its metrics are recorded as errors.' }
+        @{ Count = 2; Line = '2 resources not found by Azure Monitor (HTTP 404), most likely deleted or moved after discovery; their metrics are recorded as errors.' }
+    ) {
+        # The VM is found, so the disks not found do not make the subscription incomplete.
+        $Resources = @($script:NotFoundVm) + @(1..$Count | ForEach-Object { New-TestDisk -Name ('disk-notfound-{0}' -f $_) })
+        $Run = Invoke-MetricsRun -Resources $Resources -RunName ('notfound-console-{0}' -f $Count) -MultiError 'NotFound'
+        @($Run.Console | Where-Object { $_ -like '*HTTP 404*' }) | Should -Be @($Line)
+        @($Global:MetricsFailedSubs).Count | Should -Be 0
+    }
+
+    It 'says only that none was found when none of the 2 resources asked for is found' {
+        $Run = Invoke-MetricsRun -Resources @($script:NotFoundDisk, (New-TestDisk -Name 'disk-notfound-2')) -RunName 'notfound-console-none' -MultiError 'NotFound'
+        @($Run.Console | Where-Object { $_ -like '*HTTP 404*' }) | Should -Be @('Metrics incomplete: Azure Monitor found none of the 2 resources it was asked for (HTTP 404); their metrics are recorded as errors.')
+    }
+
+    It 'does not record it when each resource has a metric that was answered' {
+        # A SQL database's metrics take grouped and single-metric requests: only the grouped ones are not found.
+        $Dbs = @('db-1', 'db-2' | ForEach-Object { New-TestResource -Type 'microsoft.sql/servers/databases' -Provider 'Microsoft.Sql/servers/sql-test/databases' -Name $_ -Kind 'v12.0,user' })
+        $Run = Invoke-MetricsRun -Resources $Dbs -RunName 'notfound-part' -MultiError 'NotFound'
+        foreach ($Db in $Dbs)
+        {
+            @($Run.Records | Where-Object { $_.ID -eq $Db.Id -and $_.MetricError }).Count | Should -BeGreaterThan 0
+            @($Run.Records | Where-Object { $_.ID -eq $Db.Id -and -not $_.MetricError }).Count | Should -BeGreaterThan 0
+        }
+        @($Global:MetricsFailedSubs).Count | Should -Be 0
+    }
+
+    It 'records only the subscription none of whose resources is found' {
+        # Second subscription: 1 resource asked for. Third: 1 not found, 1 found.
+        $Subs = @($script:Subscriptions) + @([PSCustomObject]@{ id = 'sub-b'; Name = 'second-subscription' }, [PSCustomObject]@{ id = 'sub-c'; Name = 'third-subscription' })
+        $Resources = @(
+            $script:NotFoundDisk
+            New-TestDisk -Name 'disk-notfound-2'
+            New-TestDisk -Name 'disk-b1' -SubscriptionId 'sub-b'
+            New-TestDisk -Name 'disk-c1' -SubscriptionId 'sub-c'
+            New-TestResource -Type 'microsoft.compute/virtualmachines' -Provider 'Microsoft.Compute/virtualMachines' -Name 'vm-c1' -SubscriptionId 'sub-c'
+        )
+        $Run = Invoke-MetricsRun -Resources $Resources -RunName 'notfound-three-subs' -MultiError 'NotFound' -Subscriptions $Subs
+        @($Global:MetricsFailedSubs | ForEach-Object { $_.Id }) | Should -Be @($script:SubscriptionId)
+        # Its 2 resources have their own line; the other line counts those of the other two.
+        @($Run.Console | Where-Object { $_ -like '*HTTP 404*' }) | Should -Be @(
+            'Metrics incomplete: Azure Monitor found none of the 2 resources it was asked for (HTTP 404); their metrics are recorded as errors.'
+            '2 resources not found by Azure Monitor (HTTP 404), most likely deleted or moved after discovery; their metrics are recorded as errors.')
     }
 
     It 'writes the same error records as a request that failed after all its retries (<Shape>)' -ForEach @(
@@ -912,7 +1012,7 @@ Describe 'Metrics.ps1 requests Azure Monitor answers with NotFound (404)' {
         @($Run.DebugLines | Where-Object { $_ -match ("  Error idx=.*vm-dropping/.* attempts=1 .* - not found because the resource is being deleted \(its state is '{0}'\); not retried$" -f $State) }).Count | Should -Be 2
         $Run.Records.Count | Should -Be 2
         @($Run.Records | Where-Object { -not $_.MetricError }).Count | Should -Be 0
-        @($Global:MetricsFailedSubs).Count | Should -Be 1 -Because 'the exit code is kept: a 404 still makes the subscription incomplete'
+        @($Global:MetricsFailedSubs).Count | Should -Be 0 -Because 'a resource not found at metrics time is gone, not failed'
     }
 
     It 'adds no deleting note for a 404 on a resource that is not being deleted, nor for a 5xx on a deleting one' {

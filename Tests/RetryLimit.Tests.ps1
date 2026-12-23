@@ -65,13 +65,15 @@ $Root = $Global:RdaRlRoot
 $Stamp = (Get-Date -Format 'yyyyMMddHHmmssfff') + $SubscriptionID
 $Folder = Join-Path $Root ('ResourcesReport' + $Stamp)
 New-Item -ItemType Directory -Path $Folder -Force | Out-Null
-# The ids in $Global:RdaRlMetricsIds run the real metrics phase for one managed
-# disk, against the Az.Monitor stand-in written in BeforeAll.
+# The ids in $Global:RdaRlMetricsIds run the real metrics phase for the managed
+# disks named in $Global:RdaRlDisks (disk-1 unless a test sets it) and a public IP,
+# which has no metrics, against the Az.Monitor stand-in written in BeforeAll.
 if (@($Global:RdaRlMetricsIds) -contains $SubscriptionID)
 {
     $Global:DefaultPath = $Folder + '/'
-    $Disk = [pscustomobject]@{ TYPE = 'microsoft.compute/disks'; Id = "/subscriptions/$SubscriptionID/resourceGroups/rg/providers/Microsoft.Compute/disks/disk-1"; subscriptionId = $SubscriptionID; ResourceGroup = 'rg'; Name = 'disk-1'; Location = 'westeurope'; ManagedBy = "/subscriptions/$SubscriptionID/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm-1" }
-    $null = & (Join-Path $PSScriptRoot 'Extension/Metrics.ps1') -Subscriptions @([pscustomobject]@{ id = $SubscriptionID; Name = $SubscriptionID }) -Resources @($Disk) -Task 'Processing' -ConcurrencyLimit 4 -FilePath (Join-Path $Folder 'Metrics_test_') -Obfuscate $false *>&1
+    $Found = @([pscustomobject]@{ TYPE = 'microsoft.network/publicipaddresses'; Id = "/subscriptions/$SubscriptionID/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/pip-1"; subscriptionId = $SubscriptionID; ResourceGroup = 'rg'; Name = 'pip-1'; Location = 'westeurope'; ManagedBy = '' })
+    $Found += foreach ($DiskName in @($Global:RdaRlDisks)) { [pscustomobject]@{ TYPE = 'microsoft.compute/disks'; Id = "/subscriptions/$SubscriptionID/resourceGroups/rg/providers/Microsoft.Compute/disks/$DiskName"; subscriptionId = $SubscriptionID; ResourceGroup = 'rg'; Name = $DiskName; Location = 'westeurope'; ManagedBy = "/subscriptions/$SubscriptionID/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm-1" } }
+    $null = & (Join-Path $PSScriptRoot 'Extension/Metrics.ps1') -Subscriptions @([pscustomobject]@{ id = $SubscriptionID; Name = $SubscriptionID }) -Resources $Found -Task 'Processing' -ConcurrencyLimit 4 -FilePath (Join-Path $Folder 'Metrics_test_') -Obfuscate $false *>&1
 }
 $Zip = Join-Path $Folder ('ResourcesReport_{0}.zip' -f $Stamp)
 $Html = Join-Path $Folder ('ResourcesReport_{0}.html' -f $Stamp)
@@ -89,7 +91,8 @@ $Global:ResourceCount = 1
 
     # Get-AzMetric runs in thread jobs, so the stand-in is an Az.Monitor module first
     # on PSModulePath. While $env:RDA_RL_METRICS_THROTTLE is set, every request that
-    # names more than one metric fails with TooManyRequests.
+    # names more than one metric fails with TooManyRequests; while
+    # $env:RDA_RL_METRICS_NOTFOUND is set, every request is answered with NotFound.
     $script:ModuleRoot = Join-Path $script:TestBase 'modules'
     New-Item -ItemType Directory -Path (Join-Path $script:ModuleRoot 'Az.Monitor') -Force | Out-Null
     Set-Content -LiteralPath (Join-Path $script:ModuleRoot 'Az.Monitor/Az.Monitor.psm1') -Encoding utf8 -Value @'
@@ -98,6 +101,7 @@ function Get-AzMetric
     [CmdletBinding()]
     param([string]$ResourceId, [string[]]$MetricName, [datetime]$StartTime, [datetime]$EndTime, [timespan]$TimeGrain, [string]$AggregationType, $DefaultProfile, [switch]$DetailedOutput)
     $Names = @($MetricName)
+    if ($env:RDA_RL_METRICS_NOTFOUND) { throw "Operation returned an invalid status code 'NotFound'" }
     if ($Names.Count -gt 1 -and $env:RDA_RL_METRICS_THROTTLE) { throw "Operation returned an invalid status code 'TooManyRequests'" }
     foreach ($Name in $Names)
     {
@@ -307,7 +311,9 @@ Export-ModuleMember -Function Get-AzMetric
         $Global:RdaRlConsumptionFailIds = @()
         $Global:RdaRlNoZipIds = @()
         $Global:RdaRlMetricsIds = @()
+        $Global:RdaRlDisks = @('disk-1')
         $env:RDA_RL_METRICS_THROTTLE = ''
+        $env:RDA_RL_METRICS_NOTFOUND = ''
         # Subscriptions Azure lists that are not in the run's set (for example
         # disabled ones without -IncludeDisabled).
         $Global:RdaRlAlsoVisible = @()
@@ -325,7 +331,8 @@ Export-ModuleMember -Function Get-AzMetric
 AfterAll {
     if ($null -ne $script:OriginalModulePath) { $env:PSModulePath = $script:OriginalModulePath }
     $env:RDA_RL_METRICS_THROTTLE = ''
-    Remove-Variable -Name RdaRlRoot, RdaRlFailIds, RdaRlIncompleteIds, RdaRlConsumptionFailIds, RdaRlNoZipIds, RdaRlHome, RdaRlCalls, RdaRlAlsoVisible, RdaRlListWarnings, RdaRlListErrors, RdaRlUnreadableIds, RdaRlAllowPartialAccess, RdaRlMetricsIds, DefaultPath -Scope Global -ErrorAction SilentlyContinue
+    $env:RDA_RL_METRICS_NOTFOUND = ''
+    Remove-Variable -Name RdaRlRoot, RdaRlFailIds, RdaRlIncompleteIds, RdaRlConsumptionFailIds, RdaRlNoZipIds, RdaRlHome, RdaRlCalls, RdaRlAlsoVisible, RdaRlListWarnings, RdaRlListErrors, RdaRlUnreadableIds, RdaRlAllowPartialAccess, RdaRlMetricsIds, RdaRlDisks, DefaultPath -Scope Global -ErrorAction SilentlyContinue
     if ($script:TestBase -and (Test-Path $script:TestBase)) { Remove-Item -Path $script:TestBase -Recurse -Force }
 }
 
@@ -1429,6 +1436,61 @@ Describe 'Get-FailedAttemptCount under Set-StrictMode' {
             Get-FailedAttemptCount -Entry ([pscustomobject]@{ Id = 'sub-x'; Name = 'Sub X' })
         }
         $Count | Should -Be 1
+    }
+}
+Describe 'A subscription of which Azure Monitor finds none of its two resources (404)' {
+    BeforeAll {
+        Mock Import-Module -ParameterFilter { $Name -eq 'Az.Accounts' } -MockWith { }
+        Mock Disable-AzContextAutosave -MockWith { }
+        Mock Get-AzContextAutosaveSetting -MockWith { [pscustomobject]@{ Mode = 'Process'; ContextFile = 'None'; CacheFile = 'None' } }
+        Mock Import-AzContext -MockWith { }
+        function script:Get-AzContext { return $null }
+    }
+    BeforeEach {
+        script:New-Case
+        $Global:RdaRlMetricsIds = @('sub-x')
+        $Global:RdaRlDisks = @('disk-1', 'disk-2')
+        $env:RDA_RL_METRICS_NOTFOUND = '1'
+    }
+
+    # Both disks really are deleted: the next run no longer finds them in the
+    # subscription, asks for no metric of them, and the entry is cleared.
+    It 'exits 3 and keeps it on the retry list, and the next run, which no longer lists the two disks, exits 0 and clears the resume state (<Streams> stream(s))' -ForEach @(@{ Streams = 1 }, @{ Streams = 2 }) {
+        $Subs = @($script:A, $script:B, $script:X)
+        $Run1 = script:Invoke-Run -Subs $Subs -Streams $Streams
+
+        $Run1.Result.WrapperExitCode | Should -Be 3
+        @(script:Get-Lines -Run $Run1 -Like '*FAILED (metrics)*').Count | Should -Be 1
+        [int](script:Get-Entry -Id 'sub-x').Attempts | Should -Be 1
+        [string](script:Get-Entry -Id 'sub-x').Reason | Should -Be 'Metrics incomplete: Azure Monitor found none of the 2 resources it was asked for (HTTP 404); their metrics are recorded as errors.'
+
+        $Global:RdaRlDisks = @()
+        $Run2 = script:Invoke-Run -Subs $Subs -Streams $Streams -Resume
+
+        @($Run2.Calls) | Should -Be @('sub-x')
+        $Run2.Result.WrapperExitCode | Should -Be 0
+        @(script:Get-Lines -Run $Run2 -Like '*FAILED (metrics)*').Count | Should -Be 0
+        Test-Path -LiteralPath $script:State | Should -BeFalse
+    }
+
+    # A run that continues collects the subscription whole again, so it counts the
+    # same 2 resources each time: nothing is added up over the runs.
+    It 'exits 3, 3, 3 while the 404s go on, and the fourth run leaves it to the retry limit (<Streams> stream(s))' -ForEach @(@{ Streams = 1 }, @{ Streams = 2 }) {
+        $Subs = @($script:A, $script:B, $script:X)
+        $Codes = @()
+        foreach ($n in 1..3)
+        {
+            $Run = script:Invoke-Run -Subs $Subs -Streams $Streams -Resume:($n -gt 1)
+            $Codes += $Run.Result.WrapperExitCode
+            [int](script:Get-Entry -Id 'sub-x').Attempts | Should -Be $n
+            [string](script:Get-Entry -Id 'sub-x').Reason | Should -BeLike '*found none of the 2 resources it was asked for*'
+        }
+        $Run4 = script:Invoke-Run -Subs $Subs -Streams $Streams -Resume
+
+        $Codes | Should -Be @(3, 3, 3)
+        @($Run4.Calls) | Should -Not -Contain 'sub-x'
+        @(script:Get-Lines -Run $Run4 -Like 'Not retried: Sub X (sub-x) failed 3 runs in a row; last reason: Metrics incomplete*').Count | Should -Be 1
+        $Run4.Result.WrapperExitCode | Should -Be 2
     }
 }
 Describe 'A subscription whose grouped metric requests still fail after their retries' {
