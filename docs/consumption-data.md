@@ -152,8 +152,8 @@ subscription has the same limit of 10,000 pages (see
 
 ### A pull that Azure ends early
 
-The pull ends when an answer has no `ContinuationToken`. Azure can send such an
-answer too early: a full page of 1,000 rows with no next-page marker (or an
+The pull ends when an answer has no `ContinuationToken`. Azure can send such
+an answer too early: a full page of 1,000 rows with no next-page marker (or an
 empty answer after a full page) while it still holds usage of later days. So
 when the last page with rows was full, the phase asks for the days after the
 latest usage day it read: reported from the day after it (the window start at
@@ -161,12 +161,13 @@ the earliest) to the window end, with the same options, and it reads that
 answer's pages until one holds a row of a later day or the pages end. These
 rows are read, never written. A row of a later day records the subscription's
 consumption INCOMPLETE (`Azure ended the usage pages early: …`), and so does a
-check that fails; the next run reads the subscription again whole. A whole pull
-already holds every row reported in that range, none of them of a later day,
-so the check never flags a subscription whose usage ends early or arrives late.
-A pull whose last page is part-full, or whose last usage day read is the
-window's last day, asks for nothing more. The page size of 1,000 rows is what
-the usage API sends; Microsoft's documentation does not give it.
+check that fails; the next run reads the subscription again whole (under
+`Run-AllSubscriptions.ps1`, up to its retry limit). A whole pull already holds
+every row reported in that range, none of them of a later day, so the check
+never flags a subscription whose usage ends early or arrives late. A pull
+whose last page is part-full, or whose last usage day read is the window's
+last day, asks for nothing more. The page size of 1,000 rows is what the usage
+API sends; Microsoft's documentation does not give it.
 
 ## The columns
 

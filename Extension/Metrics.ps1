@@ -917,7 +917,8 @@ if ($Task -eq 'Processing' -or $Task -eq 'Estimate')
     # (https://learn.microsoft.com/en-us/rest/api/monitor/metrics/list?view=rest-monitor-2023-10-01).
     # Such a resource is gone, not failed: its metrics are recorded as errors, and
     # it does not make its subscription metrics incomplete, since no later run can
-    # collect it either.
+    # collect it either. A subscription of which two or more resources were asked
+    # for and none was found is the exception (see the end of the phase).
     $MetricGoneIds = [System.Collections.Concurrent.ConcurrentBag[string]]::new()
 
     # $MetricCount is $MetricDefs.Count, set above. The guard keeps a run with no
@@ -2644,7 +2645,48 @@ function Add-MetricRecord
     $GoneIdSet = [System.Collections.Generic.HashSet[string]]::new([string[]]@($MetricGoneIds), [System.StringComparer]::OrdinalIgnoreCase)
     if ($GoneIdSet.Count -gt 0)
     {
-        Write-MetricsDiag ("Not found by Azure Monitor (HTTP 404, not retried): {0} resource(s), deleted or moved after discovery. Their metrics are recorded as errors; they do not make their subscription metrics incomplete." -f $GoneIdSet.Count)
+        Write-MetricsDiag ("Not found by Azure Monitor (HTTP 404, not retried): {0} resource(s), most likely deleted or moved after discovery. Their metrics are recorded as errors." -f $GoneIdSet.Count)
+
+        # A subscription of which two or more resources were asked for, and every metric
+        # of every one of them was answered with NotFound: Azure Monitor may not find the
+        # subscription itself, and the report holds no metric of it, so it is recorded as
+        # metrics incomplete, with the entry of a failed request (below) and its own
+        # reason. Resources are counted, not requests or metrics. The next run reads the
+        # subscription's resources from Azure again, so those really deleted are not
+        # asked for then, and the subscription is no longer incomplete for them.
+        $NotFoundCounts = @{}
+        foreach ($rec in $DiagNonSuccess) { if ($rec.NotFound) { $NotFoundCounts[[string]$rec.Id] = 1 + [int]$NotFoundCounts[[string]$rec.Id] } }
+        $AskedCounts = @{}
+        foreach ($Def in $MetricDefs) { $AskedCounts[[string]$Def.Id] = 1 + [int]$AskedCounts[[string]$Def.Id] }
+        $AskedSubs = [ordered]@{}
+        foreach ($Resource in @($Resources | Where-Object { $null -ne $_ -and $AskedCounts.ContainsKey([string]$_.Id) }))
+        {
+            $AskedSubId = [string]$Resource.subscriptionId
+            if (-not $AskedSubs.Contains($AskedSubId)) { $AskedSubs[$AskedSubId] = @{} }
+            $AskedSubs[$AskedSubId][[string]$Resource.Id] = [int]$NotFoundCounts[[string]$Resource.Id] -eq $AskedCounts[[string]$Resource.Id]
+        }
+        foreach ($AskedSubId in @($AskedSubs.Keys))
+        {
+            $AskedResources = $AskedSubs[$AskedSubId]
+            if ($AskedResources.Count -lt 2 -or $AskedResources.Values -contains $false) { continue }
+            foreach ($AskedId in $AskedResources.Keys) { [void]$GoneIdSet.Remove($AskedId) }
+            $NoneFoundSub = $SubLookup[$AskedSubId]
+            $NoneFoundName = if ($null -ne $NoneFoundSub -and -not [string]::IsNullOrEmpty([string]$NoneFoundSub.Name)) { [string]$NoneFoundSub.Name } else { '(subscription)' }
+            $NoneFoundFolder = if ($Global:DefaultPath) { Split-Path -Path ($Global:DefaultPath.TrimEnd([IO.Path]::DirectorySeparatorChar, '/', '\')) -Leaf } else { $null }
+            $NoneFoundMsg = ('Azure Monitor found none of the {0} resources it was asked for (HTTP 404); their metrics are recorded as errors.' -f $AskedResources.Count)
+            if ($null -eq $Global:MetricsFailedSubs) { $Global:MetricsFailedSubs = @() }
+            $Global:MetricsFailedSubs += [pscustomobject]@{ Name = $NoneFoundName; Id = $AskedSubId; Message = $NoneFoundMsg; ReportFolder = $NoneFoundFolder; Complete = $false }
+            Write-MetricsDiag ("Metrics incomplete for 1 subscription(s): {0}" -f $NoneFoundMsg)
+            Write-Log -Message ('Metrics incomplete: {0}' -f $NoneFoundMsg) -Severity 'Warning'
+        }
+
+        # The other resources not found get one line on the console, with their number and
+        # no name; those of a subscription above are left out, as its own line speaks for them.
+        if ($GoneIdSet.Count -gt 0)
+        {
+            $GoneFormat = if ($GoneIdSet.Count -eq 1) { '{0} resource not found by Azure Monitor (HTTP 404), most likely deleted or moved after discovery; its metrics are recorded as errors.' } else { '{0} resources not found by Azure Monitor (HTTP 404), most likely deleted or moved after discovery; their metrics are recorded as errors.' }
+            Write-Log -Message ($GoneFormat -f $GoneIdSet.Count) -Severity 'Warning'
+        }
     }
 
     if ($DiagTotal -gt 0)
@@ -2658,7 +2700,8 @@ function Add-MetricRecord
     }
 
     # A subscription with a request that still failed after its retries (not
-    # BadRequest, not NotFound) is metrics incomplete: one entry in $Global:MetricsFailedSubs,
+    # BadRequest, not NotFound) is metrics incomplete, as is one of which none of two
+    # or more resources was found (above): one entry in $Global:MetricsFailedSubs,
     # as for metrics skipped for the sign-in, with Complete = $false so the wrapper
     # tells the two apart. The wrapper lists it at the end of the run and keeps it
     # on the retry list; the failed records stay in the report with MetricError true.

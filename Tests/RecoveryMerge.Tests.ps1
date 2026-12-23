@@ -548,6 +548,79 @@ Describe 'Merge-RecoveryData masking guards (stop before anything is written)' {
         Test-Path -Path $C.Output | Should -BeFalse -Because 'the stop comes before the output folder is made, so nothing is left for the next run to trip on'
     }
 
+    # The advice follows the gap dictionary: a recovery run keeps a masked path, and
+    # drops the flat ids an older version wrote, so with those only a new gap bundle helps.
+    It 'says to <Advice> when the gap dictionary holds <Form>, recovery <Recovery>' -ForEach @(
+        @{ Form = 'masked paths'; Flat = $false; Advice = 'run the recovery with the gap dictionary'; Recovery = 'with another dictionary'; Dict = $true }
+        @{ Form = 'the flat ids of an older version'; Flat = $true; Advice = 'collect the gap bundle again'; Recovery = 'with another dictionary'; Dict = $true }
+        @{ Form = 'masked paths'; Flat = $false; Advice = 'run the recovery with the gap dictionary'; Recovery = 'without a dictionary'; Dict = $false }
+        @{ Form = 'the flat ids of an older version'; Flat = $true; Advice = 'collect the gap bundle again'; Recovery = 'without a dictionary'; Dict = $false }
+    ) {
+        $C = New-Case
+        $IdMap = [ordered]@{}
+        foreach ($Name in 'vm01', 'vm02')
+        {
+            $Masked = if ($Flat) { 'prod_{0}' -f [guid]::NewGuid() } else { '/subscriptions/prod_{0}/resourceGroups/prod_{1}/providers/Microsoft.Compute/virtualMachines/prod_{2}' -f [guid]::NewGuid(), [guid]::NewGuid(), [guid]::NewGuid() }
+            $IdMap[$Masked] = (New-Record $Name).ID
+        }
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -Dictionary ([ordered]@{ GeneratedAt = '2026-01-01 00:00:00'; ResourceIdMap = $IdMap })
+        $RecInv = [ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) }
+        if ($Dict) { New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory $RecInv -Dictionary ([ordered]@{ GeneratedAt = '2026-01-02 00:00:00'; ResourceIdMap = [ordered]@{ ('prod_{0}' -f [guid]::NewGuid()) = '/id/rec' } }) }
+        else { New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory $RecInv }
+
+        $Thrown = ''
+        try { $null = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue } catch { $Thrown = $_.Exception.Message }
+
+        $Thrown | Should -BeLike $(if ($Dict) { '*share no ResourceIdMap token*' } else { '*has no ObfuscationDictionary*' })
+        $UseGapDictionary = '*Re-run the recovery with -Obfuscate -ObfuscationDictionary*'
+        $CollectAgain = "*older version*Collect the gap bundle again with -Obfuscate into a new folder*run the recovery with -Obfuscate -ObfuscationDictionary and the new gap bundle's ObfuscationDictionary_*"
+        if ($Flat)
+        {
+            $Thrown | Should -BeLike $CollectAgain
+            $Thrown | Should -Not -BeLike $UseGapDictionary
+        }
+        else
+        {
+            $Thrown | Should -BeLike $UseGapDictionary
+            $Thrown | Should -Not -BeLike '*older version*'
+            # The gap can hold ids of today's form that the seeded run still drops (two maskings merged
+            # into one bundle): the same words would then lead back here, so they name the way out too.
+            $Thrown | Should -BeLike "*If the recovery already used that dictionary, collect the gap bundle again with -Obfuscate into a new folder, then run the recovery with the new bundle's dictionary.*"
+        }
+        Test-Path -Path $C.Output | Should -BeFalse
+    }
+
+    # The merge does not load ResourceInventory.ps1, so it has its own form of the rule
+    # that decides which seeded ids a run drops. This holds the two to the same answers.
+    It 'takes a seeded id for dropped when the seed check of ResourceInventory.ps1 drops it (<Case>)' -ForEach @(
+        @{ Case = 'a flat id of a resource'; Real = '/subscriptions/{0}/resourceGroups/rg-app/providers/Microsoft.Compute/virtualMachines/vm01'; Masked = '{1}' }
+        @{ Case = 'a flat id of a child resource'; Real = '/subscriptions/{0}/resourceGroups/rg-app/providers/Microsoft.Sql/servers/srv/databases/db'; Masked = '{1}' }
+        @{ Case = 'a flat id of a tenant-scope resource'; Real = '/providers/Microsoft.Capacity/reservationOrders/ro-a'; Masked = '{1}' }
+        @{ Case = 'another word in the flat id'; Real = '/subscriptions/{0}/resourceGroups/rg-app/providers/Microsoft.Compute/virtualMachines/vm01'; Masked = 'obfuscated_{0}' }
+        @{ Case = 'a flat id of a value that is no path'; Real = 'https://vault.example/secrets/s1'; Masked = '{1}' }
+        @{ Case = 'another word in the flat id of a value that is no path'; Real = 'https://vault.example/secrets/s1'; Masked = 'obfuscated_{0}' }
+        @{ Case = 'a masked path'; Real = '/subscriptions/{0}/resourceGroups/rg-app/providers/Microsoft.Compute/virtualMachines/vm01'; Masked = '/subscriptions/{1}/resourceGroups/{1}/providers/Microsoft.Compute/virtualMachines/{1}' }
+        @{ Case = 'a masked tenant-scope path'; Real = '/providers/Microsoft.Capacity/reservationOrders/ro-a'; Masked = '/providers/Microsoft.Capacity/reservationOrders/{1}' }
+    ) {
+        $Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path (Split-Path $PSScriptRoot -Parent) 'ResourceInventory.ps1'), [ref]$null, [ref]$null)
+        foreach ($Name in 'Test-RdaTenantScopeIdMaskable', 'Test-ObfuscatedIdShape')
+        {
+            $Fn = @($Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $N.Name -eq $Name }, $false))
+            $Fn.Count | Should -Be 1
+            . ([scriptblock]::Create($Fn[0].Extent.Text))
+        }
+        $RealId = $Real -f $script:DocsGuid
+        $MaskedId = $Masked -f $script:DocsGuid, ('prod_' + $script:DocsGuid)
+        # The seed check's own two branches.
+        $Dropped = if ($RealId -notmatch '(?i)^/subscriptions/[^/]' -and -not (Test-RdaTenantScopeIdMaskable -ResourceId $RealId)) { $MaskedId -cnotmatch '^(prod|nonprod)_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' }
+        else { -not (Test-ObfuscatedIdShape -RealId $RealId -MaskedId $MaskedId) }
+
+        Test-RecoverySeedDropped -ResourceIdMap ([pscustomobject]@{ $MaskedId = $RealId }) | Should -Be $Dropped
+        # One id that is kept is enough for the two dictionaries to share it.
+        $Kept = '/subscriptions/prod_{0}/resourceGroups/prod_{0}/providers/Microsoft.Compute/disks/prod_{0}' -f $script:DocsGuid
+        Test-RecoverySeedDropped -ResourceIdMap ([pscustomobject]@{ $MaskedId = $RealId; $Kept = (New-Record 'disk01').ID }) | Should -BeFalse
+    }
+
     It 'stops even under -ErrorAction SilentlyContinue when no ResourceIdMap token is shared' {
         $C = New-Case
         $GapDict = [ordered]@{ GeneratedAt = '2026-01-01 00:00:00'; ResourceIdMap = [ordered]@{ 'prod_gapTok' = '/id/gap' } }
@@ -580,6 +653,18 @@ Describe 'Merge-RecoveryData masking guards (stop before anything is written)' {
         { Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue } |
             Should -Throw -ExpectedMessage ('*gap bundle ''{0}'' has no ObfuscationDictionary*-Obfuscate*into a new folder*' -f $C.Gap)
         Test-Path -Path $C.Output | Should -BeFalse
+    }
+
+    # Without the recovery's dictionary the new gap bundle would share no id with it, and the merge would stop once more.
+    It 'says to re-run a gap that was not masked with the recovery''s dictionary, so one re-run is enough' {
+        $C = New-Case
+        $RecDict = [ordered]@{ GeneratedAt = '2026-01-02 00:00:00'; ResourceIdMap = [ordered]@{ 'prod_recTok' = '/id/rec' } }
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) })
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) }) -Dictionary $RecDict
+        $DictPath = @(Get-ChildItem -LiteralPath $C.Recovery -Filter 'ObfuscationDictionary_*.json')[0].FullName
+
+        { Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue } |
+            Should -Throw -ExpectedMessage ("*re-run the gap bundle with -Obfuscate -ObfuscationDictionary '{0}', or re-run the recovery without -Obfuscate*" -f $DictPath)
     }
 
     It 'stops when neither bundle has a dictionary but the <Masked> inventory holds masked tokens, naming it' -ForEach @(

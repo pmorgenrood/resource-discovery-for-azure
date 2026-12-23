@@ -142,6 +142,27 @@ function Get-RdaConsumptionCsvSummary([string]$Path, [int]$TimeCap = 10000)
     }
 }
 
+# Whether a masked run drops every id of $ResourceIdMap (masked id -> real id) when
+# -ObfuscationDictionary gives it that dictionary, because all of them are the flat
+# ids of an older version: one token for the whole id, not a masked path. A recovery
+# run with such a dictionary shares no id with it, whatever it is given. The rule is
+# the one of the seed check in ResourceInventory.ps1 (Test-ObfuscatedIdShape for a
+# real id that is an ARM path; for any other real id a flat token is kept), which is
+# not loaded here; Tests/RecoveryMerge.Tests.ps1 holds the two to the same answers.
+function Test-RecoverySeedDropped
+{
+    param($ResourceIdMap)
+
+    $Entries = @(if ($null -ne $ResourceIdMap) { $ResourceIdMap.PSObject.Properties | Where-Object { $_.Name } })
+    foreach ($Entry in $Entries)
+    {
+        if ($Entry.Name.StartsWith('/', [System.StringComparison]::Ordinal)) { return $false }
+        $IsArmPath = [string]$Entry.Value -match '(?i)^/(subscriptions/[^/]|providers/[^/]+/[^/]+/[^/])'
+        if (-not $IsArmPath -and $Entry.Name -cmatch '^(prod|nonprod)_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { return $false }
+    }
+    return ($Entries.Count -gt 0)
+}
+
 function Merge-RecoveryData
 {
     [CmdletBinding()]
@@ -377,6 +398,9 @@ function Merge-RecoveryData
     # Every guard in this block runs before the output folder is created, so a
     # stopped merge writes, zips and leaves nothing; the way out is to fix the
     # named bundle and run the same merge again.
+    # What both stops below say when the gap dictionary is an older version's: a
+    # recovery run with it would only lead to the same stop again.
+    $CollectGapAgain = "The gap bundle is from an older version of this tool whose masked ids are not kept, so a recovery run with its dictionary gets new ids every time. Collect the gap bundle again with -Obfuscate into a new folder (the default when -OutputDirectory is not set; a reused folder still holds the old files), run the recovery with -Obfuscate -ObfuscationDictionary and the new gap bundle's ObfuscationDictionary_*.json into another new folder, then run this merge again with -GapBundlePath and -RecoveryBundlePath pointing at those two."
     if ($GapDictionaryFile -and $RecoveryDictionaryFile)
     {
         # Counted inside the try, thrown after it, so the stop is never turned
@@ -401,22 +425,32 @@ function Merge-RecoveryData
         {
             Add-MergeWarning ('could not compare the gap/recovery obfuscation dictionaries for compatibility (seed check skipped): {0}' -f $_.Exception.Message)
         }
+        if ($SharedIdKeyCount -eq 0 -and (Test-RecoverySeedDropped -ResourceIdMap $GapDictCheck.ResourceIdMap))
+        {
+            throw ("Merge-RecoveryData: the recovery bundle's dictionary '{0}' and the gap bundle's dictionary '{1}' share no ResourceIdMap token, so the same resource would carry different tokens in different files of the merged bundle. Nothing was written to '{2}'. {3}" -f $RecoveryDictionaryFile.Name, $GapDictionaryFile.Name, $OutputPath, $CollectGapAgain)
+        }
         if ($SharedIdKeyCount -eq 0)
         {
-            throw ("Merge-RecoveryData: the recovery bundle's dictionary '{0}' and the gap bundle's dictionary '{1}' share no ResourceIdMap token. The recovery run was almost certainly not seeded with the gap dictionary, so the same resource would carry different tokens in different files of the merged bundle. Nothing was written to '{2}'. Re-run the recovery with -Obfuscate -ObfuscationDictionary '{3}' into a new folder (the default when -OutputDirectory is not set; a reused folder still holds the old files), then run this merge again with -RecoveryBundlePath pointing at it." -f $RecoveryDictionaryFile.Name, $GapDictionaryFile.Name, $OutputPath, $GapDictionaryFile.FullName)
+            throw ("Merge-RecoveryData: the recovery bundle's dictionary '{0}' and the gap bundle's dictionary '{1}' share no ResourceIdMap token. The recovery run was almost certainly not seeded with the gap dictionary, so the same resource would carry different tokens in different files of the merged bundle. Nothing was written to '{2}'. Re-run the recovery with -Obfuscate -ObfuscationDictionary '{3}' into a new folder (the default when -OutputDirectory is not set; a reused folder still holds the old files), then run this merge again with -RecoveryBundlePath pointing at it. If the recovery already used that dictionary, collect the gap bundle again with -Obfuscate into a new folder, then run the recovery with the new bundle's dictionary." -f $RecoveryDictionaryFile.Name, $GapDictionaryFile.Name, $OutputPath, $GapDictionaryFile.FullName)
         }
     }
     elseif ($GapDictionaryFile)
     {
         # Masked gap, recovery without a dictionary: the recovery inventory may
         # hold real names and ids, which would ship inside a masked zip.
-        throw ("Merge-RecoveryData: the recovery bundle '{0}' has no ObfuscationDictionary_*.json, but the gap bundle has '{1}'. The recovery run was probably not masked, so its real names and ids would ship inside a masked bundle. Nothing was written to '{2}'. Re-run the recovery with -Obfuscate -ObfuscationDictionary '{3}' into a new folder (the default when -OutputDirectory is not set; a reused folder still holds the old files), then run this merge again with -RecoveryBundlePath pointing at it. If the recovery run was masked and its dictionary was moved, put it back in that folder." -f $RecoveryBundlePath, $GapDictionaryFile.Name, $OutputPath, $GapDictionaryFile.FullName)
+        # A gap dictionary that cannot be read is left to the usual advice.
+        $GapIdMap = try { (Get-Content -LiteralPath $GapDictionaryFile.FullName -Raw | ConvertFrom-Json).ResourceIdMap } catch { $null }
+        if (Test-RecoverySeedDropped -ResourceIdMap $GapIdMap)
+        {
+            throw ("Merge-RecoveryData: the recovery bundle '{0}' has no ObfuscationDictionary_*.json, but the gap bundle has '{1}'. The recovery run was probably not masked, so its real names and ids would ship inside a masked bundle. Nothing was written to '{2}'. {3} If the recovery run was masked and its dictionary was moved, put it back in that folder." -f $RecoveryBundlePath, $GapDictionaryFile.Name, $OutputPath, $CollectGapAgain)
+        }
+        throw ("Merge-RecoveryData: the recovery bundle '{0}' has no ObfuscationDictionary_*.json, but the gap bundle has '{1}'. The recovery run was probably not masked, so its real names and ids would ship inside a masked bundle. Nothing was written to '{2}'. Re-run the recovery with -Obfuscate -ObfuscationDictionary '{3}' into a new folder (the default when -OutputDirectory is not set; a reused folder still holds the old files), then run this merge again with -RecoveryBundlePath pointing at it. If the recovery already used that dictionary, collect the gap bundle again with -Obfuscate into a new folder, then run the recovery with the new bundle's dictionary. If the recovery run was masked and its dictionary was moved, put it back in that folder." -f $RecoveryBundlePath, $GapDictionaryFile.Name, $OutputPath, $GapDictionaryFile.FullName)
     }
     elseif ($RecoveryDictionaryFile)
     {
         # Masked recovery, gap without a dictionary: the gap inventory may hold
         # real names and ids next to masked recovered rows.
-        throw ("Merge-RecoveryData: the gap bundle '{0}' has no ObfuscationDictionary_*.json, but the recovery bundle has '{1}'. The gap run was probably not masked, so real names and ids would sit next to masked rows in one bundle. Nothing was written to '{2}'. If the gap run was masked and its dictionary was moved, put it back in that folder. Otherwise re-run the gap bundle with -Obfuscate, or re-run the recovery without -Obfuscate to match it, into a new folder (the default when -OutputDirectory is not set; a reused folder still holds the old files), then run this merge again pointed at the new folder." -f $GapBundlePath, $RecoveryDictionaryFile.Name, $OutputPath)
+        throw ("Merge-RecoveryData: the gap bundle '{0}' has no ObfuscationDictionary_*.json, but the recovery bundle has '{1}'. The gap run was probably not masked, so real names and ids would sit next to masked rows in one bundle. Nothing was written to '{2}'. If the gap run was masked and its dictionary was moved, put it back in that folder. Otherwise re-run the gap bundle with -Obfuscate -ObfuscationDictionary '{3}', or re-run the recovery without -Obfuscate to match it, into a new folder (the default when -OutputDirectory is not set; a reused folder still holds the old files), then run this merge again pointed at the new folder." -f $GapBundlePath, $RecoveryDictionaryFile.Name, $OutputPath, $RecoveryDictionaryFile.FullName)
     }
     else
     {

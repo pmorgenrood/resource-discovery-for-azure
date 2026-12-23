@@ -654,6 +654,28 @@ Describe 'Metrics.ps1 with -UseBatchMetrics' {
         @($Run.DebugLines | Where-Object { $_ -match 'disk-002/.* attempts=1 .*Get-AzMetric failed after 1 attempt\(s\)' }).Count | Should -Be 4
     }
 
+    It 'records the subscription as metrics incomplete when none of its resources is found, counting resources (<Case>)' -ForEach @(
+        @{ Case = 'the batch request answers 404'; Tag = 'status404'; Control = @{ Status = 404 } }
+        @{ Case = 'the batch answer leaves the resources out'; Tag = 'omitted'; Control = @{ OmitNames = @('disk-001', 'disk-002') } }
+    ) {
+        $Disks = @(1..2 | ForEach-Object { New-TestDisk -Name ('disk-{0:d3}' -f $_) })
+        $env:RDA_TEST_METRIC_NOTFOUND = 'disk-001;disk-002'
+        try
+        {
+            $Run = Invoke-MetricsRun -Resources $Disks -RunName ('batch-none-found-' + $Tag) -Batch -Control $Control
+        }
+        finally
+        {
+            Remove-Item -Path 'Env:RDA_TEST_METRIC_NOTFOUND' -ErrorAction SilentlyContinue
+        }
+
+        $Run.FailedSubs.Count | Should -Be 1
+        $Run.FailedSubs[0].Complete | Should -BeFalse
+        # 8 metrics of 2 resources.
+        $Run.FailedSubs[0].Message | Should -Be 'Azure Monitor found none of the 2 resources it was asked for (HTTP 404); their metrics are recorded as errors.'
+        @($Run.Records | Where-Object { $_.MetricError }).Count | Should -Be 8
+    }
+
     It 'retries a throttled request and then uses its answer' {
         $Disks = @(New-TestDisk -Name 'disk-001')
         $Run = Invoke-MetricsRun -Resources $Disks -RunName 'batch-throttle' -Batch -Control @{ Status = 429; FailFirst = 1 }
