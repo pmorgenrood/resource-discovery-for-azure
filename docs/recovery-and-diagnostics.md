@@ -122,6 +122,30 @@ Behaviour:
 - The return object reports `MergedServiceKeys`, `ConsumptionSource`
   (`gap`/`recovery`), and `MetricsSource` (`gap`/`recovery`) for confirmation.
 - The obfuscation dictionaries are merged (local-only, never zipped).
+- **Masking must match.** The merge stops, before it writes or zips anything,
+  when only one of the two bundles has an `ObfuscationDictionary_*.json`
+  (one run was masked and the other was not), or when the two dictionaries
+  share no `ResourceIdMap` token (the recovery run was not seeded with the gap
+  dictionary). The error names the bundle to fix. Re-run that bundle with
+  `-Obfuscate` and `-ObfuscationDictionary <the other bundle's dictionary>` into a
+  new folder, or put a moved dictionary back in its folder, then run the merge
+  again pointed at it. When the recovery already used the gap dictionary and the
+  merge still stops (the gap bundle is itself a merge of two maskings, for
+  example), collect the gap bundle again with `-Obfuscate`, then run the recovery
+  with the new bundle's dictionary. When the gap dictionary is from an older version
+  that gave each id one token instead of a masked path, a recovery run with it
+  gets new ids every time (it warns that the seeded ids "were not kept"), so the
+  error says instead: collect the gap bundle again with `-Obfuscate`, run the
+  recovery with the new bundle's dictionary, and merge those two. When Azure no
+  longer answers for the dates of the gap bundle, the two bundles stay valid
+  apart: a merge that stops changes nothing in them. A reused `-OutputDirectory`
+  still holds the old run's files, including its dictionary, so the merge would
+  stop again.
+  When neither bundle has a dictionary, the merge also stops if either
+  inventory holds masked tokens (`prod_`/`nonprod_` and a GUID), and the error
+  names that bundle. A masked run writes its dictionary in its report folder,
+  outside the report zip, so a bundle taken from the zip alone has none: put
+  the dictionary back in that bundle folder, then run the merge again.
 
 ## Recovery recipes
 
