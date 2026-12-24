@@ -350,6 +350,15 @@ Describe 'The masked-field check, the real values and the exempt words' {
         $Set.Contains('serverfarms') | Should -BeFalse
     }
 
+    It 'takes the name $system in an id as a real value, so a masked field that holds it is found' {
+        foreach ($Map in 'ResourceIdDictionary', 'ResourceNameDictionary', 'ResourceSubscriptionDictionary', 'ResourceResourceGroupDictionary', 'ObfuscationSubscriptionTokens', 'ObfuscationResourceGroupTokens', 'TagValueDictionary', 'FreeTextDictionary') { Set-Variable -Name $Map -Scope Global -Value $null }
+        $Set = Get-RdaRealValueSet -ExtraValue '/subscriptions/33333333-3333-3333-3333-333333333333/resourcegroups/rg-far-01/providers/microsoft.servicebus/namespaces/$system/topics/t-far-01'
+        foreach ($V in '$system', 't-far-01') { $Set.Contains($V) | Should -BeTrue -Because $V }
+        $Tok = 'prod_11111111-1111-1111-1111-111111111111'
+        Test-RdaMaskedSlot -Row @{ ID = "/subscriptions/$Tok/resourcegroups/$Tok/providers/microsoft.servicebus/namespaces/`$system/topics/$Tok" } -Field 'ID' -RealValue $Set | Should -Be @('ID')
+        Test-RdaMaskedSlot -Row @{ ID = "/subscriptions/$Tok/resourcegroups/$Tok/providers/microsoft.servicebus/namespaces/$Tok/topics/$Tok" } -Field 'ID' -RealValue $Set | Should -BeNullOrEmpty
+    }
+
     It 'takes the name of a Defender plan as Azure''s word, not a real value, from <Source> with the id <Case>' -ForEach @(
         foreach ($Source in 'the ids of the run', 'a value of the report')
         {
@@ -1882,6 +1891,22 @@ Describe 'Protect-RdaReport.ps1 on the synthetic estate' {
         foreach ($Real in 'rg-demo', 'rg-aks-demo', 'aks-demo', 'Demo Subscription', '12345678-1234-1234-1234-123456789012', 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'Microsoft.Compute/virtualMachines/')
         {
             $All.Contains($Real) | Should -BeFalse -Because "'$Real' is a real value of the plain report"
+        }
+    }
+
+    It 'masks the topic named $system in a usage row, in ResourceId and InstanceData, in live and offline alike, and Reveal gives it back' {
+        $Rows = { param([string]$Zip) $M = script:Read-Zip $Zip; @($M[@($M.Keys | Where-Object { $_ -like 'Consumption_*.csv' })[0]] | ConvertFrom-Csv | Where-Object { $_.MeterCategory -eq 'Service Bus' }) }
+        $Tok = (Get-RdaTokenPattern).TrimStart('^').TrimEnd('$')
+        foreach ($Pair in @(@($script:LiveRun.ZipPath, $script:LiveRun.DictionaryPath), @($script:MaskedZip, $script:MaskedDict)))
+        {
+            $Row = @(& $Rows $Pair[0])
+            $Row.Count | Should -Be 1
+            $Row[0].ResourceId | Should -Match ('^/subscriptions/{0}/resourcegroups/{0}/providers/microsoft\.servicebus/namespaces/{0}/topics/{0}$' -f $Tok) -Because $Pair[0]
+            ($Row[0].InstanceData | ConvertFrom-Json).'Microsoft.Resources'.resourceUri | Should -BeExactly $Row[0].ResourceId
+            ((script:Read-Zip $Pair[0]).Values -join "`n").Contains('$system') | Should -BeFalse -Because $Pair[0]
+            $Revealed = Join-Path $script:Work ([guid]::NewGuid().ToString('N') + '.zip')
+            & $script:Pwsh -NoProfile -NonInteractive -File (Join-Path $script:RepoRoot 'Reveal.ps1') -InputZip $Pair[0] -DictionaryPath $Pair[1] -All -OutputZip $Revealed *> $null
+            @(& $Rows $Revealed)[0].ResourceId | Should -BeExactly @(& $Rows $script:PlainRun.ZipPath)[0].ResourceId
         }
     }
 

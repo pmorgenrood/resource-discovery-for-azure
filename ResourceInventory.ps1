@@ -247,7 +247,7 @@ function Get-ObfuscationSubscriptionIndex
 
 # Whether Get-ObfuscatedResourceId keeps $ResourceId as a tenant-scope path
 # ('/providers/<namespace>/<type>/<name>...': each type has a name, no
-# segment is empty or '$system'); any other '/providers/...' value gets one
+# segment is empty); any other '/providers/...' value gets one
 # flat token. The seed check asks the same, so it treats a seeded value the
 # way this run would write it.
 # Why the shape is kept: a tenant-scope id has no subscription, so its masked
@@ -259,7 +259,7 @@ function Test-RdaTenantScopeIdMaskable
     if ([string]::IsNullOrEmpty($ResourceId)) { return $false }
     $Parts = $ResourceId.Split('/')
     if ($Parts.Count -lt 5 -or ($Parts.Count % 2) -ne 1 -or $Parts[0] -ne '' -or $Parts[1] -ine 'providers') { return $false }
-    foreach ($Part in $Parts[1..($Parts.Count - 1)]) { if ([string]::IsNullOrEmpty($Part) -or $Part -eq '$system') { return $false } }
+    foreach ($Part in $Parts[1..($Parts.Count - 1)]) { if ([string]::IsNullOrEmpty($Part)) { return $false } }
     return $true
 }
 
@@ -286,8 +286,7 @@ function Get-ObfuscatedResourceId
     # management group): '/providers/<namespace>/<type>/<name>...'. It keeps
     # its own path, every name segment masked as below, but only when every
     # name segment can be a token: each type has a name, and no segment is
-    # empty or the fixed name '$system'. Any other '/providers/...' value
-    # gets one flat token.
+    # empty. Any other '/providers/...' value gets one flat token.
     # Why the shape is kept: the real id has no subscription, so its masked id
     # has none either and keeps the path of the real one. Changing this shape
     # is an output change.
@@ -329,9 +328,9 @@ function Get-ObfuscatedResourceId
             $Masked.Add($Global:ObfuscationResourceGroupTokens[$Next])
             if (-not $ResourceResourceGroupDictionary.ContainsKey($ResourceId)) { $ResourceResourceGroupDictionary[$ResourceId] = $Global:ObfuscationResourceGroupTokens[$Next] }
         }
-        elseif ($Segment -ieq 'providers' -or [string]::IsNullOrEmpty($Next) -or $Next -eq '$system')
+        elseif ($Segment -ieq 'providers' -or [string]::IsNullOrEmpty($Next))
         {
-            # A provider namespace, an empty segment, or the fixed name '$system'.
+            # A provider namespace or an empty segment.
             $Masked.Add($Next)
         }
         else
@@ -347,7 +346,7 @@ function Get-ObfuscatedResourceId
 
 # Whether $MaskedId is the masked form of $RealId that Get-ObfuscatedResourceId
 # writes: the same segments, with the subscription, the resource group and
-# every name segment a prod_/nonprod_ token (a '$system' name kept), and the
+# every name segment a prod_/nonprod_ token, and the
 # 'subscriptions', 'resourcegroups', 'providers', namespace and type segments
 # as in the real id (ignoring case). A seeded id from an older dictionary
 # (which masked only the last name, so a parent's real name was left) or a
@@ -379,7 +378,7 @@ function Test-ObfuscatedIdShape
         if ($M[$i] -ine $R[$i]) { return $false }
         if ($i + 1 -ge $R.Count) { break }
         $Next = $R[$i + 1]
-        if ($R[$i] -ieq 'providers' -or [string]::IsNullOrEmpty($Next) -or $Next -eq '$system')
+        if ($R[$i] -ieq 'providers' -or [string]::IsNullOrEmpty($Next))
         {
             if ($M[$i + 1] -ine $Next) { return $false }
         }
@@ -391,6 +390,27 @@ function Test-ObfuscatedIdShape
         $i += 2
     }
     return $true
+}
+
+# Whether $MaskedId is a masked form of $RealId whose only fault is a name
+# '$system' left as written, as earlier versions wrote it. The seed check masks
+# such an id again, and keeps the tokens of its other segments.
+function Test-ObfuscatedIdKeepsSystem
+{
+    param([string]$RealId, [string]$MaskedId)
+    if ([string]::IsNullOrEmpty($RealId) -or [string]::IsNullOrEmpty($MaskedId)) { return $false }
+    $R = $RealId.Split('/')
+    $M = $MaskedId.Split('/')
+    if ($R.Count -ne $M.Count) { return $false }
+    $Kept = $false
+    for ($i = 4; $i -lt $M.Count; $i += 2)
+    {
+        if ($M[$i] -ine '$system' -or $R[$i] -ine '$system') { continue }
+        # A token in its place, so the shape check below reads the other segments.
+        $M[$i] = 'prod_00000000-0000-0000-0000-000000000000'
+        $Kept = $true
+    }
+    return ($Kept -and (Test-ObfuscatedIdShape -RealId $RealId -MaskedId ($M -join '/')))
 }
 
 # A masked ARM path for a collector row with no resource id under -Obfuscate,
@@ -1974,13 +1994,15 @@ Function RunInventorySetup()
             {
                 # Ids are looked up ignoring case, so two seeded entries for one
                 # real id in two casings (an older build's dictionary) become
-                # one: say so now, before a recovery merge meets it.
+                # one: say so now, before a recovery merge meets it. (Not of an
+                # entry that kept the name '$system': a merged dictionary holds
+                # it beside the id that masks the name, which is the one kept.)
                 $SeedCaseTwice = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
                 foreach ($SeedProp in $SeedDictionary.ResourceIdMap.PSObject.Properties)
                 {
                     if ($ResourceIdDictionary.ContainsKey($SeedProp.Value) -and $ResourceIdDictionary[$SeedProp.Value] -cne $SeedProp.Name)
                     {
-                        [void]$SeedCaseTwice.Add([string]$SeedProp.Value)
+                        if (-not (Test-ObfuscatedIdKeepsSystem -RealId $SeedProp.Value -MaskedId $SeedProp.Name) -and -not (Test-ObfuscatedIdKeepsSystem -RealId $SeedProp.Value -MaskedId $ResourceIdDictionary[$SeedProp.Value])) { [void]$SeedCaseTwice.Add([string]$SeedProp.Value) }
                         # Of two casings, keep one of the right shape if there is one.
                         if ((Test-ObfuscatedIdShape -RealId $SeedProp.Value -MaskedId $ResourceIdDictionary[$SeedProp.Value]) -and -not (Test-ObfuscatedIdShape -RealId $SeedProp.Value -MaskedId $SeedProp.Name)) { continue }
                     }
@@ -2031,7 +2053,9 @@ Function RunInventorySetup()
         # - an id of another shape (Test-ObfuscatedIdShape: an older
         #   dictionary's child id with a real parent name, a flat token, the
         #   metric step's old sub_/rg_ tokens) is dropped, and masked again
-        #   wherever this run meets its resource;
+        #   wherever this run meets its resource. One whose only fault is a
+        #   name '$system' left as written (Test-ObfuscatedIdKeepsSystem) is
+        #   dropped too, and its other token slots are read as a good id's;
         # - every token slot of the good ids (the subscription, the resource
         #   group, each parent and the resource's own name) wins over the
         #   seed's maps, so seeded and new rows share one token per
@@ -2097,7 +2121,7 @@ Function RunInventorySetup()
                 {
                     [void]$ResourceIdDictionary.Remove($SeedRealId)
                     $SeedDropped++
-                    continue
+                    if (-not (Test-ObfuscatedIdKeepsSystem -RealId $SeedRealId -MaskedId $SeedMasked)) { continue }
                 }
                 # The id's token slots: kind, the real value the token stands
                 # for (subscription name, group name, or the real id up to
@@ -2115,8 +2139,10 @@ Function RunInventorySetup()
                 while ($i + 1 -lt $RealParts.Count)
                 {
                     $Next = $RealParts[$i + 1]
+                    # A name left as written is no token.
+                    if ($MaskedParts[$i + 1] -ieq '$system') { $i += 2; continue }
                     if ($i -eq 3 -and $RealParts[1] -ieq 'subscriptions' -and $RealParts[$i] -ieq 'resourcegroups' -and $Next -ne '') { $Slots.Add([pscustomobject]@{ Kind = 'rg'; Real = $Next; Token = $MaskedParts[$i + 1] }) }
-                    elseif (-not ($RealParts[$i] -ieq 'providers' -or [string]::IsNullOrEmpty($Next) -or $Next -eq '$system')) { $Slots.Add([pscustomobject]@{ Kind = 'name'; Real = ($RealParts[0..($i + 1)] -join '/'); Token = $MaskedParts[$i + 1] }) }
+                    elseif (-not ($RealParts[$i] -ieq 'providers' -or [string]::IsNullOrEmpty($Next))) { $Slots.Add([pscustomobject]@{ Kind = 'name'; Real = ($RealParts[0..($i + 1)] -join '/'); Token = $MaskedParts[$i + 1] }) }
                     $i += 2
                 }
                 $SeedSlotsOf[$SeedRealId] = $Slots
@@ -2150,8 +2176,8 @@ Function RunInventorySetup()
                 }
                 if ($Conflict)
                 {
-                    [void]$ResourceIdDictionary.Remove($SeedRealId)
-                    $SeedDropped++
+                    # An id dropped above is counted there.
+                    if ($ResourceIdDictionary.Remove($SeedRealId)) { $SeedDropped++ }
                     continue
                 }
                 foreach ($Slot in $SeedSlotsOf[$SeedRealId])

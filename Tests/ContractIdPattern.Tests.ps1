@@ -4,8 +4,9 @@
 # Offline tests of Get-RdaContractIdPattern (Tests/Helpers/SyntheticReportZip.ps1),
 # the masked id shape the zip-backed tests check inventory ids, cross-
 # references, metric ids and ResourceIdMap keys against. The contract shape
-# is the only one taken by default; an id with the fixed name '$system', a
-# subscription-scope id and an id with sub_/rg_ tokens only when a test names them.
+# is the only one taken by default; a subscription-scope id and an id with
+# sub_/rg_ tokens only when a test names them. A name '$system' left as written
+# is never taken.
 #
 # Run with: Invoke-Pester ./Tests/ContractIdPattern.Tests.ps1 -Output Detailed
 # =============================================================================
@@ -40,12 +41,9 @@ Describe 'Get-RdaContractIdPattern' {
         $script:Ids[$_] | Should -Not -Match (Get-RdaContractIdPattern)
     }
 
-    It 'takes G1 and G2 only with -AllowParked' {
-        $script:Ids.G1System | Should -Match (Get-RdaContractIdPattern -AllowParked)
-        $script:Ids.G1Nested | Should -Match (Get-RdaContractIdPattern -AllowParked) -Because 'the masking keeps $system in any name slot'
-        $script:Ids.G1Nested | Should -Not -Match (Get-RdaContractIdPattern)
+    It 'takes a subscription-scope id only with -AllowParked' {
         $script:Ids.G2NoRg | Should -Match (Get-RdaContractIdPattern -AllowParked)
-        $script:Ids.G1System | Should -Not -Match (Get-RdaContractIdPattern -AllowMetricFallback)
+        $script:Ids.G2NoRg | Should -Not -Match (Get-RdaContractIdPattern -AllowMetricFallback)
     }
 
     It 'takes the F2 fallback tokens only with -AllowMetricFallback' {
@@ -53,7 +51,7 @@ Describe 'Get-RdaContractIdPattern' {
         $script:Ids.F2Fallback | Should -Not -Match (Get-RdaContractIdPattern -AllowParked)
     }
 
-    It 'still refuses <_> with every named shape allowed' -ForEach @('SystemOther', 'SubTokenOnly', 'Flat', 'RealName', 'NoProvider', 'FlatSentinel') {
+    It 'still refuses <_> with every named shape allowed' -ForEach @('G1System', 'G1Nested', 'SystemOther', 'SubTokenOnly', 'Flat', 'RealName', 'NoProvider', 'FlatSentinel') {
         $script:Ids[$_] | Should -Not -Match (Get-RdaContractIdPattern -AllowParked -AllowMetricFallback)
     }
 

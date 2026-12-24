@@ -143,9 +143,10 @@ function Get-RdaConsumptionCsvSummary([string]$Path, [int]$TimeCap = 10000)
 }
 
 # Whether a masked run drops every id of $ResourceIdMap (masked id -> real id) when
-# -ObfuscationDictionary gives it that dictionary, because all of them are the flat
-# ids of an older version: one token for the whole id, not a masked path. A recovery
-# run with such a dictionary shares no id with it, whatever it is given. The rule is
+# -ObfuscationDictionary gives it that dictionary, because all of them are ids of an
+# older version: one flat token for the whole id, not a masked path, or a masked path
+# that kept the name '$system' as written. A recovery run with such a dictionary
+# shares no id with it, whatever it is given. The rule is
 # the one of the seed check in ResourceInventory.ps1 (Test-ObfuscatedIdShape for a
 # real id that is an ARM path; for any other real id a flat token is kept), which is
 # not loaded here; Tests/RecoveryMerge.Tests.ps1 holds the two to the same answers.
@@ -156,7 +157,7 @@ function Test-RecoverySeedDropped
     $Entries = @(if ($null -ne $ResourceIdMap) { $ResourceIdMap.PSObject.Properties | Where-Object { $_.Name } })
     foreach ($Entry in $Entries)
     {
-        if ($Entry.Name.StartsWith('/', [System.StringComparison]::Ordinal)) { return $false }
+        if ($Entry.Name.StartsWith('/', [System.StringComparison]::Ordinal) -and $Entry.Name -notmatch '(?i)/\$system(/|$)') { return $false }
         $IsArmPath = [string]$Entry.Value -match '(?i)^/(subscriptions/[^/]|providers/[^/]+/[^/]+/[^/])'
         if (-not $IsArmPath -and $Entry.Name -cmatch '^(prod|nonprod)_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { return $false }
     }

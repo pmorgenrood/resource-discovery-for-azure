@@ -32,7 +32,8 @@
 # for the cross-reference checks, a VM in an availability set and one in a scale
 # set, a snapshot of a disk, a public IP on a NIC, an App Service on its plan, a
 # Purview account, a Machine Learning workspace with its storage account and key
-# vault, a SQL managed instance with a database, and a Traffic Manager profile.
+# vault, a SQL managed instance with a database, and a Traffic Manager profile;
+# and a usage row of a Service Bus topic named '$system'.
 # Placeholder ids and generic names only. No live Azure.
 
 # The two shapes -Obfuscate writes, for the tests to match:
@@ -42,9 +43,8 @@
 #   - a masked resource id (ID values and every cross-reference to another
 #     resource's id, consumption ResourceIds): the ARM id with its subscription,
 #     resource group and each resource name replaced by a token. Namespace and
-#     type segments are kept, the subscription and resource group tokens carry no
-#     type hint, and the fixed name '$system' is kept (Get-ObfuscatedResourceId
-#     in ResourceInventory.ps1).
+#     type segments are kept, and the subscription and resource group tokens carry
+#     no type hint (Get-ObfuscatedResourceId in ResourceInventory.ps1).
 function Get-RdaTokenPattern
 {
     '^(prod|nonprod)_(databricks_|aks_|vmss_)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
@@ -56,9 +56,7 @@ function Get-RdaTokenPattern
 # node group keeps its mc_ hint), name tokens may carry the databricks_/aks_/
 # vmss_ hint, provider and type segments stay as written. Other shapes
 # are accepted only by name, so a test says which it lets in:
-#   -AllowParked          a Service Bus namespace, topic or queue id that keeps
-#                         the fixed name '$system' as written; and a
-#                         subscription-scope id, which has no resourcegroups segment.
+#   -AllowParked          a subscription-scope id, which has no resourcegroups segment.
 #   -AllowMetricFallback  an id whose subscription and resource group tokens hold
 #                         sub_ and rg_ (prod_sub_<guid>, prod_rg_<guid>), as the
 #                         metric step of older runs wrote them.
@@ -72,10 +70,6 @@ function Get-RdaContractIdPattern
     $Shapes = @('^/subscriptions/' + $P + $Guid + '/resourcegroups/' + $P + '(?:mc_)?' + $Guid + $Providers + '$')
     if ($AllowParked)
     {
-        # '$system' in any name slot of a Service Bus namespace id (the
-        # namespace itself, or a topic or queue under it), at least once.
-        $SbName = '(?:' + $P + $Guid + '|\$system)'
-        $Shapes += '^/subscriptions/' + $P + $Guid + '/resourcegroups/' + $P + $Guid + '/providers/microsoft\.servicebus/namespaces/' + $SbName + '(?:/[a-z][a-z0-9.]*/' + $SbName + ')*$'
         $Shapes += '^/subscriptions/' + $P + $Guid + $Providers + '$'
     }
     if ($AllowMetricFallback)
@@ -90,7 +84,7 @@ function Get-RdaMaskedIdPattern
     $Guid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
     $Scope = '(?:prod|nonprod)_' + $Guid
     $Name = '(?:prod|nonprod)_(?:databricks_|aks_|vmss_)?' + $Guid
-    '^/subscriptions/' + $Scope + '(?:/resourcegroups/' + $Scope + ')?(?:/providers/[^/]+(?:/[^/]+/(?:' + $Name + '|\$system))+)*$'
+    '^/subscriptions/' + $Scope + '(?:/resourcegroups/' + $Scope + ')?(?:/providers/[^/]+(?:/[^/]+/' + $Name + ')+)*$'
 }
 
 # A masked resource id, or a token (an id that is not an ARM id is masked to a
@@ -350,6 +344,7 @@ $Global:StandInUsage = @(
     @{ Uri = "$Base/Microsoft.Network/frontdoors/fd-demo"; Category = 'Azure Front Door Service' }
     @{ Uri = "/subscriptions/$SubId/resourceGroups/$NodeRg/providers/Microsoft.Compute/disks/osdisk-aks-gone"; Category = 'Storage' }
     @{ Uri = "/subscriptions/$SubId/providers/Microsoft.Insights/components/insights-gone"; Category = 'Application Insights' }
+    @{ Uri = "$Base/Microsoft.ServiceBus/namespaces/sb-demo-gone/topics/`$system"; Category = 'Service Bus' }
 ) | ForEach-Object {
     [pscustomobject]@{
         InstanceData     = (@{ 'Microsoft.Resources' = @{ resourceUri = $_.Uri; location = 'eastus'; additionalInfo = @{ ServiceType = 'Standard'; ConsumptionMeter = 'meter-demo' } } } | ConvertTo-Json -Depth 5 -Compress)

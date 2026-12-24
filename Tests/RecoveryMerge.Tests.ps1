@@ -600,6 +600,10 @@ Describe 'Merge-RecoveryData masking guards (stop before anything is written)' {
         @{ Case = 'a flat id of a value that is no path'; Real = 'https://vault.example/secrets/s1'; Masked = '{1}' }
         @{ Case = 'another word in the flat id of a value that is no path'; Real = 'https://vault.example/secrets/s1'; Masked = 'obfuscated_{0}' }
         @{ Case = 'a masked path'; Real = '/subscriptions/{0}/resourceGroups/rg-app/providers/Microsoft.Compute/virtualMachines/vm01'; Masked = '/subscriptions/{1}/resourceGroups/{1}/providers/Microsoft.Compute/virtualMachines/{1}' }
+        @{ Case = 'a path that kept the name $system'; Real = '/subscriptions/{0}/resourceGroups/rg-app/providers/Microsoft.ServiceBus/namespaces/sb-a/topics/$system'; Masked = '/subscriptions/{1}/resourceGroups/{1}/providers/Microsoft.ServiceBus/namespaces/{1}/topics/$system' }
+        @{ Case = 'a path that kept a parent $System'; Real = '/subscriptions/{0}/resourceGroups/rg-app/providers/Microsoft.ServiceBus/namespaces/$System/topics/t-a'; Masked = '/subscriptions/{1}/resourceGroups/{1}/providers/Microsoft.ServiceBus/namespaces/$System/topics/{1}' }
+        @{ Case = 'a masked path of a resource named $system'; Real = '/subscriptions/{0}/resourceGroups/rg-app/providers/Microsoft.ServiceBus/namespaces/$system'; Masked = '/subscriptions/{1}/resourceGroups/{1}/providers/Microsoft.ServiceBus/namespaces/{1}' }
+        @{ Case = 'a flat id of a tenant-scope resource named $system'; Real = '/providers/Microsoft.Capacity/reservationOrders/$system'; Masked = '{1}' }
         @{ Case = 'a masked tenant-scope path'; Real = '/providers/Microsoft.Capacity/reservationOrders/ro-a'; Masked = '/providers/Microsoft.Capacity/reservationOrders/{1}' }
     ) {
         $Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path (Split-Path $PSScriptRoot -Parent) 'ResourceInventory.ps1'), [ref]$null, [ref]$null)
@@ -831,6 +835,25 @@ Describe 'Merge-RecoveryData guards (advisory warnings)' {
 
         @($Result.Warnings).Count | Should -Be 0
         Test-Path -Path $Result.OutputZip | Should -BeTrue
+    }
+
+    It 'merges a gap whose dictionary kept the name $system with a recovery that masks it, and the merged dictionary maps both ids back' {
+        $C = New-Case
+        $P = '/subscriptions/prod_{0}/resourceGroups/prod_{1}/providers' -f [guid]::NewGuid(), [guid]::NewGuid()
+        $Vm = '{0}/Microsoft.Compute/virtualMachines/prod_{1}' -f $P, [guid]::NewGuid()
+        $Topics = '{0}/Microsoft.ServiceBus/namespaces/prod_{1}/topics' -f $P, [guid]::NewGuid()
+        $OldId = $Topics + '/$system'
+        $NewId = '{0}/prod_{1}' -f $Topics, [guid]::NewGuid()
+        $RealId = '/subscriptions/{0}/resourceGroups/rg-app/providers/Microsoft.ServiceBus/namespaces/sb-a/topics/$system' -f $script:DocsGuid
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -Dictionary ([ordered]@{ GeneratedAt = '2026-01-01 00:00:00'; ResourceIdMap = [ordered]@{ $Vm = (New-Record 'vm01').ID; $OldId = $RealId } })
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) }) -Dictionary ([ordered]@{ GeneratedAt = '2026-01-02 00:00:00'; ResourceIdMap = [ordered]@{ $Vm = (New-Record 'vm01').ID; $NewId = $RealId } })
+
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue
+
+        @($Result.Warnings).Count | Should -Be 0
+        $Map = (Get-Content -Raw -LiteralPath $Result.OutputDictionary | ConvertFrom-Json).ResourceIdMap
+        $Map.$OldId | Should -BeExactly $RealId
+        $Map.$NewId | Should -BeExactly $RealId
     }
 
     It 'warns when a replaced inventory key has fewer records than the gap held' {

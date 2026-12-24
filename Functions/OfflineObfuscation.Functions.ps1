@@ -443,7 +443,7 @@ function Get-RdaIdNamePart
     {
         if ($Parts[$i] -ieq 'providers') { $Providers = $i; continue }
         $Place = $i - $Providers
-        if ($Providers -lt 0 -or $Place -lt 3 -or ($Place % 2) -ne 1 -or $Parts[$i] -eq '$system') { continue }
+        if ($Providers -lt 0 -or $Place -lt 3 -or ($Place % 2) -ne 1) { continue }
         if ($Place -eq 3 -and $i -eq ($Parts.Count - 1) -and $Parts[$i - 2] -ieq 'microsoft.security' -and $Parts[$i - 1] -ieq 'pricings') { continue }
         $Parts[$i]
     }

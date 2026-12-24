@@ -228,7 +228,7 @@ exit $LASTEXITCODE
 
     # Every real identifying value of the synthetic estate.
     $script:RealValues = @('12345678-1234-1234-1234-123456789012', 'Demo Subscription', 'rg-demo', 'sqlsrv-demo', 'sqldb-demo', 'pool-demo', 'vm-test-demo', 'disk-demo',
-        'sqldb-gone', 'rg-gone', 'sb-gone', 'mc_rg-aks_aks-gone_eastus', 'osdisk-gone', 'insights-gone')
+        'sqldb-gone', 'rg-gone', 'sb-gone', 'mc_rg-aks_aks-gone_eastus', 'osdisk-gone', 'insights-gone', '$system')
 }
 
 AfterAll {
@@ -272,6 +272,14 @@ Describe '-Obfuscate masks every identifying segment' {
                 $Member.Text.IndexOf($Real, [System.StringComparison]::OrdinalIgnoreCase) | Should -Be -1 -Because "'$Real' must not appear in $($Member.File)"
             }
         }
+    }
+
+    It 'gives the topic named $system the same masked id in its usage row''s ResourceId and InstanceData, and the dictionary maps it back' {
+        $Topic = @($script:O.CsvRows | Where-Object { $_.ResourceId -match '/providers/microsoft\.servicebus/namespaces/[^/]+/topics/[^/]+$' })
+        $Topic.Count | Should -Be 1
+        ($Topic[0].InstanceData | ConvertFrom-Json).'Microsoft.Resources'.ResourceUri | Should -BeExactly $Topic[0].ResourceId
+        $Map = (Get-Content -Raw -LiteralPath $script:Obf.Dictionary.FullName | ConvertFrom-Json).ResourceIdMap
+        $Map.($Topic[0].ResourceId) | Should -Be '/subscriptions/12345678-1234-1234-1234-123456789012/resourcegroups/rg-gone/providers/microsoft.servicebus/namespaces/sb-gone/topics/$system'
     }
 
     It 'gives a child the same parent token as the parent''s own masked id, so ids still join' {
@@ -326,7 +334,8 @@ Describe 'Reveal.ps1 -All on a report and dictionary in the format earlier versi
     # subscription display-name token for the subscription segment, and gave a
     # consumption row for a resource not in the inventory tokens that only the
     # whole masked id in ResourceIdMap could reverse (an AKS 'mc_' group got a
-    # 'prod_rg_mc_' token there). Tokens are generated at runtime.
+    # 'prod_rg_mc_' token there). They kept the name '$system' as written in a
+    # masked id. Tokens are generated at runtime.
     BeforeAll {
         $G = '12345678-1234-1234-1234-123456789012'
         $New = { param([string]$Hint) 'prod_' + $Hint + [guid]::NewGuid().ToString() }
@@ -338,7 +347,9 @@ Describe 'Reveal.ps1 -All on a report and dictionary in the format earlier versi
         $MaskSrv = "/subscriptions/$Sub/resourcegroups/$Rg/providers/microsoft.sql/servers/$Srv"
         $MaskDb = "/subscriptions/$Sub/resourcegroups/$Rg/providers/microsoft.sql/servers/sqlsrv-old/databases/$Db"
         $MaskGone = "/subscriptions/$GoneSub/resourcegroups/$GoneRg/providers/microsoft.compute/disks/$GoneName"
-        $script:OldExpected = @{ Srv = $RealSrv; Db = $RealDb; Gone = $RealGone }
+        $RealSys = "/subscriptions/$G/resourcegroups/rg-old/providers/microsoft.servicebus/namespaces/sb-old/topics/`$system"
+        $MaskSys = "/subscriptions/$Sub/resourcegroups/$Rg/providers/microsoft.servicebus/namespaces/$(& $New '')/topics/`$system"
+        $script:OldExpected = @{ Srv = $RealSrv; Db = $RealDb; Gone = $RealGone; Sys = $RealSys }
 
         $Dir = Join-Path $script:WorkDir 'old-format'
         $Stage = Join-Path $Dir 'stage'
@@ -351,13 +362,14 @@ Describe 'Reveal.ps1 -All on a report and dictionary in the format earlier versi
         @(
             [pscustomobject]@{ InstanceData = (@{ 'Microsoft.Resources' = @{ ResourceUri = $MaskDb } } | ConvertTo-Json -Compress); ResourceId = $MaskDb; Quantity = '24' }
             [pscustomobject]@{ InstanceData = (@{ 'Microsoft.Resources' = @{ ResourceUri = $MaskGone } } | ConvertTo-Json -Compress); ResourceId = $MaskGone; Quantity = '1' }
+            [pscustomobject]@{ InstanceData = (@{ 'Microsoft.Resources' = @{ ResourceUri = $MaskSys } } | ConvertTo-Json -Compress); ResourceId = $MaskSys; Quantity = '2' }
         ) | Export-Csv -Path (Join-Path $Stage 'Consumption_Old.csv') -NoTypeInformation -Encoding utf8
         $script:OldZip = Join-Path $Dir 'ResourcesReport_Old.zip'
         Compress-Archive -Path (Join-Path $Stage '*') -DestinationPath $script:OldZip -Force
         $OldDict = Join-Path $Dir 'ObfuscationDictionary_Old.json'
         [ordered]@{
             GeneratedAt         = '2026-10-01 00:00:00'
-            ResourceIdMap       = [ordered]@{ $MaskSrv = $RealSrv; $MaskDb = $RealDb; $MaskGone = $RealGone }
+            ResourceIdMap       = [ordered]@{ $MaskSrv = $RealSrv; $MaskDb = $RealDb; $MaskGone = $RealGone; $MaskSys = $RealSys }
             ResourceNameMap     = [ordered]@{ $Srv = $RealSrv; $Db = $RealDb }
             SubscriptionMap     = [ordered]@{ $Sub = $RealDb }
             ResourceGroupMap    = [ordered]@{ $Rg = $RealDb; $AksRg = $RealGone }
@@ -386,6 +398,11 @@ Describe 'Reveal.ps1 -All on a report and dictionary in the format earlier versi
         $script:OldCsv[0].ResourceId | Should -BeExactly $script:OldExpected.Db
         $script:OldCsv[1].ResourceId | Should -BeExactly $script:OldExpected.Gone
         ($script:OldCsv[1].InstanceData | ConvertFrom-Json).'Microsoft.Resources'.ResourceUri | Should -BeExactly $script:OldExpected.Gone
+    }
+
+    It 'restores a usage row whose masked id kept the name $system' {
+        $script:OldCsv[2].ResourceId | Should -BeExactly $script:OldExpected.Sys
+        ($script:OldCsv[2].InstanceData | ConvertFrom-Json).'Microsoft.Resources'.ResourceUri | Should -BeExactly $script:OldExpected.Sys
     }
 
     It 'reveals a resource group token with two hint words (AKS ''mc_'' group)' {

@@ -20,8 +20,11 @@ BeforeAll {
         . ([scriptblock]::Create($Fn[0].Extent.Text))
     }
     # The seeded dictionary build calls it; a missing one fails those tests only.
-    $ShapeFn = @($Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $N.Name -eq 'Test-ObfuscatedIdShape' }, $false))
-    if ($ShapeFn.Count -eq 1) { . ([scriptblock]::Create($ShapeFn[0].Extent.Text)) }
+    foreach ($Name in 'Test-ObfuscatedIdShape', 'Test-ObfuscatedIdKeepsSystem')
+    {
+        $ShapeFn = @($Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $N.Name -eq $Name }, $false))
+        if ($ShapeFn.Count -eq 1) { . ([scriptblock]::Create($ShapeFn[0].Extent.Text)) }
+    }
 
     $script:Sub = '12345678-1234-1234-1234-123456789012'   # Azure docs placeholder
     $script:Base = "/subscriptions/$script:Sub/resourcegroups/rg-demo/providers"
@@ -127,13 +130,42 @@ Describe 'Get-ObfuscatedResourceId' {
         $Global:ResourceResourceGroupDictionary[$Id] | Should -BeExactly $Global:ObfuscationResourceGroupTokens['rg-demo']
     }
 
-    It 'masks a subscription-level id, keeps the name ''$system'', and gives an AKS-managed resource the aks_ hint' {
+    It 'masks a subscription-level id, and gives an AKS-managed resource the aks_ hint' {
         $SubLevel = Get-ObfuscatedResourceId -ResourceId "/subscriptions/$script:Sub/providers/microsoft.insights/components/ai-a"
         $SubLevel | Should -Match ('^/subscriptions/' + $script:Token + '/providers/microsoft.insights/components/' + $script:Token + '$')
-        $System = Get-ObfuscatedResourceId -ResourceId "$script:Base/microsoft.servicebus/namespaces/sb-a/topics/`$system"
-        ($System -split '/')[-1] | Should -BeExactly '$system'
         $Aks = Get-ObfuscatedResourceId -ResourceId "/subscriptions/$script:Sub/resourcegroups/mc_rg_aks_eastus/providers/microsoft.compute/disks/osdisk-a"
         ($Aks -split '/')[-1] | Should -Match '^(prod|nonprod)_aks_'
+    }
+
+    It 'gives the name $system a token, as every other name: <Label>' -ForEach @(
+        @{ Label = 'a Service Bus topic'; Id = '/subscriptions/{0}/resourcegroups/rg-demo/providers/microsoft.servicebus/namespaces/sb-a/topics/$system'; Names = 3 }
+        @{ Label = 'a Service Bus namespace'; Id = '/subscriptions/{0}/resourcegroups/rg-demo/providers/microsoft.servicebus/namespaces/$system'; Names = 2 }
+        @{ Label = 'the parent of a child'; Id = '/subscriptions/{0}/resourcegroups/rg-demo/providers/microsoft.servicebus/namespaces/$system/topics/t-a'; Names = 3 }
+        @{ Label = 'another letter case'; Id = '/subscriptions/{0}/resourceGroups/rg-demo/providers/Microsoft.ServiceBus/namespaces/sb-a/queues/$System'; Names = 3 }
+        @{ Label = 'its resource group too'; Id = '/subscriptions/{0}/resourcegroups/$system/providers/microsoft.servicebus/namespaces/$system'; Names = 2 }
+        @{ Label = 'a subscription-level resource'; Id = '/subscriptions/{0}/providers/microsoft.servicebus/namespaces/$system'; Names = 1 }
+        @{ Label = 'a tenant-level resource'; Id = '/providers/Microsoft.Capacity/reservationOrders/$system'; Names = 1 }
+        @{ Label = 'a child of a tenant-level resource'; Id = '/providers/Microsoft.Capacity/reservationOrders/ro-a/reservations/$SYSTEM'; Names = 2 }
+    ) {
+        $Real = $Id -f $script:Sub
+        $Masked = Get-ObfuscatedResourceId -ResourceId $Real
+        $Masked | Should -Not -Match '\$system'
+        $RealParts = $Real -split '/'
+        $MaskedParts = $Masked -split '/'
+        $MaskedParts.Count | Should -Be $RealParts.Count -Because 'the id keeps its path'
+        @($MaskedParts | Where-Object { $_ -match ('^' + $script:Token + '$') }).Count | Should -Be ($Names + [int]($RealParts[1] -eq 'subscriptions'))
+        $Global:ResourceNameDictionary[$Real] | Should -BeExactly $MaskedParts[-1] -Because 'the dictionary can reverse the name'
+        Test-ObfuscatedIdShape -RealId $Real -MaskedId $Masked | Should -BeTrue -Because 'the seed check takes what a run writes'
+        Get-ObfuscatedResourceId -ResourceId $Real | Should -BeExactly $Masked
+        ((Get-ObfuscatedResourceId -ResourceId ($Real -replace '\$system', '$SyStEm')) -split '/')[-1] | Should -BeExactly $MaskedParts[-1] -Because 'an id in another letter case is the same resource'
+    }
+
+    It 'gives a $system topic the token of its namespace as the parent, and a $system topic of another namespace another token' {
+        $Ns = Get-ObfuscatedResourceId -ResourceId "$script:Base/microsoft.servicebus/namespaces/sb-a"
+        $Topic = Get-ObfuscatedResourceId -ResourceId "$script:Base/microsoft.servicebus/namespaces/sb-a/topics/`$system"
+        $Other = Get-ObfuscatedResourceId -ResourceId "$script:Base/microsoft.servicebus/namespaces/sb-b/topics/`$system"
+        $Topic.StartsWith($Ns + '/topics/', [System.StringComparison]::Ordinal) | Should -BeTrue
+        ($Other -split '/')[-1] | Should -Not -BeExactly ($Topic -split '/')[-1]
     }
 
     It 'keeps the path of a tenant-scope id (no subscription), masks each name, and gives a parent one token' {
@@ -150,7 +182,6 @@ Describe 'Get-ObfuscatedResourceId' {
     It 'gives a /providers/ id that cannot be fully masked one flat token, never a path with a real part: <Label>' -ForEach @(
         @{ Label = 'a type with no name'; Id = '/providers/Microsoft.Capacity/reservationOrders' }
         @{ Label = 'an empty segment'; Id = '/providers/Microsoft.Capacity/reservationOrders//reservations/res-a' }
-        @{ Label = 'a $system name'; Id = '/providers/Microsoft.Capacity/reservationOrders/$system' }
         @{ Label = 'a trailing slash'; Id = '/providers/Microsoft.Capacity/reservationOrders/ro-a/' }
     ) {
         $Masked = Get-ObfuscatedResourceId -ResourceId $Id
@@ -507,11 +538,111 @@ Describe 'The seed is checked when it is read' {
         }
     }
 
-    It 'records no ''$system'' name token for a seeded Service Bus id that keeps it' {
+    # An earlier version kept the name $system as written in a masked id.
+    It 'masks a seeded id that kept the name $system again (<Label>), keeps its subscription, group and parent tokens, and the next two seeded runs keep the new id' -ForEach @(
+        @{ Label = 'a topic'; Tail = 'microsoft.servicebus/namespaces/sb-a/topics/$system'; Parent = 'microsoft.servicebus/namespaces/sb-a' }
+        @{ Label = 'a topic in another letter case'; Tail = 'microsoft.servicebus/namespaces/sb-a/topics/$System'; Parent = 'microsoft.servicebus/namespaces/sb-a' }
+        @{ Label = 'a namespace'; Tail = 'microsoft.servicebus/namespaces/$system'; Parent = $null }
+    ) {
+        $script:SeedWarnings.Clear()
+        $Sys = "$script:Base/$Tail"
+        $Vm = "$script:Base/microsoft.compute/virtualmachines/vm-a"
+        $Sub = New-Tok; $Rg = New-Tok; $ParentTok = New-Tok
+        # The only id of the subscription in the seed, so its tokens stand nowhere else.
+        $Seed = @{ ResourceIdMap = @{ ("/subscriptions/$Sub/resourcegroups/$Rg/providers/" + $Tail.Replace('sb-a', $ParentTok)) = $Sys } }
+        $First = $null
+        foreach ($Run in 1, 2, 3)
+        {
+            Invoke-SeededRun -SeedMaps $Seed -Rows @(New-Res $Vm)
+            if ($Run -eq 1)
+            {
+                $Global:ResourceIdDictionary.ContainsKey($Sys) | Should -BeFalse -Because 'the usage row that meets it masks it again'
+                @($Global:ResourceNameDictionary.Values | Where-Object { $_ -eq '$system' }) | Should -BeNullOrEmpty
+                @($script:SeedWarnings | Where-Object { $_ -match '^Obfuscation dictionary: 1 seeded id\(s\) of another shape' }).Count | Should -Be 1
+                # As a usage row does for an id no row of the pull holds.
+                $Global:ResourceIdDictionary[$Sys] = Get-ObfuscatedResourceId -ResourceId $Sys
+            }
+            $Id = $Global:ResourceIdDictionary[$Sys]
+            $Parts = $Id -split '/'
+            $Id | Should -Not -Match '\$system' -Because "run $Run leaves no name as written"
+            Test-ObfuscatedIdShape -RealId $Sys -MaskedId $Id | Should -BeTrue
+            $Parts[2] | Should -BeExactly $Sub -Because "run $Run keeps the seed's subscription token"
+            $Parts[4] | Should -BeExactly $Rg -Because "run $Run keeps the seed's group token"
+            if ($null -ne $Parent)
+            {
+                $Parts[8] | Should -BeExactly $ParentTok -Because "run $Run keeps the seed's parent token"
+                (Get-ObfuscatedResourceId -ResourceId "$script:Base/$Parent") | Should -BeExactly ($Parts[0..8] -join '/')
+            }
+            ($Global:ResourceIdDictionary[$Vm] -split '/')[2, 4] | Should -Be @($Sub, $Rg) -Because 'a new row takes the seed''s tokens too'
+            if ($Run -eq 1) { $First = $Id } else { $Id | Should -BeExactly $First -Because "run $Run keeps run 1's id" }
+            $Seed = Get-RunDictionaryMaps
+        }
+    }
+
+    It 'keeps the name token the seed gives a resource named $system, whose seeded id kept the name' {
         $Sys = "$script:Base/microsoft.servicebus/namespaces/`$system"
-        Invoke-SeededRun -SeedMaps @{ ResourceIdMap = @{ "/subscriptions/$(New-Tok)/resourcegroups/$(New-Tok)/providers/microsoft.servicebus/namespaces/`$system" = $Sys } } -Rows @()
-        $Global:ResourceIdDictionary.ContainsKey($Sys) | Should -BeTrue
-        @($Global:ResourceNameDictionary.Values | Where-Object { $_ -eq '$system' }) | Should -BeNullOrEmpty
+        $NameTok = New-Tok
+        Invoke-SeededRun -SeedMaps @{
+            ResourceIdMap   = @{ "/subscriptions/$(New-Tok)/resourcegroups/$(New-Tok)/providers/microsoft.servicebus/namespaces/`$system" = $Sys }
+            ResourceNameMap = @{ $NameTok = $Sys }
+        } -Rows @(New-Res $Sys)
+        ($Global:ResourceIdDictionary[$Sys] -split '/')[-1] | Should -BeExactly $NameTok
+        $Global:ResourceNameDictionary[$Sys] | Should -BeExactly $NameTok
+    }
+
+    It 'takes no token from a seeded id that kept $system and has another fault: <Label>' -ForEach @(
+        @{ Label = 'a real parent name'; Masked = '/subscriptions/{0}/resourcegroups/{1}/providers/microsoft.servicebus/namespaces/sb-a/topics/$system' }
+        @{ Label = 'the metric step''s old sub_ and rg_ tokens'; Masked = '/subscriptions/prod_sub_{2}/resourcegroups/prod_rg_{2}/providers/microsoft.servicebus/namespaces/{0}/topics/$system' }
+    ) {
+        $Sys = "$script:Base/microsoft.servicebus/namespaces/sb-a/topics/`$system"
+        $A = New-Tok; $B = New-Tok
+        Invoke-SeededRun -SeedMaps @{ ResourceIdMap = @{ ($Masked -f $A, $B, [guid]::NewGuid().ToString()) = $Sys } } -Rows @(New-Res $Sys)
+        $Id = $Global:ResourceIdDictionary[$Sys]
+        Test-ObfuscatedIdShape -RealId $Sys -MaskedId $Id | Should -BeTrue
+        foreach ($T in $A, $B) { $Id.Contains($T) | Should -BeFalse }
+    }
+
+    It 'gives no old token to a parent the seed gives two tokens, one of them in an id that kept $system, and counts each id not kept once' {
+        $script:SeedWarnings.Clear()
+        $Ns = "$script:Base/microsoft.servicebus/namespaces/sb-a"
+        $P = "/subscriptions/$(New-Tok)/resourcegroups/$(New-Tok)/providers/microsoft.servicebus/namespaces"
+        $T1 = New-Tok; $T2 = New-Tok
+        Invoke-SeededRun -SeedMaps @{ ResourceIdMap = @{ "$P/$T1" = $Ns; "$P/$T2/topics/`$system" = "$Ns/topics/`$system" } } -Rows @((New-Res $Ns), (New-Res "$Ns/topics/`$system"))
+        $NsId = $Global:ResourceIdDictionary[$Ns]
+        ($NsId -split '/')[-1] | Should -Not -BeIn @($T1, $T2)
+        $Global:ResourceIdDictionary["$Ns/topics/`$system"].StartsWith($NsId + '/topics/', [System.StringComparison]::Ordinal) | Should -BeTrue
+        @($script:SeedWarnings | Where-Object { $_ -match '^Obfuscation dictionary: 2 seeded id\(s\) of another shape' }).Count | Should -Be 1
+    }
+
+    It 'keeps the new id of a seed that holds both forms of a $system id (a merged report), in either order, and names no resource with two ids by case' {
+        $Sys = "$script:Base/microsoft.servicebus/namespaces/sb-a/topics/`$system"
+        foreach ($Order in 1, 2)
+        {
+            $script:SeedWarnings.Clear()
+            $P = "/subscriptions/$(New-Tok)/resourcegroups/$(New-Tok)/providers/microsoft.servicebus/namespaces/$(New-Tok)/topics"
+            $New = "$P/$(New-Tok)"
+            $Map = [ordered]@{}
+            if ($Order -eq 1) { $Map["$P/`$system"] = $Sys; $Map[$New] = $Sys } else { $Map[$New] = $Sys; $Map["$P/`$system"] = $Sys }
+            Invoke-SeededRun -SeedMaps @{ ResourceIdMap = $Map } -Rows @()
+            $Global:ResourceIdDictionary[$Sys] | Should -BeExactly $New -Because "order $Order"
+            ($script:SeedWarnings -join "`n") | Should -Not -Match 'by case' -Because "order $Order"
+        }
+    }
+
+    It 'masks a tenant-level id with the name $system again when the seed holds one flat token for it, and the next two seeded runs keep it' {
+        $Order = '/providers/Microsoft.Capacity/reservationOrders/$system'
+        $Flat = New-Tok
+        $Seed = @{ ResourceIdMap = @{ $Flat = $Order } }
+        $First = $null
+        foreach ($Run in 1, 2, 3)
+        {
+            Invoke-SeededRun -SeedMaps $Seed -Rows @()
+            if ($Run -eq 1) { $Global:ResourceIdDictionary[$Order] = Get-ObfuscatedResourceId -ResourceId $Order }
+            $Id = $Global:ResourceIdDictionary[$Order]
+            $Id | Should -Match ('^/providers/Microsoft\.Capacity/reservationOrders/' + $script:Token + '$')
+            if ($Run -eq 1) { $First = $Id } else { $Id | Should -BeExactly $First -Because "run $Run keeps run 1's id" }
+            $Seed = Get-RunDictionaryMaps
+        }
     }
 
     It 'takes the subscription and group tokens of the seeded ids over a map entry that disagrees' {
@@ -725,11 +856,13 @@ Describe 'Test-ObfuscatedIdShape' {
         $script:T = 'prod_0f0e0d0c-0b0a-4908-8706-050403020100'
     }
 
-    It 'takes what Get-ObfuscatedResourceId writes, a $system name and a tenant-scope id' {
+    It 'takes what Get-ObfuscatedResourceId writes and a tenant-scope id, and refuses a name $system left as written' {
         Reset-ObfuscationState
         $Real = "$script:Base/microsoft.sql/servers/srv-a/databases/db-a"
         Test-ObfuscatedIdShape -RealId $Real -MaskedId (Get-ObfuscatedResourceId -ResourceId $Real) | Should -BeTrue
-        Test-ObfuscatedIdShape -RealId "$script:Base/microsoft.servicebus/namespaces/`$system" -MaskedId "/subscriptions/$script:T/resourcegroups/$script:T/providers/microsoft.servicebus/namespaces/`$system" | Should -BeTrue
+        Test-ObfuscatedIdShape -RealId "$script:Base/microsoft.servicebus/namespaces/`$system" -MaskedId "/subscriptions/$script:T/resourcegroups/$script:T/providers/microsoft.servicebus/namespaces/$script:T" | Should -BeTrue
+        Test-ObfuscatedIdShape -RealId "$script:Base/microsoft.servicebus/namespaces/`$system" -MaskedId "/subscriptions/$script:T/resourcegroups/$script:T/providers/microsoft.servicebus/namespaces/`$system" | Should -BeFalse
+        Test-ObfuscatedIdShape -RealId '/providers/Microsoft.Capacity/reservationOrders/$system' -MaskedId '/providers/Microsoft.Capacity/reservationOrders/$system' | Should -BeFalse
         Test-ObfuscatedIdShape -RealId '/providers/Microsoft.Capacity/reservationOrders/ro-a' -MaskedId "/providers/Microsoft.Capacity/reservationOrders/$script:T" | Should -BeTrue
     }
 

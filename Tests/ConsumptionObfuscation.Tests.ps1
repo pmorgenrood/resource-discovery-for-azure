@@ -71,7 +71,7 @@ BeforeAll {
                 {
                     $Part = $ProvParts[$Pi]
                     $IsNameSegment = ($Pi -ge 2 -and ($Pi % 2 -eq 0))
-                    if ($IsNameSegment -and -not [string]::IsNullOrEmpty($Part) -and $Part -ne '$system')
+                    if ($IsNameSegment -and -not [string]::IsNullOrEmpty($Part))
                     {
                         $ObfName = if ($script:ConsumptionNameCache.ContainsKey($Part)) { $script:ConsumptionNameCache[$Part] } else
                         {
