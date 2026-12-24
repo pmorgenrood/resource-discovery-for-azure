@@ -2371,15 +2371,27 @@ function Test-MetricsNotFoundEntry
     [string]$Entry.Message -cmatch '^Azure Monitor found none of the (?:[0-9]+ )?resources it was asked for \(HTTP 404\)'
 }
 
+# True for the entry of a subscription for which no Azure Monitor request was sent,
+# because requests given up earlier in this PowerShell session hold every request
+# slot: Extension/Metrics.ps1 writes its Message. Nothing failed and nothing was
+# retried, so the banners do not say so.
+function Test-MetricsNotSentEntry
+{
+    param([object]$Entry)
+    $null -ne $Entry -and $null -ne $Entry.PSObject.Properties['Message'] -and
+    [string]$Entry.Message -cmatch '^Metrics not collected: (?:[0-9]+ )?Azure Monitor request\(s\) given up earlier in this PowerShell session'
+}
+
 # $Entries in the groups the console banner and the main summary name apart, each
 # with its Text (what happened, with the reasons in brackets) and its Entries: the
-# requests that still failed after their retries, then the resources not found. A
-# group with no entry is left out.
+# requests that still failed after their retries, then the resources not found, then
+# the subscriptions for which no request was sent. A group with no entry is left out.
 function Get-MetricsIncompleteGroups
 {
     param([object[]]$Entries)
     $NotFound = @(@($Entries) | Where-Object { Test-MetricsNotFoundEntry -Entry $_ })
-    $Failed = @(@($Entries) | Where-Object { $null -ne $_ -and -not (Test-MetricsNotFoundEntry -Entry $_) })
+    $NotSent = @(@($Entries) | Where-Object { Test-MetricsNotSentEntry -Entry $_ })
+    $Failed = @(@($Entries) | Where-Object { $null -ne $_ -and -not (Test-MetricsNotFoundEntry -Entry $_) -and -not (Test-MetricsNotSentEntry -Entry $_) })
     if ($Failed.Count -gt 0)
     {
         $Reasons = Get-MetricsIncompleteReasons -Entries $Failed
@@ -2388,6 +2400,10 @@ function Get-MetricsIncompleteGroups
     if ($NotFound.Count -gt 0)
     {
         [pscustomobject]@{ Text = ('{0} by Azure Monitor (HTTP 404)' -f (Get-MetricsIncompleteReasons -Entries $NotFound)); Entries = $NotFound }
+    }
+    if ($NotSent.Count -gt 0)
+    {
+        [pscustomobject]@{ Text = 'no Azure Monitor request was sent (stuck requests from earlier in this PowerShell session hold every request slot; use a new PowerShell window)'; Entries = $NotSent }
     }
 }
 
@@ -2415,10 +2431,10 @@ function Get-MetricsIncompleteHeading
 }
 
 # The last lines of a run in which the metrics of one or more subscriptions are
-# incomplete because Azure Monitor kept failing or found none of their resources:
-# each subscription under its reason, then $Advice (the command that collects them
-# again). Run-AllSubscriptions.ps1 and direct
-# runs of ResourceInventory.ps1 then exit 3 (5 with a collector failure).
+# incomplete because Azure Monitor kept failing or found none of their resources, or
+# because no request was sent: each subscription under its reason, then $Advice (the
+# command that collects them again). Run-AllSubscriptions.ps1 and direct runs of
+# ResourceInventory.ps1 then exit 3 (5 with a collector failure).
 # Prints nothing when there are none.
 function Write-MetricsIncompleteBanner
 {

@@ -819,7 +819,7 @@ function New-RdaAllSubHtmlSummary
     if ($MetricsIncompleteList.Count -gt 0)
     {
         # What happened, with the reasons the entries give (Get-MetricsIncompleteGroups:
-        # fixed words, no names). With two groups, each says for how many
+        # fixed words, no names). With more than one group, each says for how many
         # subscriptions; ConvertFrom-RdaMainSummaryMark reads this text back.
         $MetricsGroups = @(Get-MetricsIncompleteGroups -Entries $MetricsIncompleteList)
         $MetricsSentences = @(foreach ($MetricsGroup in $MetricsGroups)

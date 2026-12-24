@@ -302,6 +302,79 @@ Describe 'End banners: a subscription whose resources Azure Monitor did not find
     }
 }
 
+# Requests given up earlier in the same PowerShell session can hold every request slot.
+# The metrics phase then sends no request, so the banners must not say that requests
+# failed after their retries.
+Describe 'End banners: a subscription for which no Azure Monitor request was sent' {
+
+    BeforeAll {
+        $script:NotSentMessage = 'Metrics not collected: {0} Azure Monitor request(s) given up earlier in this PowerShell session are still stuck and hold every request slot, so no request was sent. Run the tool again in a new PowerShell window.'
+        $script:NotSentText = 'no Azure Monitor request was sent (stuck requests from earlier in this PowerShell session hold every request slot; use a new PowerShell window)'
+        $script:NotSentOnly = @(
+            [pscustomobject]@{ Name = 'sub-k'; Id = 'sub-k'; Message = ($script:NotSentMessage -f 2); ReportFolder = 'ResourcesReport_k'; Complete = $false }
+            [pscustomobject]@{ Name = 'sub-l'; Id = 'sub-l'; Message = ($script:NotSentMessage -f 20); ReportFolder = 'ResourcesReport_l'; Complete = $false }
+        )
+        $script:AllThree = @(
+            $script:NotSentOnly[0]
+            [pscustomobject]@{ Name = 'sub-g'; Id = 'sub-g'; Message = 'Azure Monitor found none of the 2 resources it was asked for (HTTP 404); their metrics are recorded as errors.'; ReportFolder = 'ResourcesReport_g'; Complete = $false }
+            [pscustomobject]@{ Name = 'sub-t'; Id = 'sub-t'; Message = 'Azure Monitor requests for 1 resource(s) still failed after their retries (timeout); their metrics are recorded as errors.'; ReportFolder = 'ResourcesReport_t'; Complete = $false }
+        )
+        function script:Get-MetricsBanner
+        {
+            param([object[]]$Entries, [bool]$Obfuscated)
+            $Run = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $Run -Force | Out-Null
+            $Out = Join-Path $Run 'main.html'
+            New-RdaAllSubHtmlSummary -RunOutputDirectory $Run -HtmlFile $Out -Obfuscated:$Obfuscated -MetricsFailedSubs $Entries | Out-Null
+            [regex]::Matches((Get-Content -LiteralPath $Out -Raw), '<b>Metrics incomplete:.*?</div>') | ForEach-Object { $_.Value }
+        }
+    }
+
+    It 'is known by the words the metrics phase writes' {
+        (Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'Extension/Metrics.ps1') -Raw).Contains("'" + $script:NotSentMessage + "'") | Should -BeTrue
+        $Groups = @(Get-MetricsIncompleteGroups -Entries $script:NotSentOnly)
+        $Groups.Count | Should -Be 1
+        $Groups[0].Text | Should -BeExactly $script:NotSentText
+    }
+
+    It 'says in the console banner that no request was sent, not that requests failed after their retries' {
+        $Lines = @(Write-MetricsIncompleteBanner -Entries $script:NotSentOnly -Advice @('advice') 6>&1 | ForEach-Object { [string]$_ })
+        $Lines | Should -Be @(
+            ''
+            '=================== FAILED (metrics) ==================='
+            ('Metrics are incomplete for 2 subscription(s): {0}:' -f $script:NotSentText)
+            '  - sub-k (sub-k)'
+            '  - sub-l (sub-l)'
+            'advice'
+            '========================================================'
+        )
+    }
+
+    It 'lists each subscription under its own reason in the console banner next to the other two' {
+        $Lines = @(Write-MetricsIncompleteBanner -Entries $script:AllThree -Advice @('advice') 6>&1 | ForEach-Object { [string]$_ })
+        $Lines | Should -Be @(
+            ''
+            '=================== FAILED (metrics) ==================='
+            'Metrics are incomplete for 1 subscription(s): Azure Monitor requests still failed after their retries (timeout):'
+            '  - sub-t (sub-t)'
+            'Metrics are incomplete for 1 subscription(s): resources not found by Azure Monitor (HTTP 404):'
+            '  - sub-g (sub-g)'
+            ('Metrics are incomplete for 1 subscription(s): {0}:' -f $script:NotSentText)
+            '  - sub-k (sub-k)'
+            'advice'
+            '========================================================'
+        )
+    }
+
+    It 'says so in the main summary, with and without names (<Obfuscated>)' -ForEach @(
+        @{ Obfuscated = $false; Tail = ' for: sub-k, sub-l</div>' }
+        @{ Obfuscated = $true; Tail = ' for those subscriptions.</div>' }
+    ) {
+        script:Get-MetricsBanner -Entries $script:NotSentOnly -Obfuscated $Obfuscated |
+            Should -BeExactly ('<b>Metrics incomplete: 2 subscription(s).</b> ' + ($script:NotSentText -creplace '^no', 'No') + $Tail)
+    }
+}
+
 # A VM size lookup that still failed (Get-RdaVmSizeSkus) is filed with the metrics
 # entries so -Resume collects the subscription again, but with Source = 'VmSizes':
 # the banners must name VM sizes, not Azure Monitor, or the operator looks at the

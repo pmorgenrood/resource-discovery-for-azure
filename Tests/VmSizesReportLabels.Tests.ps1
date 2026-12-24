@@ -307,6 +307,36 @@ Describe 'Main summary: a VM size gap marks its row VM sizes, and reads back' {
         $Masked | Should -Be (script:Get-MainHtml $Entries -Obf)
     }
 
+    # The same for a subscription for which no request was sent: it must not come back as a failed request.
+    It 'keeps the subscriptions with no request sent apart when the offline mask writes the page again (<Case>)' -ForEach @(
+        @{ Case = 'not sent only'; NotFound = 0; Failed = 0; Auth = 0; Text = '<b>Metrics incomplete: 2 subscription(s).</b> No Azure Monitor request was sent (stuck requests from earlier in this PowerShell session hold every request slot; use a new PowerShell window) for those subscriptions.</div>' }
+        @{ Case = 'with failed requests'; NotFound = 0; Failed = 1; Auth = 0; Text = 'Azure Monitor requests still failed after their retries for 1 subscription(s). No Azure Monitor request was sent (stuck requests from earlier in this PowerShell session hold every request slot; use a new PowerShell window) for 2 subscription(s).</div>' }
+        @{ Case = 'with resources not found'; NotFound = 1; Failed = 0; Auth = 0; Text = 'Resources not found by Azure Monitor (HTTP 404) for 1 subscription(s). No Azure Monitor request was sent (stuck requests from earlier in this PowerShell session hold every request slot; use a new PowerShell window) for 2 subscription(s).</div>' }
+        @{ Case = 'with both and a sign-in skip'; NotFound = 1; Failed = 1; Auth = 1; Text = 'Azure Monitor requests still failed after their retries for 1 subscription(s). Resources not found by Azure Monitor (HTTP 404) for 1 subscription(s). No Azure Monitor request was sent (stuck requests from earlier in this PowerShell session hold every request slot; use a new PowerShell window) for 2 subscription(s).</div>' }
+    ) {
+        $Entries = @(
+            if ($Auth) { [pscustomobject]@{ Name = 'sub-a'; Id = 'sub-a'; Message = 'Metrics phase skipped'; ReportFolder = '' } }
+            foreach ($Name in 'sub-g', 'sub-h') { [pscustomobject]@{ Name = $Name; Id = $Name; Message = 'Metrics not collected: 2 Azure Monitor request(s) given up earlier in this PowerShell session are still stuck and hold every request slot, so no request was sent. Run the tool again in a new PowerShell window.'; ReportFolder = ''; Complete = $false } }
+            if ($NotFound) { [pscustomobject]@{ Name = 'sub-n'; Id = 'sub-n'; Message = 'Azure Monitor found none of the 2 resources it was asked for (HTTP 404); their metrics are recorded as errors.'; ReportFolder = ''; Complete = $false } }
+            if ($Failed) { [pscustomobject]@{ Name = 'sub-t'; Id = 'sub-t'; Message = 'm'; ReportFolder = ''; Complete = $false } }
+        )
+        $Marks = ConvertFrom-RdaMainSummaryMark -Html (script:Get-MainHtml $Entries) -RunSummary ([pscustomobject]@{ ConsumptionFailedSubs = $null; MetricsFailedSubs = $Entries })
+        $Masked = script:Get-MainHtml $Marks.MetricsFailedSubs -Obf
+        $Masked.Contains($Text, [System.StringComparison]::Ordinal) | Should -BeTrue -Because $Masked
+        $Masked | Should -Be (script:Get-MainHtml $Entries -Obf)
+    }
+
+    # A report on disk can name such a subscription under the words of the failed requests.
+    It 'masks a page that names the subscriptions with no request sent as failed requests, with the words of that page' {
+        $Entries = @(foreach ($Name in 'sub-g', 'sub-h') { [pscustomobject]@{ Name = $Name; Id = $Name; Message = 'm'; ReportFolder = ''; Complete = $false } })
+        $Page = script:Get-MainHtml $Entries
+        $Page.Contains('</b> Azure Monitor requests still failed after their retries for: sub-g, sub-h</div>', [System.StringComparison]::Ordinal) | Should -BeTrue
+        $Recorded = @(foreach ($Name in 'sub-g', 'sub-h') { [pscustomobject]@{ Name = $Name; Id = $Name; Message = 'Metrics not collected: 2 Azure Monitor request(s) given up earlier in this PowerShell session are still stuck and hold every request slot, so no request was sent. Run the tool again in a new PowerShell window.'; Complete = $false } })
+        $Marks = ConvertFrom-RdaMainSummaryMark -Html $Page -RunSummary ([pscustomobject]@{ ConsumptionFailedSubs = $null; MetricsFailedSubs = $Recorded })
+        $Masked = script:Get-MainHtml $Marks.MetricsFailedSubs -Obf
+        $Masked.Contains('<b>Metrics incomplete: 2 subscription(s).</b> Azure Monitor requests still failed after their retries for those subscriptions.</div>', [System.StringComparison]::Ordinal) | Should -BeTrue -Because $Masked
+    }
+
     It 'does not fit a run summary that counts one VM size entry fewer than the page, with the same metrics entries' {
         $Plain = script:Get-MainHtml $script:Entries
         $Fewer = [pscustomobject]@{ ConsumptionFailedSubs = $null; MetricsFailedSubs = @($script:Entries[1], $script:Entries[2]) }

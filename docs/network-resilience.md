@@ -510,7 +510,8 @@ says instead that the session (or process) may not end on its own. When you see 
 start the next run in a new PowerShell window: metric requests still stuck in the
 old session can hold its request slots. A later run in the same session whose
 slots are all held sends no metric request, marks the metrics incomplete, and
-says `Run the tool again in a new PowerShell window.`
+says `Run the tool again in a new PowerShell window.` Its last lines list the
+subscription under `no Azure Monitor request was sent`.
 
 For unattended runs, start the tool with `pwsh -File`, for example:
 

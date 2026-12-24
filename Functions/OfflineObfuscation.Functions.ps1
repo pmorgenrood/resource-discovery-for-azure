@@ -2152,10 +2152,14 @@ function ConvertFrom-RdaMainSummaryMark
     $ConsumpN = & $Count '<b>(\d+) subscription\(s\) had consumption \(billing\) issues\.</b>'
     $AuthN = & $Count '<b>Metrics auth-skipped: (\d+) subscription\(s\)\.</b>'
     $IncompleteN = & $Count '<b>Metrics incomplete: (\d+) subscription\(s\)\.</b>'
-    # How many of those are requests that still failed; the rest are subscriptions whose
-    # resources were not found (Get-MetricsIncompleteGroups). The page gives the number only
-    # when it names both.
-    $FailedN = if ($Html -cmatch '<b>Metrics incomplete: \d+ subscription\(s\)\.</b> Resources not found by Azure Monitor ') { 0 }
+    # How many of those are requests that still failed, and how many are subscriptions for
+    # which no request was sent; the rest are subscriptions whose resources were not found
+    # (Get-MetricsIncompleteGroups, in that order: failed, not found, not sent). The page
+    # gives the numbers only when it names more than one of them.
+    $NotSentN = if ($Html -cmatch '<b>Metrics incomplete: \d+ subscription\(s\)\.</b> No Azure Monitor request was sent ') { $IncompleteN }
+    elseif ($Html -cmatch '<b>Metrics incomplete: \d+ subscription\(s\)\.</b> [^<]*\. No Azure Monitor request was sent \([^)]*\) for (\d+) subscription\(s\)') { [int]$Matches[1] }
+    else { 0 }
+    $FailedN = if ($Html -cmatch '<b>Metrics incomplete: \d+ subscription\(s\)\.</b> (?:Resources not found by Azure Monitor|No Azure Monitor request was sent) ') { 0 }
     elseif ($Html -cmatch '<b>Metrics incomplete: \d+ subscription\(s\)\.</b> Azure Monitor requests still failed after their retries(?: \([^)]*\))? for (\d+) subscription\(s\)') { [int]$Matches[1] }
     else { $IncompleteN }
     # -cmatch: the page is this tool's own text, so case is exact (a case-blind match uses the culture).
@@ -2201,9 +2205,11 @@ function ConvertFrom-RdaMainSummaryMark
     for ($i = 0; $i -lt [math]::Max($AuthN + $IncompleteN, $MetricsFolders.Count); $i++)
     {
         $IdNumber = if ($i -lt $AuthN + $IncompleteN) { $i } else { $AuthN }
-        # The words Test-MetricsNotFoundEntry reads, so the page written from these entries
-        # names the resources not found as well.
-        $Message = if ($IdNumber -ge $AuthN + $FailedN) { 'Azure Monitor found none of the resources it was asked for (HTTP 404)' } else { '' }
+        # The words Test-MetricsNotSentEntry and Test-MetricsNotFoundEntry read, so the page
+        # written from these entries names the same groups.
+        $Message = if ($IdNumber -ge $AuthN + $IncompleteN - $NotSentN) { 'Metrics not collected: Azure Monitor request(s) given up earlier in this PowerShell session are still stuck' }
+        elseif ($IdNumber -ge $AuthN + $FailedN) { 'Azure Monitor found none of the resources it was asked for (HTTP 404)' }
+        else { '' }
         $Entry = [pscustomobject]@{ Id = 'm-{0}' -f $IdNumber; Name = $null; Message = $Message; ReportFolder = $(if ($i -lt $MetricsFolders.Count) { $MetricsFolders[$i] } else { '' }) }
         if ($i -ge $AuthN) { $Entry | Add-Member -NotePropertyName Complete -NotePropertyValue $false }
         $Metrics.Add($Entry)
