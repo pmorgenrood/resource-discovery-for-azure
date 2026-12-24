@@ -759,6 +759,28 @@ Describe 'Marketplace usage read: records without a meter id' {
         $Rows[1].UsageStartTime | Should -BeExactly '11/20/2026 12:00:00 AM'
     }
 
+    It 'counts a refund of a record with a meter id, written after the last page, in the negative Quantity warning' {
+        $script:Records = @((New-RecordJson $script:AccountId).Replace('12.5', '-2.5'), (New-RecordJson $script:AccountId).Replace('12.5', '3').Replace('claude-consumption-units', 'other-units'))
+        $script:Pages = @(, @((New-UsageRow 2 'Virtual Machines'), (New-UsageRow -1 'Virtual Machines')))
+
+        GetResorceConsumption
+
+        (Get-FailedEntries).Count | Should -Be 0
+        Get-FileRows | Should -BeExactly 'Virtual Machines 2, Virtual Machines -1, SaaS -2.5, SaaS 3'
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Warning' -and $Message -ceq 'Consumption for Alpha: 2 written row(s) have a negative Quantity, 0 an empty MeterId and 0 an empty ResourceId. They are written as Azure gave them, but their usage is not counted.' }
+    }
+
+    It 'does not count a refund of a record with a meter id that is not written' {
+        # The bare row of its meter and day stays, as another record of that day has no meter id.
+        $script:Records = @((New-RecordJson $script:AccountId).Replace('12.5', '-2.5'), (New-NoMeterRecordJson '7'))
+        $script:Pages = @(, @((New-UsageRow 5), (New-UsageRow 7)))
+
+        GetResorceConsumption
+
+        Get-FileRows | Should -BeExactly 'bare 5, SaaS 7'
+        Should -Invoke Write-Log -Times 0 -Exactly -ParameterFilter { $Severity -eq 'Warning' }
+    }
+
     It 'keeps the bare row of a day the usage pages hold only in part, and says the record was not written' {
         $script:Records = @(New-NoMeterRecordJson '868.081')
         $script:Pages = @(, @(New-UsageRow 342.012))

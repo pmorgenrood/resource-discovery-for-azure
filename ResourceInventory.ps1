@@ -3360,8 +3360,11 @@ function ExecuteInventoryProcessing()
                     }
                 } while ($MorePages)
 
-                $MarketplaceAfterPages = Export-MarketplaceConsumption -Rows @(Get-MarketplaceRowsToWrite -Matcher $MarketplaceMatcher -Rows $MarketplaceRows)
+                $MarketplaceLastRows = @(Get-MarketplaceRowsToWrite -Matcher $MarketplaceMatcher -Rows $MarketplaceRows)
+                $MarketplaceAfterPages = Export-MarketplaceConsumption -Rows $MarketplaceLastRows
                 $ConsumptionRecordsThisSub += $MarketplaceAfterPages
+                # The same test as for a row of the usage pages, above.
+                $NegativeQuantityThisSub += @($MarketplaceLastRows | Where-Object { ($_.Quantity -is [ValueType] -and $_.Quantity -lt 0) -or ($_.Quantity -is [string] -and $_.Quantity.StartsWith('-')) }).Count
                 if ($MarketplaceRead['RecordsRead'] -gt 0)
                 {
                     Write-Log -Message (Get-MarketplaceUsageSummary -Name $sub.Name -Read $MarketplaceRead['RecordsRead'] -Written ($MarketplaceWritten + $MarketplaceAfterPages) -PlanCharges $MarketplaceRead['PlanCharges']) -Severity 'Info'
