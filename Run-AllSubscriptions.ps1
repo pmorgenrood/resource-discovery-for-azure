@@ -2546,7 +2546,7 @@ foreach ($StartEntry in @($FailedAttempts | Where-Object { $null -ne $_ -and -no
 # run ends here: it has nothing to put in that run's place, so it replaces nothing.
 if ($EarlierRunHeld -and @($Subscriptions).Count -eq 0)
 {
-    Write-Host 'This run has no subscription to collect, so it ends here and writes nothing into the resume state: the unfinished run is kept as it was. Once one of its subscriptions is enabled again, the same command with -Resume continues it.' -ForegroundColor Yellow
+    Write-Host 'This run has no subscription to collect, so it ends here and writes nothing into the resume state: the unfinished run is kept as it was. Once one of its subscriptions is enabled again, the same command with -Resume and that run''s settings continues it.' -ForegroundColor Yellow
     if ($RetryNotListed.Count -gt 0) { Write-Host ('Exit code 2: {0} subscription(s) on the retry list are not in this run''s subscription listing (see Kept on the retry list above).' -f $RetryNotListed.Count) -ForegroundColor Yellow; Exit-Wrapper -Code 2 }
     Write-Host 'Exit code 0: nothing to collect.' -ForegroundColor Yellow
     Exit-Wrapper -Code 0

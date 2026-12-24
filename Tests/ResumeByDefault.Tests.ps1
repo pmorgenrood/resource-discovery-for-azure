@@ -879,7 +879,7 @@ Describe 'The age of the unfinished run' -Skip:$IsWindows {
             }
             'starts a new run'
             {
-                script:Get-StartLines $R | Should -Be @(('The unfinished run started {0}, more than 7 days ago; starting a new run. The new run replaces it when it begins to collect. To continue the unfinished run instead, stop this run before that and run the same command with -Resume.' -f $Started))
+                script:Get-StartLines $R | Should -Be @(('The unfinished run started {0}, more than 7 days ago; starting a new run. The new run replaces it when it begins to collect. To continue the unfinished run instead, stop this run before that and run the same command with -Resume and that run''s settings.' -f $Started))
                 script:Get-Collected $R | Should -Be (script:Get-Ids 'A', 'B', 'C', 'D')
                 # The earlier run's report folders and zips stay on disk.
                 foreach ($Path in $EarlierReports) { Test-Path -LiteralPath $Path | Should -BeTrue -Because ('the new run does not delete or move {0}' -f $Path) }
@@ -914,7 +914,7 @@ Describe 'The age of the unfinished run' -Skip:$IsWindows {
             $R.ExitCode | Should -Be 0
             if ($Given -eq 'none')
             {
-                script:Get-StartLines $R | Should -Be @(('{0}; starting a new run. The new run replaces it when it begins to collect. To continue the unfinished run instead, stop this run before that and run the same command with -Resume.' -f $Problem))
+                script:Get-StartLines $R | Should -Be @(('{0}; starting a new run. The new run replaces it when it begins to collect. To continue the unfinished run instead, stop this run before that and run the same command with -Resume and that run''s settings.' -f $Problem))
                 script:Get-Collected $R | Should -Be (script:Get-Ids 'A', 'B', 'C', 'D')
             }
             else
@@ -951,7 +951,7 @@ Describe 'A run that starts over for the age of the unfinished run leaves that r
             script:Invoke-InterruptedRun -Streams $Streams
             script:Set-StateKeys @{ RunStartedAt = ([datetime]::UtcNow.AddDays(-$Days).ToString('o', [cultureinfo]::InvariantCulture)) }
         }
-        function script:Get-OverLine { param([string]$Started, [int]$Days = 7) 'The unfinished run started {0}, more than {1} days ago; starting a new run. The new run replaces it when it begins to collect. To continue the unfinished run instead, stop this run before that and run the same command with -Resume.' -f $Started, $Days }
+        function script:Get-OverLine { param([string]$Started, [int]$Days = 7) 'The unfinished run started {0}, more than {1} days ago; starting a new run. The new run replaces it when it begins to collect. To continue the unfinished run instead, stop this run before that and run the same command with -Resume and that run''s settings.' -f $Started, $Days }
         function script:New-RetryEntry { param([string]$Letter, [int]$Attempts) [pscustomobject]@{ Id = $script:Subs[$Letter].Id; Name = $script:Subs[$Letter].Name; Attempts = $Attempts; LastFailedAt = '2026-01-01T00:00:00.0000000Z'; Reason = 'an earlier failure' } }
         # The retry list of the resume state file as '<id>=<failed runs>', sorted.
         function script:Get-RetryCounts { @((script:Read-StateFile).FailedAttempts | Where-Object { $_ } | ForEach-Object { '{0}={1}' -f $_.Id, $_.Attempts } | Sort-Object) }
@@ -1144,7 +1144,7 @@ Describe 'A run that starts over for the age of the unfinished run leaves that r
         script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -ConsumptionDenied
         $R = script:Invoke-Wrapper -Arguments $Arguments -Streams 2
         $R.ExitCode | Should -Be 1
-        $R.Text | Should -Contain (($Line -f $Started) + '; starting a new run. The new run replaces it when it begins to collect. To continue the unfinished run instead, stop this run before that and run the same command with -Resume.')
+        $R.Text | Should -Contain (($Line -f $Started) + '; starting a new run. The new run replaces it when it begins to collect. To continue the unfinished run instead, stop this run before that and run the same command with -Resume and that run''s settings.')
         script:Get-StatePrint | Should -Be $Before
         script:Assert-OldRunGoesOn
     }
@@ -1154,7 +1154,7 @@ Describe 'A run that starts over for the age of the unfinished run leaves that r
         @{ Case = 'the role check leaves out every subscription'; Scenario = @{ RoleUnknown = @('A', 'B', 'C', 'D') }; Code = 1; KeptLines = 0 }
     ) {
         BeforeEach {
-            $script:KeptLine = 'This run has no subscription to collect, so it ends here and writes nothing into the resume state: the unfinished run is kept as it was. Once one of its subscriptions is enabled again, the same command with -Resume continues it.'
+            $script:KeptLine = 'This run has no subscription to collect, so it ends here and writes nothing into the resume state: the unfinished run is kept as it was. Once one of its subscriptions is enabled again, the same command with -Resume and that run''s settings continues it.'
             script:Invoke-OldRun -Streams 2
             script:Set-StateKeys @{ FailedAttempts = @(script:New-RetryEntry 'C' 2) } -MainOnly
             $script:OverLine = script:Get-OverLine (script:Get-StateStartText)
@@ -2678,7 +2678,7 @@ Describe 'The run record in every per-stream state file' -Skip:$IsWindows {
         script:Clear-Calls
         $R2 = script:Invoke-Wrapper -Streams 1
         $R2.ExitCode | Should -Be 0
-        $R2.Text | Should -Contain ('The unfinished run started {0}, more than 7 days ago; starting a new run. The new run replaces it when it begins to collect. To continue the unfinished run instead, stop this run before that and run the same command with -Resume.' -f $Started)
+        $R2.Text | Should -Contain ('The unfinished run started {0}, more than 7 days ago; starting a new run. The new run replaces it when it begins to collect. To continue the unfinished run instead, stop this run before that and run the same command with -Resume and that run''s settings.' -f $Started)
         @($R2.Text | Where-Object { $_ -like 'ERROR: This run stops here*' -or $_ -like 'Recovered per-stream state*' }) | Should -BeNullOrEmpty
         script:Get-Collected $R2 | Should -Be (script:Get-Ids 'A', 'B', 'C', 'D')
         @(script:Get-Calls | Where-Object { $_ -notlike '*|Obfuscate=False|*' }) | Should -BeNullOrEmpty
@@ -2740,7 +2740,7 @@ Describe 'The run record in every per-stream state file' -Skip:$IsWindows {
         script:Clear-Calls
         $R1 = script:Invoke-Wrapper -Streams 1
         $R1.ExitCode | Should -Be 0
-        script:Get-StartLines $R1 | Should -Be @(('The unfinished run started {0}, more than 7 days ago; starting a new run. The new run replaces it when it begins to collect. To continue the unfinished run instead, stop this run before that and run the same command with -Resume.' -f $Started))
+        script:Get-StartLines $R1 | Should -Be @(('The unfinished run started {0}, more than 7 days ago; starting a new run. The new run replaces it when it begins to collect. To continue the unfinished run instead, stop this run before that and run the same command with -Resume and that run''s settings.' -f $Started))
         @($R1.Text | Where-Object { $_ -like 'ERROR: This run stops here*' -or $_ -like 'Recovered per-stream state*' }) | Should -BeNullOrEmpty
         script:Get-Collected $R1 | Should -Be (script:Get-Ids 'A', 'B', 'C', 'D')
         @(script:Get-Calls | Where-Object { $_ -notlike '*|SkipMetrics=False|*' }) | Should -BeNullOrEmpty
@@ -3580,11 +3580,11 @@ function Move-OtherRunStreamStateFilesOrStop
         # The run id is read after the list of subscriptions, so this exit names no file of another run.
         @($R.Text | Where-Object { $_.Contains($Name) -or $_ -like '*written by another run*' -or $_ -like '* was moved aside to *' }) | Should -BeNullOrEmpty
         # The README gives the two ends that name the files (an early stop after
-        # the list of subscriptions, and the normal end of a run that is not
-        # clean) and says that every other end names none. This stop comes
-        # before the list.
+        # the list of subscriptions, and the normal end of a run that keeps its
+        # resume state) and says that every other end names none. This stop
+        # comes before the list.
         $Readme = (Get-Content -LiteralPath (Join-Path $script:RepoRoot 'README.md') -Raw) -replace '\s+', ' '
-        $Readme.Contains('Every other end of a run that continues leaves those files as they are, and two of them name the ones that still have their own names: an early stop after the run has listed the subscriptions (the run stops itself, or Ctrl+C stops it and it prints `Interrupted`), and the normal end of a run that is not clean. The rest name none; the next start that continues that run moves them aside when it begins to collect, and says so.') | Should -BeTrue
+        $Readme.Contains('Every other end of a run that continues leaves those files as they are, and two of them name the ones that still have their own names: an early stop after the run has listed the subscriptions (the run stops itself, or Ctrl+C stops it and it prints `Interrupted`), and the normal end of a run that keeps its resume state. The rest name none; the next start that continues that run moves them aside when it begins to collect, and says so.') | Should -BeTrue
     }
 
     It 'a file that cannot be moved aside stops the run before the run''s record is written: a resume state file with no run record keeps none' {

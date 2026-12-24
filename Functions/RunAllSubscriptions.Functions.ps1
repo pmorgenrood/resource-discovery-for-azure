@@ -2382,7 +2382,7 @@ function Resolve-RunStart
         }
         if (-not $Explicit)
         {
-            & $Say ('{0}; starting a new run. The new run replaces it when it begins to collect. To continue the unfinished run instead, stop this run before that and run the same command with -Resume.' -f $What) 'Yellow'
+            & $Say ('{0}; starting a new run. The new run replaces it when it begins to collect. To continue the unfinished run instead, stop this run before that and run the same command with -Resume and that run''s settings.' -f $What) 'Yellow'
             return (& $Decide 'New' 'too-old')
         }
         # Said once the settings check below passes, so a run it stops does

@@ -89,12 +89,15 @@ Marketplace usage of <subscription>: 16 record(s) read, 12 written, 4 not writte
 ```
 
 A pull can stop before its last page: a usage page that still fails after its
-retries, the page limit, a next-page marker sent twice, or a pull that Azure ended
-early (below). The records with a meter ID are then not written, while the pages in
+retries, a page that can't be written to the file, the page limit, a next-page marker
+sent twice, a pull that Azure ended early (below), or an Azure context that is on
+another subscription when a page is due (the page is not asked for). The records with a
+meter ID are then not written, while the pages in
 the file already leave out the bare rows they cover: that usage is in the file in
 neither form. The usage of records without a meter ID is in the pages written, once.
 Such a pull reports the subscription's consumption INCOMPLETE, and the next run
-reads the subscription again whole.
+reads the subscription again whole (under `Run-AllSubscriptions.ps1`, up to its retry
+limit).
 
 Each Marketplace page, and each read of a Foundry account, has the time limit,
 network wait and retries listed in
