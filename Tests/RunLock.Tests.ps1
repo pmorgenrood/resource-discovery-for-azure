@@ -160,7 +160,9 @@ function Invoke-AzRestMethod
     if ($Method -eq 'POST' -and $Path -like '/providers/Microsoft.ResourceGraph/resources*')
     {
         $Ids = @(($Payload | ConvertFrom-Json).subscriptions)
-        return & $Answer 200 @{ data = @($Ids | ForEach-Object { @{ subscriptionId = $_; ResourceCount = 1 } }) }
+        # A count that is not a number, while the case's home holds the marker count-no-number.
+        $Count = if (Test-Path -LiteralPath (Join-Path $HOME 'count-no-number')) { 'stand-in: no number' } else { 1 }
+        return & $Answer 200 @{ data = @($Ids | ForEach-Object { @{ subscriptionId = $_; ResourceCount = $Count } }) }
     }
     if ($Path -match '^/subscriptions/([^/?]+)/providers/Microsoft\.Commerce/UsageAggregates\?')
     {
@@ -2392,16 +2394,14 @@ Describe 'A lock this run cannot keep safely' -Skip:$IsWindows {
         }
     }
 
-    It 'the release at process exit cannot be compiled: one warning, and the run goes on and removes its lock at its end; a run of that tool killed while it holds the lock leaves it, as any killed run does, the next run stops with the remove command, and after it the next two runs proceed' {
-        # Only the first part needs the missing release: the warning, and that
-        # the run goes on and removes its lock at its end. The second part does
-        # not: a killed process leaves its lock with or without the release, so
-        # it holds no more than that such a run, killed while a subscription is
-        # held, is followed by the stop with the remove command. No test here
-        # holds a run that an error left to end the script ends with its lock
-        # in place: the wrapper's ends that the tests can reach go through
-        # Exit-Wrapper, which removes the lock. The variant also keeps the
-        # heartbeat from seeing the end of a command.
+    It 'the release at process exit cannot be set up: one warning, and the run goes on and removes its lock at its end; a run of that tool that an error ends leaves its lock, the next run stops with the remove command, and after it the next two runs proceed' {
+        # The second run is started inside the try of a calling script, and Azure
+        # answers its resource counts with a value that is no number. That error
+        # leaves the wrapper at once, so no line of the wrapper removes the lock,
+        # and the calling script then ends the process. With the release at
+        # process exit in place the lock would be gone. The variant also keeps
+        # the heartbeat from seeing the end of a command, so it cannot remove
+        # the lock in the time before the process exits.
         $Variant = script:New-ToolVariant -Name 'no-compiler' -Append @'
 function Add-Type
 {
@@ -2419,12 +2419,19 @@ function Get-RunLockInvocationState { param([Parameter(Mandatory = $true)]$State
         script:Get-Collected -Run 'r1' | Should -Be @('A')
         Test-Path -LiteralPath $script:LockPath | Should -BeFalse
         script:Set-Scenario -Subs 'A'
-        $Killed = script:Start-Wrapper -Run 'r2' -Hold @('A') -Wrapper $Variant
-        script:Wait-Held -Run 'r2' -Letters @('A')
-        $Killed.Process.Kill($true)
-        $Killed.Process.WaitForExit()
-        $Failed = [pscustomobject]@{ ExitCode = $Killed.Process.ExitCode; ProcessId = $Killed.Process.Id }
-        $Failed.ExitCode | Should -Not -Be 0
+        $Marker = Join-Path $script:CaseHome 'count-no-number'
+        Set-Content -LiteralPath $Marker -Value 'yes'
+        $Failed = script:Wait-Wrapper -Started (script:Start-CaseScript -Name 'catch-caller.ps1' -Arguments @('-Wrapper', $Variant, '-Tenant', $script:Tenant) -Source @'
+param([string]$Wrapper, [string]$Tenant)
+try { & $Wrapper -TenantID $Tenant -ParallelStreams 1 }
+catch { 'CAUGHT ' + $_.Exception.Message; exit 1 }
+exit $LASTEXITCODE
+'@)
+        Remove-Item -LiteralPath $Marker
+        $Failed.ExitCode | Should -Be 1
+        # The error left the wrapper: its own ends print no such line.
+        @($Failed.Text | Where-Object { $_ -like 'CAUGHT *stand-in: no number*' }).Count | Should -Be 1 -Because ($Failed.Text -join [Environment]::NewLine)
+        script:Get-Collected -Run 'run' | Should -BeNullOrEmpty
         Test-Path -LiteralPath $script:LockPath | Should -BeTrue
         script:Set-Scenario -Subs 'A'
         $Next = script:Invoke-Wrapper -Run 'r3'
