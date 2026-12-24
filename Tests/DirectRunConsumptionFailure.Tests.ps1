@@ -22,6 +22,9 @@
 # consumption checks pass for both subscriptions, and the first
 # subscription's billing call fails on every attempt. The metrics phase is
 # skipped (-SkipMetrics); retry waits are skipped by a Start-Sleep stand-in.
+# With -RefuseMarketplaceIds the billing calls work and Azure refuses the
+# Marketplace usage of those subscriptions (HTTP 403): the run warns at its
+# start, goes on, and ends the same way.
 # Placeholder ids only; no live Azure.
 #
 # Not run on Windows, as the other child-process harnesses.
@@ -43,7 +46,7 @@ BeforeAll {
 
     $script:Harness = Join-Path $script:WorkDir 'run.ps1'
     @'
-param([string]$Tree, [string]$StandIns, [string]$Out, [string]$FailIds = '', [switch]$SignInLapse)
+param([string]$Tree, [string]$StandIns, [string]$Out, [string]$FailIds = '', [switch]$SignInLapse, [string]$RefuseMarketplaceIds = '', [switch]$SkipConsumption, [string]$ResourceGroup = '', [switch]$RunAllSubs)
 $PSStyle.OutputRendering = 'PlainText'
 $Global:RdaSessionInitialized = $true
 $Global:AzPowerShellLoaded = $true
@@ -61,6 +64,8 @@ $Global:StandInContextSub = $Global:StandInSubs[0].Id
 # run one subscription at a time here.
 $Global:PSDefaultParameterValues['Test-SubscriptionRoleAccessAll:ThrottleLimit'] = 1
 $Global:PSDefaultParameterValues['Invoke-ConsumptionDataCheck:ThrottleLimit'] = 1
+$Global:PSDefaultParameterValues['Write-MarketplaceRightReport:ThrottleLimit'] = 1
+$Global:StandInRefuseMarketplaceIds = @($RefuseMarketplaceIds -split ',' | Where-Object { $_ })
 
 function global:New-StandInUsageRow
 {
@@ -112,6 +117,13 @@ function global:Invoke-AzRestMethod
         $Row = New-StandInUsageRow -Sub $Sub
         return (& $Json @{ value = @(@{ properties = @{ instanceData = $Row.InstanceData; meterCategory = $Row.MeterCategory; quantity = 24 } }) })
     }
+    if ($Target -match 'Microsoft\.Consumption/marketplaces\?')
+    {
+        # The question at the start asks for one record; the consumption phase reads the whole list.
+        Add-Content -LiteralPath (Join-Path $env:HOME 'marketplace-asked.txt') -Value ('{0} {1}' -f $Sub, $(if ($Target -match 'top=1$') { 'start' } else { 'phase' }))
+        if ($Global:StandInRefuseMarketplaceIds -contains $Sub) { return [pscustomobject]@{ StatusCode = 403; Content = '{"error":{"code":"AuthorizationFailed","message":"stand-in: the client does not have authorization"}}' } }
+        return (& $Json @{ value = @() })
+    }
     throw ('no stand-in for {0} {1}' -f $Method, $Target)
 }
 # The billing phase: Get-UsageAggregates reads the subscription of the current
@@ -128,13 +140,18 @@ function global:Start-Sleep { param($Seconds, $Milliseconds) }
 . $StandIns
 Set-Location $Tree
 $global:LASTEXITCODE = 0
-& (Join-Path $Tree 'ResourceInventory.ps1') -TenantID $Tenant -SkipMetrics -OutputDirectory $Out -Service PublicIP
+$More = @{}
+if ($SkipConsumption) { $More.SkipConsumption = $true }
+# As Run-AllSubscriptions.ps1 and its streams run it for one subscription.
+if ($RunAllSubs) { $More.RunAllSubs = $true; $More.SubscriptionID = $Global:StandInSubs[0].Id }
+if ($ResourceGroup) { $More.ResourceGroup = $ResourceGroup; $More.SubscriptionID = $Global:StandInSubs[0].Id }
+& (Join-Path $Tree 'ResourceInventory.ps1') -TenantID $Tenant -SkipMetrics -OutputDirectory $Out -Service PublicIP @More
 exit $LASTEXITCODE
 '@ | Set-Content -Path $script:Harness -Encoding utf8
 
     function Invoke-DirectRun
     {
-        param([string]$FailIds = '', [switch]$SignInLapse)
+        param([string]$FailIds = '', [switch]$SignInLapse, [string]$RefuseMarketplaceIds = '', [switch]$SkipConsumption, [string]$ResourceGroup = '', [switch]$RunAllSubs)
         $CaseHome = Join-Path $script:WorkDir ('home_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
         $Out = Join-Path $CaseHome 'out'
         New-Item -ItemType Directory -Path $Out -Force | Out-Null
@@ -142,7 +159,7 @@ exit $LASTEXITCODE
         try
         {
             $env:HOME = $CaseHome
-            $Console = @(& pwsh -NoProfile -NonInteractive -File $script:Harness -Tree $script:Tree -StandIns $script:StandIns -Out $Out -FailIds $FailIds -SignInLapse:$SignInLapse 2>&1 | ForEach-Object { [string]$_ })
+            $Console = @(& pwsh -NoProfile -NonInteractive -File $script:Harness -Tree $script:Tree -StandIns $script:StandIns -Out $Out -FailIds $FailIds -SignInLapse:$SignInLapse -RefuseMarketplaceIds $RefuseMarketplaceIds -SkipConsumption:$SkipConsumption -ResourceGroup $ResourceGroup -RunAllSubs:$RunAllSubs 2>&1 | ForEach-Object { [string]$_ })
             $ExitCode = $LASTEXITCODE
         }
         finally
@@ -157,6 +174,7 @@ exit $LASTEXITCODE
             Out     = $Out
             End     = $(if ($At -ge 0) { $Text.Substring($At) } else { '' })
             Zip     = @(Get-ChildItem -Path $Out -Filter 'ResourcesReport_*.zip' -File)
+            Asked   = @(if (Test-Path -LiteralPath (Join-Path $CaseHome 'marketplace-asked.txt')) { Get-Content -LiteralPath (Join-Path $CaseHome 'marketplace-asked.txt') })
         }
     }
 }
@@ -238,6 +256,52 @@ Describe 'Direct run whose consumption phase was skipped for the sign-in' -Skip:
     }
 }
 
+Describe 'Direct run whose Marketplace usage Azure refuses' -Skip:$script:SkipReason {
+    BeforeAll {
+        $script:SubA = '12345678-1234-1234-1234-123456789012'
+        $script:WarningLike = 'WARNING: Azure refused the Marketplace usage of *'
+    }
+
+    It 'warns at the start, collects, and ends with FAILED (consumption) and exit 3' {
+        $Run = Invoke-DirectRun -RefuseMarketplaceIds $script:SubA
+        $Lines = @($Run.Console -split "`n" | ForEach-Object { $_.TrimEnd() })
+        $At = [array]::IndexOf($Lines, 'WARNING: Azure refused the Marketplace usage of 1 of 2 subscription(s) to this identity (HTTP 403):')
+        $At | Should -BeGreaterThan 0 -Because $Run.Console
+        $Lines[$At + 1] | Should -BeExactly '  - Sub A (12345678-1234-1234-1234-123456789012): AuthorizationFailed'
+        $Lines[$At + 2] | Should -BeLike '  The identity needs Microsoft.Consumption/marketplaces/read on each subscription above.*'
+        $Lines[$At + 3] | Should -BeLike '  The run goes on. *the run ends with exit code 3 if nothing else fails.'
+        @($Lines | Where-Object { $_ -like $script:WarningLike }).Count | Should -Be 1
+        $At | Should -BeLessThan ([array]::LastIndexOf($Lines, '================= FAILED (consumption) ================='))
+        $Run.Asked | Select-Object -First 2 | Should -Be @("$script:SubA start", 'placeholder-subscription-b start')
+        @($Run.Asked | Where-Object { $_ -like '* start' }).Count | Should -Be 2
+        $Run.Zip.Count | Should -Be 1
+        $Run.End | Should -Match 'Consumption Failures:\s+1 subscription\(s\)'
+        $Run.Exit | Should -Be 3
+    }
+
+    It 'warns the same way for a run of one resource group' {
+        $Run = Invoke-DirectRun -RefuseMarketplaceIds $script:SubA -ResourceGroup 'rg-demo'
+        $Run.Console | Should -Match '(?m)^WARNING: Azure refused the Marketplace usage of 1 of 1 subscription\(s\) to this identity \(HTTP 403\):' -Because $Run.Console
+        @($Run.Asked | Where-Object { $_ -like '* start' }) | Should -Be @("$script:SubA start")
+        $Run.Exit | Should -Be 3
+    }
+
+    It 'does not ask when Run-AllSubscriptions.ps1 or a stream runs it: that run has asked' {
+        $Run = Invoke-DirectRun -RefuseMarketplaceIds $script:SubA -RunAllSubs
+        # The consumption phase reads the list, and it alone.
+        $Run.Asked | Should -Not -BeNullOrEmpty -Because $Run.Console
+        @($Run.Asked | Where-Object { $_ -notlike '* phase' }) | Should -BeNullOrEmpty
+        $Run.Console | Should -Not -Match 'Azure refused the Marketplace usage'
+    }
+
+    It 'does not ask with -SkipConsumption' {
+        $Run = Invoke-DirectRun -RefuseMarketplaceIds $script:SubA -SkipConsumption
+        $Run.Asked | Should -BeNullOrEmpty
+        $Run.Console | Should -Not -Match 'Marketplace'
+        $Run.Exit | Should -Be 0 -Because $Run.Console
+    }
+}
+
 Describe 'Direct run whose billing pull succeeded for every subscription' -Skip:$script:SkipReason {
     It 'prints no consumption failure block' {
         $Clean = Invoke-DirectRun
@@ -245,6 +309,8 @@ Describe 'Direct run whose billing pull succeeded for every subscription' -Skip:
         $Clean.End | Should -Not -BeNullOrEmpty
         $Clean.End | Should -Not -Match 'Consumption Failures'
         $Clean.Console | Should -Not -Match 'FAILED \(consumption\)'
+        $Clean.Console | Should -Not -Match 'Azure refused the Marketplace usage'
+        @($Clean.Asked | Where-Object { $_ -like '* start' }).Count | Should -Be 2
         $Clean.Exit | Should -Be 0
     }
 }

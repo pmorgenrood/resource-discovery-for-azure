@@ -2363,6 +2363,8 @@ if (-not $SkipConsumption -and $ConsumptionCheckScope.Count -gt 0)
     {
         Exit-Wrapper -Code 1
     }
+    # Asked here once: the ResourceInventory.ps1 runs of this run do not ask again.
+    Write-MarketplaceRightReport -Subscriptions $ConsumptionCheckScope -Window $ConsumptionWindow
 }
 
 # Keep the subscriptions the access check above skipped as not readable in the

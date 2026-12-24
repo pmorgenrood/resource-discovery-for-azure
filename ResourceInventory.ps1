@@ -1940,6 +1940,7 @@ Function RunInventorySetup()
                 Exit-RdaProcess -Code 1 -OwnsProcess ([bool]$DirectRunOwnsProcess)
             }
             $script:ConsumptionCheckResult = $ConsumptionCheck
+            Write-MarketplaceRightReport -Subscriptions $ConsumptionCheckScope -Window $script:ConsumptionWindow
         }
 
         # -UseBatchMetrics only: offer once to register the Microsoft.Insights

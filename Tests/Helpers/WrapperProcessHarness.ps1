@@ -44,6 +44,12 @@
 # Graph query; each such query adds a line to <home>/metric-queries.txt.
 # InsightsNotRegisteredIds lists the subscriptions whose Microsoft.Insights
 # provider reads NotRegistered.
+# MarketplaceRefusedIds (a list, which can be empty) makes the stand-in Azure
+# answer the Marketplace usage list: HTTP 403 for these subscriptions, an empty
+# list for any other. Each such question writes its subscription id to a file of
+# its own, <home>/marketplace-asked-<a new guid>.txt, and a subscription in the
+# list ends with the consumption gap ResourceInventory.ps1 records for a refusal.
+# Without this list the answer is HTTP 404, as for any path with no stand-in.
 # Every call of the stand-in adds its subscription id to <home>/called.txt.
 # Each call opens the file for itself alone and tries again while another call
 # holds it. So no call is lost when two streams record at the same moment: on
@@ -178,6 +184,11 @@ if (@($Scenario.CollectorIncompleteIds) -contains $SubscriptionID)
     if ($null -eq $Global:CollectorFailures) { $Global:CollectorFailures = @() }
     $Global:CollectorFailures += [pscustomobject]@{ Id = $SubscriptionID; Module = 'AVDUsers'; Message = 'AVD user counts: 1 of 1 host pool(s) not read after their retries (QueryFailed).'; Facts = ''; Incomplete = $true }
 }
+if (@($Scenario.MarketplaceRefusedIds) -contains $SubscriptionID -and -not $SkipConsumption)
+{
+    if ($null -eq $Global:ConsumptionFailedSubs) { $Global:ConsumptionFailedSubs = @() }
+    $Global:ConsumptionFailedSubs += [pscustomobject]@{ Name = $SubscriptionID; Id = $SubscriptionID; Message = 'stand-in: the Marketplace usage was refused (HTTP 403)'; Complete = $false; PageAtFailure = 1; RecordsCollected = 1 }
+}
 if (@($Scenario.NetDownAfterZipIds) -contains $SubscriptionID)
 {
     if (@($Scenario.NoGapIds) -notcontains $SubscriptionID)
@@ -292,6 +303,17 @@ function Invoke-AzRestMethod
             throw [System.Net.Http.HttpRequestException]::new('No such host is known. (management.azure.com:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound))
         }
         return & $Answer 200 @{ value = @(@{ properties = @{ quantity = 1.5; meterCategory = 'Stand-in'; instanceData = '' } }) }
+    }
+    if ($Path -match '^/subscriptions/([^/?]+)/providers/Microsoft\.Consumption/marketplaces\?')
+    {
+        $Id = $Matches[1]
+        $Scenario = Get-RdaStandInScenario
+        if ($null -ne $Scenario.PSObject.Properties['MarketplaceRefusedIds'])
+        {
+            Set-Content -LiteralPath (Join-Path $env:RDA_STANDIN_HOME ('marketplace-asked-{0}.txt' -f [guid]::NewGuid().ToString('N'))) -Value $Id
+            if (@($Scenario.MarketplaceRefusedIds) -contains $Id) { return & $Answer 403 @{ error = @{ code = 'AuthorizationFailed'; message = 'stand-in: the client does not have authorization' } } }
+            return & $Answer 200 @{ value = @() }
+        }
     }
     # InsightsNotRegisteredIds: Microsoft.Insights reads NotRegistered on these subscriptions
     # (the -UseBatchMetrics preflight); on any other its state cannot be read.

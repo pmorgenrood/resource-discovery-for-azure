@@ -1551,7 +1551,7 @@ function Test-MarketplaceOfferUnsupported
     if ($Exception -isnot [System.Exception] -or -not $Exception.Data.Contains('RdaArmErrorCodes')) { return $false }
     foreach ($Code in @($Exception.Data['RdaArmErrorCodes']))
     {
-        if ([string]$Code -in @('SubscriptionTypeNotSupported', 'DisallowedOperation')) { return $true }
+        if ([string]$Code -in (Get-MarketplaceUnsupportedOfferCode)) { return $true }
     }
     return $false
 }

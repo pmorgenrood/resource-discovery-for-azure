@@ -1,0 +1,285 @@
+# Requires -Modules Pester
+# =============================================================================
+# MarketplaceRightCheck.Tests.ps1
+#
+# The warning at the start of a run when Azure refuses the Marketplace usage of
+# a subscription.
+#
+# WHY THIS TEST EXISTS
+# --------------------
+# The consumption phase reads the Marketplace usage of each subscription, which
+# needs Microsoft.Consumption/marketplaces/read. An identity without that right
+# passes the usage check, so the run collects everything and only its end says
+# that the consumption is incomplete (exit code 3). After the usage check the
+# run asks once per subscription and warns, in one block, when Azure answers
+# HTTP 403. It goes on either way, and any other answer prints nothing.
+#
+# The first two parts call the functions against a stand-in Invoke-AzRestMethod;
+# the last runs Run-AllSubscriptions.ps1 as its own pwsh process
+# (Tests/Helpers/WrapperProcessHarness.ps1). A direct run of
+# ResourceInventory.ps1 is held in DirectRunConsumptionFailure.Tests.ps1.
+#
+# Run with:
+#   Invoke-Pester ./Tests/MarketplaceRightCheck.Tests.ps1 -Output Detailed
+# =============================================================================
+
+BeforeAll {
+    $script:RepoRoot = Split-Path $PSScriptRoot -Parent
+    . (Join-Path $script:RepoRoot 'Functions/Common.Functions.ps1')
+    . (Join-Path $PSScriptRoot 'Helpers/WrapperProcessHarness.ps1')
+    $script:TestBase = Join-Path ([System.IO.Path]::GetTempPath()) ('MarketplaceRightCheck_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Path $script:TestBase -Force | Out-Null
+    $script:Window = Get-ConsumptionWindow -Now ([datetime]'2026-10-26T10:00:00')
+    $script:RightLines = @(
+        '  The identity needs Microsoft.Consumption/marketplaces/read on each subscription above. The built-in Reader role includes it: add that role to the identity at the subscription (Azure portal: Access control (IAM), Add role assignment).'
+        '  The run goes on. Without that right, the Marketplace rows of these subscriptions (for example Claude in Microsoft Foundry) are missing from the report, their consumption is marked incomplete, and the run ends with exit code 3 if nothing else fails.'
+    )
+}
+
+AfterAll {
+    if ($script:TestBase -and (Test-Path -LiteralPath $script:TestBase)) { Remove-Item -LiteralPath $script:TestBase -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Describe 'Write-MarketplaceRightReport, one subscription at a time' {
+    BeforeAll {
+        # The answer per subscription id: a scriptblock, run for each call.
+        function Invoke-AzRestMethod
+        {
+            [CmdletBinding()] param($Method, $Path)
+            $script:Asked.Add(('{0} {1}' -f $Method, $Path))
+            $Id = if ($Path -match '^/subscriptions/([^/?]+)') { $Matches[1] } else { '' }
+            return (& $script:Answers[$Id])
+        }
+        function script:New-Answer { param([int]$Status, [string]$Content = '') [pscustomobject]@{ StatusCode = $Status; Content = $Content } }
+        $script:Empty = { script:New-Answer 200 '{"value":[]}' }
+        $script:Refusal = { script:New-Answer 403 '{"error":{"code":"AuthorizationFailed","message":"stand-in: the client does not have authorization"}}' }
+        function script:New-Sub { param([string]$Letter) [pscustomobject]@{ Id = 'id-' + $Letter; Name = 'Sub ' + $Letter } }
+    }
+
+    BeforeEach {
+        $script:SavedNetworkDown = Get-Variable -Name RdaNetworkDown -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+        $Global:RdaNetworkDown = $false
+        $script:Asked = [System.Collections.Generic.List[string]]::new()
+        $script:Answers = @{}
+        $script:Printed = [System.Collections.Generic.List[string]]::new()
+        Mock Write-Host { $script:Printed.Add(('{0}|{1}' -f $ForegroundColor, [string]$Object)) }
+        Mock Start-Sleep { }
+    }
+
+    AfterEach {
+        $Global:RdaNetworkDown = $script:SavedNetworkDown
+    }
+
+    It 'names every refused subscription in one yellow block, with the right, the role and what is missing without it' {
+        $script:Answers = @{ 'id-A' = $script:Refusal; 'id-B' = $script:Empty; 'id-C' = { script:New-Answer 403 'not JSON' }; 'id-D' = $script:Refusal }
+
+        Write-MarketplaceRightReport -Subscriptions @('A', 'B', 'C', 'D' | ForEach-Object { script:New-Sub $_ }) -Window $script:Window -ThrottleLimit 1
+
+        $script:Printed | Should -BeExactly @(@(
+                'WARNING: Azure refused the Marketplace usage of 3 of 4 subscription(s) to this identity (HTTP 403):'
+                '  - Sub A (id-A): AuthorizationFailed'
+                '  - Sub C (id-C)'
+                '  - Sub D (id-D): AuthorizationFailed'
+            ) + $script:RightLines | ForEach-Object { 'Yellow|' + $_ })
+    }
+
+    It 'asks once per subscription, for at most one record of the window the consumption phase reads' {
+        $script:Answers = @{ 'id-A' = $script:Refusal; 'id-B' = $script:Empty }
+
+        Write-MarketplaceRightReport -Subscriptions @((script:New-Sub 'A'), (script:New-Sub 'B')) -Window $script:Window -ThrottleLimit 1
+
+        $Filter = [uri]::EscapeDataString("properties/usageStart ge '2026-09-25T00:00:00Z' and properties/usageEnd le '2026-10-25T00:00:00Z'")
+        $script:Asked | Should -BeExactly @('A', 'B' | ForEach-Object { 'GET /subscriptions/id-{0}/providers/Microsoft.Consumption/marketplaces?api-version=2024-08-01&$filter={1}&$top=1' -f $_, $Filter })
+    }
+
+    It 'prints nothing and asks once when the answer is <Case>' -ForEach @(
+        @{ Case = 'the list, empty'; Answer = { script:New-Answer 200 '{"value":[]}' } }
+        @{ Case = 'no content (204)'; Answer = { script:New-Answer 204 } }
+        @{ Case = 'throttling (429)'; Answer = { script:New-Answer 429 '{"error":{"code":"TooManyRequests"}}' } }
+        @{ Case = 'a failed request (503)'; Answer = { script:New-Answer 503 '{"error":{"code":"ServiceUnavailable"}}' } }
+        @{ Case = 'not found (404)'; Answer = { script:New-Answer 404 '{"error":{"code":"NotFound"}}' } }
+        @{ Case = 'a bad request (400)'; Answer = { script:New-Answer 400 '{"error":{"code":"BadRequest"}}' } }
+        @{ Case = 'an offer without this list, with HTTP 403'; Answer = { script:New-Answer 403 '{"error":{"code":"SubscriptionTypeNotSupported"}}' } }
+        @{ Case = 'an offer without this list, named in the details of an HTTP 403'; Answer = { script:New-Answer 403 '{"error":{"code":"Forbidden","details":[{"code":"DisallowedOperation"}]}}' } }
+        @{ Case = 'a lost network'; Answer = { throw [System.Net.Http.HttpRequestException]::new('No such host is known. (management.azure.com:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound)) } }
+        @{ Case = 'a call that ran out of time'; Answer = { throw [System.TimeoutException]::new('Invoke-AzRestMethod did not answer within 30 s') } }
+        @{ Case = 'nothing'; Answer = { } }
+    ) {
+        $script:Answers = @{ 'id-A' = $Answer }
+
+        Write-MarketplaceRightReport -Subscriptions @(script:New-Sub 'A') -Window $script:Window -ThrottleLimit 1
+
+        $script:Printed | Should -BeNullOrEmpty
+        $script:Asked.Count | Should -Be 1
+        $Global:RdaNetworkDown | Should -BeFalse -Because 'only the calls the run needs may mark the network down'
+        Should -Invoke Start-Sleep -Times 0 -Exactly
+    }
+
+    It 'asks no subscription whose turn comes after the time for this check has run out' {
+        $script:Answers = @{ 'id-A' = $script:Refusal; 'id-B' = $script:Refusal }
+
+        Write-MarketplaceRightReport -Subscriptions @((script:New-Sub 'A'), (script:New-Sub 'B')) -Window $script:Window -ThrottleLimit 1 -BudgetSeconds 0
+
+        $script:Asked | Should -BeNullOrEmpty
+        $script:Printed | Should -BeNullOrEmpty
+    }
+
+    It 'waits at most 30 seconds for a call and starts none later than 60 seconds after the first, unless told otherwise' {
+        $Defaults = @{}
+        foreach ($Parameter in (Get-Command Write-MarketplaceRightReport).ScriptBlock.Ast.Body.ParamBlock.Parameters) { $Defaults[$Parameter.Name.VariablePath.UserPath] = [string]$Parameter.DefaultValue }
+        $Defaults['TimeoutSeconds'] | Should -Be '30'
+        $Defaults['BudgetSeconds'] | Should -Be '60'
+        $Defaults['ThrottleLimit'] | Should -Be '8'
+    }
+}
+
+Describe 'Write-MarketplaceRightReport, 8 subscriptions at a time' {
+    BeforeAll {
+        # A cmdlet in a module on the module path, as a runspace of the check loads it (only a cmdlet has the
+        # time limit). The id says the answer; a call for an id with 'hang' stays open for 60 seconds, as one on
+        # a dead connection does. Each call writes its id to a file of its own.
+        $script:ModuleRoot = Join-Path $script:TestBase 'modules'
+        $ModuleDir = Join-Path $script:ModuleRoot 'RdaRightStandIn'
+        New-Item -ItemType Directory -Path $ModuleDir -Force | Out-Null
+        $Source = @'
+using System;
+using System.IO;
+using System.Management.Automation;
+using System.Threading;
+namespace RdaRightStandIn
+{
+    [Cmdlet(VerbsLifecycle.Invoke, "AzRestMethod")]
+    public class InvokeAzRestMethodStandIn : PSCmdlet
+    {
+        [Parameter] public string Method { get; set; }
+        [Parameter] public string Path { get; set; }
+        protected override void ProcessRecord()
+        {
+            string Id = Path.Split('/')[2];
+            string Calls = Environment.GetEnvironmentVariable("RDA_TEST_CALL_DIR");
+            File.WriteAllText(System.IO.Path.Combine(Calls, Guid.NewGuid().ToString("N") + ".txt"), Id);
+            if (Id.StartsWith("hang-")) { Thread.Sleep(60000); }
+            if (Id.StartsWith("slow-")) { Thread.Sleep(1500); }
+            bool Refused = Id.Contains("refused");
+            var Result = new PSObject();
+            Result.Properties.Add(new PSNoteProperty("StatusCode", Refused ? 403 : 200));
+            Result.Properties.Add(new PSNoteProperty("Content", Refused ? "{\"error\":{\"code\":\"AuthorizationFailed\"}}" : "{\"value\":[]}"));
+            WriteObject(Result);
+        }
+    }
+}
+'@
+        Add-Type -TypeDefinition $Source -OutputAssembly (Join-Path $ModuleDir 'RdaRightStandIn.dll') -OutputType Library
+        Set-Content -LiteralPath (Join-Path $ModuleDir 'RdaRightStandIn.psd1') -Value "@{ ModuleVersion = '1.0.0'; RootModule = 'RdaRightStandIn.dll'; CmdletsToExport = @('Invoke-AzRestMethod') }" -Encoding utf8
+        $script:SavedModulePath = $env:PSModulePath
+        $env:PSModulePath = $script:ModuleRoot + [System.IO.Path]::PathSeparator + $env:PSModulePath
+        $script:SavedCalls = $env:RDA_BOUNDED_CALLS
+        $env:RDA_BOUNDED_CALLS = $null
+    }
+
+    AfterAll {
+        $env:PSModulePath = $script:SavedModulePath
+        $env:RDA_BOUNDED_CALLS = $script:SavedCalls
+        Remove-Item Env:\RDA_TEST_CALL_DIR -ErrorAction SilentlyContinue
+    }
+
+    BeforeEach {
+        $env:RDA_TEST_CALL_DIR = Join-Path $script:TestBase ('calls-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $env:RDA_TEST_CALL_DIR -Force | Out-Null
+        $script:Printed = [System.Collections.Generic.List[string]]::new()
+        Mock Write-Host { $script:Printed.Add([string]$Object) }
+    }
+
+    It 'prints one block, in the order given, when an earlier subscription answers last' {
+        $Subs = @(@('slow-refused-1') + @(foreach ($N in 2..9) { 'ok-{0}' -f $N }) + @('refused-10') | ForEach-Object { [pscustomobject]@{ Id = $_; Name = 'Sub ' + $_ } })
+
+        Write-MarketplaceRightReport -Subscriptions $Subs -Window $script:Window
+
+        $script:Printed | Should -BeExactly @(@(
+                'WARNING: Azure refused the Marketplace usage of 2 of 10 subscription(s) to this identity (HTTP 403):'
+                '  - Sub slow-refused-1 (slow-refused-1): AuthorizationFailed'
+                '  - Sub refused-10 (refused-10): AuthorizationFailed'
+            ) + $script:RightLines)
+        @(Get-ChildItem -LiteralPath $env:RDA_TEST_CALL_DIR | ForEach-Object { (Get-Content -LiteralPath $_.FullName -Raw).Trim() } | Sort-Object) | Should -Be @($Subs.Id | Sort-Object)
+    }
+
+    It 'gives up a call that does not answer, says nothing of it, and names the refused one' {
+        $Subs = @('hang-1', 'refused-2', 'hang-3' | ForEach-Object { [pscustomobject]@{ Id = $_; Name = 'Sub ' + $_ } })
+        $Timer = [System.Diagnostics.Stopwatch]::StartNew()
+
+        Write-MarketplaceRightReport -Subscriptions $Subs -Window $script:Window -TimeoutSeconds 2
+
+        $Timer.Elapsed.TotalSeconds | Should -BeLessThan 30
+        $script:Printed[0] | Should -BeExactly 'WARNING: Azure refused the Marketplace usage of 1 of 3 subscription(s) to this identity (HTTP 403):'
+        @($script:Printed | Where-Object { $_ -like '*hang-*' }) | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Run-AllSubscriptions.ps1 and the Marketplace right' -Skip:$IsWindows {
+    BeforeAll {
+        $script:Tool = New-RdaWrapperProcessTool -TestBase $script:TestBase
+        $script:Tenant = '12345678-1234-1234-1234-123456789012'
+        $script:SubList = @('a', 'b', 'c', 'd' | ForEach-Object { [pscustomobject]@{ Id = '{0}{0}{0}{0}{0}{0}{0}{0}-0000-0000-0000-000000000000' -f $_; Name = 'Sub ' + $_ } })
+
+        function Invoke-RightCase
+        {
+            param([string[]]$Refused = @(), [int]$Streams = 1, [string[]]$ExtraArguments = @())
+            $CaseHome = Join-Path $script:TestBase ('case-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+            New-Item -ItemType Directory -Path (Join-Path $CaseHome 'InventoryReports') -Force | Out-Null
+            $File = Join-Path $CaseHome 'scenario.json'
+            $Json = [pscustomobject]@{ Tenant = $script:Tenant; Subscriptions = $script:SubList; MarketplaceRefusedIds = @($Refused) } | ConvertTo-Json -Depth 4
+            Set-Content -LiteralPath $File -Value ([string]$Json) -Encoding utf8
+            $Run = Invoke-RdaWrapperProcess -Tool $script:Tool -CaseHome $CaseHome -Scenario $File -Tenant $script:Tenant -Streams $Streams -ExtraArguments $ExtraArguments
+            [pscustomobject]@{
+                Exit   = $Run.ExitCode
+                Ended  = $Run.Ended
+                Text   = $Run.Text
+                Why    = ([string[]]$Run.Text -join "`n") + "`n" + $Run.Error
+                Asked  = @(Get-ChildItem -LiteralPath $CaseHome -Filter 'marketplace-asked-*.txt' -File | ForEach-Object { (Get-Content -LiteralPath $_.FullName -Raw).Trim() } | Sort-Object)
+                Called = @(if (Test-Path -LiteralPath (Join-Path $CaseHome 'called.txt')) { Get-Content -LiteralPath (Join-Path $CaseHome 'called.txt') })
+            }
+        }
+    }
+
+    It 'warns once at the start, collects every subscription and ends with exit code 3: <Case>' -ForEach @(
+        @{ Case = 'one after another'; Streams = 1; Extra = @() }
+        @{ Case = 'two streams'; Streams = 2; Extra = @() }
+        @{ Case = 'with -Obfuscate, by name and id as the usage check names them'; Streams = 1; Extra = @('-Obfuscate') }
+    ) {
+        $Ids = @($script:SubList.Id)
+        $Run = Invoke-RightCase -Refused @($Ids[1], $Ids[3]) -Streams $Streams -ExtraArguments $Extra
+
+        $Run.Ended | Should -BeTrue -Because $Run.Why
+        $At = [array]::IndexOf($Run.Text, 'WARNING: Azure refused the Marketplace usage of 2 of 4 subscription(s) to this identity (HTTP 403):')
+        $At | Should -BeGreaterThan 0 -Because $Run.Why
+        $Run.Text[($At + 1)..($At + 4)] | Should -BeExactly @(@(('  - Sub b ({0}): AuthorizationFailed' -f $Ids[1]), ('  - Sub d ({0}): AuthorizationFailed' -f $Ids[3])) + $script:RightLines)
+        @($Run.Text | Where-Object { $_ -like 'WARNING: Azure refused the Marketplace usage*' }).Count | Should -Be 1 -Because $Run.Why
+        # The usage check names the same subscriptions, ahead of the warning.
+        $Check = @($Run.Text | Where-Object { $_ -like '*`[Pass`] Sub b - *' })
+        $Check.Count | Should -BeGreaterThan 0 -Because $Run.Why
+        [array]::LastIndexOf($Run.Text, $Check[-1]) | Should -BeLessThan $At
+        # One question per subscription, none from a stream or a subscription's own run.
+        $Run.Asked | Should -Be @($Ids | Sort-Object)
+        @($Run.Called | Sort-Object) | Should -Be @($Ids | Sort-Object)
+        $Run.Exit | Should -Be 3 -Because $Run.Why
+    }
+
+    It 'prints no such line and ends with exit code 0 when no subscription is refused' {
+        $Run = Invoke-RightCase
+
+        $Run.Asked | Should -Be @($script:SubList.Id | Sort-Object)
+        @($Run.Text | Where-Object { $_ -match 'Marketplace usage|marketplaces/read' }) | Should -BeNullOrEmpty
+        $Run.Exit | Should -Be 0 -Because $Run.Why
+    }
+
+    It 'does not ask with <Switch>' -ForEach @(
+        @{ Switch = '-SkipConsumption' }
+        @{ Switch = '-PreflightOnly' }
+    ) {
+        $Run = Invoke-RightCase -Refused @($script:SubList.Id) -ExtraArguments @($Switch)
+
+        $Run.Ended | Should -BeTrue -Because $Run.Why
+        $Run.Asked | Should -BeNullOrEmpty
+        @($Run.Text | Where-Object { $_ -match 'Marketplace usage of' }) | Should -BeNullOrEmpty
+    }
+}
