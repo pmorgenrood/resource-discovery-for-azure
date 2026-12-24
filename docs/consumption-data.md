@@ -61,8 +61,10 @@ RDA reads the region and model deployments only of a Foundry account
 `-ResourceGroup`, a Marketplace record is kept by the same test as a usage row: the
 resource group in its resource ID must be the one given.
 
-The file holds each usage once, as a Marketplace row or as the bare usage row (no
-category). How a record finds its bare row depends on its meter ID:
+The file holds no usage twice: each is there as a Marketplace row or as the bare
+usage row (no category). Usage that Azure lists only in a Marketplace record without a
+meter ID, with no usage row for it, is not in the file. How a record finds its bare row
+depends on its meter ID:
 
 - **A record with a meter ID** is written after the last usage page. While it writes
   the usage pages, RDA skips a bare usage row when such a record covers the same
@@ -71,7 +73,8 @@ category). How a record finds its bare row depends on its meter ID:
 - **A record without a meter ID** is written in place of the bare usage row with the
   same resource, day and quantity, with that row's meter ID, quantity and times. Each
   record and each bare row is used once. A record that finds no such row is not
-  written, and a bare row of another quantity stays. So usage of the last day can stay
+  written: its usage is in the file only when Azure sent a bare row of another quantity
+  for it, which stays. So usage of the last day can stay
   without a category: the file can hold only part of that day, while the record has the
   whole day. The bare rows stay too when two records of the same resource, day and
   quantity name different plans, as nothing tells which row is whose.
@@ -87,6 +90,10 @@ The log says how many records were read and written, and why the others were not
 Marketplace records found: 16...
 Marketplace usage of <subscription>: 16 record(s) read, 12 written, 4 not written: 4 monthly plan charge(s), 0 with no matching usage row.
 ```
+
+A record of the last day with no matching usage row is normal. For a record of an earlier
+day, the line says whether Azure sent no usage row for it (that usage is not in the
+file) or sent rows that can't be matched to it (they stay as they came).
 
 A pull can stop before its last page: a usage page that still fails after its
 retries, a page that can't be written to the file, the page limit, a next-page marker

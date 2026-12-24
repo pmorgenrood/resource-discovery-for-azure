@@ -3232,7 +3232,7 @@ function ExecuteInventoryProcessing()
                         $UsageQuantity = $UsageDataExport[$Item].Quantity
                         $IsNegative = ($UsageQuantity -is [ValueType] -and $UsageQuantity -lt 0) -or ($UsageQuantity -is [string] -and $UsageQuantity.StartsWith('-'))
 
-                        if (($MarketplaceMatcher.UsageKeys.Count + $MarketplaceMatcher.WaitingRows.Count) -gt 0 -and [string]::IsNullOrEmpty($UsageDataExport[$Item].MeterCategory))
+                        if (($MarketplaceMatcher.UsageKeys.Count + $MarketplaceMatcher.WaitingGroups.Count) -gt 0 -and [string]::IsNullOrEmpty($UsageDataExport[$Item].MeterCategory))
                         {
                             $MarketplaceMatch = Select-MarketplaceMatch -Matcher $MarketplaceMatcher -ResourceId $UsageResource.resourceUri -MeterId $UsageDataExport[$Item].MeterId -Day (Get-ConsumptionUsageDay -Value $UsageDataExport[$Item].UsageStartTime) -Quantity $UsageDataExport[$Item].Quantity
                             if ($null -ne $MarketplaceMatch.Row)
@@ -3367,7 +3367,9 @@ function ExecuteInventoryProcessing()
                 $NegativeQuantityThisSub += @($MarketplaceLastRows | Where-Object { ($_.Quantity -is [ValueType] -and $_.Quantity -lt 0) -or ($_.Quantity -is [string] -and $_.Quantity.StartsWith('-')) }).Count
                 if ($MarketplaceRead['RecordsRead'] -gt 0)
                 {
-                    Write-Log -Message (Get-MarketplaceUsageSummary -Name $sub.Name -Read $MarketplaceRead['RecordsRead'] -Written ($MarketplaceWritten + $MarketplaceAfterPages) -PlanCharges $MarketplaceRead['PlanCharges']) -Severity 'Info'
+                    # The window ends at the start of the day after its last day.
+                    $MarketplaceUnmatched = Get-MarketplaceUnmatchedCount -Matcher $MarketplaceMatcher -Waiting $MarketplaceRead['Waiting'] -Rows $MarketplaceRows -Written $MarketplaceLastRows -LastDay $ReportedEndTime.AddDays(-1).ToString('yyyy-MM-dd', $InvariantCulture)
+                    Write-Log -Message (Get-MarketplaceUsageSummary -Name $sub.Name -Read $MarketplaceRead['RecordsRead'] -Written ($MarketplaceWritten + $MarketplaceAfterPages) -PlanCharges $MarketplaceRead['PlanCharges'] -Unmatched $MarketplaceUnmatched) -Severity 'Info'
                 }
             }
             catch

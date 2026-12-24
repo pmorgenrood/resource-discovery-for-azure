@@ -1741,6 +1741,7 @@ function Get-MarketplaceAmountText
 #   MeteredRows    in those groups, the rows with a meter id by key and amount
 #   KeptKeys       in those groups, the usage keys that have both a bare row and a row
 #                  with a meter id: their usage is what the bare rows hold
+#   BareGroups     those groups that have a bare row that stays in the file
 function New-MarketplaceMatcher
 {
     param([object[]] $Rows, [object[]] $Waiting)
@@ -1751,6 +1752,7 @@ function New-MarketplaceMatcher
         WaitingGroups = [System.Collections.Generic.HashSet[string]]::new()
         MeteredRows   = @{}
         KeptKeys      = [System.Collections.Generic.HashSet[string]]::new()
+        BareGroups    = [System.Collections.Generic.HashSet[string]]::new()
     }
 
     foreach ($Row in $Waiting)
@@ -1817,6 +1819,7 @@ function Select-MarketplaceMatch
     {
         return [pscustomobject]@{ Keep = $false; Row = $Waiting.Dequeue() }
     }
+    $null = $Matcher.BareGroups.Add($Group)
     return [pscustomobject]@{ Keep = $true; Row = $null }
 }
 
@@ -1869,12 +1872,44 @@ function Get-MarketplaceRowsToWrite
         })
 }
 
+# The records that found no usage row, once the usage pages are read, by what is true
+# of them: the waiting rows still without a meter id and the rows of $Rows that are
+# not in $Written (Get-MarketplaceRowsToWrite, in the order of $Rows).
+#   LastDay   of $LastDay (yyyy-MM-dd), the last day of the window
+#   NoRow     of an earlier day, with no bare usage row of their resource and day left:
+#             Azure sent none for them
+#   OtherRow  of an earlier day, with a bare row of their resource and day that stays
+# One that names no resource or no day is in none of the three.
+function Get-MarketplaceUnmatchedCount
+{
+    param([Parameter(Mandatory)] [hashtable] $Matcher, [object[]] $Waiting, [object[]] $Rows, [object[]] $Written, [string] $LastDay)
+
+    $Unmatched = [System.Collections.Generic.List[object]]::new()
+    foreach ($Row in $Waiting) { if ([string]::IsNullOrEmpty($Row.MeterId)) { $Unmatched.Add($Row) } }
+    $Next = 0
+    foreach ($Row in $Rows)
+    {
+        if ($Next -lt @($Written).Count -and [object]::ReferenceEquals($Row, $Written[$Next])) { $Next++ } else { $Unmatched.Add($Row) }
+    }
+
+    $Count = @{ LastDay = 0; NoRow = 0; OtherRow = 0 }
+    foreach ($Row in $Unmatched)
+    {
+        if ([string]::IsNullOrEmpty($Row.RawResourceId) -or [string]::IsNullOrEmpty($Row.UsageDay)) { continue }
+        if ($Row.UsageDay -ceq $LastDay) { $Count.LastDay++ }
+        elseif ($Matcher.BareGroups.Contains((Get-MarketplaceUsageKey -ResourceId $Row.RawResourceId -Day $Row.UsageDay))) { $Count.OtherRow++ }
+        else { $Count.NoRow++ }
+    }
+    return $Count
+}
+
 # The line on what became of the $Read Marketplace records of $Name: how many were
-# written and why the others were not. With -Stopped, how many were written when the
+# written and why the others were not, with $Unmatched (Get-MarketplaceUnmatchedCount)
+# for those with no matching usage row. With -Stopped, how many were written when the
 # usage pull stopped.
 function Get-MarketplaceUsageSummary
 {
-    param([string] $Name, [int] $Read, [int] $Written, [int] $PlanCharges, [switch] $Stopped)
+    param([string] $Name, [int] $Read, [int] $Written, [int] $PlanCharges, [hashtable] $Unmatched = @{}, [switch] $Stopped)
 
     $Text = 'Marketplace usage of {0}: {1} record(s) read, {2} written' -f $Name, $Read, $Written
     if ($Stopped.IsPresent) { return ($Text + ' before the usage pull stopped.') }
@@ -1882,7 +1917,11 @@ function Get-MarketplaceUsageSummary
     if ($NotWritten -le 0) { return ($Text + '.') }
     $NoMatch = $NotWritten - $PlanCharges
     $Text += ', {0} not written: {1} monthly plan charge(s), {2} with no matching usage row.' -f $NotWritten, $PlanCharges, $NoMatch
-    if ($NoMatch -gt 0) { $Text += ' This is normal on the last day, when the usage rows can hold only part of the day: a usage row Azure sent for such a record stays in the file as it came.' }
+    if ($NoMatch -le 0) { return $Text }
+    if ($Unmatched.LastDay -eq $NoMatch) { return ($Text + ' This is normal on the last day, when the usage rows can hold only part of the day: a usage row Azure sent for such a record stays in the file as it came.') }
+    if ($Unmatched.LastDay -gt 0) { $Text += ' {0} of the last day: this is normal, as the usage rows can hold only part of that day, and a usage row Azure sent for such a record stays in the file as it came.' -f $Unmatched.LastDay }
+    if ($Unmatched.NoRow -gt 0) { $Text += ' {0} of an earlier day for which Azure sent no usage row, so that usage is not in the file.' -f $Unmatched.NoRow }
+    if ($Unmatched.OtherRow -gt 0) { $Text += ' {0} of an earlier day for which Azure sent usage rows of the same resource, but none that can be matched: those rows stay in the file as they came.' -f $Unmatched.OtherRow }
     return $Text
 }
 
