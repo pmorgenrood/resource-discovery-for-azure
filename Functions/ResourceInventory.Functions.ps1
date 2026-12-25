@@ -1818,6 +1818,7 @@ function Get-MarketplaceAmountText
 #   KeptKeys       in those groups, the usage keys that have both a bare row and a row
 #                  with a meter id: their usage is what the bare rows hold
 #   BareGroups     those groups that have a bare row that stays in the file
+#   LeftOutKeys    in the other groups, the usage keys that have a bare row that was left out
 function New-MarketplaceMatcher
 {
     param([object[]] $Rows, [object[]] $Waiting)
@@ -1829,6 +1830,7 @@ function New-MarketplaceMatcher
         MeteredRows   = @{}
         KeptKeys      = [System.Collections.Generic.HashSet[string]]::new()
         BareGroups    = [System.Collections.Generic.HashSet[string]]::new()
+        LeftOutKeys   = [System.Collections.Generic.HashSet[string]]::new()
     }
 
     foreach ($Row in $Waiting)
@@ -1879,7 +1881,11 @@ function Select-MarketplaceMatch
     $UsageKey = Get-MarketplaceUsageKey -ResourceId $ResourceId -MeterId $MeterId -Day $Day
     $Covered = $Matcher.UsageKeys.Contains($UsageKey)
     $Group = Get-MarketplaceUsageKey -ResourceId $ResourceId -Day $Day
-    if (-not $Matcher.WaitingGroups.Contains($Group)) { return [pscustomobject]@{ Keep = -not $Covered; Row = $null } }
+    if (-not $Matcher.WaitingGroups.Contains($Group))
+    {
+        if ($Covered) { $null = $Matcher.LeftOutKeys.Add($UsageKey) }
+        return [pscustomobject]@{ Keep = -not $Covered; Row = $null }
+    }
 
     # The usage of this key is what its bare rows hold, whatever becomes of this one.
     if ($Covered) { $null = $Matcher.KeptKeys.Add($UsageKey) }
@@ -1887,7 +1893,7 @@ function Select-MarketplaceMatch
     $Metered = $Matcher.MeteredRows['{0}|{1}' -f $UsageKey, $Amount]
     if ($null -ne $Metered -and $Metered.Count -gt 0)
     {
-        $null = $Metered.Dequeue()
+        $Metered.Dequeue() | Add-Member -MemberType NoteProperty -Name BareRowLeftOut -Value $true
         return [pscustomobject]@{ Keep = $false; Row = $null }
     }
     $Waiting = $Matcher.WaitingRows['{0}|{1}' -f $Group, $Amount]
@@ -1934,9 +1940,20 @@ function Complete-MarketplaceWaitingRow
 # The rows with a meter id to write after the last usage page: all of $Rows, except
 # one that found no bare row of its amount while the pages have another bare row of
 # its key (KeptKeys), as the file then holds the usage of that key without it.
+# With -Stopped, after a pull that stopped part-way: only the rows for which a bare row
+# was left out of the pages read, as the file holds that usage in no other form.
 function Get-MarketplaceRowsToWrite
 {
-    param([Parameter(Mandatory)] [hashtable] $Matcher, [object[]] $Rows)
+    param([Parameter(Mandatory)] [hashtable] $Matcher, [object[]] $Rows, [switch] $Stopped)
+
+    if ($Stopped.IsPresent)
+    {
+        return @(foreach ($Row in $Rows)
+            {
+                if ($null -ne $Row.PSObject.Properties['BareRowLeftOut'] -or
+                    $Matcher.LeftOutKeys.Contains((Get-MarketplaceUsageKey -ResourceId $Row.RawResourceId -MeterId $Row.MeterId -Day $Row.UsageDay))) { $Row }
+            })
+    }
 
     $Left = @($Matcher.MeteredRows.Values | ForEach-Object { $_ })
     return @(foreach ($Row in $Rows)

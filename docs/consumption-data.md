@@ -99,10 +99,9 @@ it (they stay as they came). A record that names no day or no resource is only c
 A pull can stop before its last page: a usage page that still fails after its
 retries, a page that can't be written to the file, the page limit, a next-page marker
 sent twice, a pull that Azure ended early (below), or an Azure context that is on
-another subscription when a page is due (the page is not asked for). The records with a
-meter ID are then not written, while the pages in
-the file already leave out the bare rows they cover: that usage is in the file in
-neither form. The usage of records without a meter ID is in the pages written, once.
+another subscription when a page is due (the page is not asked for). Of the records with
+a meter ID, RDA then writes those whose bare rows the pages in the file leave out, so no
+usage that was read is lost, and none is there twice.
 Such a pull reports the subscription's consumption INCOMPLETE, and the next run
 reads the subscription again whole (under `Run-AllSubscriptions.ps1`, up to its retry
 limit).

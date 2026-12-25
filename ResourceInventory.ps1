@@ -3072,6 +3072,9 @@ function ExecuteInventoryProcessing()
             $MarketplaceRows = @()
             $MarketplaceMatcher = $null
             $MarketplaceWritten = 0
+            # Whether the write of the Marketplace rows after the last page has begun: a
+            # failure of that write does not write them a second time.
+            $MarketplaceWriteBegun = $false
 
             try
             {
@@ -3379,6 +3382,7 @@ function ExecuteInventoryProcessing()
                 } while ($MorePages)
 
                 $MarketplaceLastRows = @(Get-MarketplaceRowsToWrite -Matcher $MarketplaceMatcher -Rows $MarketplaceRows)
+                $MarketplaceWriteBegun = $true
                 $MarketplaceAfterPages = Export-MarketplaceConsumption -Rows $MarketplaceLastRows
                 $ConsumptionRecordsThisSub += $MarketplaceAfterPages
                 # The same test as for a row of the usage pages, above.
@@ -3393,7 +3397,25 @@ function ExecuteInventoryProcessing()
             catch
             {
                 $ConsumptionFailedThisSub = $true
-                $StopReason = Hide-RdaProxySignIn -Text $_.Exception.Message
+                $StopError = $_
+                $StopReason = Hide-RdaProxySignIn -Text $StopError.Exception.Message
+                # The pages written leave out the bare rows that Marketplace records with a
+                # meter id cover, so those records are written also after a stop.
+                if (-not $MarketplaceWriteBegun -and $null -ne $MarketplaceMatcher)
+                {
+                    try
+                    {
+                        $MarketplaceLastRows = @(Get-MarketplaceRowsToWrite -Matcher $MarketplaceMatcher -Rows $MarketplaceRows -Stopped)
+                        $MarketplaceAfterPages = Export-MarketplaceConsumption -Rows $MarketplaceLastRows
+                        $ConsumptionRecordsThisSub += $MarketplaceAfterPages
+                        $MarketplaceWritten += $MarketplaceAfterPages
+                        $NegativeQuantityThisSub += @($MarketplaceLastRows | Where-Object { ($_.Quantity -is [ValueType] -and $_.Quantity -lt 0) -or ($_.Quantity -is [string] -and $_.Quantity.StartsWith('-')) }).Count
+                    }
+                    catch
+                    {
+                        Write-Log -Message ("Consumption for {0}: the Marketplace rows of the usage pages read could not be written: {1}" -f $sub.Name, $_.Exception.Message) -Severity 'Warning'
+                    }
+                }
                 # The check and $CutAdvice are named only when the check failed or found a
                 # cut; a failure after a check that found the pull complete is named as it is.
                 $CheckFailed = $null -ne $CheckFrom -and -not $CheckDone
@@ -3403,7 +3425,7 @@ function ExecuteInventoryProcessing()
                 }
                 $ConsumptionFailureMessage = ("{0} (stopped at consumption page {1}, after {2} record(s); this subscription's consumption is INCOMPLETE)" -f $StopReason, $ConsumptionPageIndex, $ConsumptionRecordsThisSub)
                 if ($CheckFailed) { $ConsumptionFailureMessage += ' ' + $CutAdvice }
-                $ConsumptionFailureFacts = (Get-RdaErrorFacts $_)
+                $ConsumptionFailureFacts = (Get-RdaErrorFacts $StopError)
                 Write-Log -Message ("Consumption query failed for {0}: {1}" -f $sub.Name, $ConsumptionFailureMessage) -Severity 'Warning'
                 if ($MarketplaceRead['RecordsRead'] -gt 0)
                 {

@@ -954,6 +954,51 @@ Describe 'Marketplace usage read: records without a meter id' {
         Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Message -ceq 'Marketplace usage of Alpha: 2 record(s) read, 1 written before the usage pull stopped.' }
     }
 
+    It 'writes the record whose bare row was left out before the pull stopped, once: <Case>' -ForEach @(
+        @{ Case = 'a day of records with a meter id only'; Others = @(); First = @(12.5, 3); File = 'SaaS 12.5'; Written = 1; Negative = 0 }
+        @{ Case = 'a day with both kinds of record'; Others = @('7'); First = @(12.5, 3); File = 'bare 3, SaaS 12.5'; Written = 1; Negative = 0 }
+        @{ Case = 'a refund'; Others = @(); First = @(-2.5); Amount = '-2.5'; File = 'SaaS -2.5'; Written = 1; Negative = 1 }
+        @{ Case = 'no bare row read yet'; Others = @(); First = @(); File = 'Virtual Machines 1'; Written = 0; Negative = 0 }
+    ) {
+        $script:Records = @((New-RecordJson $script:AccountId).Replace('12.5', $(if ($Amount) { $Amount } else { '12.5' }))) + @($Others | ForEach-Object { New-NoMeterRecordJson $_ })
+        $script:First = @($First | ForEach-Object { New-UsageRow $_ })
+        if ($script:First.Count -eq 0) { $script:First = @(New-UsageRow 1 'Virtual Machines') }
+        Mock Get-UsageAggregates {
+            if ($ContinuationToken) { throw (New-TestStatusHttpException -Message 'stand-in: usage refused' -Status Forbidden) }
+            [pscustomobject]@{ UsageAggregations = $script:First; ContinuationToken = 'marker-1' }
+        }
+
+        GetResorceConsumption
+
+        Get-FileRows | Should -BeExactly $File
+        $Entries = Get-FailedEntries
+        $Entries.Count | Should -Be 1
+        $Entries[0].Complete | Should -BeFalse
+        $Count = @($File -split ', ').Count
+        $Entries[0].RecordsCollected | Should -Be $Count
+        $Entries[0].Message | Should -BeLike "stand-in: usage refused (stopped at consumption page 2, after $Count record(s); this subscription's consumption is INCOMPLETE)"
+        $script:Summary = 'Marketplace usage of Alpha: {0} record(s) read, {1} written before the usage pull stopped.' -f $script:Records.Count, $Written
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Message -ceq $script:Summary }
+        Should -Invoke Write-Log -Times $Negative -Exactly -ParameterFilter { $Message -like 'Consumption for Alpha: 1 written row(s) have a negative Quantity*' }
+    }
+
+    It 'keeps the reason of the stop when the records cannot be written after it' {
+        $script:Records = @(New-RecordJson $script:AccountId)
+        Mock Get-UsageAggregates {
+            if ($ContinuationToken) { throw (New-TestStatusHttpException -Message 'stand-in: usage refused' -Status Forbidden) }
+            [pscustomobject]@{ UsageAggregations = @((New-UsageRow 12.5), (New-UsageRow 1 'Virtual Machines')); ContinuationToken = 'marker-1' }
+        }
+        Mock Export-MarketplaceConsumption { throw 'stand-in: disk full' }
+
+        GetResorceConsumption
+
+        Get-FileRows | Should -BeExactly 'Virtual Machines 1'
+        $Entries = Get-FailedEntries
+        $Entries[0].Message | Should -BeLike 'stand-in: usage refused (stopped at consumption page 2, after 1 record(s); *'
+        $Entries[0].Facts | Should -BeExactly 'exception=System.Net.Http.HttpRequestException status=403'
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Warning' -and $Message -ceq 'Consumption for Alpha: the Marketplace rows of the usage pages read could not be written: stand-in: disk full' }
+    }
+
     It 'counts nothing of a page that could not be written' {
         $script:Pages = @(, @(New-UsageRow 12.5))
         Mock Export-Csv { throw 'stand-in: disk full' }
