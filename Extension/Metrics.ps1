@@ -530,7 +530,7 @@ if ($Task -eq 'Processing' -or $Task -eq 'Estimate')
             # The SKU fields of the row. Each is read only when the row has it, so
             # that a caller's Set-StrictMode allows a row without it (the row of a
             # database in an elastic pool can have an SKU and no
-            # properties.currentSku; a stand-in row of the request estimate has no SKU).
+            # properties.currentSku).
             $Sku = if ($null -ne $sqlDb.PSObject.Properties['sku']) { $sqlDb.sku } else { $null }
             $SkuTier = if ($null -ne $Sku -and $null -ne $Sku.PSObject.Properties['tier']) { [string]$Sku.tier } else { '' }
             $SkuName = if ($null -ne $Sku -and $null -ne $Sku.PSObject.Properties['name']) { [string]$Sku.name } else { '' }
