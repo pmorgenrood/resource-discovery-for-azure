@@ -316,3 +316,99 @@ Describe 'Reveal with the dictionary of another run' {
         @((Get-OuterZipContent -Path $Out).Keys) | Should -Be @('ResourcesReport_Test.zip')
     }
 }
+
+Describe 'Reveal of two folders whose reports have one zip name' {
+    It 'writes both, counts both, and -Resume finds both done' {
+        $Root = Join-Path $TestDrive 'one_name'
+        foreach ($Word in 'first', 'second', 'third') { Write-ReportFolder -Folder (Join-Path $Root ("sub-$Word")) -Word $Word }
+        $Out = Join-Path $TestDrive 'one_name.zip'
+        $Staging = Join-Path $TestDrive 'one_name_staging'
+        $R = Invoke-RevealChild @('-InventoryRoot', $Root, '-All', '-ParallelStreams', '3', '-StagingDirectory', $Staging, '-OutputZip', $Out)
+        $R.ExitCode | Should -Be 0 -Because $R.Output
+        $R.Output | Should -Match 'Revealed successfully            : 3\r?\n'
+        $R.Output | Should -Match 'Consolidated 3 revealed report\(s\)'
+        $Got = Get-OuterZipContent -Path $Out
+        @($Got.Keys).Count | Should -Be 3
+        $Groups = @($Got.Values | ForEach-Object { [regex]::Match($_['Inventory_Test.json'], 'rg-(first|second|third)').Value } | Sort-Object)
+        $Groups | Should -Be @('rg-first', 'rg-second', 'rg-third')
+
+        $Again = Invoke-RevealChild @('-InventoryRoot', $Root, '-All', '-Resume', '-StagingDirectory', $Staging, '-OutputZip', $Out)
+        $Again.ExitCode | Should -Be 0 -Because $Again.Output
+        $Again.Output | Should -Match 'already revealed-resume\): 3\r?\n'
+        @((Get-OuterZipContent -Path $Out).Keys).Count | Should -Be 3
+    }
+
+    It 'takes the second report as not done when it failed, and -Resume reveals it' {
+        $Root = Join-Path $TestDrive 'one_name_fail'
+        foreach ($Word in 'first', 'second') { Write-ReportFolder -Folder (Join-Path $Root ("sub-$Word")) -Word $Word }
+        $Dict = Join-Path $Root 'sub-second/ObfuscationDictionary_ResourcesReport_Test.json'
+        Set-Content -LiteralPath $Dict -Value '{ not json' -Encoding utf8
+        $Out = Join-Path $TestDrive 'one_name_fail.zip'
+        $Staging = Join-Path $TestDrive 'one_name_fail_staging'
+        $R = Invoke-RevealChild @('-InventoryRoot', $Root, '-All', '-StagingDirectory', $Staging, '-OutputZip', $Out)
+        $R.ExitCode | Should -Be 4 -Because $R.Output
+        $R.Output | Should -Match 'FAIL: sub-second - '
+        Write-RevealDictionary -Path $Dict -Word 'second'
+        $Again = Invoke-RevealChild @('-InventoryRoot', $Root, '-All', '-Resume', '-StagingDirectory', $Staging, '-OutputZip', $Out)
+        $Again.ExitCode | Should -Be 0 -Because $Again.Output
+        $Again.Output | Should -Match 'already revealed-resume\): 1\r?\n'
+        $Again.Output | Should -Match 'Revealed successfully            : 1\r?\n'
+        $Groups = @((Get-OuterZipContent -Path $Out).Values | ForEach-Object { [regex]::Match($_['Inventory_Test.json'], 'rg-(first|second)').Value } | Sort-Object)
+        $Groups | Should -Be @('rg-first', 'rg-second')
+    }
+
+    It 'keeps apart a report whose own name is that of another copy, in a folder <Where>' -ForEach @(
+        @{ Where = 'after the two'; Third = 'sub-z' }
+        @{ Where = 'before the two'; Third = 'sub-a' }
+    ) {
+        $Root = Join-Path $TestDrive ('one_name_' + $Third)
+        foreach ($Word in 'first', 'second') { Write-ReportFolder -Folder (Join-Path $Root ("sub-$Word")) -Word $Word }
+        Write-ReportFolder -Folder (Join-Path $Root $Third) -Word 'third' -ZipName 'sub-second_ResourcesReport_Test.zip'
+        $Out = Join-Path $TestDrive ('one_name_' + $Third + '.zip')
+        $R = Invoke-RevealChild @('-InventoryRoot', $Root, '-All', '-OutputZip', $Out)
+        $R.ExitCode | Should -Be 0 -Because $R.Output
+        $Groups = @((Get-OuterZipContent -Path $Out).Values | ForEach-Object { [regex]::Match($_['Inventory_Test.json'], 'rg-(first|second|third)').Value } | Sort-Object)
+        $Groups | Should -Be @('rg-first', 'rg-second', 'rg-third')
+    }
+
+    It 'gives a report its own name beside the staging folder of an earlier reveal, and -Resume finds it done when that folder is gone' {
+        $Root = Join-Path $TestDrive 'older_staging'
+        # A folder that comes after RevealedStaging_ in the list.
+        Write-ReportFolder -Folder (Join-Path $Root 'zone-west') -Word 'first'
+        $Older = Join-Path $Root 'RevealedStaging_2026-11-21_12-00-00'
+        $Newer = Join-Path $Root 'RevealedStaging_2026-11-21_13-00-00'
+        $Out = Join-Path $TestDrive 'older_staging.zip'
+        $Runs = foreach ($Staging in $Older, $Newer)
+        {
+            $R = Invoke-RevealChild @('-InventoryRoot', $Root, '-All', '-StagingDirectory', $Staging, '-OutputZip', $Out)
+            $R.ExitCode | Should -Be 0 -Because $R.Output
+            [pscustomobject]@{ Output = $R.Output; Names = @((Get-OuterZipContent -Path $Out).Keys) }
+        }
+        Remove-Item -LiteralPath $Older -Recurse -Force
+        $R = Invoke-RevealChild @('-InventoryRoot', $Root, '-All', '-Resume', '-OutputZip', $Out)
+        $R.ExitCode | Should -Be 0 -Because $R.Output
+        @((Get-OuterZipContent -Path $Out).Keys) | Should -Be @('ResourcesReport_Test.zip')
+        $R.Output | Should -Match 'already revealed-resume\): 1\r?\n'
+        foreach ($Run in $Runs)
+        {
+            $Run.Names | Should -Be @('ResourcesReport_Test.zip')
+            $Run.Output | Should -Not -Match 'SKIP:'
+        }
+    }
+
+    It 'keeps the name of each copy when the first folder gets its dictionary only before -Resume' {
+        $Root = Join-Path $TestDrive 'one_name_late'
+        foreach ($Word in 'first', 'second') { Write-ReportFolder -Folder (Join-Path $Root ("sub-$Word")) -Word $Word }
+        $Late = Join-Path $Root 'sub-first/ObfuscationDictionary_ResourcesReport_Test.json'
+        Remove-Item -LiteralPath $Late -Force
+        $Out = Join-Path $TestDrive 'one_name_late.zip'
+        $Staging = Join-Path $TestDrive 'one_name_late_staging'
+        $null = Invoke-RevealChild @('-InventoryRoot', $Root, '-All', '-StagingDirectory', $Staging, '-OutputZip', $Out)
+        @((Get-OuterZipContent -Path $Out).Keys).Count | Should -Be 1
+        Write-RevealDictionary -Path $Late -Word 'first'
+        $R = Invoke-RevealChild @('-InventoryRoot', $Root, '-All', '-Resume', '-StagingDirectory', $Staging, '-OutputZip', $Out)
+        $R.ExitCode | Should -Be 0 -Because $R.Output
+        $Groups = @((Get-OuterZipContent -Path $Out).Values | ForEach-Object { [regex]::Match($_['Inventory_Test.json'], 'rg-(first|second)').Value } | Sort-Object)
+        $Groups | Should -Be @('rg-first', 'rg-second')
+    }
+}

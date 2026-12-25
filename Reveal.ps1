@@ -290,8 +290,10 @@ Write-Host ("Staging        : {0}" -f $StagingDirectory) -ForegroundColor Cyan
 Write-Host ("Output zip     : {0}" -f $OutputZip) -ForegroundColor Cyan
 Write-Host ""
 
+# A staging folder of an earlier reveal (RevealedStaging_*) holds revealed copies under the names of
+# the reports, and is no report folder: read here, it would take the name of a report's copy.
 $Folders = @(Get-ChildItem -LiteralPath $InventoryRoot -Directory -ErrorAction SilentlyContinue |
-        Where-Object { $_.FullName -ne $StagingDirectory })
+        Where-Object { $_.FullName -ne $StagingDirectory -and $_.Name -notlike 'RevealedStaging_*' })
 
 $PairedCount = 0
 $RevealedCount = 0
@@ -313,6 +315,8 @@ $RevealTimeoutSeconds = [int][math]::Ceiling($FolderTimeoutMinutes * 60)
 # -Resume -> skip). Everything that needs the reveal engine becomes a queued
 # work item, drained by the bounded pool below.
 $Queue = [System.Collections.Generic.Queue[object]]::new()
+# The names given out in staging. The files are written later, so a look at the folder does not show them.
+$GivenNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($Folder in $Folders)
 {
     $Dicts = @(Get-ChildItem -LiteralPath $Folder.FullName -Filter 'ObfuscationDictionary_*.json' -File -ErrorAction SilentlyContinue | Sort-Object Name)
@@ -325,6 +329,18 @@ foreach ($Folder in $Folders)
     $Zips = @(Get-ChildItem -LiteralPath $Folder.FullName -Filter '*.zip' -File -ErrorAction SilentlyContinue |
             Where-Object { $_.Name -notlike '*_revealed.zip' -and ($_.Name -like 'ResourcesReport_*' -or $DictNames -contains ('ObfuscationDictionary_' + [System.IO.Path]::GetFileNameWithoutExtension($_.Name) + '.json')) } |
             Sort-Object Name)
+
+    # The name of each revealed copy. A report that is skipped below has one too: so each report
+    # has the same name under a later -Resume, when its dictionary is there.
+    $OutNames = @{}
+    foreach ($Zip in $Zips)
+    {
+        $OutNames[$Zip.Name] = $Zip.Name
+        for ($Copy = 1; -not $GivenNames.Add($OutNames[$Zip.Name]); $Copy++)
+        {
+            $OutNames[$Zip.Name] = $Folder.Name + '_' + $(if ($Copy -gt 1) { "${Copy}_" }) + $Zip.Name
+        }
+    }
 
     if ($Dicts.Count -eq 0 -or $Zips.Count -eq 0)
     {
@@ -357,8 +373,9 @@ foreach ($Folder in $Folders)
 
         # Write the revealed copy straight into staging under the ORIGINAL zip name
         # so each report in the consolidated outer zip has the name the
-        # multi-subscription run gave it.
-        $OutPath = Join-Path $StagingDirectory $Zip.Name
+        # multi-subscription run gave it. A second report of that name (a copied folder) gets
+        # its folder's name in front.
+        $OutPath = Join-Path $StagingDirectory $OutNames[$Zip.Name]
 
         if ($Resume -and (Test-Path -LiteralPath $OutPath))
         {
@@ -371,9 +388,16 @@ foreach ($Folder in $Folders)
 
         if (Test-Path -LiteralPath $OutPath)
         {
-            # Defensive: per-run stamps are unique so this is not expected, but never
-            # silently overwrite one subscription's output with another's.
-            $OutPath = Join-Path $StagingDirectory ($Folder.Name + '_' + $Zip.Name)
+            # A -StagingDirectory that holds zips of an earlier run: never silently
+            # overwrite one subscription's output with another's.
+            $Copy = 0
+            do
+            {
+                $Copy++
+                $OutName = $Folder.Name + '_' + $(if ($Copy -gt 1) { "${Copy}_" }) + $Zip.Name
+                $OutPath = Join-Path $StagingDirectory $OutName
+            }
+            while ((Test-Path -LiteralPath $OutPath) -or -not $GivenNames.Add($OutName))
         }
 
         $Queue.Enqueue([pscustomobject]@{ Folder = $Label; Zip = $Zip.FullName; Dict = $Dict.FullName; OutPath = $OutPath })
