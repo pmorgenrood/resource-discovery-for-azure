@@ -20,8 +20,8 @@ BeforeAll {
 
     function Invoke-Collector
     {
-        param($Records)
-        return , @(& (Join-Path $script:Root 'Services/Data/SQLMI.ps1') -Sub $script:Subs -Resources @($Records) -Task 'Processing' -ResourceIdDictionary $null)
+        param($Records, $Dictionary = $null)
+        return , @(& (Join-Path $script:Root 'Services/Data/SQLMI.ps1') -Sub $script:Subs -Resources @($Records) -Task 'Processing' -ResourceIdDictionary $Dictionary)
     }
 
     # -Backup maps a backup field name to its value; a field not named is absent.
@@ -87,6 +87,31 @@ Describe 'SQL managed instance StorageAccountType' {
         $Row.LicenseType | Should -BeExactly 'LicenseIncluded'
         $Row.ManagedInstanceCreateMode | Should -BeExactly 'Default'
         $Row.Databases | Should -Be '0'
-        @($Row.Keys).Count | Should -Be 18
+        @($Row.Keys).Count | Should -Be 20
+    }
+}
+
+Describe 'SQL managed instance tier and storage size' {
+    It 'writes them under Tier and StorageSizeInGB too, <Case>' -ForEach @(
+        @{ Case = 'plain'; Dictionary = $null }
+        @{ Case = 'masked'; Dictionary = @{ '/subscriptions/x' = 'prod-11111111-1111-1111-1111-111111111111' } }
+    ) {
+        $Row = (Invoke-Collector @(New-Instance) -Dictionary $Dictionary)[0]
+        $Row.Tier | Should -BeExactly 'GeneralPurpose'
+        $Row.Tier | Should -BeExactly $Row.SkuTier
+        $Row.StorageSizeInGB | Should -Be 256
+        $Row.StorageSizeInGB | Should -Be $Row.StorageGB
+        $Row.StorageSizeInGB.GetType() | Should -Be $Row.StorageGB.GetType()
+    }
+
+    It 'writes them empty when Azure gives neither' {
+        $Record = New-Instance
+        $Record.sku = $null
+        $Record.PROPERTIES.PSObject.Properties.Remove('storageSizeInGB')
+        $Row = (Invoke-Collector @($Record))[0]
+        $Row.ContainsKey('Tier') | Should -BeTrue
+        $Row.Tier | Should -BeNullOrEmpty
+        $Row.ContainsKey('StorageSizeInGB') | Should -BeTrue
+        $Row.StorageSizeInGB | Should -BeNullOrEmpty
     }
 }

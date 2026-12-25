@@ -45,8 +45,8 @@ BeforeAll {
     $script:RgPath = "/subscriptions/$($script:DocGuid)/resourceGroups/rg-sqlmi/providers"
 
     $script:ExpectedKeys = @(
-        'ID', 'Subscription', 'ResourceGroup', 'Name', 'Location', 'SkuName', 'SkuCapacity', 'SkuTier', 'SkuFamily',
-        'InstancePoolName', 'vCores', 'StorageGB', 'StorageAccountType', 'LicenseType', 'State',
+        'ID', 'Subscription', 'ResourceGroup', 'Name', 'Location', 'SkuName', 'SkuCapacity', 'SkuTier', 'Tier', 'SkuFamily',
+        'InstancePoolName', 'vCores', 'StorageGB', 'StorageSizeInGB', 'StorageAccountType', 'LicenseType', 'State',
         'ManagedInstanceCreateMode', 'ZoneRedundant', 'Databases'
     ) | Sort-Object
 
