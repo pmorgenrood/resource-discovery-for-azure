@@ -21,15 +21,19 @@
 #   - the wait for lost batch requests is given the batch endpoint of a region
 #     that answered earlier in the run, and none for a region that never did or
 #     once a batch endpoint stayed silent for a whole wait;
-#   - a proxy that asks for a sign-in (HTTP 407) is waited for, as no answer
-#     of Azure.
+#   - a proxy that asks for a sign-in (HTTP 407) is waited for on both paths, as
+#     no answer of Azure, whatever its address holds: a user, a host or a port
+#     with 429 or a word of throttling in it.
 #
 # The requests run inside ForEach-Object -Parallel and Start-ThreadJob
 # runspaces, which Pester mocks do not reach: Get-AzMetric is a stand-in module
 # first on PSModulePath, and the batch endpoint is a local HttpListener, as in
 # Tests/MetricsGrouping.Tests.ps1 and Tests/MetricsBatch.Tests.ps1. While the
 # file named by RDA_TEST_NET_DOWN exists, the stand-in throws a DNS failure, and
-# the batch endpoint is not running, so its port refuses the connection.
+# the batch endpoint is not running, so its port refuses the connection. With
+# RDA_TEST_NET_TEXT set, the stand-in throws that text as the HTTP client's error,
+# and only once with RDA_TEST_NET_ONCE set, so a wrong retry ends soon. With
+# RDA_TEST_NET_THROTTLE set, it throws a 429 of Azure with that Retry-After.
 # The proxy of the batch path is a listener on 127.0.0.1 that answers 407. The
 # wait runs on the main thread, so it is a Pester mock: "Azure answers again"
 # removes the file and starts the endpoint.
@@ -56,6 +60,14 @@ function Get-AzMetric
     param([string]$ResourceId, [string[]]$MetricName, [datetime]$StartTime, [datetime]$EndTime, [timespan]$TimeGrain, [string]$AggregationType, $DefaultProfile)
     $Down = Test-Path -LiteralPath $env:RDA_TEST_NET_DOWN
     [ordered]@{ ResourceId = $ResourceId; MetricName = @($MetricName); Down = $Down } | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $env:RDA_TEST_METRIC_CALL_DIR ([guid]::NewGuid().ToString() + '.json')) -Encoding utf8
+    if ($Down -and $env:RDA_TEST_NET_ONCE) { Remove-Item -LiteralPath $env:RDA_TEST_NET_DOWN }
+    if ($Down -and $env:RDA_TEST_NET_THROTTLE)
+    {
+        $Busy = [System.Exception]::new("Operation returned an invalid status code 'TooManyRequests'")
+        $Busy | Add-Member -NotePropertyName Response -NotePropertyValue ([PSCustomObject]@{ StatusCode = [System.Net.HttpStatusCode]::TooManyRequests; Headers = @{ 'Retry-After' = $env:RDA_TEST_NET_THROTTLE } })
+        throw $Busy
+    }
+    if ($Down -and $env:RDA_TEST_NET_TEXT) { throw [System.Net.Http.HttpRequestException]::new($env:RDA_TEST_NET_TEXT) }
     if ($Down) { throw [System.Net.Http.HttpRequestException]::new('No such host is known. (management.azure.com:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound)) }
     foreach ($Name in @($MetricName))
     {
@@ -192,7 +204,7 @@ AfterAll {
     Remove-Variable -Name RdaTestListener, RdaTestListenerPort, RdaTestListenerDir -Scope Global -ErrorAction SilentlyContinue
     $env:PSModulePath = $script:OriginalModulePath
     $Global:DebugLogFile = $script:OriginalDebugLogFile
-    Remove-Item -Path 'Env:RDA_TEST_METRIC_CALL_DIR', 'Env:RDA_TEST_NET_DOWN' -ErrorAction SilentlyContinue
+    Remove-Item -Path 'Env:RDA_TEST_METRIC_CALL_DIR', 'Env:RDA_TEST_NET_DOWN', 'Env:RDA_TEST_NET_TEXT', 'Env:RDA_TEST_NET_ONCE', 'Env:RDA_TEST_NET_THROTTLE' -ErrorAction SilentlyContinue
     $Global:RdaNetworkDown = $false
 }
 
@@ -204,6 +216,9 @@ Describe 'A metric request the network did not carry' {
 
     AfterEach {
         Remove-Item -LiteralPath $script:DownFile, (Join-Path $script:ListenerDir 'refuse') -ErrorAction SilentlyContinue
+        $env:RDA_TEST_NET_TEXT = $null
+        $env:RDA_TEST_NET_ONCE = $null
+        $env:RDA_TEST_NET_THROTTLE = $null
         Stop-RdaTestListener
     }
 
@@ -218,6 +233,37 @@ Describe 'A metric request the network did not carry' {
         @($Run.Calls | Where-Object { -not $_.Down }) | Should -HaveCount 1
         $Run.Records | Should -HaveCount 4
         @($Run.Records | Where-Object { $_.MetricError }) | Should -HaveCount 0
+        $Run.FailedSubs | Should -HaveCount 0
+    }
+
+    It 'waits so for a proxy that asks for a sign-in, whatever its address holds: <Name>' -ForEach @(
+        @{ Name = 'a user with 429 in it'; Address = 'http://svc429:made-pass@proxy.example.test:8080/' }
+        @{ Name = 'a port with 429 in it'; Address = 'http://proxy.example.test:4290/' }
+        @{ Name = 'a host named for throttling'; Address = 'http://throttle.example.test:8080/' }
+        @{ Name = 'a user named as the error of a bad request'; Address = 'http://badrequest:made-pass@proxy.example.test:8080/' }
+    ) {
+        $env:RDA_TEST_NET_TEXT = "The proxy tunnel request to proxy '{0}' failed with status code '407'." -f $Address
+        $env:RDA_TEST_NET_ONCE = '1'
+        Mock Wait-RdaNetworkRecovery { $true }
+        $Run = Invoke-MetricsRun -RunName ('per-resource-proxy-' + [guid]::NewGuid().ToString('N'))
+        Should -Invoke Wait-RdaNetworkRecovery -Times 1 -Exactly -Because $Run.DebugText
+        @($Run.Calls | Where-Object { $_.Down }) | Should -HaveCount 1
+        @($Run.Calls | Where-Object { -not $_.Down }) | Should -HaveCount 1
+        @($Run.Records | Where-Object { -not $_.MetricError }) | Should -HaveCount 4
+        $Run.FailedSubs | Should -HaveCount 0
+    }
+
+    It 'retries a 429 of Azure after its Retry-After, with no wait for the network' {
+        $env:RDA_TEST_NET_ONCE = '1'
+        # Longer than the backoff of a first retry with no Retry-After (at most 3 s).
+        $env:RDA_TEST_NET_THROTTLE = '7'
+        Mock Wait-RdaNetworkRecovery { $true }
+        $Clock = [System.Diagnostics.Stopwatch]::StartNew()
+        $Run = Invoke-MetricsRun -RunName 'per-resource-throttled'
+        $Clock.Elapsed.TotalSeconds | Should -BeGreaterOrEqual 7
+        Should -Invoke Wait-RdaNetworkRecovery -Times 0 -Exactly -Because $Run.DebugText
+        $Run.Calls | Should -HaveCount 2
+        @($Run.Records | Where-Object { -not $_.MetricError }) | Should -HaveCount 4
         $Run.FailedSubs | Should -HaveCount 0
     }
 
@@ -261,7 +307,10 @@ Describe 'A metric request the network did not carry' {
         $Run.FailedSubs | Should -HaveCount 0
     }
 
-    It 'waits once when a proxy refuses the tunnel to the batch endpoint, and uses the per-resource path when it refuses again' {
+    It 'waits once when a proxy refuses the tunnel to the batch endpoint, and uses the per-resource path when it refuses again (<Name>)' -ForEach @(
+        @{ Name = 'an address alone'; Format = 'http://127.0.0.1:{0}' }
+        @{ Name = 'a user named for throttling'; Format = 'http://throttle-svc:made-pass@127.0.0.1:{0}' }
+    ) {
         # The proxy refuses the tunnel, so the name of the batch endpoint is never looked up.
         $Listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
         $Listener.Start()
@@ -286,7 +335,7 @@ Describe 'A metric request the network did not carry' {
         Mock Wait-RdaNetworkRecovery { Remove-Item -LiteralPath $env:RDA_TEST_NET_DOWN -ErrorAction SilentlyContinue; $true }
         try
         {
-            [System.Net.Http.HttpClient]::DefaultProxy = [System.Net.WebProxy]::new(('http://127.0.0.1:{0}' -f $Listener.LocalEndpoint.Port))
+            [System.Net.Http.HttpClient]::DefaultProxy = [System.Net.WebProxy]::new(($Format -f $Listener.LocalEndpoint.Port))
             $Run = Invoke-MetricsRun -RunName ('batch-tunnel-' + [guid]::NewGuid().ToString('N')) -Batch -Endpoint 'https://{0}.metrics.monitor.azure.com'
             $Answered = $Global:RdaMetricsBatchOffRegions.Answered.ContainsKey('westeurope')
         }
@@ -360,12 +409,16 @@ Describe 'A metric request the network did not carry' {
         @($Run.FailedSubs | Where-Object { $_.Complete -eq $false -and $_.Id -eq $script:SubscriptionId }) | Should -HaveCount 1
     }
 
-    It 'waits at most 3 times (4 passes) while each wait ends well and the request keeps failing for network loss, and marks the metrics incomplete for the network' {
+    It 'waits at most 3 times (4 passes) while each wait ends well and the request keeps failing for network loss, and marks the metrics incomplete for the network (<Case>)' -ForEach @(
+        @{ Case = 'a name that is not found'; Text = '' }
+        @{ Case = 'a proxy with 429 in its address that asks for a sign-in'; Text = "The proxy tunnel request to proxy 'http://svc429:made-pass@proxy.example.test:8080/' failed with status code '407'." }
+    ) {
+        $env:RDA_TEST_NET_TEXT = $Text
         # The network stays down and each wait ends well; past 20 waits the wait
         # gives up, so a phase with no cap still ends here.
         $Global:RdaTestWaits = 0
         Mock Wait-RdaNetworkRecovery { $Global:RdaTestWaits++; $Global:RdaTestWaits -le 20 }
-        $Run = Invoke-MetricsRun -RunName 'per-resource-cap'
+        $Run = Invoke-MetricsRun -RunName ('per-resource-cap-' + [guid]::NewGuid().ToString('N'))
         Should -Invoke Wait-RdaNetworkRecovery -Times 3 -Exactly -Because $Run.DebugText
         @($Run.Calls | Where-Object { -not $_.Down }) | Should -HaveCount 0
         $Run.Records | Should -HaveCount 4

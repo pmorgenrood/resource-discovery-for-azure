@@ -1450,7 +1450,8 @@ function Add-MetricRecord
                         $NetworkGaveUp = [bool]$using:MetricNetworkGaveUp
                         $OffRegions = $using:MetricBatchOffRegions
                         $RegionAnswered = $using:MetricBatchRegionAnswered
-                        if ($NetworkWaitOn)
+                        # Also when the wait is off: the text of a network failure is not read for its words.
+                        if ($null -ne $NetFnDef)
                         {
                             Set-Item -Path function:Get-RdaExceptionChain -Value ([scriptblock]::Create($NetFnDef.Chain))
                             Set-Item -Path function:Test-RdaNetworkFailure -Value ([scriptblock]::Create($NetFnDef.Test))
@@ -1707,12 +1708,15 @@ function Add-MetricRecord
                                 $ProxyRefused = $Status -eq 407
                                 if ($ProxyRefused) { $Status = $null }
                                 if ($null -ne $Status) { [void]$RegionAnswered.TryAdd([string]$Unit.Region, 1) }
+                                # Asked before the text is read: a proxy's refusal names the proxy's address,
+                                # and a host or a user in it can hold one of the words below.
+                                $NotCarried = $ProxyRefused -or ($null -eq $Status -and $null -ne $NetFnDef -and (Test-RdaNetworkFailure -Exception $Failure.Exception))
                                 $RetryAfter = Get-BatchRetryAfter -Exception $Failure.Exception
                                 $Kind = if ($Status -eq 401) { 'TokenRefused' }
                                 elseif ($Status -eq 403) { 'Refused' }
                                 elseif ($Status -in 400, 404) { 'BadRequest' }
-                                elseif ($Status -in 429, 529 -or $LastError -match '(?i)throttl|TooManyRequests|rate limit') { 'Throttled' }
-                                elseif ($NetworkWaitOn -and $null -eq $Status -and ($ProxyRefused -or (Test-RdaNetworkFailure -Exception $Failure.Exception))) { 'NetworkLost' }
+                                elseif ($Status -in 429, 529 -or (-not $NotCarried -and $LastError -match '(?i)throttl|TooManyRequests|rate limit')) { 'Throttled' }
+                                elseif ($NetworkWaitOn -and $NotCarried) { 'NetworkLost' }
                                 else { 'Error' }
                                 if ($null -ne $Status) { $LastError = ('HTTP {0}: {1}' -f $Status, $LastError) }
                             }
@@ -2396,9 +2400,13 @@ function Add-MetricRecord
                                 {
                                     $LastError = $_.Exception.Message
                                     $LastException = $_.Exception
+                                    # Asked before the text is read: a proxy's refusal (HTTP 407) names the
+                                    # proxy's address, and a user, a host or a port in it can hold '429' or a
+                                    # word below. An answer of Azure with a status is never one.
+                                    $NotCarried = $null -ne $NetFnDef -and (Test-RdaNetworkFailure -Exception $_.Exception)
                                     # Check BadRequest first: a 400 message can hold '429'
                                     # inside an id and must not be retried as throttled.
-                                    if ($StopOnBadRequest)
+                                    if ($StopOnBadRequest -and -not $NotCarried)
                                     {
                                         $BadRequest = Test-MetricBadRequest -Exception $_.Exception
                                     }
@@ -2408,7 +2416,7 @@ function Add-MetricRecord
                                     {
                                         $NotFound = $true
                                     }
-                                    elseif (-not $BadRequest -and $LastError -match '429|throttl|TooManyRequests|rate limit')
+                                    elseif (-not $BadRequest -and -not $NotCarried -and $LastError -match '429|throttl|TooManyRequests|rate limit')
                                     {
                                         $Throttled = $true
                                         $ThrottledAttempts++
@@ -2418,7 +2426,7 @@ function Add-MetricRecord
                                             try { $RetryAfterSeconds = [double](Get-RdaRetryAfterSeconds -ErrorRecord $_) } catch { $RetryAfterSeconds = 0 }
                                         }
                                     }
-                                    elseif (-not $BadRequest -and $NetworkWaitOn -and (Test-RdaNetworkFailure -Exception $_.Exception))
+                                    elseif (-not $BadRequest -and $NetworkWaitOn -and $NotCarried)
                                     {
                                         $NetworkLost = $true
                                         # For the network wait's first line on the main thread.
