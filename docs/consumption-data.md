@@ -237,8 +237,20 @@ the rows of that day in the pull and in this check:
 |---|---|
 | as many rows of that day as the pull, none of a later day | complete |
 | a row of a later day, or more rows of that day than the pull | INCOMPLETE (`Azure ended the usage pages early: …`) |
-| fewer rows of that day than the pull, or its own last page is full with no next-page marker | INCOMPLETE (`The usage pages may have ended early: …`), as the check proves nothing |
+| fewer rows of that day than the pull, or its own last page is full with no next-page marker | the check proves nothing, so the reported days decide (below): complete, or INCOMPLETE (`The usage pages may have ended early: …`) |
 | an error, or a next-page marker sent twice | INCOMPLETE (`The usage pages may have ended early: …`) |
+
+When the check proves nothing, the phase reads each reported day of the window on its own.
+A window of one day has its own pages and its own end, so it does not end where the long
+one did. The subscription's consumption is complete only when every day ends on a page that
+is not full, no next-page marker comes twice, and the days hold the same usage as the pull,
+both ways: the same meter, usage time and instance, with the same quantity (to one part in
+1,000,000,000, as Azure rounds). Usage of one day that was reported on two days can be one
+row of the long window and two rows of its days, so the quantities are added up first.
+That is 30 more requests at least, about 20 seconds on a small subscription. The first day
+with no answer, or with a doubt of its own, ends it: INCOMPLETE. A pull of more than
+1,000,000 usage rows is not settled this way. A line in the debug log says what the days
+showed. A pull that leaves no doubt is not read again.
 
 After INCOMPLETE the next run reads the subscription again whole (under
 `Run-AllSubscriptions.ps1`, up to its retry limit). A whole pull and its check
@@ -246,8 +258,9 @@ hold the same rows of that day: usage of a day is never reported before that
 day, and a query by reported time
 [gives the same rows each time](https://learn.microsoft.com/en-us/previous-versions/azure/reference/mt219001(v=azure.100)).
 So usage that ends early or arrives late is not flagged. A whole pull is
-flagged when its own last page and the last page of the check are both full: its
-row count and that of the check are then both exact multiples of 1,000. A run
+flagged only when its own last page and the last page of the check are both full (its
+row count and that of the check are then both exact multiples of 1,000) and the reported
+days do not settle it. A run
 that continues the unfinished run reads the same window again, so it can flag
 the subscription again, up to the retry limit. A new run on a later day reads
 another window, with other counts. A pull whose last page is part-full asks for

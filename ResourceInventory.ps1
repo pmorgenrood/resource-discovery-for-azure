@@ -2923,7 +2923,8 @@ function ExecuteInventoryProcessing()
         $PartDays = 'The usage is read by the time Azure recorded it, so the first day ({0}) and the last day ({1}) in the file can hold only part of that day.' -f $ReportedStartTime.ToString('yyyy-MM-dd', $InvariantCulture), $ReportedEndTime.AddDays(-1).ToString('yyyy-MM-dd', $InvariantCulture)
         Write-Log -Message $PartDays -Severity 'Info' -NoConsole:$RunAllSubs.IsPresent -ToDebugLog:$RunAllSubs.IsPresent
 
-        # Whether the usage cmdlet takes the context of each page (-DefaultProfile, below).
+        # Whether the usage cmdlet takes the context of each page (-DefaultProfile,
+        # Read-ConsumptionUsagePage).
         $UsageCommand = Get-Command -Name 'Get-UsageAggregates' -ErrorAction SilentlyContinue | Select-Object -First 1
         $UsageTakesProfile = $null -ne $UsageCommand -and $null -ne $UsageCommand.Parameters -and $UsageCommand.Parameters.ContainsKey('DefaultProfile')
 
@@ -3056,9 +3057,10 @@ function ExecuteInventoryProcessing()
             # rows each time
             # (https://learn.microsoft.com/en-us/previous-versions/azure/reference/mt219001(v=azure.100)).
             # A check that ends on a full page with no next-page marker itself, or that
-            # holds fewer rows of that day than the pull, proves nothing: INCOMPLETE too,
-            # as usage pages that may have ended early. So a whole pull is recorded
-            # INCOMPLETE when it and its check both end on a full page.
+            # holds fewer rows of that day than the pull, proves nothing. Then each reported
+            # day is read on its own and held against the rows of the pull ($UsageRowSum):
+            # the pull is whole when they are the same (Test-ConsumptionPullWhole), else
+            # INCOMPLETE, as usage pages that may have ended early.
             # $CheckDone: the check read its last page and found the pull complete, so
             # a failure after it (the write of the Marketplace rows) is not the check's.
             $LastUsageDay = $null
@@ -3071,6 +3073,8 @@ function ExecuteInventoryProcessing()
             $CheckPageFull = $false
             $MoreUsageFound = $false
             $CheckDone = $false
+            $UsageRowSum = New-ConsumptionRowSum
+            $DayRead = @{ Subscription = $sub; Start = $ReportedStartTime; End = $ReportedEndTime; UsageTakesProfile = $UsageTakesProfile; MaxPages = $MaxPages; FullPageRows = $FullPageRows }
 
             # How the Marketplace read ended (Get-MarketplaceConsumptionRows): a failed
             # read leaves this subscription's consumption incomplete, below. It is read
@@ -3105,62 +3109,7 @@ function ExecuteInventoryProcessing()
                     $Params.ContinuationToken = if ($null -ne $UsageData) { $UsageData.ContinuationToken } else { $null }
                     if ($null -ne $CheckFrom) { $Params.ReportedStartTime = $CheckFrom }
 
-                    # Each page is read in this subscription's context, checked here and
-                    # handed to the call (-DefaultProfile): a switch given up earlier is
-                    # left running (Invoke-RdaBoundedCommand) and, should it still land, would
-                    # move the process's context, and a page read in another subscription's
-                    # context would be written under this one. On a mismatch the pull stops,
-                    # and the subscription's usage is incomplete.
-                    $PageContext = try { Get-AzContext -ErrorAction Stop } catch { $null }
-                    $PageSubscription = if ($null -ne $PageContext -and $null -ne $PageContext.PSObject.Properties['Subscription'] -and $null -ne $PageContext.Subscription) { [string]$PageContext.Subscription.Id } else { '' }
-                    if ($PageSubscription -ne [string]$sub.id)
-                    {
-                        throw [System.InvalidOperationException]::new(('the Azure context is on subscription {0}, not this one, so no usage page was read in it' -f $(if ($PageSubscription) { $PageSubscription } else { '(none)' })))
-                    }
-                    if ($UsageTakesProfile) { $Params.DefaultProfile = $PageContext }
-
-                    $ConsumptionMaxRetries = 3
-                    $ConsumptionAttempt = 0
-                    # Waits for the network that ended well, for this page; capped so a page that
-                    # times out while Azure answers health checks still ends in the retries below.
-                    $ConsumptionNetworkWaits = 0
-                    $ConsumptionTimeoutWaits = 0
-                    while ($true)
-                    {
-                        try
-                        {
-                            $UsageData = Invoke-RdaBoundedCommand -CommandName 'Get-UsageAggregates' -Parameters $Params -TimeoutSeconds (Get-RdaCallTimeoutSeconds -Kind Consumption)
-                            break
-                        }
-                        catch
-                        {
-                            # A network failure (DNS, a dropped connection, a page that did not answer in
-                            # time) waits for Azure and asks for the same page with the same token again:
-                            # it uses up no attempt, and the page is written once, after it is read.
-                            # A page that only ran out of its time limit (no DNS or connection error) is
-                            # repeated so once: a slow answer does not prove the network was down.
-                            $OwnTimeout = Test-RdaBoundedTimeout -Exception $_.Exception
-                            $NetworkFailure = Test-RdaNetworkFailure -Exception $_.Exception
-                            if ($ConsumptionNetworkWaits -lt 5 -and -not ($OwnTimeout -and $ConsumptionTimeoutWaits -ge 1) -and $NetworkFailure -and (Wait-RdaNetworkRecovery -Activity ('consumption page {0} of {1}' -f $ConsumptionPageIndex, $sub.Name) -Exception $_.Exception))
-                            {
-                                $ConsumptionNetworkWaits++
-                                if ($OwnTimeout) { $ConsumptionTimeoutWaits++ }
-                                continue
-                            }
-                            # Azure was not reachable for the whole wait: more tries of this page would
-                            # each wait out their time limit on the same lost network.
-                            if ($NetworkFailure -and (Test-RdaNetworkDown)) { throw }
-                            $ConsumptionAttempt++
-                            # Retried unless a retry cannot change the outcome, as the up-front
-                            # check retries (Invoke-ConsumptionCallWithRetry): a refusal (401, 403,
-                            # access denied), a sign-in that cannot be used, a bad request (400) or
-                            # not found (404) fails the same way again. Any other failure, including one not recognised, is retried.
-                            if ($ConsumptionAttempt -gt $ConsumptionMaxRetries -or (Get-ConsumptionErrorKind -Exception $_.Exception) -ne 'Transient') { throw }
-                            $ConsumptionBackoffSeconds = [int][math]::Pow(2, $ConsumptionAttempt)
-                            Write-Log -Message ("Consumption page query failed for {0} (attempt {1}/{2}): {3}. Retrying in {4}s..." -f $sub.Name, $ConsumptionAttempt, $ConsumptionMaxRetries, $_.Exception.Message, $ConsumptionBackoffSeconds) -Severity 'Warning'
-                            Start-Sleep -Seconds $ConsumptionBackoffSeconds
-                        }
-                    }
+                    $UsageData = Read-ConsumptionUsagePage -Subscription $sub -Parameters $Params -UsageTakesProfile $UsageTakesProfile -Activity ('consumption page {0} of {1}' -f $ConsumptionPageIndex, $sub.Name)
 
                     # Tested before a row is written or counted: the answer can be the page that brought this marker first.
                     $NextMarker = if ('ContinuationToken' -in $UsageData.psobject.properties.name) { [string]$UsageData.ContinuationToken } else { '' }
@@ -3200,13 +3149,18 @@ function ExecuteInventoryProcessing()
                         if (-not $MorePages)
                         {
                             Write-Log -Message ("Consumption check: the pull read {0} row(s) of {1}, the last usage day read; the check read {2} row(s) of that day." -f $LastDayRows, $LastDayText, $CheckDayRows) -Severity 'Info' -NoConsole -ToDebugLog
-                            if ($CheckPageFull) { throw 'the check ended on a full page with no next-page marker too' }
-                            if ($CheckDayRows -lt $LastDayRows) { throw ('the check read {0} row(s) of that day, fewer than the {1} the pull read' -f $CheckDayRows, $LastDayRows) }
+                            $Doubt = if ($CheckPageFull) { 'the check ended on a full page with no next-page marker too' }
+                            elseif ($CheckDayRows -lt $LastDayRows) { 'the check read {0} row(s) of that day, fewer than the {1} the pull read' -f $CheckDayRows, $LastDayRows }
+                            else { '' }
+                            if ($Doubt -and -not (Test-ConsumptionPullWhole -RowSum $UsageRowSum -DayRead $DayRead -Doubt $Doubt)) { throw $Doubt }
                             $CheckDone = $true
                             Write-Log -Message ("Consumption for {0}: the last usage page was full and had no next-page marker; the check of the days from {1} to {2} ({3} page(s)) found no usage after {4}, the last usage day read, so the pull is complete." -f $sub.Name, $CheckFrom.ToString('yyyy-MM-dd', $InvariantCulture), $ReportedEndTime.ToString('yyyy-MM-dd', $InvariantCulture), $CheckPages, $LastDayText) -Severity 'Info' -NoConsole -ToDebugLog
                         }
                         continue
                     }
+
+                    # Every row Azure sent, before the -ResourceGroup filter below.
+                    Add-ConsumptionRowSum -RowSum $UsageRowSum -Rows $UsageData.UsageAggregations.Properties
 
                     # An array even for one row, since each row is replaced in place below.
                     $UsageDataExport = @($UsageData.UsageAggregations.Properties | Select-Object InstanceData, MeterCategory, MeterId, MeterName, MeterRegion, MeterSubCategory, Quantity, Unit, UsageStartTime, UsageEndTime)
