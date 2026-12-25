@@ -165,6 +165,8 @@ Describe 'A run whose time limit is over' -Skip:$IsWindows {
         $One.Log | Should -BeLike '*the time limit (-TimeLimitMinutes) was over before every subscription was collected*'
         $One.Log | Should -Not -Match 'Name sub-'
         $One.Log | Should -Not -Match '-Resume -Obfuscate -TimeLimitMinutes'
+        # The subscriptions that are left are named by token, so the run says how to look one up.
+        @($One.Text | Where-Object { $_ -like 'To see which subscription a token is: *' }).Count | Should -Be 1 -Because $One.Why
         $Two.ExitCode | Should -Be 0 -Because $Two.Why
     }
 

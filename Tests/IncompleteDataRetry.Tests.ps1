@@ -18,6 +18,7 @@
 BeforeAll {
     $script:RepoRoot = Split-Path $PSScriptRoot -Parent
     . (Join-Path $script:RepoRoot 'Functions/Common.Functions.ps1')
+    . (Join-Path $script:RepoRoot 'Functions/MaskedScreen.Functions.ps1')
     . (Join-Path $script:RepoRoot 'Functions/RunAllSubscriptions.Functions.ps1')
 
     # Stand-ins for the Az.Accounts commands the stream worker calls, which the

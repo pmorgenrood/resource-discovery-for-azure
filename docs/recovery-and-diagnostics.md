@@ -214,7 +214,9 @@ Two logs help diagnose partial failures (also summarised in the README):
 - **`DebugLog_<ReportName>_<timestamp>.log`** — consolidated **local** debug log:
   per-collector heartbeat (start/finish/failure) plus metrics-phase diagnostics
   that previously scrolled past on the terminal. **Local-only**, never added to
-  the ZIP (it can contain real names and raw exception text).
+  the ZIP (it can contain real names and raw exception text). An `-Obfuscate`
+  run writes tokens in it in place of the names and ids it knows (see
+  [obfuscation-and-unmask.md](obfuscation-and-unmask.md#what-the-screen-and-the-logs-of-a-masked-run-show)).
 - **`Diagnostics_<ReportName>_<timestamp>.log`** — **shareable**, human-readable,
   diagnostics with **no failure message text**. Built on `-Obfuscate` runs and **included in the ZIP**.
   Subscriptions appear as obfuscated tokens. It lists

@@ -9,8 +9,10 @@ back into one with only the dimensions you choose un-masked.
 >   resource group, resource ID, resource name, and tag **values** are replaced
 >   with opaque `prod_`/`nonprod_` tokens.
 > - The run also writes a **local** `ObfuscationDictionary_*.json` that maps
->   each token back to the real value. **The ZIP is safe to share; the
->   dictionary and the transcript are not.**
+>   each token back to the real value, and a **local** `PrivateNames_*.csv` with
+>   the real names of the tokens on the screen and in the logs. **The ZIP is safe
+>   to share; those two files are not.**
+> - The screen, the transcripts and the logs of the run show tokens too.
 > - A report already run without `-Obfuscate` can be masked offline, with the
 >   same code and no new collection: `Protect-RdaReport.ps1`
 >   ([offline-obfuscate.md](offline-obfuscate.md)).
@@ -277,10 +279,58 @@ That is how the reveal step derives the friendly values:
 |---|---|
 | The report **ZIP** (obfuscated) | ✅ Yes — safe to share with AWS / partners |
 | `ObfuscationDictionary_*.json` | ❌ **No — local only** |
-| The PowerShell **transcript** | ❌ **No — local only** (captures account UPN + tenant/sub IDs) |
+| `PrivateNames_*.csv` | ❌ **No — local only** (the real name and id of each token on the screen) |
+| The **transcripts**, the debug log and the failure log | ⚠️ They show tokens. Read one before you send it: a text of Azure in it can hold a name the run does not know |
+| `.resume-state-*`, `.run-lock-*`, `.rda-stream-*` | ❌ **No — local only** (the run's own state, with real names and ids) |
 | A `Reveal.ps1` output ZIP | ⚠️ Only with the person who asked for the report — it contains the dimensions you chose to reveal |
 
-Delete the dictionary and transcript when they are no longer needed.
+Delete the dictionary, `PrivateNames_*.csv` and the transcripts when they are no
+longer needed.
+
+### What the screen and the logs of a masked run show
+
+An `-Obfuscate` run shows a token wherever a run without it shows a real name or
+id: on the screen, in the wrapper's and the per-subscription transcripts, in
+`DebugLog_*.log`, in `ErrorLog_*.log` and in the failure log.
+
+- A name shows as its token, `prod_<guid>` or `nonprod_<guid>`, and the tenant as
+  `tenant_<guid>`. A subscription has the same token on the screen as in the report.
+- An id that stands alone shows as the GUID part of its token, so a command the
+  run prints can be typed as it is.
+- Your home folder shows as `~`. Azure's request and correlation ids stay as they
+  are: Azure support asks for them.
+- Text the run does not know as a name (a word of your own inside a message of
+  Azure) stays as Azure wrote it. Read a log before you send it.
+
+The run writes the real values to `InventoryReports/PrivateNames_<run key>.csv`,
+with the columns `Token`, `Kind`, `Name` and `Id`. To see which subscription a
+token is:
+
+```powershell
+Import-Csv -LiteralPath './InventoryReports/PrivateNames_<run key>.csv' |
+    Where-Object Token -like '*<token, or part of it>*'
+```
+
+- On Linux and macOS only your own user can read the file. On Windows the run makes
+  it for you, the system and the administrators only. It checks the rights and
+  warns when others may be able to read the file (on a disk that keeps no rights,
+  for example).
+- Each run has its own file. A run that continues an unfinished run adds to that
+  run's file. The file stays after the run, like the dictionary, and is in no zip.
+- `-SubscriptionID` and `-TenantID` take a token of a file in the inventory folder
+  as the real id. A run started with a subscription's token keeps that token. A token with its prefix (`prod_<guid>`) that is in no file there
+  stops the run with exit code `1`, before it writes anything. A bare GUID that is
+  in no file goes to Azure as a real id, and when Azure does not list it the run
+  says it can be a token of another run or machine.
+- `-PreflightOnly` writes no file, so its lines show real names, with `-Obfuscate`
+  too. It says so.
+- A line the run cannot mask is left out, on the screen and in the logs, with a
+  fixed text in its place; the run goes on and gives the number of such lines at
+  its end.
+- What the run cannot mask: the sign-in dialogue of the Az module, the lines of
+  `-Debug` that Azure's own modules print, a transcript you started yourself
+  before the run, and an error that ends a run started inside your own PowerShell
+  session, which that session shows after the script has ended.
 
 ---
 
@@ -452,7 +502,7 @@ recoverable with `-Resume`.
    ./ResourceInventory.ps1 -TenantID <tenant> -Obfuscate
    ```
 2. Share **only** the obfuscated report ZIP with AWS / your partner. Keep the
-   dictionary and transcript local.
+   dictionary, `PrivateNames_*.csv` and the logs local.
 3. When you want real names in the report, reveal the dimensions you need into a
    new ZIP — locally, against the matching dictionary:
    ```powershell
@@ -460,8 +510,8 @@ recoverable with `-Resume`.
    ```
    Send that `_revealed.zip` only to the person who asked for the report: it
    holds the real values you chose to reveal.
-4. Delete the dictionary, transcript, and any revealed ZIP once the engagement
-   no longer needs them.
+4. Delete the dictionary, `PrivateNames_*.csv`, the transcripts, and any revealed
+   ZIP once the engagement no longer needs them.
 
 ---
 
@@ -473,7 +523,8 @@ recoverable with `-Resume`.
 - Because tokens are per-run GUIDs, leaking a ZIP does not expose identity even
   if an attacker has a *different* run's dictionary.
 - Keep the dictionary out of any public surface (commits, PRs, tickets, email).
-  It maps tokens straight back to real ARM resource IDs.
+  It maps tokens straight back to real ARM resource IDs. The same goes for
+  `PrivateNames_*.csv`.
 - A `Reveal.ps1` output ZIP is **partially de-obfuscated** by design
   (it contains the dimensions you chose to reveal). Treat it like the dimensions
   it exposes — share it only with the person who asked for the report, never on a

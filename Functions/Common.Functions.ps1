@@ -139,6 +139,9 @@ function Write-RdaProgress
             {
                 $Line = '[{0}] {1}: {2}' -f (Get-Date).ToString('dd-MM-yyyy HH:mm:ss', [cultureinfo]::InvariantCulture), $Activity, $Status
             }
+            # A -Obfuscate run logs tokens, not real names (MaskedScreen.Functions.ps1).
+            $MaskedScreen = Get-Variable -Name 'RdaMaskedScreen' -ValueOnly -ErrorAction Ignore
+            if ($null -ne $MaskedScreen) { $Line = $MaskedScreen.Protect($Line) }
             Add-Content -LiteralPath $HeartbeatLogFile -Value $Line -ErrorAction Stop
         }
         catch
@@ -401,6 +404,10 @@ Function Global:Write-Log([string]$Message, [string]$Severity, [switch]$NoConsol
     $SubTag = if ($SubId -is [string] -and $SubId.Length -gt 0) { '[{0}] ' -f $SubId.Substring(0, [Math]::Min(8, $SubId.Length)) } else { '' }
     # An error text can hold the address of a proxy with its user and password.
     $Message = $SubTag + (Hide-RdaProxySignIn -Text $Message)
+    # A -Obfuscate run prints and logs tokens, not real names and ids
+    # (MaskedScreen.Functions.ps1): once here, for the console and both files.
+    $MaskedScreen = Get-Variable -Name 'RdaMaskedScreen' -ValueOnly -ErrorAction Ignore
+    if ($null -ne $MaskedScreen) { $Message = $MaskedScreen.Protect($Message) }
 
     # The two file sinks' paths, read the same way: a call before setup (a start-up check)
     # under a caller's Set-StrictMode would otherwise stop on the unset global.
@@ -414,7 +421,8 @@ Function Global:Write-Log([string]$Message, [string]$Severity, [switch]$NoConsol
     # to the report zip, which can be shared. Error-severity messages can
     # interpolate raw $_.Exception.Message text and local paths (e.g. collector
     # failures, reconnect failures, HTML-gen failures) that carry real Azure
-    # identifiers the obfuscation layer never touches. Shipping this file would
+    # identifiers; in a -Obfuscate run a name that no list of the run holds can
+    # still be in such a text. Shipping this file would
     # leak them. Do NOT add $Global:ErrorLogFile to the report zip's Path array
     # ($CompressionOutput in ResourceInventory.ps1, zipped by
     # Compress-RdaReportArchive) without first scrubbing/obfuscating its contents. It is kept on disk

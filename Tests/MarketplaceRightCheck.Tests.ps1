@@ -368,6 +368,7 @@ Describe 'The report record of a subscription whose plan has no Marketplace usag
 
 Describe 'Run-AllSubscriptions.ps1 and the Marketplace right' -Skip:$IsWindows {
     BeforeAll {
+        . (Join-Path $PSScriptRoot 'Helpers/MaskedRunText.ps1')
         $script:Tool = New-RdaWrapperProcessTool -TestBase $script:TestBase
         $script:Tenant = '12345678-1234-1234-1234-123456789012'
         $script:SubList = @('a', 'b', 'c', 'd' | ForEach-Object { [pscustomobject]@{ Id = '{0}{0}{0}{0}{0}{0}{0}{0}-0000-0000-0000-000000000000' -f $_; Name = 'Sub ' + $_ } })
@@ -384,7 +385,8 @@ Describe 'Run-AllSubscriptions.ps1 and the Marketplace right' -Skip:$IsWindows {
             [pscustomobject]@{
                 Exit   = $Run.ExitCode
                 Ended  = $Run.Ended
-                Text   = $Run.Text
+                # A masked run prints tokens: read its lines with the names and ids they stand for.
+                Text   = if ($ExtraArguments -contains '-Obfuscate') { @(ConvertFrom-RdaMaskedRunText -Text $Run.Text -InventoryRoot (Join-Path $CaseHome 'InventoryReports') -HomeFolder $CaseHome) } else { $Run.Text }
                 Why    = ([string[]]$Run.Text -join "`n") + "`n" + $Run.Error
                 Asked  = @(Get-ChildItem -LiteralPath $CaseHome -Filter 'marketplace-asked-*.txt' -File | ForEach-Object { (Get-Content -LiteralPath $_.FullName -Raw).Trim() } | Sort-Object)
                 Called = @(if (Test-Path -LiteralPath (Join-Path $CaseHome 'called.txt')) { Get-Content -LiteralPath (Join-Path $CaseHome 'called.txt') })
@@ -395,7 +397,7 @@ Describe 'Run-AllSubscriptions.ps1 and the Marketplace right' -Skip:$IsWindows {
     It 'warns once at the start, collects every subscription and ends with exit code 3: <Case>' -ForEach @(
         @{ Case = 'one after another'; Streams = 1; Extra = @() }
         @{ Case = 'two streams'; Streams = 2; Extra = @() }
-        @{ Case = 'with -Obfuscate, by name and id as the usage check names them'; Streams = 1; Extra = @('-Obfuscate') }
+        @{ Case = 'with -Obfuscate, by token as the usage check names them'; Streams = 1; Extra = @('-Obfuscate') }
     ) {
         $Ids = @($script:SubList.Id)
         $Run = Invoke-RightCase -Refused @($Ids[1], $Ids[3]) -Streams $Streams -ExtraArguments $Extra

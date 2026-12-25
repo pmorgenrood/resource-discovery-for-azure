@@ -4,7 +4,8 @@
 [CmdletBinding()]
 param ($TenantID,
     $Appid,
-    [ValidatePattern('^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$', ErrorMessage = 'Invalid SubscriptionID; must be a GUID')]
+    # A GUID, or a token of an earlier -Obfuscate run ('prod_<GUID>'), looked up below.
+    [ValidatePattern('^(?:[a-z]+_)*[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$', ErrorMessage = 'Invalid SubscriptionID; must be a GUID')]
     [string]$SubscriptionID,
     [securestring]$Secret,
     # The names Azure allows (https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/resource-name-rules):
@@ -102,6 +103,53 @@ if (-not (Test-Path -LiteralPath $CommonFunctionsFile -PathType Leaf))
     exit 1
 }
 . $CommonFunctionsFile
+
+# What a -Obfuscate run prints and logs. Same dot-source pattern.
+$MaskedScreenFunctionsFile = Join-Path $PSScriptRoot 'Functions/MaskedScreen.Functions.ps1'
+if (-not (Test-Path -LiteralPath $MaskedScreenFunctionsFile -PathType Leaf))
+{
+    Write-Host "ERROR: Required functions file not found: $MaskedScreenFunctionsFile" -ForegroundColor Red
+    Write-Host "Ensure the 'Functions' folder ships alongside this script." -ForegroundColor Yellow
+    exit 1
+}
+. $MaskedScreenFunctionsFile
+# A direct run starts its own masked screen. Under -RunAllSubs the script that runs
+# this one has started it, and the print commands and the state are found there.
+# $TypedTenant and $TypedSubscription: a direct run takes the token of an earlier
+# masked run of this machine too, as Run-AllSubscriptions.ps1 does.
+$TypedTenant = $null
+$TypedSubscription = $null
+$NamesFolder = $null
+if (-not $RunAllSubs.IsPresent)
+{
+    $script:RdaMaskedScreen = $null
+    $NamesFolder = if ($OutputDirectory) { [string]$OutputDirectory } elseif ($PSVersionTable.Platform -eq 'Unix') { "$HOME/InventoryReports" } else { 'C:\InventoryReports' }
+    $TypedTenant = Resolve-RdaTypedToken -Value $TenantID -InventoryRoot $NamesFolder -Kind 'Tenant', 'Host', 'Other id'
+    $TypedSubscription = Resolve-RdaTypedToken -Value $SubscriptionID -InventoryRoot $NamesFolder
+    foreach ($Typed in @(@{ Name = 'TenantID'; Answer = $TypedTenant }, @{ Name = 'SubscriptionID'; Answer = $TypedSubscription }))
+    {
+        if ($null -eq $Typed.Answer.Problem) { continue }
+        Write-Host ("ERROR: -{0} '{1}' cannot be used: {2}. The run stopped before creating or writing any file (exit 1)." -f $Typed.Name, $Typed.Answer.Value, $Typed.Answer.Problem) -ForegroundColor Red
+        Write-Host '  Next: use the machine of that masked run, or pass the real id.' -ForegroundColor Yellow
+        exit 1
+    }
+    if ($TypedTenant.Known) { $TenantID = $TypedTenant.Value }
+    if ($TypedSubscription.Known) { $SubscriptionID = $TypedSubscription.Value }
+    if ($Obfuscate.IsPresent)
+    {
+        try { Start-RdaMaskedScreen -ToolFolder $PSScriptRoot -KeepPath $NamesFolder }
+        catch
+        {
+            $script:RdaMaskedScreen = $null
+            Write-Host ("ERROR: -Obfuscate cannot be used: the part that masks the screen and the logs did not load on PowerShell {0}: {1}. The run stopped before creating or writing any file (exit 1)." -f $PSVersionTable.PSVersion, $_.Exception.Message) -ForegroundColor Red
+            exit 1
+        }
+        Add-RdaMaskedTenant -TenantID ([string]$TenantID) -InventoryRoot $NamesFolder
+        if ($TypedSubscription.IsToken -and $TypedSubscription.Name) { Add-RdaMaskedSubscription -Subscriptions ([pscustomobject]@{ Id = $TypedSubscription.Value; Name = $TypedSubscription.Name }) -Typed $TypedSubscription }
+        elseif (-not [string]::IsNullOrEmpty($SubscriptionID)) { $script:RdaMaskedScreen.AddId($SubscriptionID) }
+        Write-Host 'Masked run (-Obfuscate): this screen and all logs show tokens, not real names or ids. The real names stay on this machine: PrivateNames_*.csv and ObfuscationDictionary_*.json. Do not share those files.' -ForegroundColor Yellow
+    }
+}
 
 $AzModulesFunctionsFile = Join-Path $PSScriptRoot 'Functions/AzModules.Functions.ps1'
 if (-not (Test-Path -LiteralPath $AzModulesFunctionsFile -PathType Leaf))
@@ -1181,6 +1229,9 @@ Function RunInventorySetup()
             {
                 Write-Log -Message $Message -Severity 'Error'
                 Write-Log -Message $Advice -Severity 'Error'
+                # An id that Azure refused can be a token of a masked run of another machine.
+                Write-RdaTypedTokenLine -Parameter '-TenantID' -Typed $TypedTenant -Obfuscate $Obfuscate.IsPresent -InventoryRoot $NamesFolder
+                Write-RdaTypedTokenLine -Parameter '-SubscriptionID' -Typed $TypedSubscription -Obfuscate $Obfuscate.IsPresent -InventoryRoot $NamesFolder
                 Exit-RdaProcess -Code 1 -OwnsProcess ([bool]$DirectRunOwnsProcess)
             }
 
@@ -1328,7 +1379,10 @@ Function RunInventorySetup()
             {
                 $script:RdaRunTenant = $Tenant
                 $ListProblems = [System.Collections.Generic.List[string]]::new()
+                Add-RdaMaskedTenant -TenantID $Tenant -InventoryRoot $NamesFolder
                 $Listed = @(Get-RdaTenantSubscriptions -Tenant $Tenant -Problems $ListProblems)
+                # Each subscription's token, before a line names it.
+                Add-RdaMaskedSubscription -Subscriptions $Listed -Typed $TypedSubscription
                 $Access = 'Check that the signed-in identity has at least Reader on a subscription of the tenant, and that -TenantID names the right tenant, then re-run.'
                 $Empty = "Az PowerShell: tenant {0} lists {1} for this sign-in; stopping instead of writing an empty report."
                 # The network wait gave up while the list was read: the run stops as at
@@ -2273,8 +2327,13 @@ Function RunInventorySetup()
             $TokenLoopRows = @(@($Global:Resources) + $script:NetworkTokenRows)
         }
 
+        # The screen and the logs use the tokens of the report: the subscriptions' before
+        # the rows are masked, the groups' and resources' once they have one.
+        Sync-RdaMaskedSubscription -Lookup $SubLookup -Subscriptions @($Global:Subscriptions)
         Add-RdaObfuscationToken -Rows $TokenLoopRows -SubscriptionIndex $SubIndex
         $TokenLoopRows = $null
+        $MaskedScreen = Get-RdaMaskedScreen
+        if ($null -ne $MaskedScreen) { $MaskedScreen.SetResources($ResourceNameDictionary, $RgLookup) }
     }
     # The id query's rows are not needed past the token loop.
     $script:NetworkTokenRows = $null
@@ -2294,7 +2353,8 @@ function ExecuteInventoryProcessing()
         if ($RunAllSubs.IsPresent)
         {
             $ErrorLogDir = Split-Path -Path ($Global:DefaultPath.TrimEnd([IO.Path]::DirectorySeparatorChar, '/', '\')) -Parent
-            $ErrorLogSubTag = if (![string]::IsNullOrEmpty($SubscriptionID)) { $SubscriptionID } else { $Global:CurrentDateTime }
+            # The id, or in a -Obfuscate run its token's: a file name is read as a log line is.
+            $ErrorLogSubTag = if (![string]::IsNullOrEmpty($SubscriptionID)) { Protect-RdaText -Text $SubscriptionID } else { $Global:CurrentDateTime }
             $Global:ErrorLogFile = (Join-Path $ErrorLogDir ("ErrorLog_" + $Global:ReportName + "_" + $Global:CurrentDateTime + "_" + $ErrorLogSubTag + ".log"))
         }
         else
@@ -2305,7 +2365,7 @@ function ExecuteInventoryProcessing()
         if ($RunAllSubs.IsPresent)
         {
             $DebugLogDir = Split-Path -Path ($Global:DefaultPath.TrimEnd([IO.Path]::DirectorySeparatorChar, '/', '\')) -Parent
-            $DebugLogSubTag = if (![string]::IsNullOrEmpty($SubscriptionID)) { $SubscriptionID } else { $Global:CurrentDateTime }
+            $DebugLogSubTag = if (![string]::IsNullOrEmpty($SubscriptionID)) { Protect-RdaText -Text $SubscriptionID } else { $Global:CurrentDateTime }
             $Global:DebugLogFile = (Join-Path $DebugLogDir ("DebugLog_" + $Global:ReportName + "_" + $Global:CurrentDateTime + "_" + $DebugLogSubTag + ".log"))
         }
         else
@@ -3741,6 +3801,8 @@ trap
         exit 2
     }
     Write-Log -Message $StopText -Severity 'Error'
+    # The lines of a -Obfuscate run that could not be masked, if any.
+    if ($null -ne $RdaMaskedScreen) { Write-RdaMaskFaultCount }
     if ($ZipWritten -and (Test-Path -LiteralPath $Global:ZipOutputFile))
     {
         Write-Log -Message ("The report {0} was written, but the run stopped before its end. Run the same command again." -f $Global:ZipOutputFile) -Severity 'Error'
@@ -3934,6 +3996,8 @@ if (-not $RunAllSubs.IsPresent)
         exit 1
     }
 
+    # The real names of a -Obfuscate run's tokens, from before the sign-in.
+    Start-RdaPrivateName -InventoryRoot $PreFlightInventoryRoot
     Write-Host "Pre-flight checks passed." -ForegroundColor Green
     Write-Host ""
 }
@@ -4026,18 +4090,15 @@ if ($Obfuscate.IsPresent)
     Write-Log -Message ("=== OBFUSCATION NOTICE ===") -Severity 'Warning'
     Write-Log -Message ("The following files remain LOCAL and should NOT be shared:") -Severity 'Warning'
     Write-Log -Message ("  - Dictionary: {0}" -f $Global:DictionaryFile) -Severity 'Warning'
-    Write-Log -Message ("  - Transcript: {0}" -f $Global:PowerShellTranscriptFile) -Severity 'Warning'
-    if (![string]::IsNullOrEmpty($Global:ErrorLogFile) -and (Test-Path -LiteralPath $Global:ErrorLogFile))
+    $MaskedScreen = Get-RdaMaskedScreen
+    if ($null -ne $MaskedScreen -and ![string]::IsNullOrEmpty($MaskedScreen.NamesPath))
     {
-        Write-Log -Message ("  - Error log:  {0}" -f $Global:ErrorLogFile) -Severity 'Warning'
+        Write-Log -Message ("  - Real names: {0}" -f $MaskedScreen.NamesPath) -Severity 'Warning'
     }
-    if (![string]::IsNullOrEmpty($Global:DebugLogFile) -and (Test-Path -LiteralPath $Global:DebugLogFile))
-    {
-        Write-Log -Message ("  - Debug log:  {0}" -f $Global:DebugLogFile) -Severity 'Warning'
-    }
+    Write-Log -Message ("The transcript and the logs show tokens. Read one before you send it: a text of Azure in it can hold a name this run does not know.") -Severity 'Info'
     Write-Log -Message ("") -Severity 'Info'
     Write-Log -Message ("Partners may ask about obfuscated names (e.g. 'prod_a1b2c3d4-...'). Use the dictionary file to look up the real resource name and respond.") -Severity 'Info'
-    Write-Log -Message ("Delete the dictionary and transcript when no longer needed for security.") -Severity 'Warning'
+    Write-Log -Message ("Delete the dictionary and the file with the real names when no longer needed for security.") -Severity 'Warning'
 }
 
 if ($SkipMetrics.IsPresent)
@@ -4131,7 +4192,7 @@ catch
     Write-Log -Message ("Please zip the output files manually: {0}" -f ($ManualZipFiles -join ', ')) -Severity 'Error'
     if ($Obfuscate.IsPresent)
     {
-        Write-Log -Message ("Add only those files: the obfuscation dictionary, the transcript and the logs hold real names and stay local.") -Severity 'Error'
+        Write-Log -Message ("Add only those files: the obfuscation dictionary and PrivateNames_*.csv hold real names, and they, the transcript and the logs stay local.") -Severity 'Error'
     }
     # No removal here: Compress-RdaReportArchive moves its zip to the final name only as its
     # last step, so after a failure a file at that name is never this call's; it is left
@@ -4174,6 +4235,7 @@ if (-not $RunAllSubs.IsPresent) { Write-ConsumptionFailureSummary -Failures $Glo
 # failed subscription and checks each subscription's zip itself.
 if (-not $RunAllSubs.IsPresent -and -not $ZipWritten)
 {
+    Write-RdaMaskFaultCount
     Write-Log -Message ("No report was written: {0} was not created. See the errors above, fix the cause and re-run." -f $Global:ZipOutputFile) -Severity 'Error'
     Exit-RdaProcess -Code 2 -OwnsProcess ([bool]$DirectRunOwnsProcess)
 }
@@ -4189,6 +4251,9 @@ else
 {
     Write-Log -Message ("No report was written: {0} was not created. See the errors above, fix the cause and re-run." -f $Global:ZipOutputFile) -Severity 'Error'
 }
+
+# The lines of a direct -Obfuscate run that could not be masked since its transcript closed, if any.
+if (-not $RunAllSubs.IsPresent) { Write-RdaMaskFaultCount }
 
 # Direct runs only (the wrapper prints its own): subscriptions the up-front
 # consumption data check passed with no usage values, and subscriptions the
@@ -4237,6 +4302,8 @@ if (-not $RunAllSubs.IsPresent -and $ZipWritten)
     }
     $DataIncomplete = $ConsumptionIncomplete.Count -gt 0 -or $MetricsIncomplete.Count -gt 0 -or $NetworkStopped
     $DirectExitCode = if ($DataIncomplete -and $CollectorFailureCount -gt 0) { 5 } elseif ($DataIncomplete) { 3 } elseif ($CollectorFailureCount -gt 0) { 4 } else { 0 }
+    # The same count for the lines printed since, if any could not be masked.
+    Write-RdaMaskFaultCount
     # Code 0 too, not a plain end: a given-up Azure call can keep this process
     # open (see Exit-RdaProcess). Under -RunAllSubs the caller goes on. [bool]:
     # a copy of these lines run without the start-up line does not own a process.

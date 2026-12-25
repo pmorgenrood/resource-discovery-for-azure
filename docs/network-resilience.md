@@ -266,7 +266,8 @@ The address of a proxy can hold a user and a password
 its error text when the proxy refuses a request. The tool writes `***` in place of
 the user and the password, on the screen and in each file it writes; the proxy's
 name and port stay. It cannot reach a transcript that you started yourself in the
-same session, nor what other programs write. A run that was stopped by force while
+same session, nor what other programs write, nor an error that ends a run without
+`-Obfuscate` and that PowerShell itself prints on the screen. A run that was stopped by force while
 the sign-in failed can leave the text in its own transcript: look for the address of
 the proxy in that file before you send it to anyone.
 

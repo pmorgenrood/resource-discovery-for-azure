@@ -565,7 +565,7 @@ Inside each subscription's report folder, the inner script also writes a consoli
 
 Obfuscated runs (`-Obfuscate`) additionally produce a **shareable diagnostics log**, `Diagnostics_<ReportName>_<timestamp>.log`, which **is** included in the report ZIP. It is human-readable and holds no failure message text (an error's text can name anything, so it stays in the local debug log) — subscriptions appear as their obfuscated tokens, and a failure line keeps only its collector, the exception type, an HTTP status and a listed Azure error code — and it summarises phase timings plus one-line health entries for any collector failures, metrics auth-skips, and consumption failures (including exactly where a consumption pull stopped, so a truncated billing sheet is obvious rather than something you have to infer). Because it is safe to share, it can go to the AWS team alongside the report to explain any gaps without exposing real names. It is a plain `.log` on purpose so it is read as an attachment, not as report data.
 
-When reporting an issue from a run without `-Obfuscate`, attach the wrapper transcript and the failure log. From an obfuscated run, attach the in-ZIP diagnostics log instead: `-Obfuscate` masks the report files only, and the screen, the wrapper transcript and the failure log show real subscription names and ids, so do not send a copy of the console or either file (the run says so in a `WARNING:` line when it starts). The local `DebugLog_*.log` carries the most detail — share it too if you've confirmed it doesn't expose sensitive names. Together they contain enough context to diagnose most failures without a follow-up round trip.
+When reporting an issue from a run without `-Obfuscate`, attach the wrapper transcript and the failure log. From an obfuscated run, attach the in-ZIP diagnostics log first. The screen, the wrapper transcript and the failure log of an obfuscated run show tokens in place of real names and ids (see [What the screen and the logs of a masked run show](docs/obfuscation-and-unmask.md#what-the-screen-and-the-logs-of-a-masked-run-show)); read a file before you send it, as a text of Azure in it can hold a name the run does not know. The local `DebugLog_*.log` carries the most detail (with tokens too, in an obfuscated run) — share it too if you've confirmed it doesn't expose sensitive names. Together they contain enough context to diagnose most failures without a follow-up round trip.
 
 ## Output Files
 
@@ -580,7 +580,8 @@ Upon completion, the script generates reports in the `InventoryReports` folder:
 | `Metrics_ResourcesReport_(date).json` | Performance metrics data |
 | `ResourcesReport_(date).html` | Self-contained HTML report (open in any browser; no Excel required) |
 | `Transcript_Log_<ReportName>_(date).txt` | Plaintext transcript of script activity (excluded from the zip when `-Obfuscate` is used) |
-| `DebugLog_<ReportName>_(date).log` | Consolidated **local** debug log — per-collector heartbeat + metrics diagnostics. Never added to the zip (may contain real names/exception text) |
+| `DebugLog_<ReportName>_(date).log` | Consolidated **local** debug log — per-collector heartbeat + metrics diagnostics. Never added to the zip (may contain real names/exception text; an `-Obfuscate` run writes tokens in it) |
+| `PrivateNames_(run key).csv` | `-Obfuscate` runs only, in the `InventoryReports` folder: the real name and id of each token the screen and the logs show. **Never added to the zip; do not share it** |
 | `Diagnostics_<ReportName>_(date).log` | Shareable diagnostics summary (no failure message text) (phase timings + collector/metrics/consumption health). **Included in the zip on `-Obfuscate` runs only** |
 | `ResourcesReport_(date).zip` | All files compressed |
 
@@ -646,17 +647,20 @@ Resources whose names hold a test word (such as `dev`, `test`, `qa`, `uat`, `stg
 
 **Reverse-lookup dictionary:** A local `ObfuscationDictionary_*.json` file maps every obfuscated value back to the real value. This file stays with the customer and is never included in the ZIP. Use `Reveal.ps1` locally to produce a NEW ZIP (same structure as `-Obfuscate`) with only the dimensions you choose un-masked — `-Fields ResourceGroup,Subscription,Tag,ResourceName,ResourceId,FreeText` for a selective reveal, or `-All` for a full un-obfuscate. See [docs/obfuscation-and-unmask.md](docs/obfuscation-and-unmask.md) for details.
 
+**The screen and the logs:** an `-Obfuscate` run shows the same subscription tokens on the screen and in its transcripts, debug log and failure log as in the report. `InventoryReports/PrivateNames_<run key>.csv` on your machine gives the real name and id of each token; the run prints its path, and the command that looks a token up, at its end. `-SubscriptionID` also takes a token of that file, so a command the run prints can be typed as it is. See [What the screen and the logs of a masked run show](docs/obfuscation-and-unmask.md#what-the-screen-and-the-logs-of-a-masked-run-show).
+
 **What is preserved:** Location, SKU, VM size, OS type, disk type, metrics values, consumption quantities, and all technical configuration data needed for analysis.
 
 **What is excluded from the ZIP:**
-- Transcript log (contains raw console output with emails, subscription IDs, file paths)
+- Transcript log (what the screen showed, with tokens in place of real names and ids)
 - Obfuscation dictionary (contains the real-to-obfuscated mapping)
+- `PrivateNames_*.csv` (contains the real names of the tokens on the screen and in the logs)
 
 **Masking a report that was run without `-Obfuscate`:** a finished plain report can be masked offline, with no Azure sign-in and no new collection: `./Protect-RdaReport.ps1 -Path <AllSubscriptions_ResourcesReport_*.zip>`. It writes the masked report and its dictionaries to a new folder, the way a `-Obfuscate` run writes them, and stops (exit `1`, nothing written) on a report that is already masked or that it cannot mask fully. See [docs/offline-obfuscate.md](docs/offline-obfuscate.md).
 
 ### Manual Compression (If Needed)
 
-If automatic compression fails, zip the run's shareable files from its report folder (`InventoryReports/<ReportName><timestamp>`, or your `-OutputDirectory`). Replace `<timestamp>` with the part of the file names after the report name, for example `Inventory_<ReportName>_<timestamp>.json`. The command leaves out the files that stay on your machine (`ObfuscationDictionary_*`, `Transcript_Log_*`, `DebugLog_*`, `ErrorLog_*`, `Full_*`) and the files of other runs in the same folder:
+If automatic compression fails, zip the run's shareable files from its report folder (`InventoryReports/<ReportName><timestamp>`, or your `-OutputDirectory`). Replace `<timestamp>` with the part of the file names after the report name, for example `Inventory_<ReportName>_<timestamp>.json`. The command leaves out the files that stay on your machine (`ObfuscationDictionary_*`, `PrivateNames_*`, `Transcript_Log_*`, `DebugLog_*`, `ErrorLog_*`, `Full_*`) and the files of other runs in the same folder:
 ```powershell
 cd InventoryReports/<ReportName><timestamp>
 Get-ChildItem -File -Path ./* -Include *.html, Consumption_*.csv, Inventory_*.json, Metrics_*.json, Diagnostics_*.log |
@@ -754,7 +758,7 @@ ACR storage, serverless SQL `app_cpu_billed`) use a fixed 1-day window and are
 
 | Parameter | Type | Description | Example |
 |-----------|------|-------------|----------|
-| `Obfuscate` | Switch | Replace resource IDs, names, subscriptions, resource groups, and tags with masked values. A reverse-lookup dictionary is saved locally. Reports can be safely shared externally without exposing sensitive Azure environment details. | `-Obfuscate` |
+| `Obfuscate` | Switch | Replace resource IDs, names, subscriptions, resource groups, and tags with masked values, in the report, on the screen and in the logs. A reverse-lookup dictionary and a `PrivateNames_*.csv` file are saved locally. Reports can be safely shared externally without exposing sensitive Azure environment details. | `-Obfuscate` |
 
 ### Authentication Parameters
 
@@ -787,13 +791,13 @@ These are the parameters specific to `Run-AllSubscriptions.ps1`. The wrapper for
 | `AllowPartialAccess` | Switch | Accepted so existing command lines keep working; it changes nothing. Skipping unreadable subscriptions (listed at the start and the end of the run) and collecting the rest is now the default (see [Subscription access check](#subscription-access-check-up-front)). | False | `-AllowPartialAccess` |
 | `ParallelStreams` | Integer | Number of subscriptions to process concurrently. `1` is one at a time. When it is not given, the script picks 1 to 6 from the CPU count and RAM of the machine. See [Parallel subscription processing](#parallel-subscription-processing) for sizing guidance. | auto | `-ParallelStreams 6` |
 | `ConcurrencyLimit` | Integer | Forwarded to the inner script's metrics-collection throttle. Controls how many `Get-AzMetric` calls run in parallel within one subscription. | 6 | `-ConcurrencyLimit 12` |
-| `Obfuscate` | Switch | Forwarded. Replace resource IDs, names, subscriptions, resource groups, and tags with masked values. | False | `-Obfuscate` |
+| `Obfuscate` | Switch | Forwarded. Replace resource IDs, names, subscriptions, resource groups, and tags with masked values, in the reports, on the screen and in the logs. | False | `-Obfuscate` |
 | `SkipMetrics` | Switch | Forwarded. Skip Azure Monitor metrics collection. | False | `-SkipMetrics` |
 | `SkipConsumption` | Switch | Forwarded. Skip usage (billing) data collection and the up-front [consumption data check](#consumption-data-check-up-front). Not for a normal run: use it only to troubleshoot, or to collect certain services or metrics again when you already have the usage data for that period. See [When to use `-SkipConsumption`](#when-to-use--skipconsumption). | False | `-SkipConsumption` |
 | `IncludeNetworkResources` | Switch | Forwarded. Also pull the network types no collector reads; left out by default to save time and memory. Network costs still come from the consumption data. A run started without it continues only without it. | False | `-IncludeNetworkResources` |
 | `UseBatchMetrics` | Switch | Forwarded. Collect metrics with the Azure Monitor batch API (up to 50 resources per request); same metrics files. Before collecting, offers once to register `Microsoft.Insights` where it is missing. See [Faster metrics for big tenants](#faster-metrics-for-big-tenants--usebatchmetrics). | False | `-UseBatchMetrics` |
 | `DeviceLogin` | Switch | Forwarded. Use device-code authentication (browser flow with a code). | False | `-DeviceLogin` |
-| `SubscriptionID` | String | Collect only this subscription (its id, a GUID). Stops with exit code `1`, before collecting anything, when the id is not a GUID, the tenant does not list it, or it is not `Enabled` (without `-IncludeDisabled`). Uses its own resume state file (`InventoryReports/.resume-state-<key>.json`, the key made from the tenant, the subscription and the names of a `-Service` run), so it never changes a run of the whole tenant's state. See [Targeting a single subscription or resource group](#targeting-a-single-subscription-or-resource-group). | — | `-SubscriptionID "12345678-1234-1234-1234-123456789012"` |
+| `SubscriptionID` | String | Collect only this subscription (its id, a GUID, or its token from the screen of an `-Obfuscate` run on this machine). Stops with exit code `1`, before collecting anything, when the id is not a GUID, the tenant does not list it, or it is not `Enabled` (without `-IncludeDisabled`). Uses its own resume state file (`InventoryReports/.resume-state-<key>.json`, the key made from the tenant, the subscription and the names of a `-Service` run), so it never changes a run of the whole tenant's state. See [Targeting a single subscription or resource group](#targeting-a-single-subscription-or-resource-group). | — | `-SubscriptionID "12345678-1234-1234-1234-123456789012"` |
 | `PreflightOnly` | Switch | Run only the checks a run makes before it collects (setup, sign-in, the subscription list or `-SubscriptionID`, read access) and print the `Metrics:` line (when the count can be made), then stop: exit code `0` after `Every check passed.`, or `1` naming the check that failed. Writes nothing to the inventory folder. See [Targeting a single subscription or resource group](#targeting-a-single-subscription-or-resource-group). | False | `-PreflightOnly` |
 | `RetryLimitReached` | Switch | On a run that continues the unfinished run (with or without `-Resume`, or with `-ResumeFailedOnly`), also collect the subscriptions past the retry limit (`Retry Limit Reached`, 3 failed runs in a row), keeping the completed subscriptions. For this run only; a run that starts a new run collects every subscription anyway. See [Resuming an interrupted run](#resuming-an-interrupted-run). | False | `-Resume -RetryLimitReached` |
 | `Service` | String[] | Forwarded. Collect only these collectors in every subscription (`AVD` also collects `AVDUsers`). Stops with exit code `1` before it signs in when a name is no collector. Uses its own resume state file, so it never changes a run of every collector's state. With `-Obfuscate` it needs `-SubscriptionID` and `-ObfuscationDictionary`. See [Targeting a single subscription or resource group](#targeting-a-single-subscription-or-resource-group). | — | `-Service AVD` |
@@ -872,7 +876,7 @@ These are the parameters specific to `Run-AllSubscriptions.ps1`. The wrapper for
 
 **Sending the logs of a run when you ask for help:**
 - `pwsh -NoProfile -File ./New-RdaSupportBundle.ps1 -OutputPath ~/RdaSupport` puts the logs of finished and stopped runs in one zip, without the report data. After a direct run of `ResourceInventory.ps1` with `-OutputDirectory`, add `-InventoryRoot` with that folder.
-- The logs in the zip are not masked, even for a run with `-Obfuscate`: they hold real names and ids. Send the zip over a private channel only.
+- The logs of a run without `-Obfuscate` hold real names and ids. Those of an `-Obfuscate` run show tokens, but the run's state files in the zip (`.resume-state-*`, `.run-lock-*`, `.rda-stream-*`) hold real names and ids. Send the zip over a private channel only.
 
 ### Exit Codes (Run-AllSubscriptions.ps1)
 

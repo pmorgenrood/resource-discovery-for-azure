@@ -17,6 +17,8 @@ BeforeAll {
     $env:RDA_AZPS_STANDINS = Join-Path $PSScriptRoot 'Helpers/AzPsStandIns.ps1'
     $script:RepoRoot = Split-Path $PSScriptRoot -Parent
     . (Join-Path $script:RepoRoot 'Functions/Common.Functions.ps1')
+    . (Join-Path $script:RepoRoot 'Functions/MaskedScreen.Functions.ps1')
+    . (Join-Path $PSScriptRoot 'Helpers/MaskedRunText.ps1')
 
     # These tests replace Azure with Pester mocks, which exist only in this
     # runspace, so the up-front checks run one subscription at a time here.
@@ -1628,7 +1630,8 @@ Describe 'Write-SkippedSubscriptionSummary (end-of-run list)' {
         $Wrapper = Get-Content -Path (Join-Path $script:RepoRoot 'Run-AllSubscriptions.ps1') -Raw
         $Wrapper | Should -Match ([regex]::Escape('Write-Host ("Subscriptions Processed: {0}" -f ($EligibleCount - $SkippedCount)) -ForegroundColor Green') + '\s*\r?\n(#[^\n]*\n)*Write-SkippedSubscriptionSummary -Decision \$AccessDecision')
         $Direct = (Get-Content -Path (Join-Path $script:RepoRoot 'ResourceInventory.ps1') -Raw).TrimEnd()
-        # After the report and zip logging the direct script prints the no-usage and
+        # After the report and zip logging the direct script prints how many lines could
+        # not be masked, if any (a comment and one line), then the no-usage and
         # skipped-subscription lists. The only code allowed after them is the direct-run
         # exit-code check (3, 4 or 5): its comment lines, the collector-failure count, the
         # incomplete-consumption list and one block that prints the FAILED (consumption)
@@ -1636,7 +1639,7 @@ Describe 'Write-SkippedSubscriptionSummary (end-of-run list)' {
         $ExitFourCheck = '(\r?\n)+(#[^\r\n]*\r?\n)*\$CollectorFailureCount = [^\r\n]*\r?\n\$ConsumptionIncomplete = [^\r\n]*\r?\nif \([^\r\n]*\)\r?\n\{(\r?\n    [^\r\n]*)+\r?\n\}'
         # The last report line names the zip only when this run wrote it, else says
         # no report was written (if/else on $ZipWritten); the lists come right after.
-        $ReportLine = 'if \(\$ZipWritten\)\r?\n\{\r?\n    ' + [regex]::Escape('Write-Log -Message ("Reporting Data File: {0}" -f $Global:ZipOutputFile) -Severity ''Success''') + '\r?\n\}\r?\nelse\r?\n\{(\r?\n    [^\r\n]*)+\r?\n\}'
+        $ReportLine = 'if \(\$ZipWritten\)\r?\n\{\r?\n    ' + [regex]::Escape('Write-Log -Message ("Reporting Data File: {0}" -f $Global:ZipOutputFile) -Severity ''Success''') + '\r?\n\}\r?\nelse\r?\n\{(\r?\n    [^\r\n]*)+\r?\n\}(\r?\n)+#[^\r\n]*\r?\n' + [regex]::Escape('if (-not $RunAllSubs.IsPresent) { Write-RdaMaskFaultCount }')
         $Direct | Should -Match ($ReportLine + '\s*\r?\n(#[^\n]*\n)*' + [regex]::Escape('Write-NoUsageSummary -ConsumptionResult $script:ConsumptionCheckResult') + '\r?\n' + [regex]::Escape('Write-SkippedSubscriptionSummary -Decision $script:AccessSkipped') + '(' + $ExitFourCheck + ')?$')
     }
 }
@@ -2225,6 +2228,8 @@ exit 1
                 foreach ($Lock in @(Get-ChildItem -LiteralPath $script:CaseRoot -Force -File -Filter '.run-lock-*.json' -ErrorAction SilentlyContinue)) { Remove-Item -LiteralPath $Lock.FullName -Force }
             }
             $Text = @(([string]$Out.Result -replace "`e\[[0-9;]*m", '') -split "`r?`n")
+            # A masked run prints tokens: read its lines with the names and ids they stand for.
+            if ($Arguments -contains '-Obfuscate') { $Text = @(ConvertFrom-RdaMaskedRunText -Text $Text -InventoryRoot $script:CaseRoot -HomeFolder $script:CaseHome) }
             return [pscustomobject]@{ ExitCode = $Proc.ExitCode; Ended = $Ended; Text = $Text; Error = [string]$Err.Result; Root = $script:CaseRoot }
         }
 

@@ -48,6 +48,7 @@ BeforeAll {
     }
     . (Join-Path $PSScriptRoot 'Helpers/TypedAdviceLine.ps1')
     . (Join-Path $PSScriptRoot 'Helpers/WrapperProcessHarness.ps1')
+    . (Join-Path $PSScriptRoot 'Helpers/MaskedRunText.ps1')
     $script:Tool = New-RdaWrapperProcessTool -TestBase $script:TestBase
     . (Join-Path $script:RepoRoot 'Functions/Common.Functions.ps1')
     . (Join-Path $script:RepoRoot 'Functions/RunAllSubscriptions.Functions.ps1')
@@ -138,6 +139,8 @@ function Get-AzSubscription
         $Run = Invoke-RdaWrapperProcess -Tool $script:Tool -CaseHome $CaseHome -Scenario $File -Tenant $script:Tenant -Streams $Streams -TimeoutSeconds 240 -ExtraArguments $ExtraArguments
         if (-not $Run.Ended) { throw 'The wrapper run did not end within 240 seconds.' }
         $Text = @($Run.Text | ForEach-Object { [string]$_ })
+        # A masked run prints tokens: read its lines with the names and ids they stand for.
+        if ($ExtraArguments -contains '-Obfuscate') { $Text = @(ConvertFrom-RdaMaskedRunText -Text $Text -InventoryRoot $Root -HomeFolder $CaseHome) }
         $NewOuter = @(Get-ChildItem -LiteralPath $Root -File -Filter 'AllSubscriptions_ResourcesReport_*.zip' -ErrorAction SilentlyContinue | Where-Object { $OuterBefore -notcontains $_.FullName })
         $Reports = @()
         $Log = @()

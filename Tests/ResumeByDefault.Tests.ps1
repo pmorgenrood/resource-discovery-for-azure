@@ -39,6 +39,7 @@
 
 BeforeAll {
     $script:RepoRoot = Split-Path $PSScriptRoot -Parent
+    . (Join-Path $PSScriptRoot 'Helpers/MaskedRunText.ps1')
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
 
@@ -391,6 +392,8 @@ function global:Add-Type
             foreach ($Lock in @(Get-ChildItem -LiteralPath $script:Root -Force -File -Filter '.run-lock-*.json' -ErrorAction SilentlyContinue)) { Remove-Item -LiteralPath $Lock.FullName -Force }
         }
         $Text = @(([string]$Out.Result -replace "`e\[[0-9;]*m", '') -split "`r?`n")
+        # A masked run prints tokens: read its lines with the names and ids they stand for.
+        if ($Arguments -contains '-Obfuscate') { $Text = @(ConvertFrom-RdaMaskedRunText -Text $Text -InventoryRoot $script:Root -HomeFolder $script:CaseHome) }
         $Run = [pscustomobject]@{ ExitCode = $Proc.ExitCode; Text = $Text; Error = [string]$Err.Result }
         $script:CaseRuns.Add([pscustomobject]@{ Arguments = $Label; ExitCode = $Proc.ExitCode; Ended = $Ended; Text = $Text; Error = $Run.Error })
         if ($EndWhen -and -not $Ended) { throw 'The run ended before the point at which the test ends it.' }

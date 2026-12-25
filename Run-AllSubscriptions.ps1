@@ -484,6 +484,18 @@ if (-not (Test-Path -LiteralPath $CommonFunctionsFile -PathType Leaf))
 }
 . $CommonFunctionsFile
 . (Join-Path $PSScriptRoot 'Functions/MetricsProgress.Functions.ps1')
+
+# What a -Obfuscate run prints and logs. Same dot-source pattern.
+$MaskedScreenFunctionsFile = Join-Path $PSScriptRoot 'Functions/MaskedScreen.Functions.ps1'
+if (-not (Test-Path -LiteralPath $MaskedScreenFunctionsFile -PathType Leaf))
+{
+    Write-Host "ERROR: Required functions file not found: $MaskedScreenFunctionsFile" -ForegroundColor Red
+    Write-Host "Ensure the 'Functions' folder ships alongside this script." -ForegroundColor Yellow
+    exit 1
+}
+. $MaskedScreenFunctionsFile
+# No masked screen until this run starts its own (Start-RdaMaskedScreen).
+$script:RdaMaskedScreen = $null
 # Read while this is still the top of the call stack: whether a Ctrl+C stop, or
 # a given-up Azure call, may set the exit code of (or end) this pwsh process
 # (see Test-RdaOwnsProcessExit).
@@ -641,6 +653,31 @@ $FoldedRecordIds = @()
 # Set once the run id is known; from then on Exit-Wrapper names another run's
 # per-stream state files left on disk (Write-OtherRunStreamStateLine).
 $OtherRunLineReady = $false
+
+# The inventory folder (resume state, consolidated output, transcript). Only
+# the path here, so the check below and -PreflightOnly read the same folder as a
+# run; the folder is created below, after -PreflightOnly has stopped.
+$InventoryRoot = if ($PSVersionTable.Platform -eq 'Unix') { "$HOME/InventoryReports" } else { "C:\InventoryReports" }
+
+# A -Obfuscate run prints tokens, in the commands it names too, so -TenantID and
+# -SubscriptionID take the token of an earlier masked run of this machine as well
+# as the real value (Resolve-RdaTypedToken). A text of the form of a token that
+# no names file holds is never an Azure id, so the run stops: before it creates or
+# writes any file, and never as a run of every subscription.
+$TypedTenant = Resolve-RdaTypedToken -Value $TenantID -InventoryRoot $InventoryRoot -Kind 'Tenant', 'Host', 'Other id'
+$TypedSubscription = Resolve-RdaTypedToken -Value $SubscriptionID -InventoryRoot $InventoryRoot
+foreach ($Typed in @(@{ Name = 'TenantID'; Answer = $TypedTenant }, @{ Name = 'SubscriptionID'; Answer = $TypedSubscription }))
+{
+    if ($null -ne $Typed.Answer.Problem)
+    {
+        Write-Host ("ERROR: -{0} '{1}' cannot be used: {2}. The run stopped before creating or writing any file (exit 1)." -f $Typed.Name, $Typed.Answer.Value, $Typed.Answer.Problem) -ForegroundColor Red
+        Write-Host '  Next: use the machine of that masked run, or pass the real id.' -ForegroundColor Yellow
+        Exit-Wrapper -Code 1
+    }
+    if ($Typed.Answer.Known) { $PSBoundParameters[$Typed.Name] = $Typed.Answer.Value }
+}
+$TenantID = $TypedTenant.Value
+if ($TypedSubscription.Known) { $SubscriptionID = $TypedSubscription.Value }
 
 # -SubscriptionID must be a subscription id (a GUID). Checked here, before the
 # run creates or writes any file, so a mistyped id never starts a run. Given
@@ -896,11 +933,6 @@ if ($AzAccountsCheck.Status -ne 'Ok')
     exit 1
 }
 
-# The inventory folder (resume state, consolidated output, transcript). Only
-# the path here, so -PreflightOnly reads the lock and state of the same folder
-# as a run; the folder is created below, after -PreflightOnly has stopped.
-$InventoryRoot = if ($PSVersionTable.Platform -eq 'Unix') { "$HOME/InventoryReports" } else { "C:\InventoryReports" }
-
 # -PreflightOnly: the checks a run makes before it collects, and nothing else.
 # PowerShell 7, the Az modules, the Az.Accounts version and its load have
 # passed above (each failure there exits 1 with its own message). Here: the
@@ -921,6 +953,8 @@ if ($PreflightOnly)
     try
     {
         Write-Host 'Preflight only: running the checks of a run, then stopping. Nothing is collected or written to the inventory folder.' -ForegroundColor Cyan
+        # Tokens would lead back to no name: the file that holds the names is not written here.
+        if ($Obfuscate) { Write-Host '  This check writes no file, so its lines show real names and ids, with -Obfuscate too. Do not share them.' -ForegroundColor Yellow }
         Write-Host ('  PowerShell {0}: ok.' -f $PSVersionTable.PSVersion) -ForegroundColor Green
         Write-Host ('  Az modules ({0}), Az.Accounts {1} loaded: ok.' -f ($RequiredAzSubModules -join ', '), (@(Get-Module -Name Az.Accounts | Sort-Object Version -Descending)[0].Version)) -ForegroundColor Green
         $PfDone = { param([int]$Code) Exit-Wrapper -Code $Code }
@@ -995,6 +1029,7 @@ if ($PreflightOnly)
                 & $PreflightFailed 'Azure could not be reached for the sign-in'
             }
             Write-Host (Get-RdaWrapperSignInErrorLine -Message (Hide-RdaProxySignIn -Text $_.Exception.Message)) -ForegroundColor Red
+            Write-RdaTypedTokenLine -Parameter '-TenantID' -Typed $TypedTenant -Obfuscate ([bool]$Obfuscate) -InventoryRoot $InventoryRoot
             & $PreflightFailed 'the sign-in'
         }
         Write-Host ('  Sign-in to tenant {0}: ok.' -f $TenantID) -ForegroundColor Green
@@ -1015,6 +1050,7 @@ if ($PreflightOnly)
         {
             Write-Host ("ERROR: Get-AzSubscription {1} for tenant {0}." -f $TenantID, $(if ($PfListFailed) { 'failed' } else { 'returned no subscriptions' })) -ForegroundColor Red
             foreach ($Problem in $PfProblems) { Write-Host ("  - {0}" -f $Problem) -ForegroundColor Red }
+            Write-RdaTypedTokenLine -Parameter '-TenantID' -Typed $TypedTenant -Obfuscate ([bool]$Obfuscate) -InventoryRoot $InventoryRoot
             & $PreflightFailed 'the subscription list'
         }
         if ($OneSubscription)
@@ -1024,6 +1060,7 @@ if ($PreflightOnly)
             {
                 # The pick's lines speak of a run; here only the check stops.
                 foreach ($Line in @($PfPick.Lines)) { Write-Host ($Line.Text -replace ', so this run stopped before collecting anything \(exit 1\)', '') -ForegroundColor $Line.Colour }
+                Write-RdaTypedTokenLine -Parameter '-SubscriptionID' -Typed $TypedSubscription -Obfuscate ([bool]$Obfuscate) -InventoryRoot $InventoryRoot
                 & $PreflightFailed 'the subscription'
             }
             $PfScope = @($PfPick.Subscription)
@@ -1130,6 +1167,21 @@ if ($PreflightOnly)
     }
 }
 
+# From here a -Obfuscate run prints and logs tokens in place of real names and
+# ids. Without that filter the run would print the real ones, so it does not start.
+if ($Obfuscate)
+{
+    try { Start-RdaMaskedScreen -ToolFolder $PSScriptRoot -KeepPath $InventoryRoot }
+    catch
+    {
+        $script:RdaMaskedScreen = $null
+        Write-Host ("ERROR: -Obfuscate cannot be used: the part that masks the screen and the logs did not load on PowerShell {0}: {1}. The run stopped before creating or writing any file (exit 1)." -f $PSVersionTable.PSVersion, $_.Exception.Message) -ForegroundColor Red
+        Exit-Wrapper -Code 1
+    }
+    # The token the person typed is this run's token too, from the first line that names it.
+    if ($TypedSubscription.IsToken -and $TypedSubscription.Name) { Add-RdaMaskedSubscription -Subscriptions ([pscustomobject]@{ Id = $TypedSubscription.Value; Name = $TypedSubscription.Name }) -Typed $TypedSubscription }
+}
+
 # Inventory root (used for resume state, consolidated output, and the wrapper
 # transcript). Computed up front so the transcript can be started before
 # anything else writes to the host.
@@ -1198,9 +1250,8 @@ catch
     # The name this run reserved holds no transcript: nothing is left under it.
     if ($WrapperTranscriptReserved) { Remove-Item -LiteralPath $WrapperTranscriptFile -Force -ErrorAction SilentlyContinue }
 }
-# -Obfuscate masks the report files, not what the wrapper prints: many lines
-# below name each subscription and its id, and the transcript keeps them.
-if ($Obfuscate) { Write-Host 'WARNING: -Obfuscate masks the report files only. This screen and the wrapper transcript (RunAllSubscriptions_transcript_*.txt) show real subscription names and ids: do not share them.' -ForegroundColor Yellow }
+# What a masked run shows, and the files that keep the real names.
+if ($Obfuscate) { Write-Host 'Masked run (-Obfuscate): this screen and all logs show tokens, not real names or ids. The real names stay on this machine, in InventoryReports: PrivateNames_*.csv, ObfuscationDictionary_*.json, .resume-state-*, .run-lock-*, .rda-stream-*. Do not share those files.' -ForegroundColor Yellow }
 
 
 
@@ -1241,6 +1292,7 @@ catch
     if (Test-RdaNetworkDown) { Write-Host (Get-RdaUpFrontNetworkStopLine) -ForegroundColor Red }
     Exit-Wrapper -Code 1
 }
+Add-RdaMaskedTenant -TenantID $TenantID -InventoryRoot $InventoryRoot
 
 # One run at a time for this tenant in this inventory folder: two runs would
 # share the resume state file and the per-stream state files below and
@@ -1361,6 +1413,9 @@ if ($ContinuesRecord -and $null -ne $StoredRun.Window) { $ConsumptionWindow = $S
 # state leaves the earlier run's state, id and per-stream files as they were.
 $StoredRunId = if ($StoredRun.RecordSource -eq 'stream') { [string]$StoredRun.RunId } else { [string](Get-ResumeStateRunId -Path $ResumeStateFile -Tenant $ResumeScope) }
 $RunRecord = New-ResumeRunRecord -Start $RunStart -StoredRun $StoredRun -StoredRunId $StoredRunId -StartedAt $RunStartTime -Settings $RunDataSettings -Window $ConsumptionWindow
+# The real names of a -Obfuscate run's tokens, in the file of this run's id: a run
+# that goes on after a stop goes on in the same file, with the same tokens.
+Start-RdaPrivateName -InventoryRoot $InventoryRoot -RunId $RunRecord.RunId
 # The record is written right before collection starts (Write-StartOfRunId) by
 # the first of the three ways the run collects.
 $RunRecordPending = $true
@@ -1397,7 +1452,11 @@ catch
     # The network wait gave up during the token check (Test-RdaNetworkDown): the
     # run stops as at an up-front check, with no sign-in made.
     if (Test-RdaNetworkDown) { Write-Host (Get-RdaUpFrontNetworkStopLine) -ForegroundColor Red }
-    else { Write-Host (Get-RdaWrapperSignInErrorLine -Message (Hide-RdaProxySignIn -Text $_.Exception.Message)) -ForegroundColor Red }
+    else
+    {
+        Write-Host (Get-RdaWrapperSignInErrorLine -Message (Hide-RdaProxySignIn -Text $_.Exception.Message)) -ForegroundColor Red
+        Write-RdaTypedTokenLine -Parameter '-TenantID' -Typed $TypedTenant -Obfuscate ([bool]$Obfuscate) -InventoryRoot $InventoryRoot
+    }
     Exit-Wrapper -Code 1
 }
 
@@ -1424,9 +1483,15 @@ catch
     # The network wait gave up while the list was read: the run stops as at an
     # up-front check. Any other error stops the run with its cause.
     if (Test-RdaNetworkDown) { Write-Host (Get-RdaUpFrontNetworkStopLine) -ForegroundColor Red }
-    else { Write-Host ("ERROR: Get-AzSubscription failed for tenant {0}: {1}" -f $TenantID, (Hide-RdaProxySignIn -Text $_.Exception.Message)) -ForegroundColor Red }
+    else
+    {
+        Write-Host ("ERROR: Get-AzSubscription failed for tenant {0}: {1}" -f $TenantID, (Hide-RdaProxySignIn -Text $_.Exception.Message)) -ForegroundColor Red
+        Write-RdaTypedTokenLine -Parameter '-TenantID' -Typed $TypedTenant -Obfuscate ([bool]$Obfuscate) -InventoryRoot $InventoryRoot
+    }
     Exit-Wrapper -Code 1
 }
+# Each subscription's token, before a line names it.
+Add-RdaMaskedSubscription -Subscriptions @($AllSubscriptions) -Typed $TypedSubscription
 foreach ($ListError in $SubErrors)
 {
     if ($ListError -is [System.Management.Automation.ErrorRecord]) { Write-Error -ErrorRecord $ListError } else { Write-Error -Message ([string]$ListError) }
@@ -1448,6 +1513,7 @@ if ($AllSubscriptions.Count -eq 0)
     {
         Write-Host "The signed-in identity may have no subscriptions in this tenant. Verify with 'Get-AzSubscription -TenantId <id>' interactively." -ForegroundColor Yellow
     }
+    Write-RdaTypedTokenLine -Parameter '-TenantID' -Typed $TypedTenant -Obfuscate ([bool]$Obfuscate) -InventoryRoot $InventoryRoot
     Exit-Wrapper -Code 1
 }
 
@@ -1470,6 +1536,7 @@ if ($OneSubscription)
     foreach ($Line in @($OnePick.Lines)) { Write-Host $Line.Text -ForegroundColor $Line.Colour }
     if ($OnePick.Stop)
     {
+        Write-RdaTypedTokenLine -Parameter '-SubscriptionID' -Typed $TypedSubscription -Obfuscate ([bool]$Obfuscate) -InventoryRoot $InventoryRoot
         # An earlier run of this subscription may have left its own resume
         # state; no run of the whole tenant reads or removes it.
         if (Test-Path -LiteralPath $ResumeStateFile -PathType Leaf)
@@ -1546,6 +1613,8 @@ $CompletedIds = @(Get-CompletedSubscriptionIds -Path $ResumeStateFile -Tenant $R
 # below preserve any existing failure history; -ResumeFailedOnly is what
 # uses it to filter the subscription list.
 $FailedAttempts = @(Get-FailedAttempts -Path $ResumeStateFile -Tenant $ResumeScope)
+# Lines below name entries of it that the subscription list does not hold any more.
+Add-RdaMaskedSubscription -Subscriptions $FailedAttempts
 # The report zip each completed subscription recorded (New-CompletedReportRecord).
 # A -Resume run carries these into the consolidated zip for the subscriptions it
 # skips; every save below writes them back.
@@ -1928,6 +1997,8 @@ $ListingProblems = @(@($SubWarnings) + @($SubErrors) | Where-Object { $_ } | For
         # The first line, at most 300 characters: what to fix, not the whole record.
         $Line = @((Hide-RdaProxySignIn -Text ([string]$Text)) -split "`r?`n" | Where-Object { $_.Trim() })[0]
         if ($null -eq $Line) { $Line = '' }
+        # Before the cut: half a name is no name the filter of a -Obfuscate run knows.
+        $Line = Protect-RdaText -Text $Line
         if ($Line.Length -gt 300) { $Line = $Line.Substring(0, 300) + '...' }
         $Line.Trim()
     } | Where-Object { $_ } | Select-Object -Unique)
@@ -2922,7 +2993,7 @@ if ($ParallelStreams -le 1)
                 }
                 $DiagFile = Join-Path $InventoryRoot ("RunAllSubscriptions_failures_{0}_{1}.log" -f (Get-Date).ToString('yyyy-MM-dd_HH-mm-ss-fff', [cultureinfo]::InvariantCulture), [guid]::NewGuid().ToString().Substring(0, 4))
             }
-            try { $DiagLines | ForEach-Object { Hide-RdaProxySignIn -Text ([string]$_) } | Out-File -LiteralPath $DiagFile -Append -Encoding utf8 }
+            try { $DiagLines | ForEach-Object { Hide-RdaProxySignIn -Text ([string]$_) } | ConvertTo-RdaMaskedLine | Out-File -LiteralPath $DiagFile -Append -Encoding utf8 }
             catch { $DiagFileWarned = Write-FailuresLogWarning -Path $DiagFile -Reason $_.Exception.Message -Said $DiagFileWarned }
 
             # A sign-in that ran out and cannot be renewed without a person: a
@@ -3211,7 +3282,7 @@ else
                 {
                     $DiagFile = Join-Path $InventoryRoot ("RunAllSubscriptions_failures_{0}_{1}.log" -f (Get-Date).ToString('yyyy-MM-dd_HH-mm-ss-fff', [cultureinfo]::InvariantCulture), [guid]::NewGuid().ToString().Substring(0, 4))
                 }
-                try { $DiagLines | ForEach-Object { Hide-RdaProxySignIn -Text ([string]$_) } | Out-File -LiteralPath $DiagFile -Append -Encoding utf8 }
+                try { $DiagLines | ForEach-Object { Hide-RdaProxySignIn -Text ([string]$_) } | ConvertTo-RdaMaskedLine | Out-File -LiteralPath $DiagFile -Append -Encoding utf8 }
                 catch { $DiagFileWarned = Write-FailuresLogWarning -Path $DiagFile -Reason $_.Exception.Message -Said $DiagFileWarned }
                 # As in the sequential branch: a sign-in that ran out is said once,
                 # adds its reason to the sub's own error, names the sub under
@@ -3477,7 +3548,8 @@ else
                 if ($Resume) { $WorkerArgs.Resume = $true }
                 if ($ResumeFailedOnly) { $WorkerArgs.ResumeFailedOnly = $true }
                 if ($DeviceLogin) { $WorkerArgs.DeviceLogin = $true }
-                if ($Obfuscate) { $WorkerArgs.Obfuscate = $true }
+                # A masked stream reads and adds to this run's names file, so every stream uses the same tokens.
+                if ($Obfuscate) { $WorkerArgs.Obfuscate = $true; $WorkerArgs.PrivateNamesPath = [string]$RdaMaskedScreen.NamesPath }
                 if ($SkipMetrics) { $WorkerArgs.SkipMetrics = $true }
                 if ($SkipConsumption) { $WorkerArgs.SkipConsumption = $true }
                 if ($IncludeNetworkResources) { $WorkerArgs.IncludeNetworkResources = $true }
@@ -3507,6 +3579,11 @@ else
             Write-Host ("Note: per-stream tags only prefix the wrapper's narration. The inner script's") -ForegroundColor DarkGray
             Write-Host ("Write-Host/Write-Log output is unprefixed and will interleave across streams.") -ForegroundColor DarkGray
             Write-Host ""
+            # Receive-Job prints what a stream printed past this script's print
+            # commands, so in a -Obfuscate run it goes through Write-RdaRelayed: the
+            # parent's own transcript holds the lines, and what a stream did not
+            # print itself (an error of the job) is masked.
+            $ShowJobOutput = if ($null -ne (Get-RdaMaskedScreen)) { { Add-RdaJobWarning -Jobs $Jobs; $Jobs | Receive-Job *>&1 | Write-RdaRelayed -FromJob } } else { { $Jobs | Receive-Job } }
             # Initial drain handles the case where every stream crashes immediately
             # (jobs reach Completed state in <1500 ms, so the loop predicate would
             # otherwise be false on first check and we'd skip output streaming).
@@ -3514,7 +3591,7 @@ else
             # finished synchronously between Start-Job and our first poll
             # (jobs reach Completed state in <1500 ms, so the loop predicate would
             # otherwise be false on first check and we'd skip output streaming).
-            $Jobs | Receive-Job
+            & $ShowJobOutput
             # Explicit count check is safer than truthiness on the Where-Object
             # result: when zero jobs match, Where-Object returns $null which is
             # falsy, but when one matches it returns a single non-array object
@@ -3529,11 +3606,11 @@ else
             $FinishedJobStates = @('Completed', 'Failed', 'Stopped')
             while (@($Jobs | Where-Object { $FinishedJobStates -notcontains [string]$_.State }).Count -gt 0)
             {
-                $Jobs | Receive-Job
+                & $ShowJobOutput
                 Start-Sleep -Milliseconds 1500
             }
             # Drain anything still buffered after all jobs reached terminal state.
-            $Jobs | Receive-Job
+            & $ShowJobOutput
             $StreamsFinished = $true
 
             # Capture exit codes and any errors from the jobs themselves before removing.
@@ -5002,7 +5079,7 @@ if ($EmptySubs.Count -gt 0)
     $EmptyDiag += ""
     try
     {
-        $EmptyDiag | Out-File -LiteralPath $DiagFile -Append -Encoding utf8
+        $EmptyDiag | ConvertTo-RdaMaskedLine | Out-File -LiteralPath $DiagFile -Append -Encoding utf8
         Write-Host ("  Access verdict written to diagnostic log: {0}" -f $DiagFile) -ForegroundColor DarkGray
     }
     catch
@@ -5393,6 +5470,14 @@ Write-Host ("Execution Time:          {0}" -f $Elapsed.ToString('hh\:mm\:ss')) -
 if ($WrapperTranscriptStarted)
 {
     Write-Host ("Wrapper Transcript:      {0}" -f $WrapperTranscriptFile) -ForegroundColor Green
+}
+# A -Obfuscate run names a subscription that is not complete by its token: the
+# command that finds its name, filled in for the first one.
+if ($null -ne (Get-RdaMaskedScreen))
+{
+    $NotComplete = @(@($NotAttemptedSubscriptions) + @($TimeLimitSubscriptions) + @($NoOutcome) + @($SignInStopSubscriptions) + @($NetworkStopKept) + @($FailedAttempts) + @($NotCollected) + @($CollectorFailuresList) + @($ConsumptionFailures) + @($MetricsFailures) + @(if ($null -ne $AccessDecision) { $AccessDecision.Inaccessible }) | Where-Object { $null -ne $_ } | ForEach-Object { $RdaMaskedScreen.TokenOf([string]$_.Id) } | Where-Object { $_ })
+    $FindNameLine = if ($NotComplete.Count -gt 0) { Get-RdaFindNameLine -Token $NotComplete[0] }
+    if ($null -ne $FindNameLine) { Write-Host $FindNameLine -ForegroundColor Yellow }
 }
 Write-Host "=========================================" -ForegroundColor Green
 

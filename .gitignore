@@ -494,6 +494,7 @@ Tests/*.zip
 
 Transcript_Log_*
 ObfuscationDictionary_*
+PrivateNames_*
 
 # Local-only working notes — must not land in any public commit
 .exploration/

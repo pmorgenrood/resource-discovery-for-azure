@@ -90,7 +90,10 @@ param (
     # The parent's -TimeLimitMinutes and when it is over (UTC, the round-trip
     # form); 0 and empty when the run has none.
     [int]      $TimeLimitMinutes = 0,
-    [string]   $TimeLimitEnd = ''
+    [string]   $TimeLimitEnd = '',
+    # The parent's file of the real names behind the tokens of a -Obfuscate run:
+    # this stream reads its tokens from it and adds its own.
+    [string]   $PrivateNamesPath = ''
 )
 
 # A Ctrl+C in a terminal reaches every process started from it, this worker
@@ -137,6 +140,38 @@ if (-not (Test-Path -LiteralPath $CommonFunctionsFile -PathType Leaf))
 }
 . $CommonFunctionsFile
 . (Join-Path $PSScriptRoot 'Functions/MetricsProgress.Functions.ps1')
+
+# What a -Obfuscate run prints and logs. Same dot-source pattern.
+$MaskedScreenFunctionsFile = Join-Path $PSScriptRoot 'Functions/MaskedScreen.Functions.ps1'
+if (-not (Test-Path -LiteralPath $MaskedScreenFunctionsFile -PathType Leaf))
+{
+    Write-Host "ERROR: Required functions file not found: $MaskedScreenFunctionsFile" -ForegroundColor Red
+    Write-Host "Ensure the 'Functions' folder ships alongside this script." -ForegroundColor Yellow
+    exit 1
+}
+. $MaskedScreenFunctionsFile
+# From here a -Obfuscate stream prints and logs tokens in place of real names and
+# ids. Without that filter it would print the real ones, so it does not start;
+# the parent reports a stream that ended without a summary.
+$script:RdaMaskedScreen = $null
+if ($Obfuscate)
+{
+    try
+    {
+        Start-RdaMaskedScreen -ToolFolder $PSScriptRoot -KeepPath $InventoryRoot
+        if (-not [string]::IsNullOrEmpty($PrivateNamesPath)) { $script:RdaMaskedScreen.OpenNames($PrivateNamesPath) }
+        else
+        {
+            Add-RdaMaskedTenant -TenantID $TenantID -InventoryRoot $InventoryRoot
+            Add-RdaMaskedSubscription -Subscriptions @(for ($I = 0; $I -lt $SubscriptionIds.Count; $I++) { [pscustomobject]@{ Id = $SubscriptionIds[$I]; Name = $SubscriptionNames[$I] } })
+        }
+    }
+    catch
+    {
+        Write-Host ("ERROR: [stream-{0}] stopped: the part that masks the screen and the logs did not load: {1}" -f $StreamId, $_.Exception.GetType().Name) -ForegroundColor Red
+        exit 1
+    }
+}
 
 # The supported Az.Accounts version (Get-RdaAzAccountsMinimumVersion). The
 # wrapper stops when this file is missing, but the worker checks too: without
@@ -698,7 +733,7 @@ for ($i = 0; $i -lt $PairCount; $i++)
         }
         $DiagLines += ""
 
-        try { $DiagLines | ForEach-Object { Hide-RdaProxySignIn -Text ([string]$_) } | Out-File -LiteralPath $StreamFailuresPath -Append -Encoding utf8 }
+        try { $DiagLines | ForEach-Object { Hide-RdaProxySignIn -Text ([string]$_) } | ConvertTo-RdaMaskedLine | Out-File -LiteralPath $StreamFailuresPath -Append -Encoding utf8 }
         catch
         {
             if (-not $StreamFailuresWarned) { Write-Stream ('WARNING: the log {0} could not be written in full ({1}). The console names each failure too. This is said once.' -f $StreamFailuresPath, $_.Exception.Message) 'Yellow' }
@@ -826,5 +861,7 @@ catch
 # -Resume the state file can list completions of earlier slices too.
 $SucceededInSlice = @($Completed | Where-Object { $SubscriptionIds -contains $_ }).Count
 Write-Stream ("complete: {0}/{1} succeeded, {2} failed" -f $SucceededInSlice, $PairCount, $FailedSubs.Count) 'Green'
+# The lines of this stream that a -Obfuscate run could not mask, if any.
+Write-RdaMaskFaultCount
 # Not a plain exit: a given-up Azure call can keep this process open (see Exit-RdaProcess).
 Exit-RdaProcess -Code 0

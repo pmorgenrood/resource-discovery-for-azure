@@ -38,6 +38,7 @@
 BeforeAll {
     $script:RepoRoot = Split-Path $PSScriptRoot -Parent
     . (Join-Path $script:RepoRoot 'Functions/Common.Functions.ps1')
+    . (Join-Path $PSScriptRoot 'Helpers/MaskedRunText.ps1')
     . (Join-Path $script:RepoRoot 'Functions/RunAllSubscriptions.Functions.ps1')
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -235,6 +236,8 @@ function Get-UsageAggregates
         }
         $Proc.WaitForExit()
         $Text = @(([string]$Out.Result -replace "`e\[[0-9;]*m", '') -split "`r?`n")
+        # A masked run prints tokens: read its lines with the names and ids they stand for.
+        if ($Arguments -contains '-Obfuscate') { $Text = @(ConvertFrom-RdaMaskedRunText -Text $Text -InventoryRoot $script:Root -HomeFolder $script:CaseHome) }
         return [pscustomobject]@{ ExitCode = $Proc.ExitCode; Text = $Text; Error = [string]$Err.Result }
     }
 
