@@ -488,6 +488,9 @@ $WrapperOwnsProcessExit = Test-RdaOwnsProcessExit -IsStartupScript (@(Get-PSCall
 # under a `pwsh -Command` that runs only this script (Get-RdaCommandLineKind),
 # which would end the process right after it anyway.
 $WrapperEndsProcess = $WrapperOwnsProcessExit -or ((Get-RdaCommandLineKind -ScriptPath $PSCommandPath -ProcessArguments ([Environment]::GetCommandLineArgs())) -eq 'ScriptOnly')
+# From here on a Ctrl+C prints one line and gives exit code 130, wherever the run is
+# (Start-RdaStopNotice). Each stage below sets its own line.
+Start-RdaStopNotice -ScriptPath $PSCommandPath -OwnsProcess $WrapperOwnsProcessExit -Line (Get-WrapperStoppedLine -Stage Start)
 # A run in a session that ran the tool before must not start with that run's
 # network marked down or its VM size lists.
 Reset-RdaNetworkState
@@ -2561,6 +2564,7 @@ if ($EarlierRunHeld -and @($Subscriptions).Count -eq 0)
     Exit-Wrapper -Code 0
 }
 
+Set-RdaStopNotice -Folder $InventoryRoot -Line (Get-WrapperStoppedLine -Stage Collecting -InventoryRoot $InventoryRoot -MaxAgeDays $ResumeMaxAgeDays)
 if ($ParallelStreams -le 1)
 {
     # === SEQUENTIAL PATH (default) ============================================
@@ -4053,8 +4057,11 @@ else
             # startup are not deleted on the way out: the streams have written
             # what they collected into those same files, which the resume
             # state file does not hold until the end-of-run merge.
+            # A stream that has ended left its summary file. No later run reads it (its
+            # name holds this run's id), and the stream's own resume state holds its rows.
             if ($StreamsStarted -and -not $StreamsFinished -and $null -eq $OrchestrationError)
             {
+                Remove-StreamSummaryFiles -StreamSummaries $StreamSummaries
                 $FoldedStreamFiles = @()
                 $FoldedRecordIds = @()
                 Exit-WrapperInterrupted -InventoryRoot $InventoryRoot -OwnsProcessExit $WrapperOwnsProcessExit -MaxAgeDays $ResumeMaxAgeDays
@@ -4076,6 +4083,7 @@ else
     }
 }
 
+Set-RdaStopNotice -Folder $InventoryRoot -Line (Get-WrapperStoppedLine -Stage Collected -InventoryRoot $InventoryRoot)
 Write-Host "All subscriptions processed!" -ForegroundColor Green
 
 # A -Resume run skips the subscriptions an earlier run completed, but their
@@ -5472,6 +5480,9 @@ $CleanRun = $false
 # keeps it too: that file may hold a failure, so the run is not known to be
 # fully successful.
 $ResumeStateClearTried = $false
+# The report is made, or its failure is known: what is left is on the lines above
+# and below. Set before the state is cleared, so no line names a state that is gone.
+if ($null -eq $BundleBuildError) { Set-RdaStopNotice -Line (Get-WrapperStoppedLine -Stage Finished) }
 if (& $ClearStateDue)
 {
     $ResumeStateClearTried = $true
@@ -5713,6 +5724,8 @@ if ($StreamStateNotMoved.Count -gt 0)
 # was made, and for 1 and 2 which 3-5 condition it hides (worked out above the bundle
 # fold, the same lines as in RunSummary.log, and worked out again after it
 # when the fold lost the zip).
+# The run has come to its own exit code: a Ctrl+C from here on keeps it.
+Set-RdaStopNotice -Code $WrapperExitCode
 Write-Host ""
 foreach ($ExitLine in $ExitCodeLines)
 {

@@ -5194,6 +5194,171 @@ function Global:Get-RdaStuckCallCount
     return $Count
 }
 
+# ---- A run stopped by Ctrl+C ----
+# Ctrl+C stops a script between two of its lines, and PowerShell then ends a
+# `pwsh -File` process with exit code 0 and no line of its own, so a scheduler
+# reads the stop as a clean run. A finally block around the whole script would
+# change how the script goes on after an error that ends one statement, so the
+# stop is seen from outside instead: PowerShell reports it on the command that
+# runs the script (Pipeline.StateChanged) before anything is stopped. The
+# handler is compiled, because it runs on a thread with no PowerShell runspace.
+# It prints the run's line (Set-RdaStopNotice) and sets exit code 130; once the
+# run has come to its own exit code (Code) it prints nothing and keeps that
+# code. It does nothing when the script is not running, so a Ctrl+C in the
+# session that started the run, after the run, is left alone. In a run with
+# -Obfuscate the line passes the filter of the screen first (Screen); when that
+# fails or takes over a second, the line is printed without the folder it names.
+function Global:Get-RdaStopNoticeSource
+{
+    return @'
+using System;
+using System.Collections;
+using System.Globalization;
+using System.Management.Automation;
+using System.Management.Automation.Host;
+using System.Management.Automation.Runspaces;
+using System.Reflection;
+using System.Threading.Tasks;
+
+namespace RdaStopNotice
+{
+    public static class WatchV1
+    {
+        // False when the command that runs the script cannot be read.
+        public static bool Start(Runspace runspace, PSHost host, PSVariable exitCode, Hashtable state)
+        {
+            MethodInfo current = typeof(Runspace).GetMethod("GetCurrentlyRunningPipeline", BindingFlags.NonPublic | BindingFlags.Instance);
+            Pipeline pipeline = current == null ? null : current.Invoke(runspace, null) as Pipeline;
+            if (pipeline == null) { return false; }
+            pipeline.StateChanged += (sender, e) =>
+            {
+                PipelineState now = e.PipelineStateInfo.State;
+                if (now != PipelineState.Stopping && now != PipelineState.Stopped) { return; }
+                try { Stopped(runspace, host, exitCode, state); } catch (Exception) { }
+            };
+            return true;
+        }
+
+        private static void Stopped(Runspace runspace, PSHost host, PSVariable exitCode, Hashtable state)
+        {
+            // Held to the end: the script goes on with its finally blocks at once, and Finish waits there.
+            lock (state)
+            {
+                if (true.Equals(state["Seen"]) || !IsRunning(runspace, state["ScriptPath"] as string)) { return; }
+                state["Seen"] = true;
+                object ended = state["Code"];
+                int code = ended == null ? 130 : Convert.ToInt32(ended, CultureInfo.InvariantCulture);
+                if (true.Equals(state["OwnsProcess"])) { host.SetShouldExit(code); }
+                exitCode.Value = code;
+                if (ended == null) { Print(runspace, host, state); }
+            }
+        }
+
+        // For a finally block of the script: comes back once the line is printed and in the transcript.
+        public static void Finish(Runspace runspace, PSHost host, Hashtable state)
+        {
+            lock (state)
+            {
+                if (true.Equals(state["Seen"])) { return; }
+                state["Seen"] = true;
+                Print(runspace, host, state);
+            }
+        }
+
+        private static void Print(Runspace runspace, PSHost host, Hashtable state)
+        {
+            string line = Masked(state["Line"] as string, state["Folder"] as string, state["Screen"] as Func<string, string>);
+            // Not waited for without end: the run may hold the screen, for a question it asks.
+            Task.Run(() => host.UI.WriteLine(ConsoleColor.Yellow, host.UI.RawUI.BackgroundColor, line)).Wait(2000);
+            // The host does not add the line to an open transcript, as Write-Host does.
+            MethodInfo log = typeof(PSHostUserInterface).GetMethod("TranscribeResult", BindingFlags.NonPublic | BindingFlags.Instance, null, new Type[] { typeof(Runspace), typeof(string) }, null);
+            if (log == null) { return; }
+            Task.Run(() =>
+            {
+                // The transcript is found by the runspace of the thread, and a pool thread can still have another.
+                Runspace own = Runspace.DefaultRunspace;
+                Runspace.DefaultRunspace = runspace;
+                try { log.Invoke(host.UI, new object[] { runspace, line }); } finally { Runspace.DefaultRunspace = own; }
+            }).Wait(2000);
+        }
+
+        private static string Masked(string line, string folder, Func<string, string> screen)
+        {
+            if (screen == null) { return line; }
+            try
+            {
+                Task<string> masked = Task.Run(() => screen(line));
+                if (masked.Wait(1000) && !string.IsNullOrEmpty(masked.Result)) { return masked.Result; }
+            }
+            catch (AggregateException) { }
+            return string.IsNullOrEmpty(folder) ? line : line.Replace(folder, "the inventory folder");
+        }
+
+        // Whether the script is on the call stack of the runspace.
+        private static bool IsRunning(Runspace runspace, string scriptPath)
+        {
+            for (int i = 0; i < 5; i++)
+            {
+                try
+                {
+                    foreach (CallStackFrame frame in runspace.Debugger.GetCallStack())
+                    {
+                        if (string.Equals(frame.ScriptName, scriptPath, StringComparison.OrdinalIgnoreCase)) { return true; }
+                    }
+                    return false;
+                }
+                // The script went on while its call stack was read.
+                catch (InvalidOperationException) { }
+                catch (ArgumentException) { }
+            }
+            return true;
+        }
+    }
+}
+'@
+}
+
+# Starts the above for the script $ScriptPath, with the line a stop prints until
+# the first Set-RdaStopNotice. $OwnsProcess: the exit code of this pwsh process
+# is the run's (Test-RdaOwnsProcessExit). When it cannot be set up, one line
+# says so and the run goes on.
+function Global:Start-RdaStopNotice
+{
+    param([Parameter(Mandatory = $true)][string]$ScriptPath, [bool]$OwnsProcess, [Parameter(Mandatory = $true)][string]$Line, [string]$Source = (Get-RdaStopNoticeSource))
+    $Global:RdaStopNotice = $null
+    try
+    {
+        if (-not ('RdaStopNotice.WatchV1' -as [type])) { Add-Type -TypeDefinition $Source -ErrorAction Stop }
+        $ExitCode = Get-Variable -Name 'LASTEXITCODE' -Scope Global -ErrorAction SilentlyContinue
+        if ($null -eq $ExitCode) { $ExitCode = Set-Variable -Name 'LASTEXITCODE' -Value 0 -Scope Global -PassThru }
+        $State = [hashtable]::Synchronized(@{ ScriptPath = $ScriptPath; OwnsProcess = $OwnsProcess; Line = $Line; Folder = ''; Screen = $null; Code = $null; Seen = $false })
+        if (-not ('RdaStopNotice.WatchV1' -as [type])::Start([System.Management.Automation.Runspaces.Runspace]::DefaultRunspace, $Host, $ExitCode, $State)) { throw 'PowerShell does not say which command it runs' }
+        $Global:RdaStopNotice = $State
+    }
+    catch
+    {
+        Write-Host ('WARNING: Could not set up the line this run prints when it is stopped by Ctrl+C: {0}. The run goes on. A Ctrl+C can then end it with no line and with exit code 0.' -f $_.Exception.Message) -ForegroundColor Yellow
+    }
+}
+
+# The line a Ctrl+C prints from here on (-Line, with the folder it names in
+# -Folder), or the exit code the run has come to by itself (-Code), which a
+# Ctrl+C then keeps. With -ScriptPath only when the notice is that script's.
+function Global:Set-RdaStopNotice
+{
+    param([string]$Line, [string]$Folder, [object]$Code, [string]$ScriptPath)
+    $Notice = Get-Variable -Name 'RdaStopNotice' -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+    if ($null -eq $Notice -or ($PSBoundParameters.ContainsKey('ScriptPath') -and $ScriptPath -ne $Notice['ScriptPath'])) { return }
+    if ($PSBoundParameters.ContainsKey('Line'))
+    {
+        $Screen = if (Get-Command -Name 'Get-RdaMaskedScreen' -ErrorAction SilentlyContinue) { Get-RdaMaskedScreen } else { $null }
+        $Notice['Screen'] = if ($null -ne $Screen) { [System.Delegate]::CreateDelegate([System.Func[string, string]], $Screen, 'Line') } else { $null }
+        $Notice['Folder'] = $Folder
+        $Notice['Line'] = $Line
+    }
+    if ($PSBoundParameters.ContainsKey('Code')) { $Notice['Code'] = $Code }
+}
+
 # Whether a top-level run (the wrapper, or a direct ResourceInventory.ps1 run)
 # owns its pwsh process: it may set the process's exit code after a Ctrl+C
 # (a plain `exit 130` is not enough under `pwsh -File`, which exits 0 after a
@@ -5255,6 +5420,9 @@ function Global:Test-RdaOwnsProcessExit
 function Global:Exit-RdaProcess
 {
     param([int]$Code, [bool]$OwnsProcess = $true)
+    # The run that calls this has come to its end by itself (Set-RdaStopNotice). A
+    # subscription's run under the wrapper is not that run: the wrapper goes on.
+    Set-RdaStopNotice -Code $Code -ScriptPath ([string]$MyInvocation.ScriptName)
     # Every call still stuck keeps the process open, whichever run gave it up;
     # the line names those of an earlier run in this session apart.
     $Abandoned = (Get-RdaStuckCallCount -Kind Runspace) + (Get-RdaStuckCallCount -Kind ThreadJob)

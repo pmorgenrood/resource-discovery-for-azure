@@ -28,6 +28,9 @@ function Exit-Wrapper
     # An exit runs the finally blocks it leaves; one of them may call
     # Exit-WrapperInterrupted, which then lets this exit keep its code.
     $script:WrapperExiting = $true
+    # A Ctrl+C from here on keeps this exit's code (Common.Functions.ps1, which a
+    # test may not load).
+    if (Get-Command -Name 'Set-RdaStopNotice' -ErrorAction SilentlyContinue) { Set-RdaStopNotice -Code $Code }
     # The key of this run's resume state files: the tenant, or the tenant with
     # the subscription of a -SubscriptionID run and the names of a -Service run
     # (Get-ResumeStateScope). Before the wrapper sets it, no state file is read
@@ -94,11 +97,27 @@ function Exit-Wrapper
     exit $Code
 }
 
-# Ends a run stopped by Ctrl+C before every subscription was processed: one
-# line, then exit 130 (128 + SIGINT, the code a shell reports for a command
-# stopped by Ctrl+C), so a scheduler or a script does not read the stop as a
-# clean run. A run started with `pwsh -File` (without -NoExit) gets 130 as the
-# process's exit code (Test-RdaOwnsProcessExit). A run started inside a
+# The line of a wrapper run stopped by Ctrl+C, by how far the run is: Start
+# (nothing collected yet), Collecting, Collected (every subscription processed,
+# the consolidated zip not finished) or Finished (only the last lines were left).
+function Get-WrapperStoppedLine
+{
+    param([ValidateSet('Start', 'Collecting', 'Collected', 'Finished')][string]$Stage, [string]$InventoryRoot, [int]$MaxAgeDays = 7)
+    switch ($Stage)
+    {
+        'Start' { 'Interrupted (Ctrl+C) before anything was collected. To go on, run the same command again.' }
+        'Collecting' { 'Interrupted (Ctrl+C) before all subscriptions were processed. The resume state is kept in {0}; to continue, run the same command without -Fresh or -ResumeFailedOnly, with -Resume. A run with none of -Resume, -ResumeFailedOnly or -Fresh continues it only within {1} day(s) of when the unfinished run first started (-ResumeMaxAgeDays); after that it starts a new run, which collects everything this run covers again.' -f $InventoryRoot, $MaxAgeDays }
+        'Collected' { 'Interrupted (Ctrl+C) after all subscriptions were processed, before the report was finished. The resume state is kept in {0}; to finish, run the same command without -Fresh or -ResumeFailedOnly, with -Resume. It collects no finished subscription again.' -f $InventoryRoot }
+        'Finished' { 'Interrupted (Ctrl+C) after the report was finished. The lines above say what is left to do, if anything.' }
+    }
+}
+
+# Ends a run stopped by Ctrl+C before every subscription was processed: one line,
+# printed when the stop was seen (Start-RdaStopNotice) or here when that could
+# not be set up, then exit 130 (128 + SIGINT, the code a shell reports for a
+# command stopped by Ctrl+C), so a scheduler or a script does not read the stop
+# as a clean run. A run started with `pwsh -File` (without -NoExit) gets 130 as
+# the process's exit code (Test-RdaOwnsProcessExit). A run started inside a
 # PowerShell session, or by `pwsh -NoExit -File`, goes back to the prompt with
 # $LASTEXITCODE 130 and the session stays open. A `pwsh -Command` run ends
 # with PowerShell's own code for a stopped command, 1. The caller runs this
@@ -111,7 +130,10 @@ function Exit-WrapperInterrupted
 {
     param([string]$InventoryRoot, [bool]$OwnsProcessExit, [int]$MaxAgeDays = 7)
     if (Get-Variable -Name 'WrapperExiting' -Scope Script -ValueOnly -ErrorAction SilentlyContinue) { return }
-    Write-Host ("Interrupted (Ctrl+C) before all subscriptions were processed. The resume state is kept in {0}; to continue, run the same command without -Fresh or -ResumeFailedOnly, with -Resume. A run with none of -Resume, -ResumeFailedOnly or -Fresh continues it only within {1} day(s) of when the unfinished run first started (-ResumeMaxAgeDays); after that it starts a new run, which collects everything this run covers again." -f $InventoryRoot, $MaxAgeDays) -ForegroundColor Yellow
+    # Printed once: when the stop was seen, or here (Start-RdaStopNotice).
+    $Notice = Get-Variable -Name 'RdaStopNotice' -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+    if ($null -ne $Notice) { ('RdaStopNotice.WatchV1' -as [type])::Finish([System.Management.Automation.Runspaces.Runspace]::DefaultRunspace, $Host, $Notice) }
+    else { Write-Host (Get-WrapperStoppedLine -Stage Collecting -InventoryRoot $InventoryRoot -MaxAgeDays $MaxAgeDays) -ForegroundColor Yellow }
     # Only marks the code: the process ends once the script has returned, so
     # Exit-Wrapper's clean-up still runs.
     if ($OwnsProcessExit) { $Host.SetShouldExit(130) }

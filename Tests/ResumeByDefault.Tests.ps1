@@ -3625,7 +3625,7 @@ function Move-OtherRunStreamStateFilesOrStop
         # resume state) and says that every other end names none. This stop
         # comes before the list.
         $Readme = (Get-Content -LiteralPath (Join-Path $script:RepoRoot 'README.md') -Raw) -replace '\s+', ' '
-        $Readme.Contains('Every other end of a run that continues leaves those files as they are, and two of them name the ones that still have their own names: an early stop after the run has listed the subscriptions (the run stops itself, or Ctrl+C stops it and it prints `Interrupted`), and the normal end of a run that keeps its resume state. The rest name none; the next start that continues that run moves them aside when it begins to collect, and says so.') | Should -BeTrue
+        $Readme.Contains('Every other end of a run that continues leaves those files as they are, and two of them name the ones that still have their own names: an early stop after the run has listed the subscriptions (the run stops itself, or Ctrl+C stops it while it collects), and the normal end of a run that keeps its resume state. The rest name none; the next start that continues that run moves them aside when it begins to collect, and says so.') | Should -BeTrue
     }
 
     It 'a file that cannot be moved aside stops the run before the run''s record is written: a resume state file with no run record keeps none' {

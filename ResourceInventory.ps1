@@ -116,6 +116,10 @@ $DebugMode = $PSBoundParameters.ContainsKey('Debug') -and [bool]$PSBoundParamete
 # without -NoExit (Test-RdaOwnsProcessExit, the wrapper's own test); in a
 # session it goes back to the prompt. Read here, at the top of the call stack.
 $DirectRunOwnsProcess = Test-RdaOwnsProcessExit -IsStartupScript (@(Get-PSCallStack).Count -eq 1) -ScriptPath $PSCommandPath -ProcessArguments ([Environment]::GetCommandLineArgs())
+# The line and the exit code of a run stopped by Ctrl+C. Before the next step on
+# purpose: a stopped `pwsh -Command` keeps PowerShell's own exit code, 1, as a
+# run of Run-AllSubscriptions.ps1 does.
+if (-not $RunAllSubs) { Start-RdaStopNotice -ScriptPath $PSCommandPath -OwnsProcess $DirectRunOwnsProcess -Line 'Interrupted (Ctrl+C) before the report was finished. A direct run keeps no state: run the same command again.' }
 # A `pwsh -Command` that runs only this script ends its process right after it,
 # so the run may end that process too (Get-RdaCommandLineKind).
 if (-not $DirectRunOwnsProcess) { $DirectRunOwnsProcess = (Get-RdaCommandLineKind -ScriptPath $PSCommandPath -ProcessArguments ([Environment]::GetCommandLineArgs())) -eq 'ScriptOnly' }
@@ -4015,6 +4019,7 @@ $ZipWritten = $ZipWritten -and (Test-Path -LiteralPath $Global:ZipOutputFile)
 
 if ($ZipWritten)
 {
+    if (-not $RunAllSubs.IsPresent) { Set-RdaStopNotice -Line 'Interrupted (Ctrl+C) after the report was finished. The lines above say what is left to do, if anything.' }
     if ($Obfuscate.IsPresent)
     {
         Write-Log -Message ('Obfuscate mode: transcript log excluded from zip (kept locally for debug)') -Severity 'Info'
