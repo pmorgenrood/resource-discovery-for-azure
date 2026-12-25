@@ -64,9 +64,11 @@
     checked, never read, and a named pipe among them can make it wait.
 
     A wrapper transcript can go on recording the PowerShell session after a Ctrl+C, so commands
-    typed later are in it too. A log is copied only up to the first command typed at the prompt
-    (a line that starts with "PS <folder>> "); a custom prompt is not told apart, and such a log is
-    then checked and copied whole, as any other.
+    typed later are in it too. A log is copied only up to the first command typed at the prompt:
+    a line that starts with "PS <folder>> " (also with [DBG]:, a remote host in brackets or an
+    environment in brackets in front), with a folder and "> ", with <user>@<host> and "$ ", "# ",
+    "% " or "> ", or that holds a prompt sign of a theme (U+276F, U+279C, U+03BB, U+E0B0 to U+E0B7).
+    Any other prompt is not told apart, and such a log is then checked and copied whole, as any other.
 
     The logs are not masked, even for a run made with -Obfuscate: they hold
     real names and ids (account, subscription ids, resource names) and are the
@@ -336,15 +338,27 @@ function Copy-RdaSourceStream
 }
 
 # Where the first command typed at a PowerShell prompt starts in a file, as a byte offset, or -1. A wrapper transcript
-# goes on recording the session after a Ctrl+C, so from a line that starts with "PS <folder>> " on it holds the user's
+# goes on recording the session after a Ctrl+C, so from a prompt line on it holds the user's
 # own typing and its output, not the run. The text is read as Latin-1, one character per byte, so the offset is in
 # bytes; a line starts after \r or \n, as StreamReader.ReadLine splits lines.
-# shortcut: a custom prompt (one that does not start with "PS ") or a UTF-16 file is not seen; the whole file is then
-# checked and copied as any other log. Read the prompt from the transcript's own header if that matters.
+# shortcut: a custom prompt of a form not in the list below ("work $ ") or a UTF-16 file is not seen; the whole file is
+# then checked and copied as any other log. A transcript does not name its prompt, so only more forms can help here.
 function Get-RdaPromptOffset
 {
     param([System.IO.Stream]$Stream)
     $Latin1 = [System.Text.Encoding]::Latin1
+    $PromptPattern = '(?<=[\r\n])(?:' + (@(
+            # PowerShell's own prompt, alone or after a color code, [DBG]:, [host]: or (environment). The folder may
+            # hold '>' on Linux and macOS, so the line only has to end its prompt with '> ' somewhere.
+            '(?:\x1b\[[0-9;?]*[A-Za-z]|\[[^\]\r\n]{0,200}\]:? ?|\([^()\r\n]{0,200}\) ?)*PS [^\r\n]*> '
+            # A folder and '> ' (cmd.exe, short prompts); '-> ' and '=> ' are arrows in a text.
+            '(?:[A-Za-z]:\\|~|/)[^\r\n]{0,300}?(?<![-=])> '
+            # user@host:folder$ (bash, zsh and themes that copy them).
+            '[\w.-]{1,64}@[\w.-]{1,255}[: ][^\r\n]{0,300}?[$#%>] '
+            # The prompt signs of themes (Starship, Oh My Posh, Oh My Zsh), as their UTF-8 bytes: U+276F, U+279C, the
+            # Powerline arrows U+E0B0 to U+E0B7, and U+03BB as a word of its own. The tool writes none of them.
+            '[^\r\n]{0,300}?(?:\xE2\x9D\xAF|\xE2\x9E\x9C|\xEE\x82[\xB0-\xB7]|(?<![^\s])\xCE\xBB(?=\s))'
+        ) -join '|') + ')'
     $Buffer = [byte[]]::new(1MB)
     [long]$Base = 0
     $Carry = ''
@@ -354,8 +368,7 @@ function Get-RdaPromptOffset
         # One character in front, a line break or not, so the first line is a line start only when it is one.
         $Lead = if ($AtLineStart) { "`n" } else { 'x' }
         $Text = $Lead + $Carry + $Latin1.GetString($Buffer, 0, $Read)
-        # The folder may hold '>' on Linux and macOS, so the line only has to end its prompt with '> ' somewhere.
-        $M = [regex]::Match($Text, '(?<=[\r\n])PS [^\r\n]*> ')
+        $M = [regex]::Match($Text, $PromptPattern)
         if ($M.Success) { return ($Base - $Carry.Length + $M.Index - 1) }
         $Base += $Read
         # The text after the last line break is read again with the next block, so a prompt cut by a block end is
@@ -943,7 +956,8 @@ try
         'A file whose name is not one the tool writes is listed by name, size and time, not opened.'
         'A wrapper transcript can go on recording the PowerShell session after a Ctrl+C, so commands typed'
         'later are in it too: a log is copied only up to the first command typed at the prompt (a line that'
-        'starts with "PS <folder>> "), and manifest.csv says so.'
+        'starts with "PS <folder>> ", or with another common prompt), and manifest.csv says so. A prompt of'
+        'another form is not told apart; the whole log is then checked and copied.'
         ''
         ('Copied: {0} logs, {1} resume files, {2} RunSummary.log. Listed only: {3}. Not read: {4}. Could not be read: {5}. Withheld (text looks like a token or key): {6}.' -f $Counts.Logs, $Counts.Resume, $Counts.RunSummary, $Counts.Listed, $Counts.NotRead, $Counts.Failed, $Counts.Withheld)
     ) -join "`n"

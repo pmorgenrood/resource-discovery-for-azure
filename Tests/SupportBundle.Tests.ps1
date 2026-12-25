@@ -838,11 +838,11 @@ Describe 'New-RdaSupportBundle.ps1' {
                 (Get-LogName 'akscert')                                                                      = ("work $ az aks get-credentials -g rg1 -n aks1 --admin -f -`n    client-certificate-data: " + ('Zv5' * 8))
                 (Get-LogName 'envout' 'ErrorLog')                                                            = ("DATABRICKS_" + "TOKEN=" + ('Gv6' * 8) + "`nAZURE_OPENAI_" + "KEY=" + ('Iv7' * 8))
                 (Get-LogName 'envtable')                                                                     = ("AZURE_CLIENT_" + "SECRET            " + ('Yv8' * 8))
-                (Get-LogName 'glyphenv' 'ErrorLog')                                                          = ([string][char]0x276F + " env`nVAULT_ADDR=" + ('Zv9' * 8))
+                (Get-LogName 'glyphenv' 'ErrorLog')                                                          = ([string][char]0x00BB + " env`nVAULT_ADDR=" + ('Zv9' * 8))
                 (Get-LogName 'usrbinenv')                                                                    = ("work $ /usr/bin/env`nVAULT_ADDR=" + ('Gw1' * 8))
                 (Get-LogName 'quotedls' 'ErrorLog')                                                          = ("work $ ls 'env:'`nVAULT_ADDR     " + ('Iw2' * 8))
                 (Get-LogName 'getenvvars')                                                                   = ("work $ [Environment]::GetEnvironmentVariables('Process')`nVAULT_ADDR     " + ('Yw3' * 8))
-                (Get-LogName 'cmdset' 'ErrorLog')                                                            = ("C:\work> cmd /c set`nVAULT_ADDR=" + ('Zw4' * 8))
+                (Get-LogName 'cmdset' 'ErrorLog')                                                            = ("at C:\work> cmd /c set`nVAULT_ADDR=" + ('Zw4' * 8))
                 (Get-LogName 'kubesecret')                                                                   = ("work $ kubectl get secret db-credentials -o jsonpath='{.data.password}' | base64 -d`n" + ('Gw5' * 8))
                 (Get-LogName 'kubetls' 'ErrorLog')                                                           = ("work $ kubectl -n prod get secrets tls1 -o jsonpath='{.data.tls\.key}'`n" + ('Iw6' * 8))
                 (Get-LogName 'acslistkey')                                                                   = ("work $ az communication list-key -n acs1 -g rg1 --query primaryKey -o tsv`n" + ('Yw7' * 8))
@@ -865,7 +865,7 @@ Describe 'New-RdaSupportBundle.ps1' {
                 (Get-LogName 'spacedenv' 'ErrorLog')                                                         = ("work $ PGPASSWORD='green " + "tree by lake' psql -h db1")
                 (Get-LogName 'kubelongopts')                                                                 = ("work $ kubectl --kubeconfig /work/kube/aks-contoso-prod-admin-config.yaml --context aks-contoso-prod-admin-context get secret db1 -o jsonpath='{.data.password}' | base64 -d`n" + ('Zy9' * 8))
                 (Get-LogName 'cmdpercent' 'ErrorLog')                                                        = ("work $ cmd /c echo %AZURE_CLIENT_" + "SECRET%`n" + ('Gz1' * 8))
-                (Get-LogName 'cmdpg')                                                                        = ("C:\work> echo %PG" + "PASSWORD%`n" + ('Iz2' * 8))
+                (Get-LogName 'cmdpg')                                                                        = ("at C:\work> echo %PG" + "PASSWORD%`n" + ('Iz2' * 8))
                 (Get-LogName 'optquoted' 'ErrorLog')                                                         = ("work $ az vm create -n vm1 -g rg1 --admin-username azadmin --admin-password 'Red fox " + "runs 1!'")
                 (Get-LogName 'optquotedeq')                                                                  = ('work $ az cosmosdb create -g rg1 -n c1 --admin-password="Blue sky ' + 'over 2 hills"')
                 (Get-LogName 'kuberawpath')                                                                  = ("work $ kubectl config view --raw -o jsonpath='{.users[0].user.client-key-data}'`nLS0t" + 'LS1CRUdJTiBFQyBQUklWQVRFIEtFWS0' + ('Yz3' * 8))
@@ -902,6 +902,20 @@ Describe 'New-RdaSupportBundle.ps1' {
             $Row.Action | Should -Be ('copied up to the first command typed at the prompt ({0} of {1} bytes)' -f [System.Text.Encoding]::UTF8.GetByteCount($Run), (Get-Item -LiteralPath $Transcript).Length)
             $Row.Sha256 | Should -Be (Get-FileHash -LiteralPath $Transcript -Algorithm SHA256).Hash.ToLowerInvariant()
             $Row.Bytes | Should -Be ([string](Get-Item -LiteralPath $Transcript).Length)
+        }
+
+        It 'copies a transcript only up to the first command typed at a custom prompt: <What>' -ForEach @(
+            @{ What = 'the debugger'; Prompt = '[DBG]: PS /work>> ' }
+            @{ What = 'Starship'; Prompt = ([string][char]0x276F + ' ') }
+            @{ What = 'bash'; Prompt = 'adm@host1:~$ ' }
+        ) {
+            $Root = New-StoppedRunRoot $script:TestRoot
+            $Run = "PowerShell transcript start`nCollecting subscription 1 of 3`n"
+            # A value no rule knows as a key: only the cut keeps it out.
+            New-TestFile (Join-Path $Root 'RunAllSubscriptions_transcript_2026-12-02_22-00-00.txt') ($Run + $Prompt + "type notes`nFAKE-TYPED-VALUE`n")
+            $Result = Invoke-Bundle -InventoryRoot $Root -OutputPath (New-OutputFolder)
+            Get-ZipEntryText $Result.Path 'logs/RunAllSubscriptions_transcript_2026-12-02_22-00-00.txt' | Should -BeExactly $Run
+            Get-AllZipText $Result.Path | Should -Not -Match 'FAKE-TYPED-VALUE'
         }
 
         It 'still withholds a transcript whose run part, before the first typed command, holds a token' {
@@ -1720,6 +1734,40 @@ Describe 'New-RdaSupportBundle.ps1 prompt line finder' {
         # A Linux or macOS folder name may hold '>'; the default prompt still ends with '> '.
         & $script:Offset "ab`nPS /work>prod> x" | Should -Be 3
         & $script:Offset 'PS /a>b>c> x' | Should -Be 0
+    }
+
+    It 'finds the prompt of <What>' -ForEach @(
+        @{ What = 'the debugger'; Line = '[DBG]: PS C:\work>> $x' }
+        @{ What = 'a remote session'; Line = '[host1]: PS C:\Users\x\Documents> $x' }
+        @{ What = 'the debugger in a remote session'; Line = '[host1]: [DBG]: PS C:\work>> $x' }
+        @{ What = 'a Python environment'; Line = '(base) PS C:\work> $x' }
+        @{ What = 'a colored prompt'; Line = ([char]27 + '[32mPS /work> $x') }
+        @{ What = 'cmd.exe and short prompts, a drive folder'; Line = 'C:\work> echo x' }
+        @{ What = 'a home folder'; Line = '~/work> echo x' }
+        @{ What = 'a root folder'; Line = '/work/prod> echo x' }
+        @{ What = 'bash'; Line = 'adm@host1:~/work$ echo x' }
+        @{ What = 'zsh'; Line = 'adm@host1 work % echo x' }
+        @{ What = 'Starship'; Line = ([string][char]0x276F + ' echo x') }
+        @{ What = 'Starship, the glyph after a folder'; Line = ('work on main ' + [char]0x276F + ' echo x') }
+        @{ What = 'Oh My Zsh'; Line = ([string][char]0x279C + '  work echo x') }
+        @{ What = 'a Powerline theme'; Line = (' adm ' + [char]0xE0B0 + ' work ' + [char]0xE0B0 + ' echo x') }
+        @{ What = 'a lambda theme'; Line = ('work ' + [char]0x03BB + ' echo x') }
+    ) {
+        & $script:Offset $Line | Should -Be 0
+        & $script:Offset "run line`n$Line" | Should -Be 9
+        & $script:Offset "run line`r`n$Line" | Should -Be 10
+    }
+
+    It 'finds no prompt in a line a run writes: <Line>' -ForEach @(
+        @{ Line = 'Collecting subscription 1 of 3 > step 2' }
+        @{ Line = '/work/InventoryReports -> /mnt/share' }
+        @{ Line = 'C:\InventoryReports\ResourcesReport202612022200000001a2b' }
+        @{ Line = '[INFO] Subscription (Sample) done > 5 rows' }
+        @{ Line = ('Resource group: ' + [char]0x03BB + '-app') }
+        @{ Line = 'Signed in as adm@contoso.example (tenant x)' }
+        @{ Line = '2026-12-02 22:00:00Z adm@contoso.example: 12 % done' }
+    ) {
+        & $script:Offset "first`n$Line`nlast`n" | Should -Be -1
     }
 
     It 'finds no prompt inside a line, without its space, or without the closing > and space' {
