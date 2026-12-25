@@ -747,7 +747,7 @@ function Test-RdaInteractiveHost
 {
     if (-not [Environment]::UserInteractive) { return $false }
     try { if ([Console]::IsInputRedirected) { return $false } } catch { return $false }
-    foreach ($A in [Environment]::GetCommandLineArgs()) { if ($A -match '^(-|--|/)noni') { return $false } }
+    foreach ($A in [Environment]::GetCommandLineArgs()) { if ([regex]::IsMatch($A, '^(-|--|/)noni', 'IgnoreCase, CultureInvariant')) { return $false } }
     return $true
 }
 

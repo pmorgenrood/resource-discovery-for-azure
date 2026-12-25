@@ -80,6 +80,22 @@ $Main = Join-Path $Work 'main.html'
 New-RdaAllSubHtmlSummary -RunOutputDirectory (Join-Path $Work 'run') -HtmlFile $Main *> $null
 $Give.MainDate = [regex]::Match([System.IO.File]::ReadAllText($Main), '<b>Generated:</b> ([^<]*)').Groups[1].Value
 
+# --- Words ---
+$Give.SignIn = [string](Get-ConsumptionErrorKind -Exception ([System.Exception]::new('InvalidAuthenticationToken')))
+$Global:FreeTextDictionary = @{}
+$Give.FreeText = ([string](Protect-FreeTextValue 'STAGING')).Split('_')[0]
+$Give.Prefixes = @(foreach ($File in 'ResourceInventory.ps1', 'Functions/ResourceInventory.Functions.ps1')
+    {
+        $Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root $File), [ref]$Tokens, [ref]$Faults)
+        foreach ($Text in $Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $N.Value.Contains('sandbox|sbx') }, $true)) { 'STAGING' -match $Text.Value }
+    })
+$AskAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'Invoke-RdaBeforeAfter.ps1'), [ref]$Tokens, [ref]$Faults)
+$Ask = @($AskAst.FindAll({ param($N) $N -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $N.Name -eq 'Test-RdaInteractiveHost' }, $true))[0]
+$Check = @($Ask.FindAll({ param($N) $N -is [System.Management.Automation.Language.ForEachStatementAst] }, $true))[0].Body.Find({ param($N) $N -is [System.Management.Automation.Language.IfStatementAst] }, $true)
+$A = '-NonInteractive'
+$null = $A
+$Give.NonInteractive = [bool](. ([scriptblock]::Create($Check.Clauses[0].Item1.Extent.Text)))
+
 'RESULT:' + ($Give | ConvertTo-Json -Depth 5 -Compress)
 '@
 
@@ -148,5 +164,29 @@ Describe 'Dates on a computer set to <Culture>' -ForEach $script:Languages {
             $Text | Should -Match '^.{19} [+-]\d\d:\d\d$'
             Assert-RunDate -Text $Text.Substring(0, 19) -Form 'yyyy-MM-dd HH:mm:ss' -Run $script:Run
         }
+    }
+}
+
+Describe 'Words in capital letters on a computer set to <Culture>' -ForEach $script:Languages {
+    BeforeAll {
+        $script:Value = (Get-LanguageResult -Culture $Culture).Value
+    }
+
+    It 'takes InvalidAuthenticationToken for an ended sign-in' {
+        $script:Value.SignIn | Should -BeExactly 'Permanent'
+    }
+
+    It 'gives STAGING the nonprod word at every place that makes a token' {
+        $script:Value.FreeText | Should -BeExactly 'nonprod'
+        @($script:Value.Prefixes).Count | Should -BeGreaterThan 1
+        @($script:Value.Prefixes) | Should -Not -Contain $false
+    }
+
+    It 'sees -NonInteractive on the command line' {
+        $script:Value.NonInteractive | Should -BeTrue
+    }
+
+    It 'counts a VM in the state VM RUNNING as running' {
+        $script:Value.VmGap | Should -BeTrue
     }
 }

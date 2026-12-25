@@ -1887,7 +1887,8 @@ function Get-ConsumptionErrorKind
     }
     foreach ($Ex in $Chain)
     {
-        if ([string]$Ex.Message -match '(?i)connect-azaccount|invalidauthenticationtoken|expiredauthenticationtoken|token (has |is )?expired|interaction (is )?required')
+        # CultureInvariant: under a Turkish setting -match takes i and I for two letters.
+        if ([regex]::IsMatch([string]$Ex.Message, 'connect-azaccount|invalidauthenticationtoken|expiredauthenticationtoken|token (has |is )?expired|interaction (is )?required', 'IgnoreCase, CultureInvariant'))
         {
             return 'Permanent'
         }

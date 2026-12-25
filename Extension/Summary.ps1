@@ -195,7 +195,7 @@ if (-not [string]::IsNullOrWhiteSpace($ConsumptionFile) -and (Test-Path -Literal
     {
         # A VM is on when PowerState is 'running' or 'transient', and so is
         # an empty state.
-        $RunningVmCount = @($VmRecords | Where-Object { $State = if ($_.PSObject.Properties.Name -contains 'PowerState') { [string]$_.PowerState } else { '' }; [string]::IsNullOrWhiteSpace($State) -or $State -match 'running|transient' }).Count
+        $RunningVmCount = @($VmRecords | Where-Object { $State = if ($_.PSObject.Properties.Name -contains 'PowerState') { [string]$_.PowerState } else { '' }; [string]::IsNullOrWhiteSpace($State) -or [regex]::IsMatch($State, 'running|transient', 'IgnoreCase, CultureInvariant') }).Count
     }
 
     # Count distinct VM-meter resources in the consumption CSV. A header-only or
@@ -453,7 +453,7 @@ function New-ServiceTable
     # Render header
     $Sb = New-Object System.Text.StringBuilder
     $SafeServiceName = ConvertTo-HtmlSafe $ServiceName
-    $SectionId = ($ServiceName -replace '[^a-zA-Z0-9]', '-').ToLower()
+    $SectionId = ($ServiceName -replace '[^a-zA-Z0-9]', '-').ToLowerInvariant()
     [void]$Sb.AppendFormat('<details class="service-section" id="svc-{0}">', $SectionId)
     [void]$Sb.AppendFormat('<summary><span class="svc-name">{0}</span><span class="svc-count">{1}</span></summary>', $SafeServiceName, $Count)
     [void]$Sb.Append('<div class="svc-body">')
