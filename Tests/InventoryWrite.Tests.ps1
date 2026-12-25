@@ -965,6 +965,8 @@ Describe 'ResourceInventory.ps1 start-up loads Write-InventoryJson' {
         $ChildFile = Join-Path $script:TmpRoot ('startup_' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.ps1')
         Set-Content -LiteralPath $ChildFile -Encoding utf8 -Value @(
             ('$RepoRoot = {0}' -f (& $Q $Root))
+            # As under Run-AllSubscriptions.ps1; a direct run would set up the masked screen here.
+            '$RunAllSubs = [switch]$true'
             (($Load -join [Environment]::NewLine) -replace '\$PSScriptRoot', '$RepoRoot')
             'Write-Output (''HAS_WRITER='' + [bool](Get-Command -Name ''Write-InventoryJson'' -CommandType Function -ErrorAction SilentlyContinue))'
         )

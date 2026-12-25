@@ -8,7 +8,7 @@
 # -Obfuscate: a report with real names) and exits 0.
 #
 # The script is run the way a user runs it (pwsh -File) from a copy in
-# TestDrive whose four helper files are stand-ins. They define the functions the
+# TestDrive whose five helper files are stand-ins. They define the functions the
 # script calls until it has applied -Debug, and Write-Debug, which it calls right
 # after that: the stand-in records the error and debug preferences the script
 # set, then exits.
@@ -37,6 +37,7 @@ function Write-Debug
 '@.Replace('{0}', $script:Record.Replace("'", "''"))
     Set-Content -LiteralPath (Join-Path $script:Tree 'Functions/ResourceInventory.Functions.ps1') -Value $Stub
     Set-Content -LiteralPath (Join-Path $script:Tree 'Functions/Common.Functions.ps1') -Value 'function Test-RdaOwnsProcessExit { $false }', 'function Get-RdaCommandLineKind { }'
+    Set-Content -LiteralPath (Join-Path $script:Tree 'Functions/MaskedScreen.Functions.ps1') -Value '# stand-in'
     Set-Content -LiteralPath (Join-Path $script:Tree 'Functions/AzModules.Functions.ps1') -Value '# stand-in'
     Set-Content -LiteralPath (Join-Path $script:Tree 'Functions/InventoryJson.Functions.ps1') -Value '# stand-in'
 

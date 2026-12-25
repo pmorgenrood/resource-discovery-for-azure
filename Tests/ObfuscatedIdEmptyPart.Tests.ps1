@@ -12,6 +12,8 @@
 # =============================================================================
 
 BeforeAll {
+    . (Join-Path (Split-Path $PSScriptRoot -Parent) 'Functions/Common.Functions.ps1')
+    . (Join-Path (Split-Path $PSScriptRoot -Parent) 'Functions/MaskedScreen.Functions.ps1')
     $Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path (Split-Path $PSScriptRoot -Parent) 'ResourceInventory.ps1'), [ref]$null, [ref]$null)
     foreach ($Name in 'Get-ObfuscationPrefix', 'New-ObfuscatedNameToken', 'Get-ObfuscationSubscriptionIndex', 'Test-RdaIdPathMaskable', 'Get-ObfuscatedResourceId', 'Test-ObfuscatedIdShape', 'Test-ObfuscatedIdKeepsSystem', 'Add-RdaObfuscationToken')
     {
