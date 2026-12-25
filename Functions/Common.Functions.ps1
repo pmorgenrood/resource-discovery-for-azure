@@ -149,6 +149,204 @@ function Write-RdaProgress
 }
 
 # =============================================================================
+# The user and the password of a proxy address, kept out of what the tool writes
+#
+# The address of a proxy (HTTPS_PROXY and the like) can hold a user and a password:
+# http://<user>:<password>@<host>:<port>. .NET writes the whole address into its
+# error text when the proxy refuses a request, so any line that repeats the error
+# of an Azure call can hold them. Hide-RdaProxySignIn puts *** in their place; the
+# host and the port stay, since they say which proxy it was.
+# =============================================================================
+
+# The proxy addresses of this process that hold a user, with or without a password. The
+# variables are those .NET reads, in both cases
+# (https://learn.microsoft.com/en-us/dotnet/api/system.net.http.httpclient.defaultproxy).
+function Global:Get-RdaProxyAddressWithUser
+{
+    foreach ($Name in 'HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy')
+    {
+        $Value = [string][System.Environment]::GetEnvironmentVariable($Name)
+        if ($Value.LastIndexOf('@') -gt 0) { $Value }
+    }
+}
+
+# What to replace with ***, as one [regex] that any thread and compiled code can use:
+#  - the part between :// and @ in any address, up to the first / of the address, so
+#    an @ later in the address (a resource name) stays, and a *** put there is not found again;
+#  - the user and the password of the proxy variables of this process, as typed and as
+#    .NET writes them (percent-encoded), so a password that holds a / is found too. A
+#    password alone is found where an @ follows it, and anywhere when it has 8 or more
+#    characters that are not all letters (a word would be hidden in every line).
+# The last @ ends the user and the password, as .NET reads such an address. The match
+# has a time limit: a text it cannot read in that time throws.
+function Global:Get-RdaProxySignInPattern
+{
+    $Parts = [System.Collections.Generic.List[string]]::new()
+    foreach ($Value in @(Get-RdaProxyAddressWithUser))
+    {
+        $SignIn = $Value.Substring(0, $Value.LastIndexOf('@')) -replace '\A\s*[A-Za-z][A-Za-z0-9+.-]*://', ''
+        if ($SignIn.Length -eq 0) { continue }
+        $Plain = [System.Uri]::UnescapeDataString($SignIn)
+        $Whole = @($SignIn, $Plain)
+        $Secrets = @()
+        foreach ($Text in @($SignIn, $Plain))
+        {
+            $Colon = $Text.IndexOf(':')
+            if ($Colon -lt 0) { continue }
+            $Secret = $Text.Substring($Colon + 1)
+            $Coded = [System.Uri]::EscapeDataString($Secret)
+            $Whole += [System.Uri]::EscapeDataString($Text.Substring(0, $Colon)) + ':' + $Coded
+            $Secrets += @($Secret, $Coded)
+        }
+        foreach ($Text in $Whole)
+        {
+            $Parts.Add([regex]::Escape($Text) + $(if ($Text.Contains(':')) { '' } else { '(?=@)' }))
+        }
+        foreach ($Text in @($Secrets | Where-Object { $_.Length -gt 0 }))
+        {
+            $Parts.Add([regex]::Escape($Text) + $(if ($Text.Length -ge 8 -and $Text -notmatch '\A\p{L}+\z') { '' } else { '(?=@)' }))
+        }
+    }
+    # The longest first: a shorter one can be the start of a longer one.
+    $Known = @($Parts | Sort-Object -Property Length -Descending)
+    $All = @($Known) + @('(?<=://)(?!\*{3}@)[^\s/?#''"<>]+(?=@)')
+    [regex]::new(($All -join '|'), [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant', [timespan]::FromSeconds(2))
+}
+
+# $Text with the user and the password of a proxy address as ***. It never throws: a
+# text it could not read is not given back, one fixed sentence is. Most lines hold no @
+# and most runs no user of a proxy: they take the short way, since each line of a log
+# comes through here.
+function Global:Hide-RdaProxySignIn
+{
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
+    try
+    {
+        if (-not $Text.Contains('@') -and @(Get-RdaProxyAddressWithUser).Count -eq 0) { return $Text }
+        return (Get-RdaProxySignInPattern).Replace($Text, '***')
+    }
+    catch { return '(This line was left out: it could not be checked for the user and password of a proxy.)' }
+}
+
+# The same for an error object, in place: an error record, or an exception, with every
+# exception inside it, or a warning, since an Az cmdlet repeats an error in one. PowerShell itself writes the text of an error that leaves a
+# cmdlet or an advanced function into a running transcript ("PS>TerminatingError(): ..."),
+# also when a caller catches it, so the text is made clean before the error is thrown
+# on. Its type and the exceptions inside it stay, since the network checks read them. The
+# text of an exception can be set only through its field; when that does not work, an
+# exception with the clean text alone is given back. It never throws.
+function Global:Hide-RdaProxySignInInError
+{
+    param([AllowNull()][object]$ErrorObject)
+    if ($null -eq $ErrorObject) { return $null }
+    if ($ErrorObject -is [System.Management.Automation.InformationalRecord])
+    {
+        $ErrorObject.Message = Hide-RdaProxySignIn -Text $ErrorObject.Message
+        return $ErrorObject
+    }
+    $First = if ($ErrorObject -is [System.Management.Automation.ErrorRecord]) { $ErrorObject.Exception } else { $ErrorObject }
+    if ($First -isnot [System.Exception]) { return $ErrorObject }
+    try
+    {
+        $Pattern = Get-RdaProxySignInPattern
+        $Field = $null
+        $Waiting = [System.Collections.Generic.Queue[System.Exception]]::new()
+        $Waiting.Enqueue($First)
+        for ($Read = 0; $Waiting.Count -gt 0 -and $Read -lt 50; $Read++)
+        {
+            $One = $Waiting.Dequeue()
+            if ($Pattern.IsMatch([string]$One.Message))
+            {
+                if ($null -eq $Field) { $Field = [System.Exception].GetField('_message', [System.Reflection.BindingFlags]'Instance, NonPublic') }
+                $Field.SetValue($One, $Pattern.Replace([string]$One.Message, '***'))
+            }
+            if ($One -is [System.AggregateException]) { foreach ($Inner in $One.InnerExceptions) { $Waiting.Enqueue($Inner) } }
+            elseif ($null -ne $One.InnerException) { $Waiting.Enqueue($One.InnerException) }
+        }
+        if ($ErrorObject -is [System.Management.Automation.ErrorRecord] -and $null -ne $ErrorObject.ErrorDetails -and $Pattern.IsMatch([string]$ErrorObject.ErrorDetails.Message))
+        {
+            $ErrorObject.ErrorDetails = [System.Management.Automation.ErrorDetails]::new($Pattern.Replace([string]$ErrorObject.ErrorDetails.Message, '***'))
+        }
+        if ($Waiting.Count -eq 0 -and -not $Pattern.IsMatch([string]$ErrorObject) -and -not $Pattern.IsMatch($First.ToString())) { return $ErrorObject }
+    }
+    catch { $null = $_ }
+    return [System.InvalidOperationException]::new((Hide-RdaProxySignIn -Text ([string]$First.Message)))
+}
+
+# The same for a text file of this run that is closed: its transcript, which also holds
+# what PowerShell and other modules wrote. Call it after Stop-Transcript. With no user in
+# a proxy variable it does nothing and reads no file. A file with nothing to hide is only
+# read. Else the clean text is written beside the file, part by part, with the same
+# encoding, line ends and access rights, and then takes its place. It never throws: when
+# it fails the file stays as it is, and one warning names it. $true when it is clean.
+function Global:Hide-RdaProxySignInInFile
+{
+    param([AllowNull()][AllowEmptyString()][string]$Path)
+    $Reader = $null
+    $Writer = $null
+    $Temporary = $null
+    try
+    {
+        if (@(Get-RdaProxyAddressWithUser).Count -eq 0 -or [string]::IsNullOrEmpty($Path) -or -not [System.IO.File]::Exists($Path)) { return $true }
+        $Pattern = Get-RdaProxySignInPattern
+        # The first bytes of a file with a mark say its encoding; a file with none is
+        # UTF-8, and one that is not stops here.
+        $First = [byte[]]::new(3)
+        $Stream = [System.IO.File]::OpenRead($Path)
+        try { $null = $Stream.Read($First, 0, 3) } finally { $Stream.Dispose() }
+        $Encoding = if ($First[0] -eq 0xFF -and $First[1] -eq 0xFE) { [System.Text.UnicodeEncoding]::new($false, $true, $true) }
+        elseif ($First[0] -eq 0xFE -and $First[1] -eq 0xFF) { [System.Text.UnicodeEncoding]::new($true, $true, $true) }
+        else { [System.Text.UTF8Encoding]::new(($First[0] -eq 0xEF -and $First[1] -eq 0xBB -and $First[2] -eq 0xBF), $true) }
+        $Buffer = [char[]]::new(65536)
+        # The first pass only looks; the second one, made when the first found something, writes.
+        foreach ($Pass in 'Look', 'Write')
+        {
+            $Found = $false
+            if ($Pass -eq 'Write')
+            {
+                # A copy first: it keeps the access rights of the file.
+                $Temporary = $Path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+                [System.IO.File]::Copy($Path, $Temporary)
+                $Writer = [System.IO.StreamWriter]::new($Temporary, $false, $Encoding)
+            }
+            $Reader = [System.IO.StreamReader]::new($Path, $Encoding)
+            $Rest = ''
+            do
+            {
+                $Count = $Reader.Read($Buffer, 0, $Buffer.Length)
+                $Text = $Rest + [string]::new($Buffer, 0, $Count)
+                # Up to the last line end; the start of the next line waits for its rest. A
+                # line of more than a million characters is cut at a space.
+                $End = $Text.Length
+                if ($Count -gt 0)
+                {
+                    $End = $Text.LastIndexOf([char]10) + 1
+                    if ($End -eq 0 -and $Text.Length -gt 1000000) { $End = $Text.LastIndexOf([char]32) + 1 }
+                }
+                $Rest = $Text.Substring($End)
+                $Text = $Text.Substring(0, $End)
+                if ($Pass -eq 'Look') { if ($Pattern.IsMatch($Text)) { $Found = $true; break } }
+                else { $Writer.Write($Pattern.Replace($Text, '***')) }
+            } while ($Count -gt 0)
+            $Reader.Dispose()
+            if ($Pass -eq 'Look' -and -not $Found) { return $true }
+        }
+        $Writer.Dispose()
+        Move-Item -LiteralPath $Temporary -Destination $Path -Force -ErrorAction Stop
+        return $true
+    }
+    catch
+    {
+        if ($null -ne $Reader) { $Reader.Dispose() }
+        try { if ($null -ne $Writer) { $Writer.Dispose() } } catch { $null = $_ }
+        try { if ($null -ne $Temporary) { [System.IO.File]::Delete($Temporary) } } catch { $null = $_ }
+        Write-Log -Message ("The file {0} may hold the user and the password of your proxy: they could not be taken out. Look for the address of the proxy in it before you send it to anyone." -f $Path) -Severity 'Warning'
+        return $false
+    }
+}
+
+# =============================================================================
 # Write-Log
 #
 # The single logging entry point for the whole tool. Moved here (from
@@ -200,7 +398,8 @@ Function Global:Write-Log([string]$Message, [string]$Severity, [switch]$NoConsol
     # the scope of a query, not the current subscription.
     if ($null -ne $SubId -and $SubId -isnot [string]) { $SubId = Get-Variable -Name 'SubscriptionID' -Scope Script -ValueOnly -ErrorAction Ignore }
     $SubTag = if ($SubId -is [string] -and $SubId.Length -gt 0) { '[{0}] ' -f $SubId.Substring(0, [Math]::Min(8, $SubId.Length)) } else { '' }
-    $Message = $SubTag + $Message
+    # An error text can hold the address of a proxy with its user and password.
+    $Message = $SubTag + (Hide-RdaProxySignIn -Text $Message)
 
     # The two file sinks' paths, read the same way: a call before setup (a start-up check)
     # under a caller's Set-StrictMode would otherwise stop on the unset global.
@@ -3050,7 +3249,7 @@ function Get-RdaSignInLostLine
 function Get-RdaWrapperSignInErrorLine
 {
     param([string]$Message)
-    $Text = ([string]$Message).Trim()
+    $Text = (Hide-RdaProxySignIn -Text $Message).Trim()
     if ($Text.StartsWith('Az PowerShell', [System.StringComparison]::Ordinal)) { return ('ERROR: ' + $Text) }
     return ('ERROR: Authentication failed. ' + $Text)
 }
@@ -4456,7 +4655,8 @@ function Global:Invoke-RdaBoundedCommand
             catch { $InlineFailure = $_ }
             $InlineAnswered = $true
         } while ($false)
-        if ($null -ne $Warnings) { foreach ($W in @($RdaInlineWarnings)) { if ($null -ne $W) { $Warnings.Add($W) } } }
+        $InlineFailure = Hide-RdaProxySignInInError -ErrorObject $InlineFailure
+        if ($null -ne $Warnings) { foreach ($W in @($RdaInlineWarnings)) { if ($null -ne $W) { $Warnings.Add((Hide-RdaProxySignInInError -ErrorObject $W)) } } }
         if (-not $InlineAnswered) { & { $ErrorActionPreference = 'Stop'; throw [System.InvalidOperationException]::new('The command was run, but no answer came back from it.') } }
         if ($null -ne $Errors)
         {
@@ -4465,7 +4665,7 @@ function Global:Invoke-RdaBoundedCommand
                 # A terminating error is thrown below, not listed. The engine lists it as an
                 # exception object, not as an error record (a non-terminating error is a record).
                 if ($null -eq $E -or ($null -ne $InlineFailure -and ($E -isnot [System.Management.Automation.ErrorRecord] -or [object]::ReferenceEquals($E, $InlineFailure) -or [object]::ReferenceEquals($E.Exception, $InlineFailure.Exception)))) { continue }
-                $Errors.Add($E)
+                $Errors.Add((Hide-RdaProxySignInInError -ErrorObject $E))
             }
         }
         if ($null -ne $InlineFailure) { & { $ErrorActionPreference = 'Stop'; throw $InlineFailure } }
@@ -4583,7 +4783,7 @@ function Global:Invoke-RdaBoundedCommand
             if ($Output.Count -eq 0) { throw [System.InvalidOperationException]::new('The command was run, but no answer came back from it.') }
             $Result = @($Output)[0]
             $Failure = $Result.RdaBoundedFailure
-            if ($null -ne $Warnings) { foreach ($W in @($Result.RdaBoundedWarnings)) { if ($null -ne $W) { $Warnings.Add($W) } } }
+            if ($null -ne $Warnings) { foreach ($W in @($Result.RdaBoundedWarnings)) { if ($null -ne $W) { $Warnings.Add((Hide-RdaProxySignInInError -ErrorObject $W)) } } }
             if ($null -ne $Errors)
             {
                 foreach ($E in @($Result.RdaBoundedErrors))
@@ -4591,7 +4791,7 @@ function Global:Invoke-RdaBoundedCommand
                     # A terminating error is thrown below, not listed. The engine lists it as an
                     # exception object, not as an error record (a non-terminating error is a record).
                     if ($null -eq $E -or ($null -ne $Failure -and ($E -isnot [System.Management.Automation.ErrorRecord] -or [object]::ReferenceEquals($E, $Failure) -or [object]::ReferenceEquals($E.Exception, $Failure.Exception)))) { continue }
-                    $Errors.Add($E)
+                    $Errors.Add((Hide-RdaProxySignInInError -ErrorObject $E))
                 }
             }
             $Output = $Result.RdaBoundedOutput
@@ -4614,7 +4814,9 @@ function Global:Invoke-RdaBoundedCommand
         $Shell.Dispose()
         Exit-RdaBoundedCallPool -Pool $CallPool
     }
-    if ($null -ne $Failure) { & { $ErrorActionPreference = 'Stop'; throw $Failure } }
+    # The error text can hold the user and the password of a proxy address, and a running
+    # transcript gets the text of what is thrown here.
+    if ($null -ne $Failure) { $Failure = Hide-RdaProxySignInInError -ErrorObject $Failure; & { $ErrorActionPreference = 'Stop'; throw $Failure } }
     return $Output
 }
 

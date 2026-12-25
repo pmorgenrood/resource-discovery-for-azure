@@ -260,6 +260,15 @@ When a proxy asked for a sign-in at three checks in a row, the wait gives up at 
 third, and the line ends with
 `The proxy between this machine and Azure asks for a sign-in (HTTP 407): see "Behind a proxy" in the README.`
 
+The address of a proxy can hold a user and a password
+(`http://<user>:<password>@<proxy>:<port>`), and .NET repeats the whole address in
+its error text when the proxy refuses a request. The tool writes `***` in place of
+the user and the password, on the screen and in each file it writes; the proxy's
+name and port stay. It cannot reach a transcript that you started yourself in the
+same session, nor what other programs write. A run that was stopped by force while
+the sign-in failed can leave the text in its own transcript: look for the address of
+the proxy in that file before you send it to anyone.
+
 Once the network is marked down, the process sends no further up-front check,
 switch to a subscription, usage page, Marketplace usage page, Foundry account
 read, metric request, VM size lookup or AVD user count call, and it starts no new

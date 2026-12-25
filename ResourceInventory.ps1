@@ -1197,7 +1197,7 @@ Function RunInventorySetup()
                         Write-Log -Message (Get-RdaUpFrontNetworkStopLine) -Severity 'Error'
                         Exit-RdaProcess -Code 1 -OwnsProcess ([bool]$DirectRunOwnsProcess)
                     }
-                    Stop-SignIn -Message ("Az PowerShell: {0} failed: {1}" -f $What, $_.Exception.Message) -Advice $Advice
+                    Stop-SignIn -Message ("Az PowerShell: {0} failed: {1}" -f $What, (Hide-RdaProxySignIn -Text $_.Exception.Message)) -Advice $Advice
                 }
             }
 
@@ -2664,7 +2664,7 @@ function ExecuteInventoryProcessing()
                     {
                         Write-Log -Message ("ERROR ({0}/{1}) {2}: {3}" -f $ModuleIndex, $ModuleTotal, $ModName, $CollectorError.Exception.Message) -NoConsole -ToDebugLog
                     }
-                    $FirstErrorText = ([string]$CollectorErrors[0].Exception.Message).Trim()
+                    $FirstErrorText = (Hide-RdaProxySignIn -Text $CollectorErrors[0].Exception.Message).Trim()
                     if ($FirstErrorText -notmatch '[.!?]\z') { $FirstErrorText += '.' }
                     $CollectorIncomplete.Add(("{0} error(s) did not stop it; the first: {1}" -f $CollectorErrors.Count, $FirstErrorText))
                     $CollectorFacts = Get-RdaErrorFacts $CollectorErrors[0]
@@ -2696,7 +2696,7 @@ function ExecuteInventoryProcessing()
                 $CollectorFailure = [pscustomobject]@{
                     Id      = $SubscriptionID
                     Module  = $ModName
-                    Message = $_.Exception.Message
+                    Message = (Hide-RdaProxySignIn -Text $_.Exception.Message)
                     Facts   = (Get-RdaErrorFacts $_)
                 }
                 $Global:CollectorFailures += $CollectorFailure
@@ -2709,7 +2709,7 @@ function ExecuteInventoryProcessing()
 
                 if ($ConsecutiveCollectorFailures -ge $CollectorFailureCircuitBreakerThreshold)
                 {
-                    throw ("Stopping: {0} collectors failed in a row (most recently '{1}': {2}). This pattern indicates a systemic problem (authentication dropped mid-run, network lost, or a broken Az module) rather than an issue with any single resource type. Fix the underlying problem (see the error above) and re-run rather than continuing - limping through the remaining collectors would only produce more identical failures and an incomplete report that looks like an empty environment. Total collector failures across the whole run so far (all subscriptions processed to this point): {3}." -f $ConsecutiveCollectorFailures, $ModName, $_.Exception.Message, ($Global:CollectorFailures.Count))
+                    throw ("Stopping: {0} collectors failed in a row (most recently '{1}': {2}). This pattern indicates a systemic problem (authentication dropped mid-run, network lost, or a broken Az module) rather than an issue with any single resource type. Fix the underlying problem (see the error above) and re-run rather than continuing - limping through the remaining collectors would only produce more identical failures and an incomplete report that looks like an empty environment. Total collector failures across the whole run so far (all subscriptions processed to this point): {3}." -f $ConsecutiveCollectorFailures, $ModName, (Hide-RdaProxySignIn -Text $_.Exception.Message), ($Global:CollectorFailures.Count))
                 }
 
                 $Result = @()
@@ -2980,7 +2980,7 @@ function ExecuteInventoryProcessing()
                 }
                 catch
                 {
-                    $ContextSwitchError = $_.Exception.Message
+                    $ContextSwitchError = Hide-RdaProxySignIn -Text $_.Exception.Message
                     $ContextSwitchNetwork = Test-RdaNetworkFailure -Exception $_.Exception
                     $SwitchOwnTimeout = Test-RdaBoundedTimeout -Exception $_.Exception
                     if (-not ($SwitchWaits -lt 5 -and -not ($SwitchOwnTimeout -and $SwitchTimeoutWaits -ge 1) -and $ContextSwitchNetwork -and (Wait-RdaNetworkRecovery -Activity 'a switch to the subscription' -Exception $_.Exception -HostUri (Get-RdaSignInUri)))) { break }
@@ -3393,7 +3393,7 @@ function ExecuteInventoryProcessing()
             catch
             {
                 $ConsumptionFailedThisSub = $true
-                $StopReason = $_.Exception.Message
+                $StopReason = Hide-RdaProxySignIn -Text $_.Exception.Message
                 # The check and $CutAdvice are named only when the check failed or found a
                 # cut; a failure after a check that found the pull complete is named as it is.
                 $CheckFailed = $null -ne $CheckFrom -and -not $CheckDone
