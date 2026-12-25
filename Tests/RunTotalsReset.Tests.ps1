@@ -243,17 +243,6 @@ Describe 'ResourceInventory.ps1 run directly starts each run with zero run-wide 
         } | Select-Object -First 1
         if (-not $RunStart) { throw 'The run start ($Global:Runtime = Measure-Command ...) was not found at the top level of ResourceInventory.ps1.' }
 
-        # The direct-run block ahead of the run start; a -RunAllSubs run skips it.
-        $DirectBlock = $InventoryTop | Where-Object {
-            $_ -is [System.Management.Automation.Language.IfStatementAst] -and
-            $_.Clauses[0].Item1.Extent.Text -eq '-not $RunAllSubs.IsPresent' -and
-            $_.Extent.EndOffset -le $RunStart.Extent.StartOffset
-        } | Select-Object -First 1
-        if (-not $DirectBlock) { throw 'The direct-run block (if (-not $RunAllSubs.IsPresent)) was not found ahead of the run start in ResourceInventory.ps1.' }
-
-        # The resets in the block, and the ones the script makes at its top level
-        # ahead of the block for every run (the VM size lists), which a direct run
-        # makes too.
         function Test-IsReset
         {
             param($S)
@@ -261,6 +250,19 @@ Describe 'ResourceInventory.ps1 run directly starts each run with zero run-wide 
             $S.Operator -eq 'Equals' -and
             $S.Left.Extent.Text -match '^\$Global:\w+$'
         }
+
+        # The first direct-run block ahead of the run start that resets a total; a -RunAllSubs run skips it.
+        $DirectBlock = $InventoryTop | Where-Object {
+            $_ -is [System.Management.Automation.Language.IfStatementAst] -and
+            $_.Clauses[0].Item1.Extent.Text -eq '-not $RunAllSubs.IsPresent' -and
+            $_.Extent.EndOffset -le $RunStart.Extent.StartOffset -and
+            @($_.Clauses[0].Item2.Statements | Where-Object { Test-IsReset $_ }).Count -gt 0
+        } | Select-Object -First 1
+        if (-not $DirectBlock) { throw 'The direct-run block (if (-not $RunAllSubs.IsPresent)) was not found ahead of the run start in ResourceInventory.ps1.' }
+
+        # The resets in the block, and the ones the script makes at its top level
+        # ahead of the block for every run (the VM size lists), which a direct run
+        # makes too.
         $script:DirectResets = @(@($InventoryTop | Where-Object { $_.Extent.EndOffset -le $DirectBlock.Extent.StartOffset -and (Test-IsReset $_) }) +
             @($DirectBlock.Clauses[0].Item2.Statements | Where-Object { Test-IsReset $_ }))
         # The resets under the block's own condition, as written.

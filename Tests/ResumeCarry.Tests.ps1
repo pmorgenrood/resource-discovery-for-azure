@@ -22,6 +22,7 @@ BeforeAll {
     $script:RepoRoot = Split-Path $PSScriptRoot -Parent
     . (Join-Path $script:RepoRoot 'Functions/Common.Functions.ps1')
     . (Join-Path $script:RepoRoot 'Functions/RunAllSubscriptions.Functions.ps1')
+    . (Join-Path $script:RepoRoot 'Functions/MaskedScreen.Functions.ps1')
     . (Join-Path $script:RepoRoot 'Functions/AllSubHtmlSummary.Functions.ps1')
     Add-Type -AssemblyName System.IO.Compression.FileSystem
 

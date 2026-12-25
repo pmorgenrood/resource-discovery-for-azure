@@ -41,6 +41,10 @@ BeforeAll {
     function Set-AzContext { param($Subscription, $Context, $Scope) }
     function Get-AzContext { param() }
     function Test-DataPlaneAuthReady { param($Phase) $true }
+    # Nothing is masked here (Functions/MaskedScreen.Functions.ps1 is not loaded).
+    function Add-RdaMaskedTenant { }
+    function Add-RdaMaskedSubscription { }
+    function Write-RdaTypedTokenLine { }
 
     $Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:RepoRoot 'ResourceInventory.ps1'), [ref]$null, [ref]$null)
     foreach ($Name in @('GetResorceConsumption', 'Get-ReportFolderName', 'LoginSession'))

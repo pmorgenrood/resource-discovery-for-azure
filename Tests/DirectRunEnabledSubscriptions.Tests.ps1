@@ -33,6 +33,9 @@ BeforeAll {
     function Stop-SignIn { param([string]$Message, [string]$Advice) throw ('STOP: ' + $Message + ' ADVICE: ' + $Advice) }
     # The network wait has not given up in these cases (Functions/Common.Functions.ps1 is not loaded).
     function Test-RdaNetworkDown { $false }
+    # Nothing is masked here (Functions/MaskedScreen.Functions.ps1 is not loaded).
+    function Add-RdaMaskedTenant { }
+    function Add-RdaMaskedSubscription { }
 
     function script:Invoke-Set
     {

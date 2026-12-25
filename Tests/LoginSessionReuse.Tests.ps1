@@ -48,6 +48,10 @@ BeforeAll {
     # ResourceInventory.ps1 dot-sources Common.Functions.ps1 at the top, so the
     # sign-in helpers it uses must come from there.
     . $script:CommonFunctions
+    # Nothing is masked here (Functions/MaskedScreen.Functions.ps1 is not loaded).
+    function Add-RdaMaskedTenant { }
+    function Add-RdaMaskedSubscription { }
+    function Write-RdaTypedTokenLine { }
 
     $Tokens = $null
     $ParseErrors = $null
@@ -509,6 +513,10 @@ Describe 'LoginSession when a sign-in does not give a usable token' {
 param([string]$Root, [string]$CallLog, [string]$Scenario, [string]$Tenant)
 $ErrorActionPreference = 'SilentlyContinue'
 . (Join-Path $Root 'Functions/Common.Functions.ps1')
+# Nothing is masked here (Functions/MaskedScreen.Functions.ps1 is not loaded).
+function Add-RdaMaskedTenant { }
+function Add-RdaMaskedSubscription { }
+function Write-RdaTypedTokenLine { }
 $Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'ResourceInventory.ps1'), [ref]$null, [ref]$null)
 $Fn = $Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $N.Name -eq 'LoginSession' }, $true) | Select-Object -First 1
 $Sort = $Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $N.Name -eq 'Get-RdaSortCulture' }, $true) | Select-Object -First 1

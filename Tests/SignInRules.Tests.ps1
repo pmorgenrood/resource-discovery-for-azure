@@ -50,6 +50,10 @@ foreach ($A in @($S.Answers)) { if ($null -ne $A) { $Global:Answers.Enqueue([str
 $Global:Interactive = [bool]$S.Interactive
 
 . (Join-Path $Root 'Functions/Common.Functions.ps1')
+# Nothing is masked here (Functions/MaskedScreen.Functions.ps1 is not loaded).
+function Add-RdaMaskedTenant { }
+function Add-RdaMaskedSubscription { }
+function Write-RdaTypedTokenLine { }
 $Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'ResourceInventory.ps1'), [ref]$null, [ref]$null)
 foreach ($Name in 'LoginSession', 'CheckPowerShell')
 {
