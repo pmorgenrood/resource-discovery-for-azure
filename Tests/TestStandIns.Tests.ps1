@@ -177,6 +177,7 @@ Describe 'Test files take their stand-in functions away' {
 
     It 'the collector tests that read VM sizes pass after BoundedAzCalls in one session with an empty home, and leave Get-AzContext as it was: <TestFile>' -ForEach @(
         @{ TestFile = 'Tests/CollectorSpeed.Tests.ps1' }
+        @{ TestFile = 'Tests/LinkFieldForm.Tests.ps1' }
         @{ TestFile = 'Tests/VMCreationTime.Tests.ps1' }
         @{ TestFile = 'Tests/VMSSCreationTime.Tests.ps1' }
         @{ TestFile = 'Tests/VMSSImageVersion.Tests.ps1' }

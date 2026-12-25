@@ -103,18 +103,19 @@ holds plain copies of the report, so delete it.
 - One rule covers every reference the plain report cannot tie to exactly one resource it holds: it is
   written `obfuscated`, the value a `-Obfuscate` run writes for a resource it does not know. Where the
   run's Azure pull held that resource, the run would have written its token instead. The cases:
-  - a field that names a resource by its name only, when the report holds no row of that name, or
-    several (a Machine Learning workspace's storage account, key vault, insights or registry, a scale
-    set's container cluster; and a disk's VM and an availability set's VMs in a report of a build that
-    wrote their names). One of these is read: a disk's `AssociatedResource`, matched to its VM's id, so
-    such a disk is not linked to its VM;
-  - a disk's `AssociatedResource`, an availability set's `VirtualMachines` and a public IP's
-    `AssociatedResource`, which hold the linked resource's whole id: when the report holds no row of
-    that id (a scale set's VM, a NIC's IP configuration, a VM whose collector failed);
-  - a Front Door's WAF policies, always (no report section holds them; the field is a label);
-  - an id field that points at a resource the report holds no row of (a deleted disk, a resource of a
-    type no collector reports). When the page of the plain report names the collector of that
-    resource as failed, the ids are masked as the run masks them, since the run's pull held them.
+  - a field that holds another resource's whole id, when the report holds no row of that id (a deleted
+    disk, a scale set's VM, a NIC's IP configuration, a resource of a type no collector reports). A
+    Front Door's WAF policies are always such ids, as no report section holds them. When the page of
+    the plain report names the collector of that resource as failed, the ids are masked as the run
+    masks them, since the run's pull held them; a disk's, an availability set's and a public IP's link
+    is `obfuscated` then too;
+  - a field that holds only a resource's name, in a report of an earlier build that wrote names there,
+    when the report holds no row of that name, or several (a disk's VM, an availability set's VMs, a
+    Machine Learning workspace's storage account, key vault or registry, a scale set's container
+    cluster). A workspace's insights name and a WAF policy's name are always `obfuscated`. A database's
+    server and a managed instance are found from the database's own id, with either form;
+  - a database's `ElasticPoolID`, the pool's name, when the report holds no row of that pool. Otherwise
+    it is the pool's name token, the last part of the pool's masked id.
 
   The script prints how many references it wrote `obfuscated` per field.
 - The dictionary holds the report's resources only, not every resource the run read from Azure.

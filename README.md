@@ -614,7 +614,7 @@ When using `-Obfuscate`, the following data is masked in all output files:
 | Subscription | Subscription names (deterministic — same real sub always maps to the same value) | `prod_<guid>` or `nonprod_<guid>` |
 | Resource Group | Resource group names (deterministic — same real RG always maps to the same value) | `prod_<guid>` or `nonprod_<guid>` |
 | Tags | Tag **keys** kept verbatim; tag **values** tokenized deterministically (same value maps to the same token). The `Tags` column of the Consumption file is different: it keeps only the `model` and `usage_type` tags of a Marketplace row, in clear, and drops the rest | `prod_<guid>` or `nonprod_<guid>` |
-| Cross-references | Fields that reference other resources by name or ID (e.g. DatabaseServer, ManagedInstance, HostId, StorageAccount, KeyVault, WAF policy) | Dictionary lookup or `obfuscated` |
+| Cross-references | Fields that hold another resource's ID (e.g. DatabaseServer, ManagedInstance, HostId, StorageAccount, KeyVault, WAF policy) or its name (ElasticPoolID, an AVD Hostname) | That resource's masked ID, or its name token; `obfuscated` when the run did not read that resource |
 | Consumption IDs | ReservationId and ReservationOrderId in billing data: one token per reservation and per order, which `Reveal.ps1 -Fields FreeText` gives back | `prod_<guid>` or `nonprod_<guid>` |
 | Free-text / identity | Free-form fields that can carry PII (Description, FriendlyName, CreatedBy, RoleName, container image/name, IoT host/endpoint, automation account/runbook names) — tokenized deterministically, not dropped | `prod_<guid>` or `nonprod_<guid>` |
 

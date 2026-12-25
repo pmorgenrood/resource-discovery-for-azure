@@ -12,12 +12,15 @@ if ($Task -eq 'Processing')
         {
             $Sub1 = $SUB | Where-Object { $_.id -eq $1.subscriptionId }
             $Data = $1.PROPERTIES
+            # The managed instance's whole id: the database's own id up to its last
+            # '/databases/'. Its masked id under -Obfuscate.
+            $InstanceId = $1.id -replace '/databases/[^/]*$', ''
 
             $Obj = @{
                 'ID'                        = $1.id;
                 'Subscription'              = $Sub1.Name;
                 'ResourceGroup'             = $1.RESOURCEGROUP;
-                'ManagedInstance'           = if ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0) { $MiParentId = ($1.id -split '/databases/')[0]; if ($ResourceIdDictionary.ContainsKey($MiParentId)) { $ResourceIdDictionary[$MiParentId] } else { 'obfuscated' } } else { $1.id.split("/")[8] };
+                'ManagedInstance'           = if ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0) { if ($ResourceIdDictionary.ContainsKey($InstanceId)) { $ResourceIdDictionary[$InstanceId] } else { 'obfuscated' } } else { $InstanceId };
                 'Name'                      = $1.NAME;
                 'Location'                  = $1.LOCATION;
                 'Collation'                 = $Data.collation;

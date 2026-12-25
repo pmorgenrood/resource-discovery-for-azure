@@ -39,7 +39,7 @@ Describe 'SQL MI database records' {
         $Rows[0].Keys | Should -Contain 'Location'
         $Rows[0].ResourceGroup | Should -BeExactly 'rg-a'
         $Rows[0].Location | Should -BeExactly 'eastus'
-        $Rows[0].ManagedInstance | Should -BeExactly 'mi-a'
+        $Rows[0].ManagedInstance | Should -BeExactly "$($script:Rg)/microsoft.sql/managedinstances/mi-a"
         $Rows[0].Name | Should -BeExactly 'db-a'
         $Rows[0].Status | Should -BeExactly 'Online'
     }

@@ -94,10 +94,10 @@ Describe "Front Door WAF Field" {
         if ($script:FrontDoors.Count -eq 0) { Set-ItResult -Skipped -Because "no Front Door resources in fixture"; return }
         foreach ($fd in $script:FrontDoors)
         {
-            # Valid values: 'False' (Classic, no WAF), a WAF policy name (Classic, WAF attached),
+            # Valid values: 'False' (Classic, no WAF), each WAF policy's id (Classic, WAF attached),
             # 'obfuscated' (Classic, obfuscated mode), 'Unknown' (Standard/Premium — security
             # policies aren't visible on the profile, so we don't assert attachment).
-            $fd.WebApplicationFirewall | Should -Not -BeNullOrEmpty -Because "WAF field should always have a value (False, name, obfuscated, or Unknown)"
+            $fd.WebApplicationFirewall | Should -Not -BeNullOrEmpty -Because "WAF field should always have a value (False, id, obfuscated, or Unknown)"
         }
     }
 

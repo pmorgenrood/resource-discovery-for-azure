@@ -9,7 +9,12 @@
 # last masked token left a piece of it that Reveal.ps1 cannot match, so it
 # stayed masked in the revealed HTML. In an obfuscated report a cut that would
 # split a masked token now ends after the token, and a value whose cut reaches
-# its end is shown whole. Other reports are cut at 200 characters as before.
+# its end is shown whole. Other reports are cut at 200 characters.
+#
+# In both reports a cut that would split a resource id ends after the id, because
+# the resource's name is the id's last part. The note at the end of a Front Door's
+# firewall column, ' (1 of 3 endpoints without WAF)', is always shown: without it
+# the row reads as covered.
 #
 # A list of one object is a single object in the JSON, so a resource with one tag
 # has an object where one with two tags has a list. Both show as Name=Value.
@@ -91,12 +96,76 @@ Describe 'Summary.ps1 cuts a long cell of a report that is not obfuscated' {
         $script:Plain | Should -Match 'privacy-banner identifiable'
     }
 
-    It 'cuts every long value at 200 characters, as before, even through a token-shaped text' {
+    It 'cuts every long value but a resource id at 200 characters, even through a token-shaped text' {
         $Values = @(($script:Head + $script:Crossing), ($script:Head + $script:Crossing + '/tail'), ($script:EndsAt200 + '/zz'), $script:NoToken, (('d' * 180) + ', /' + $script:CrossingRg + '/x'))
         foreach ($Value in $Values)
         {
             $script:Plain.Contains('<td>' + $Value.Substring(0, 200) + '...</td>') | Should -BeTrue -Because "'$($Value.Substring(0, 30))...' should be cut at 200"
         }
+    }
+}
+
+Describe 'Summary.ps1 keeps the note and the ids of a long cell (<Kind>)' -ForEach @(
+    @{ Kind = 'a report that is not obfuscated'; Masked = $false }
+    @{ Kind = 'an obfuscated report'; Masked = $true }
+) {
+    BeforeAll {
+        # The whole id of a firewall policy, as the collector writes it; every name a token in an obfuscated report.
+        function New-PolicyId
+        {
+            param([string]$Name)
+            $Group = if ($Masked) { $script:NoteGroup } else { 'rg-edge-weu' }
+            $Policy = if ($Masked) { New-Token } else { $Name }
+            '/subscriptions/{0}/resourcegroups/{1}/providers/microsoft.network/frontdoorwebapplicationfirewallpolicies/{2}' -f $script:NoteSub, $Group, $Policy
+        }
+        function Get-WafCell
+        {
+            param([string]$Value)
+            $Row = [ordered]@{ Name = $(if ($Masked) { New-Token } else { 'fd-a' }); Subscription = $(if ($Masked) { New-Token } else { 'Demo Subscription' }); WebApplicationFirewall = $Value }
+            $Html = Get-ReportHtml @{ Frontdoor = @($Row) }
+            $Html | Should -Match $(if ($Masked) { 'privacy-banner obfuscated' } else { 'privacy-banner identifiable' })
+            [regex]::Matches($Html, '<td>([^<]*)</td>')[-1].Groups[1].Value
+        }
+        $script:NoteSub = if ($Masked) { New-Token } else { $script:Sub }
+        $script:NoteGroup = New-Token
+        $script:Ids = @(1..4 | ForEach-Object { New-PolicyId "waf-policy-$_" })
+        $script:Note = ' (1 of 5 endpoints without WAF)'
+    }
+
+    It 'shows the note after <Count> firewall ids' -ForEach @(@{ Count = 1 }, @{ Count = 2 }, @{ Count = 4 }) {
+        $List = $script:Ids[0..($Count - 1)] -join ', '
+        $Cell = Get-WafCell ($List + $script:Note)
+        $Cell | Should -Match ([regex]::Escape($script:Note) + '$') -Because 'the row must not read as covered'
+        # Of the ids, as many as reach character 200, each of them whole.
+        $Shown = $Cell.Substring(0, $Cell.Length - $script:Note.Length)
+        if ($List.Length -gt 200 -and -not $Shown.Equals($List)) { $Shown | Should -Match '\.\.\.$'; $Shown = $Shown.Substring(0, $Shown.Length - 3) }
+        $List.StartsWith($Shown) | Should -BeTrue
+        $Whole = @($Shown -split ', ')
+        $Whole[-1] | Should -BeExactly $script:Ids[$Whole.Count - 1]
+    }
+
+    It 'cuts a list of ids after a whole id when it has no note' {
+        $Cell = Get-WafCell ($script:Ids -join ', ')
+        $Cell | Should -Match '\.\.\.$'
+        $Whole = @($Cell.Substring(0, $Cell.Length - 3) -split ', ')
+        $Whole[-1] | Should -BeExactly $script:Ids[$Whole.Count - 1]
+    }
+
+    It 'shows a value of 200 characters and a note whole, and cuts a longer one before the note' {
+        Get-WafCell (('e' * 200) + $script:Note) | Should -BeExactly (('e' * 200) + $script:Note)
+        Get-WafCell (('e' * 201) + $script:Note) | Should -BeExactly (('e' * 200) + '...' + $script:Note)
+    }
+
+    It 'shows a link of more than 200 characters with the name at its end' {
+        $Group = if ($Masked) { New-Token } else { 'g' * 90 }
+        $Name = if ($Masked) { New-Token } else { 'n' * 80 }
+        $Link = "/subscriptions/$($script:NoteSub)/resourcegroups/$Group/providers/microsoft.compute/virtualmachinescalesets/$Name"
+        $Link.Length | Should -BeGreaterThan 200
+        Get-WafCell $Link | Should -BeExactly $Link
+        Get-WafCell "$Link, $Link" | Should -BeExactly "$Link..."
+        # A database's name can hold a space.
+        $Database = "/subscriptions/$($script:NoteSub)/resourcegroups/$Group/providers/microsoft.sql/servers/$Name/databases/$('d' * 90) copy one"
+        Get-WafCell $Database | Should -BeExactly $Database
     }
 }
 

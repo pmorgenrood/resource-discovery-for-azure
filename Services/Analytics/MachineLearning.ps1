@@ -17,26 +17,22 @@ If ($Task -eq 'Processing')
             # A valid value is written in UTC on every host; one with no zone is taken as UTC.
             $Timecreated = try { if ($null -ne $Data.creationTime) { [datetime]::Parse($Data.creationTime, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal') | Get-Date -Format "yyyy-MM-dd HH:mm" } else { 'Unknown' } } catch { 'Unknown' }
 
-            # The four cross-resource references (storage / key vault / app insights /
-            # container registry) are *optional* on an Azure ML workspace - a workspace
-            # without one of them returns $null in PROPERTIES rather than the property
-            # being absent. The original line `$data.storageAccount.split('/')[8]` then
-            # fails with "You cannot call a method on a null-valued expression" and
-            # aborts the entire subscription. Guard every reference and emit $null
-            # (or, for obfuscated runs, the literal string 'obfuscated' to match the
-            # rest of this module's lossy fallback pattern) when the field is absent.
-            $StorageAcc = if ([string]::IsNullOrEmpty($Data.storageAccount)) { $null } else { $Data.storageAccount.split('/')[8] }
-            $KeyVault = if ([string]::IsNullOrEmpty($Data.keyVault)) { $null } else { $Data.keyVault.split('/')[8] }
-            $Insight = if ([string]::IsNullOrEmpty($Data.applicationInsights)) { $null } else { $Data.applicationInsights.split('/')[8] }
-            $ContainerRegistry = if ([string]::IsNullOrEmpty($Data.containerRegistry)) { $null } else { $Data.containerRegistry.split('/')[8] }
+            # The four resources a workspace points at (storage account, key vault, app
+            # insights, container registry) are *optional*: Azure gives $null for one the
+            # workspace does not have, and the field is $null then. Each field is the
+            # resource's whole id; under -Obfuscate its masked id, or 'obfuscated' for one
+            # the dictionary does not hold.
+            $StorageAcc = if ([string]::IsNullOrEmpty($Data.storageAccount)) { $null } else { $Data.storageAccount }
+            $KeyVault = if ([string]::IsNullOrEmpty($Data.keyVault)) { $null } else { $Data.keyVault }
+            $Insight = if ([string]::IsNullOrEmpty($Data.applicationInsights)) { $null } else { $Data.applicationInsights }
+            $ContainerRegistry = if ([string]::IsNullOrEmpty($Data.containerRegistry)) { $null } else { $Data.containerRegistry }
 
-            # Obfuscate cross-reference names when dictionary is populated
             if ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0)
             {
-                $StorageAcc = if (![string]::IsNullOrEmpty($Data.storageAccount) -and $ResourceIdDictionary.Count -gt 0 -and $ResourceIdDictionary.ContainsKey($Data.storageAccount)) { $ResourceIdDictionary[$Data.storageAccount] } else { 'obfuscated' }
-                $KeyVault = if (![string]::IsNullOrEmpty($Data.keyVault) -and $ResourceIdDictionary.Count -gt 0 -and $ResourceIdDictionary.ContainsKey($Data.keyVault)) { $ResourceIdDictionary[$Data.keyVault] } else { 'obfuscated' }
-                $Insight = if (![string]::IsNullOrEmpty($Data.applicationInsights) -and $ResourceIdDictionary.Count -gt 0 -and $ResourceIdDictionary.ContainsKey($Data.applicationInsights)) { $ResourceIdDictionary[$Data.applicationInsights] } else { 'obfuscated' }
-                $ContainerRegistry = if (![string]::IsNullOrEmpty($Data.containerRegistry) -and $ResourceIdDictionary.Count -gt 0 -and $ResourceIdDictionary.ContainsKey($Data.containerRegistry)) { $ResourceIdDictionary[$Data.containerRegistry] } else { 'obfuscated' }
+                if ($null -ne $StorageAcc) { $StorageAcc = if ($ResourceIdDictionary.ContainsKey($StorageAcc)) { $ResourceIdDictionary[$StorageAcc] } else { 'obfuscated' } }
+                if ($null -ne $KeyVault) { $KeyVault = if ($ResourceIdDictionary.ContainsKey($KeyVault)) { $ResourceIdDictionary[$KeyVault] } else { 'obfuscated' } }
+                if ($null -ne $Insight) { $Insight = if ($ResourceIdDictionary.ContainsKey($Insight)) { $ResourceIdDictionary[$Insight] } else { 'obfuscated' } }
+                if ($null -ne $ContainerRegistry) { $ContainerRegistry = if ($ResourceIdDictionary.ContainsKey($ContainerRegistry)) { $ResourceIdDictionary[$ContainerRegistry] } else { 'obfuscated' } }
             }
 
             $Obj = @{

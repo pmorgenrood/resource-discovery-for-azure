@@ -20,9 +20,8 @@
 # in an AKS-managed 'mc_' group, a subscription-level resource). The Azure CLI,
 # the Az cmdlets and Get-AzMetric are offline stand-ins. It then runs
 # Reveal.ps1 -All on the obfuscated zip and compares every inventory, metrics
-# and consumption value with the plain run. Cross-reference columns that hold
-# another resource's short name in a plain run (DatabaseServer, ElasticPoolID,
-# AssociatedResource) are compared by that name. The VM's name looks like a
+# and consumption value with the plain run, the columns that point at another
+# resource included. The VM's name looks like a
 # test one, so its masked id (the disk's AssociatedResource) is longer than the
 # report's 200-character cell limit; the revealed HTML must hold no masked token,
 # whole or cut. Generic names and the documentation placeholder subscription id
@@ -178,8 +177,7 @@ exit $LASTEXITCODE
         return (ConvertTo-Json -InputObject (& $Sort $Value) -Depth 12 -Compress)
     }
 
-    # The report zip's members: inventory records (cross-reference columns cut to
-    # the referenced resource's name), metrics
+    # The report zip's members: inventory records, metrics
     # records, consumption rows, the HTML, and every member's text.
     function Read-Report
     {
@@ -192,12 +190,7 @@ exit $LASTEXITCODE
         {
             foreach ($Rec in @($Collector.Value))
             {
-                $Copy = $Rec.PSObject.Copy()
-                foreach ($Column in @('DatabaseServer', 'ElasticPoolID', 'AssociatedResource'))
-                {
-                    if ($Copy.PSObject.Properties.Name -contains $Column -and $Copy.$Column -is [string]) { $Copy.$Column = ($Copy.$Column -split '/')[-1] }
-                }
-                $Records.Add($Collector.Name + ' ' + (ConvertTo-CanonicalJson $Copy))
+                $Records.Add($Collector.Name + ' ' + (ConvertTo-CanonicalJson $Rec))
             }
         }
         $Metrics = @(Get-ChildItem $Dir -Filter 'Metrics_*.json' | ForEach-Object { (Get-Content -Raw -Path $_.FullName | ConvertFrom-Json).Metrics } | Where-Object { $null -ne $_ } |
@@ -290,6 +283,15 @@ Describe '-Obfuscate masks every identifying segment' {
         ($Database.ID -split '/')[-1] | Should -Be $Database.Name
     }
 
+    It 'gives a database its server''s masked id in DatabaseServer, and in ElasticPoolID the last part of its pool''s masked id' {
+        $Database = @($script:O.Raw.SQLDB)[0]
+        $Database.DatabaseServer | Should -BeExactly @($script:O.Raw.SQLSERVER)[0].ID
+        $Database.ElasticPoolID | Should -BeExactly (@($script:O.Raw.SQLPOOL)[0].ID -split '/')[-1]
+        $Plain = @($script:P.Raw.SQLDB)[0]
+        $Plain.DatabaseServer | Should -BeExactly @($script:P.Raw.SQLSERVER)[0].ID
+        $Plain.ElasticPoolID | Should -BeExactly 'pool-demo'
+    }
+
     It 'writes the database''s masked id, with the parent masked, on every one of its metric records' {
         $Database = @($script:O.Raw.SQLDB)[0]
         $DbMetrics = @($script:O.Metrics | ConvertFrom-Json | Where-Object { $_.Service -eq 'SQL Database' })
@@ -346,17 +348,18 @@ Describe 'Reveal.ps1 -All on a report and dictionary in the format earlier versi
         $RealGone = "/subscriptions/$G/resourcegroups/mc_rg-aks_aks-old_eastus/providers/microsoft.compute/disks/osdisk-old"
         $MaskSrv = "/subscriptions/$Sub/resourcegroups/$Rg/providers/microsoft.sql/servers/$Srv"
         $MaskDb = "/subscriptions/$Sub/resourcegroups/$Rg/providers/microsoft.sql/servers/sqlsrv-old/databases/$Db"
+        $Pool = & $New ''; $RealPool = "$RealSrv/elasticpools/pool-old"; $MaskPool = "$MaskSrv/elasticpools/$Pool"
         $MaskGone = "/subscriptions/$GoneSub/resourcegroups/$GoneRg/providers/microsoft.compute/disks/$GoneName"
         $RealSys = "/subscriptions/$G/resourcegroups/rg-old/providers/microsoft.servicebus/namespaces/sb-old/topics/`$system"
         $MaskSys = "/subscriptions/$Sub/resourcegroups/$Rg/providers/microsoft.servicebus/namespaces/$(& $New '')/topics/`$system"
-        $script:OldExpected = @{ Srv = $RealSrv; Db = $RealDb; Gone = $RealGone; Sys = $RealSys }
+        $script:OldExpected = @{ Pool = $RealPool; Srv = $RealSrv; Db = $RealDb; Gone = $RealGone; Sys = $RealSys }
 
         $Dir = Join-Path $script:WorkDir 'old-format'
         $Stage = Join-Path $Dir 'stage'
         New-Item -ItemType Directory -Path $Stage -Force | Out-Null
         [ordered]@{
             SQLSERVER = @([ordered]@{ ID = $MaskSrv; Subscription = $Sub; ResourceGroup = $Rg; Name = $Srv })
-            SQLDB     = @([ordered]@{ ID = $MaskDb; Subscription = $Sub; ResourceGroup = $Rg; Name = $Db; DatabaseServer = $MaskSrv })
+            SQLDB     = @([ordered]@{ ID = $MaskDb; Subscription = $Sub; ResourceGroup = $Rg; Name = $Db; DatabaseServer = $MaskSrv; ElasticPoolID = $MaskPool })
             AKS       = @([ordered]@{ ID = $MaskSrv; Subscription = $Sub; ResourceGroup = $AksRg; Name = $Srv })
         } | ConvertTo-Json -Depth 6 -Compress | Set-Content -Path (Join-Path $Stage 'Inventory_Old.json') -Encoding utf8
         @(
@@ -369,8 +372,8 @@ Describe 'Reveal.ps1 -All on a report and dictionary in the format earlier versi
         $OldDict = Join-Path $Dir 'ObfuscationDictionary_Old.json'
         [ordered]@{
             GeneratedAt         = '2026-10-01 00:00:00'
-            ResourceIdMap       = [ordered]@{ $MaskSrv = $RealSrv; $MaskDb = $RealDb; $MaskGone = $RealGone; $MaskSys = $RealSys }
-            ResourceNameMap     = [ordered]@{ $Srv = $RealSrv; $Db = $RealDb }
+            ResourceIdMap       = [ordered]@{ $MaskSrv = $RealSrv; $MaskDb = $RealDb; $MaskGone = $RealGone; $MaskSys = $RealSys; $MaskPool = $RealPool }
+            ResourceNameMap     = [ordered]@{ $Srv = $RealSrv; $Db = $RealDb; $Pool = $RealPool }
             SubscriptionMap     = [ordered]@{ $Sub = $RealDb }
             ResourceGroupMap    = [ordered]@{ $Rg = $RealDb; $AksRg = $RealGone }
             SubscriptionNameMap = [ordered]@{ $Sub = 'Demo Subscription' }
@@ -391,6 +394,7 @@ Describe 'Reveal.ps1 -All on a report and dictionary in the format earlier versi
         $script:OldInv.SQLSERVER[0].ID | Should -BeExactly $script:OldExpected.Srv
         $script:OldInv.SQLDB[0].ID | Should -BeExactly $script:OldExpected.Db
         $script:OldInv.SQLDB[0].DatabaseServer | Should -BeExactly $script:OldExpected.Srv
+        $script:OldInv.SQLDB[0].ElasticPoolID | Should -BeExactly $script:OldExpected.Pool -Because 'an earlier build wrote the pool as its whole masked id'
         $script:OldInv.SQLDB[0].Subscription | Should -BeExactly 'Demo Subscription'
     }
 

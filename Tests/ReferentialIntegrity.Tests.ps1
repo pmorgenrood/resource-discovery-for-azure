@@ -244,17 +244,17 @@ Describe "SQLDB to SQL Server Cross-Reference (P8)" {
         if ($Checked -eq 0) { Set-ItResult -Skipped -Because "all SQLDB DatabaseServer values were the out-of-scope 'obfuscated' sentinel (no in-scope parent server present)" }
     }
 
-    It "Every SQLDB ElasticPoolID carries the same token its elastic pool uses (or a 'None'/'obfuscated' sentinel)" {
+    It "Every SQLDB ElasticPoolID is the name token of its elastic pool, the last part of the pool's own ID (or a 'None'/'obfuscated' sentinel)" {
         $SqlDbs = @($script:Inventory.SQLDB) | Where-Object { $null -ne $_ }
         if ($SqlDbs.Count -eq 0) { Set-ItResult -Skipped -Because "no SQLDB resources in this fixture"; return }
-        $PoolIds = @($script:Inventory.SQLPOOL) | Where-Object { $null -ne $_ } | ForEach-Object { $_.ID }
+        $PoolNames = @($script:Inventory.SQLPOOL) | Where-Object { $null -ne $_ } | ForEach-Object { ([string]$_.ID).Split('/')[-1] }
         $Tolerated = @('None', 'obfuscated')
         $Checked = 0
         foreach ($db in $SqlDbs)
         {
             if (![string]::IsNullOrEmpty($db.ElasticPoolID) -and $db.ElasticPoolID -notin $Tolerated)
             {
-                $db.ElasticPoolID | Should -BeIn $PoolIds -Because "SQLDB '$($db.ID)' ElasticPoolID should match its elastic pool's own obfuscated ID"
+                $db.ElasticPoolID | Should -BeIn $PoolNames -Because "SQLDB '$($db.ID)' ElasticPoolID should be the last part of its elastic pool's own obfuscated ID"
                 $Checked++
             }
         }
@@ -337,11 +337,12 @@ Describe "Cross-Reference Out-of-Scope Sentinel (P8)" {
         # Each value must be one of: a token that resolves to a real target ID in
         # the inventory (same-token, Req 2.2), the literal 'obfuscated' sentinel
         # for an out-of-scope target (Req 2.3), a benign 'None'/'' placeholder,
-        # or a well-formed token. It must NEVER be a raw ARM path.
+        # or a well-formed token. It must NEVER be a raw ARM path. (SQLDB
+        # ElasticPoolID holds a pool's name token, no ID; its own test is above.)
         $Refs = @()
         @($script:Inventory.VMDisk)  | Where-Object { $null -ne $_ } | ForEach-Object { if ($_.AssociatedResource) { $Refs += $_.AssociatedResource } }
         @($script:Inventory.SQLVM)   | Where-Object { $null -ne $_ } | ForEach-Object { if ($_.ParentVirtualMachine) { $Refs += $_.ParentVirtualMachine } }
-        @($script:Inventory.SQLDB)   | Where-Object { $null -ne $_ } | ForEach-Object { if ($_.DatabaseServer) { $Refs += $_.DatabaseServer }; if ($_.ElasticPoolID) { $Refs += $_.ElasticPoolID } }
+        @($script:Inventory.SQLDB)   | Where-Object { $null -ne $_ } | ForEach-Object { if ($_.DatabaseServer) { $Refs += $_.DatabaseServer } }
         @($script:Inventory.SQLMIDB) | Where-Object { $null -ne $_ } | ForEach-Object { if ($_.ManagedInstance) { $Refs += $_.ManagedInstance } }
         @($script:Inventory.AvSet)   | Where-Object { $null -ne $_ } | ForEach-Object { if ($_.VirtualMachines) { $Refs += $_.VirtualMachines } }
         $Refs = @($Refs | Where-Object { ![string]::IsNullOrEmpty($_) })

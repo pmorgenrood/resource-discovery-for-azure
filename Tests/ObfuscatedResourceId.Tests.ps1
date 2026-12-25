@@ -645,6 +645,30 @@ Describe 'The seed is checked when it is read' {
         }
     }
 
+    It 'gives a database the pool token of the seed (<Label>), the last part of the pool''s masked id, and the next seeded run keeps it' -ForEach @(
+        @{ Label = 'a masked id'; Flat = $false }
+        @{ Label = 'a flat token of an older version, which is masked again'; Flat = $true }
+    ) {
+        $Pool = "$script:Base/microsoft.sql/servers/srv-a/elasticpools/pool-a"
+        $Db = "$script:Base/microsoft.sql/servers/srv-a/databases/db-a"
+        $PoolTok = New-Tok
+        $Masked = if ($Flat) { New-Tok } else { "/subscriptions/$(New-Tok)/resourcegroups/$(New-Tok)/providers/microsoft.sql/servers/$(New-Tok)/elasticpools/$PoolTok" }
+        $Maps = @{ ResourceIdMap = @{ $Masked = $Pool } }
+        $Record = [pscustomobject]@{ TYPE = 'microsoft.sql/servers/databases'; id = $Db; NAME = 'db-a'; kind = 'v12.0'; RESOURCEGROUP = 'rg-demo'; LOCATION = 'eastus'; subscriptionId = $script:Sub; PROPERTIES = [pscustomobject]@{ elasticPoolId = $Pool } }
+        $First = $null
+        foreach ($Run in 1, 2)
+        {
+            # The database stands before its pool.
+            Invoke-SeededRun -SeedMaps $Maps -Rows @((New-Res $Db), (New-Res $Pool))
+            $Row = @(& (Join-Path (Split-Path $PSScriptRoot -Parent) 'Services/Data/SQLDB.ps1') -Sub @([pscustomobject]@{ id = $script:Sub; Name = 'sub' }) -Resources @($Record) -Task 'Processing' -ResourceIdDictionary $Global:ResourceIdDictionary)[0]
+            $Row.ElasticPoolID | Should -BeExactly $Global:ResourceIdDictionary[$Pool].Split('/')[-1]
+            $Row.ElasticPoolID | Should -Match ('^' + $script:Token + '$')
+            if (-not $Flat) { $Row.ElasticPoolID | Should -BeExactly $PoolTok }
+            if ($Run -eq 1) { $First = $Row.ElasticPoolID } else { $Row.ElasticPoolID | Should -BeExactly $First }
+            $Maps = Get-RunDictionaryMaps
+        }
+    }
+
     It 'takes the subscription and group tokens of the seeded ids over a map entry that disagrees' {
         $Vm = "$script:Base/microsoft.compute/virtualmachines/vm-a"
         $Sub = New-Tok; $Rg = New-Tok

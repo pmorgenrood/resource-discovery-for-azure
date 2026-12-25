@@ -292,30 +292,34 @@ if ([string]::IsNullOrWhiteSpace([string]$Version) -and $Inventory.PSObject.Prop
 # by frequency. This avoids the trap of letting a single record with many
 # fields blow out the column list.
 
-# The text of one table cell: at most 200 characters, then '...'. In an
+# The text of one table cell: at most 200 characters, then '...'. A cut that would
+# split a resource id ends after the id: the resource's name is its last part. In an
 # obfuscated report a cut that would split a masked token
-# (Get-RdaObfuscationTokenPattern) ends after that token instead, so Reveal can
-# still replace it; a value whose cut reaches its end is shown whole. Other
-# reports are cut at 200 characters as before.
+# (Get-RdaObfuscationTokenPattern) ends after that token, so Reveal can still
+# replace it. A value whose cut reaches its end is shown whole. The note that
+# Services/Infrastructure/Frontdoor.ps1 puts after its firewall ids is not counted
+# and always shown: without it the row reads as covered.
 function Get-ReportCellText
 {
     param([string]$Text, [string]$ObfuscationStatus)
     $Limit = 200
     if ($Text.Length -le $Limit) { return $Text }
+    $Note = [regex]::Match($Text, ' \([0-9]+ of [0-9]+ endpoints without WAF\)$').Value
+    $Body = $Text.Substring(0, $Text.Length - $Note.Length)
     $Cut = $Limit
-    if ($ObfuscationStatus -eq 'obfuscated')
+    # An id inside a longer text ends at a space; a cell that is one id can hold one.
+    $Whole = @('(?i)/subscriptions/[^\s,;"''<>{}|]+', '(?i)^/subscriptions/[^,]+$')
+    if ($ObfuscationStatus -eq 'obfuscated') { $Whole += Get-RdaObfuscationTokenPattern }
+    foreach ($Pattern in $Whole)
     {
-        foreach ($Token in [regex]::Matches($Text, (Get-RdaObfuscationTokenPattern)))
+        foreach ($Unit in [regex]::Matches($Body, $Pattern))
         {
-            if ($Token.Index -lt $Limit -and ($Token.Index + $Token.Length) -gt $Limit)
-            {
-                $Cut = $Token.Index + $Token.Length
-                break
-            }
+            if ($Unit.Index -ge $Limit) { break }
+            $Cut = [math]::Max($Cut, $Unit.Index + $Unit.Length)
         }
     }
-    if ($Cut -ge $Text.Length) { return $Text }
-    return $Text.Substring(0, $Cut) + '...'
+    if ($Cut -ge $Body.Length) { return $Text }
+    return $Body.Substring(0, $Cut) + '...' + $Note
 }
 
 # True for a tag-style object: it has a Name and a Value.

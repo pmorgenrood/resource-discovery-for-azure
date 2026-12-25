@@ -1328,7 +1328,7 @@ Describe 'Protect-RdaOfflineField masks a collector field from its plain value' 
         $Global:ResourceIdDictionary[$script:Vm1b] = 'masked-vm1-b'
         $Global:ResourceNameDictionary[$script:Vm1] = 'name-vm1-a'
         $Global:ResourceIdDictionary['/subscriptions/s1/resourcegroups/rg-a/providers/microsoft.sql/servers/srv'] = 'masked-srv'
-        $Global:ResourceIdDictionary['/subscriptions/s1/resourcegroups/rg-a/providers/microsoft.sql/servers/srv/elasticpools/pool1'] = 'masked-pool'
+        $Global:ResourceIdDictionary['/subscriptions/s1/resourcegroups/rg-a/providers/microsoft.sql/servers/srv/elasticpools/pool1'] = 'masked-srv/elasticpools/token-pool'
         $Global:ResourceIdDictionary['/subscriptions/s1/resourcegroups/rg-d/providers/microsoft.compute/virtualmachines/vm2'] = 'masked-vm2'
         $Global:ResourceIdDictionary['/subscriptions/s1/resourcegroups/rg-a/providers/microsoft.compute/virtualmachines/set1'] = 'masked-set1-vm'
         $Inventory = @{
@@ -1341,7 +1341,7 @@ Describe 'Protect-RdaOfflineField masks a collector field from its plain value' 
             VMSS = @(@{ ID = '/subscriptions/s1/resourcegroups/rg-a/providers/microsoft.compute/virtualmachinescalesets/set1'; Name = 'set1'; Subscription = 'Sub One'; ResourceGroup = 'rg-a' })
         }
         $VmIndex = New-RdaNameIndex -Inventory $Inventory -Sections 'VirtualMachines'
-        $script:Indexes = @{ 'VMSS.AKS' = $VmIndex; 'MachineLearning.StorageAccount' = @{}; 'VMDisk.AssociatedResource' = $VmIndex; 'VMDisk.AssociatedResource.also' = (New-RdaNameIndex -Inventory $Inventory -Sections 'VMSS'); 'AvSet.VirtualMachines' = $VmIndex; 'PublicIP.AssociatedResource' = @{} }
+        $script:Indexes = @{ 'VMSS.AKS' = $VmIndex; 'Databricks.StorageAccount' = @{}; 'MachineLearning.StorageAccount' = @{}; 'VMDisk.AssociatedResource' = $VmIndex; 'VMDisk.AssociatedResource.also' = (New-RdaNameIndex -Inventory $Inventory -Sections 'VMSS'); 'AvSet.VirtualMachines' = $VmIndex; 'PublicIP.AssociatedResource' = @{} }
         $script:Rules = @(Get-RdaOfflineFieldRule)
         $script:Mask = { param([string]$Section, [hashtable]$Row) Protect-RdaOfflineField -Row $Row -Rules @($script:Rules | Where-Object { $_.Section -eq $Section }) -NameIndexes $script:Indexes; $Row }
     }
@@ -1379,16 +1379,76 @@ Describe 'Protect-RdaOfflineField masks a collector field from its plain value' 
         (& $script:Mask 'VirtualMachines' @{ ID = 'x'; Set = $script:Vm1 }).Set | Should -Be 'masked-vm1-a'
         (& $script:Mask 'VirtualMachines' @{ ID = 'x'; Set = '/subscriptions/s1/resourcegroups/rg-a/providers/microsoft.compute/virtualmachinescalesets/gone' }).Set | Should -Be 'obfuscated'
         (& $script:Mask 'VirtualMachines' @{ ID = 'x'; Set = $null }).Set | Should -BeNullOrEmpty
-        (& $script:Mask 'SQLVM' @{ ID = 'x'; ParentVirtualMachine = 'None' }).ParentVirtualMachine | Should -Be 'obfuscated'
+        (& $script:Mask 'SQLVM' @{ ID = 'x'; ParentVirtualMachine = 'None' }).ParentVirtualMachine | Should -BeExactly 'None'
     }
 
-    It 'gives a database its server and pool from its own id; None stays None' {
+    It 'gives a database its server''s masked id and its pool''s name token from its own id; None stays None' {
         $Db = '/subscriptions/s1/resourcegroups/rg-a/providers/microsoft.sql/servers/srv/databases/db1'
         $R = & $script:Mask 'SQLDB' @{ ID = $Db; DatabaseServer = 'srv'; ElasticPoolID = 'pool1' }
         $R.DatabaseServer | Should -Be 'masked-srv'
-        $R.ElasticPoolID | Should -Be 'masked-pool'
+        $R.ElasticPoolID | Should -BeExactly 'token-pool'
+        # The server as this build writes it (its whole id) and as an earlier build did (its name) give one value.
+        (& $script:Mask 'SQLDB' @{ ID = $Db; DatabaseServer = '/subscriptions/s1/resourcegroups/rg-a/providers/microsoft.sql/servers/srv'; ElasticPoolID = 'pool1' }).DatabaseServer | Should -BeExactly 'masked-srv'
         (& $script:Mask 'SQLDB' @{ ID = $Db; DatabaseServer = 'srv'; ElasticPoolID = 'None' }).ElasticPoolID | Should -Be 'None'
         (& $script:Mask 'SQLDB' @{ ID = $Db; DatabaseServer = 'srv'; ElasticPoolID = 'pool9' }).ElasticPoolID | Should -Be 'obfuscated'
+        # 'None' is the word for no pool; a pool can be named 'none'.
+        (& $script:Mask 'SQLDB' @{ ID = $Db; DatabaseServer = 'srv'; ElasticPoolID = 'none' }).ElasticPoolID | Should -BeExactly 'obfuscated'
+        $Global:ResourceIdDictionary['/subscriptions/s1/resourcegroups/rg-a/providers/microsoft.sql/servers/srv/elasticpools/none'] = 'masked-srv/elasticpools/token-none'
+        (& $script:Mask 'SQLDB' @{ ID = $Db; DatabaseServer = 'srv'; ElasticPoolID = 'none' }).ElasticPoolID | Should -BeExactly 'token-none'
+        # A server and an instance named 'databases': the last '/databases/' of the id is the database's.
+        $Odd = '/subscriptions/s1/resourcegroups/rg-a/providers/microsoft.sql/servers/databases'
+        $Global:ResourceIdDictionary[$Odd] = 'masked-odd'
+        $Global:ResourceIdDictionary["$Odd/elasticpools/pool1"] = 'masked-odd/elasticpools/token-odd'
+        $R = & $script:Mask 'SQLDB' @{ ID = "$Odd/databases/db1"; DatabaseServer = $Odd; ElasticPoolID = 'pool1' }
+        $R.DatabaseServer | Should -BeExactly 'masked-odd'
+        $R.ElasticPoolID | Should -BeExactly 'token-odd'
+        $Instance = '/subscriptions/s1/resourcegroups/rg-a/providers/microsoft.sql/managedinstances/databases'
+        $Global:ResourceIdDictionary[$Instance] = 'masked-instance'
+        foreach ($Plain in $Instance, 'databases') { (& $script:Mask 'SQLMIDB' @{ ID = "$Instance/databases/db1"; ManagedInstance = $Plain }).ManagedInstance | Should -BeExactly 'masked-instance' }
+    }
+
+    It 'masks a workspace''s four links, a scale set''s cluster and a Front Door''s policies that hold whole ids; an empty one stays' {
+        $Base = '/subscriptions/s1/resourcegroups/rg-a/providers'
+        $Global:ResourceIdDictionary["$Base/microsoft.storage/storageaccounts/st1"] = 'masked-st1'
+        $Global:ResourceIdDictionary["$Base/microsoft.keyvault/vaults/kv1"] = 'masked-kv1'
+        $Global:ResourceIdDictionary["$Base/microsoft.insights/components/ai1"] = 'masked-ai1'
+        $Global:ResourceIdDictionary["$Base/microsoft.containerregistry/registries/cr1"] = 'masked-cr1'
+        $Global:ResourceIdDictionary["$Base/microsoft.containerservice/managedclusters/aks1"] = 'masked-aks1'
+        $R = & $script:Mask 'MachineLearning' @{ ID = 'x'; Subscription = 'Sub One'; ResourceGroup = 'rg-a'; StorageAccount = "$Base/microsoft.storage/storageaccounts/st1"; KeyVault = "$Base/microsoft.keyvault/vaults/kv1"; ApplicationInsight = "$Base/microsoft.insights/components/ai1"; ContainerRegistry = "$Base/microsoft.containerregistry/registries/cr1" }
+        $R.StorageAccount | Should -BeExactly 'masked-st1'
+        $R.KeyVault | Should -BeExactly 'masked-kv1'
+        $R.ApplicationInsight | Should -BeExactly 'masked-ai1'
+        $R.ContainerRegistry | Should -BeExactly 'masked-cr1'
+        $R = & $script:Mask 'MachineLearning' @{ ID = 'x'; Subscription = 'Sub One'; ResourceGroup = 'rg-a'; StorageAccount = "$Base/microsoft.storage/storageaccounts/gone"; KeyVault = $null; ApplicationInsight = $null; ContainerRegistry = $null }
+        $R.StorageAccount | Should -BeExactly 'obfuscated'
+        foreach ($Field in 'KeyVault', 'ApplicationInsight', 'ContainerRegistry') { $null -eq $R[$Field] | Should -BeTrue -Because "an empty $Field is empty in a masked report too" }
+        # The id decides, in an AKS node group and outside one (a Service Fabric cluster is no row of the report).
+        foreach ($Group in 'mc_rg-aks_aks1_eastus', 'rg-sf')
+        {
+            $Set = "/subscriptions/s1/resourcegroups/$Group/providers/microsoft.compute/virtualmachinescalesets/set2"
+            (& $script:Mask 'VMSS' @{ ID = $Set; Subscription = 'Sub One'; ResourceGroup = $Group; AKS = "$Base/microsoft.containerservice/managedclusters/aks1" }).AKS | Should -BeExactly 'masked-aks1'
+            (& $script:Mask 'VMSS' @{ ID = $Set; Subscription = 'Sub One'; ResourceGroup = $Group; AKS = "$Base/microsoft.servicefabric/clusters/sf1" }).AKS | Should -BeExactly 'obfuscated'
+            $null -eq (& $script:Mask 'VMSS' @{ ID = $Set; Subscription = 'Sub One'; ResourceGroup = $Group; AKS = $null }).AKS | Should -BeTrue
+        }
+        $Waf = "$Base/microsoft.network/frontdoorwebapplicationfirewallpolicies"
+        $Global:ResourceIdDictionary["$Waf/waf-one"] = 'masked-waf-one'
+        (& $script:Mask 'Frontdoor' @{ ID = 'x'; WebApplicationFirewall = "$Waf/waf-one, $Waf/waf-two (1 of 3 endpoints without WAF)" }).WebApplicationFirewall | Should -BeExactly 'masked-waf-one, obfuscated (1 of 3 endpoints without WAF)'
+        $null -eq (& $script:Mask 'Databricks' @{ ID = 'x'; StorageAccount = $null }).StorageAccount | Should -BeTrue
+        (& $script:Mask 'Databricks' @{ ID = 'x'; StorageAccount = "$Base/microsoft.storage/storageaccounts/st1" }).StorageAccount | Should -BeExactly 'masked-st1'
+        foreach ($Unknown in "$Base/microsoft.storage/storageaccounts/gone", 'dbstorage') { (& $script:Mask 'Databricks' @{ ID = 'x'; StorageAccount = $Unknown }).StorageAccount | Should -BeExactly 'obfuscated' }
+    }
+
+    It 'gives the id a link field points at, whole id or name, so a collector that failed is told apart from a resource that is gone' {
+        $Base = '/subscriptions/s1/resourcegroups/rg-a/providers'
+        $Rule = { param([string]$Section, [string]$Field) @($script:Rules | Where-Object { $_.Section -eq $Section -and $_.Field -eq $Field })[0] }
+        Get-RdaReferencedId -Rule (& $Rule 'MachineLearning' 'KeyVault') -Row @{ ID = 'x'; KeyVault = "$Base/microsoft.keyvault/vaults/kv1" } | Should -BeExactly "$Base/microsoft.keyvault/vaults/kv1"
+        Get-RdaReferencedId -Rule (& $Rule 'MachineLearning' 'KeyVault') -Row @{ ID = 'x'; KeyVault = 'kv1' } | Should -BeNullOrEmpty
+        Get-RdaReferencedId -Rule (& $Rule 'VMSS' 'AKS') -Row @{ ID = 'x'; AKS = $null } | Should -BeNullOrEmpty
+        Get-RdaReferencedId -Rule (& $Rule 'SQLVM' 'ParentVirtualMachine') -Row @{ ID = 'x'; ParentVirtualMachine = 'None' } | Should -BeNullOrEmpty
+        $Db = "$Base/microsoft.sql/servers/databases/databases/db1"
+        Get-RdaReferencedId -Rule (& $Rule 'SQLDB' 'DatabaseServer') -Row @{ ID = $Db; DatabaseServer = 'databases' } | Should -BeExactly "$Base/microsoft.sql/servers/databases"
+        Get-RdaReferencedId -Rule (& $Rule 'SQLDB' 'ElasticPoolID') -Row @{ ID = $Db; ElasticPoolID = 'none' } | Should -BeExactly "$Base/microsoft.sql/servers/databases/elasticpools/none"
+        Get-RdaReferencedId -Rule (& $Rule 'SQLDB' 'ElasticPoolID') -Row @{ ID = $Db; ElasticPoolID = 'None' } | Should -BeNullOrEmpty
     }
 
     It 'masks each role name of a cloud service, inside its Roles list' {
@@ -1403,12 +1463,12 @@ Describe 'Protect-RdaOfflineField masks a collector field from its plain value' 
         Get-RdaUnknownInventoryShape -Rows @{ VirtualMachines = @(@{ ID = '/subscriptions/s/resourcegroups/g/providers/microsoft.compute/virtualmachines/n'; Name = 'n'; Subscription = 's'; ResourceGroup = 'g'; Size = @{ Owner = 'someone' } }) } -Shape $Shape | Should -Be 'a nested field the VirtualMachines collector does not write'
     }
 
-    It 'writes obfuscated for a host id or name it does not know, and for a workspace with no storage account' {
+    It 'writes obfuscated for a host id or name it does not know, and keeps an empty storage account of a workspace' {
         $Gone = '/subscriptions/s1/resourcegroups/rg-a/providers/microsoft.compute/virtualmachines/gone'
         $R = & $script:Mask 'AVD' @{ ID = 'x'; HostId = $Gone; Hostname = 'gone' }
         $R.HostId | Should -Be 'obfuscated'
         $R.Hostname | Should -Be 'obfuscated'
-        (& $script:Mask 'MachineLearning' @{ ID = 'x'; Subscription = 'Sub One'; ResourceGroup = 'rg-a'; StorageAccount = $null }).StorageAccount | Should -Be 'obfuscated'
+        (& $script:Mask 'MachineLearning' @{ ID = 'x'; Subscription = 'Sub One'; ResourceGroup = 'rg-a'; StorageAccount = $null }).StorageAccount | Should -BeNullOrEmpty
         # An insights name does not prove which resource it is (unique only in its group).
         (& $script:Mask 'MachineLearning' @{ ID = 'x'; ApplicationInsight = 'insights-01' }).ApplicationInsight | Should -Be 'obfuscated'
         # A scale set outside an AKS node group names a Service Fabric cluster, not an AKS one.
@@ -1870,9 +1930,9 @@ Describe 'Protect-RdaReport.ps1 on the synthetic estate' {
     It 'writes what the live -Obfuscate run of the same estate writes, value for value through each side''s own dictionary, token prefixes and hints included' {
         $Offline = script:Get-UnmaskedReport $script:MaskedZip $script:MaskedDict
         $Live = script:Get-UnmaskedReport $script:LiveRun.ZipPath $script:LiveRun.DictionaryPath
-        # shortcut: the Front Door policy is named in the plain report only by its name, and the
-        # policy is no inventory row, so offline writes 'obfuscated' (a run's value for an id it
-        # does not know) where the live run writes the policy's token; nothing reads either.
+        # shortcut: a Front Door policy is no inventory row, so the plain report does not show that a
+        # run knew it: offline writes 'obfuscated' (a run's value for an id it does not know) where the
+        # live run writes the policy's masked id.
         script:Compare-Unmasked $Live $Offline -SkipField 'Frontdoor.WebApplicationFirewall' | Should -BeNullOrEmpty
     }
 
@@ -1919,11 +1979,10 @@ Describe 'Protect-RdaReport.ps1 on the synthetic estate' {
         $B = script:Get-UnmaskedReportFromPlain $LiveOut
         script:Compare-Unmasked $B $A -SkipField 'Frontdoor.WebApplicationFirewall' | Should -BeNullOrEmpty
         $P = script:Get-UnmaskedReportFromPlain $script:PlainRun.ZipPath
-        # The fields a rule masks hold a different form in the plain run (a name where the masked
-        # run holds the masked id, a value a run writes 'obfuscated'); every other field comes back
-        # as the plain run wrote it.
-        $RuleFields = @(Get-RdaOfflineFieldRule | ForEach-Object { '{0}.{1}' -f $_.Section, $_.Field })
-        script:Compare-Unmasked $P $A -SkipField $RuleFields | Should -BeNullOrEmpty
+        # Every field, a link to another resource included, comes back as the plain run wrote it,
+        # but a value a masked run writes 'obfuscated' and keeps nowhere.
+        script:Compare-Unmasked $P $A -SkipField 'Frontdoor.WebApplicationFirewall', 'Databricks.StorageAccount', 'PublicIP.AssociatedResource', 'SQLMI.InstancePoolName' | Should -BeNullOrEmpty
+        script:Compare-Unmasked $P $B -SkipField 'Databricks.StorageAccount', 'PublicIP.AssociatedResource', 'SQLMI.InstancePoolName' | Should -BeNullOrEmpty -Because 'the live run knew the policy too'
     }
 
     It 'masks the real parts of an App Service''s siteProperties in live and offline alike, keeps its shape, and Reveal gives it back' {
@@ -3630,9 +3689,8 @@ Describe 'Protect-RdaReport.ps1 masks a report made with -ReportName as a run of
         [System.IO.Compression.ZipFile]::ExtractToDirectory($AllZip, $Ex)
         @(Get-ChildItem -LiteralPath $Ex -Force | ForEach-Object { $_.Name }) | Should -Be @($Inner)
         $Back = script:Get-UnmaskedReportFromPlain (Join-Path $Ex $Inner)
-        # The fields a rule masks hold another form in the plain run (as on the synthetic estate of the default name).
-        $RuleFields = @(Get-RdaOfflineFieldRule | ForEach-Object { '{0}.{1}' -f $_.Section, $_.Field })
-        script:Compare-Unmasked $PlainReport $Back -SkipField $RuleFields | Should -BeNullOrEmpty
+        # Every field but a value a masked run keeps nowhere (as on the synthetic estate of the default name).
+        script:Compare-Unmasked $PlainReport $Back -SkipField 'Frontdoor.WebApplicationFirewall', 'Databricks.StorageAccount', 'PublicIP.AssociatedResource', 'SQLMI.InstancePoolName' | Should -BeNullOrEmpty
         # The command as printed, run where it is printed to be run (the folder of Reveal.ps1).
         $Command = "Set-Location -LiteralPath '{0}'; {1}; exit `$LASTEXITCODE" -f $script:RepoRoot, ($Printed[0] -replace '^To map it back: ', '')
         $Text = & $script:Pwsh -NoProfile -NonInteractive -Command $Command 2>&1 | ForEach-Object { [string]$_ }

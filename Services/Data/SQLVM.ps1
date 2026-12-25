@@ -20,15 +20,14 @@ If ($Task -eq 'Processing')
             # so resolving the cross-reference here yields the SAME obfuscated token,
             # preserving the SQL-VM -> compute-VM link. Falls back to 'obfuscated' when
             # obfuscation is on but the parent id was not indexed (e.g. out-of-scope VM),
-            # matching the convention used by the other collectors.
-            $ParentVM = if ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0)
+            # matching the convention used by the other collectors. 'None' when Azure
+            # gives no parent id, with and without obfuscation.
+            $ParentVM = if ([string]::IsNullOrEmpty($Data.virtualMachineResourceId)) { 'None' }
+            elseif ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0)
             {
-                if (![string]::IsNullOrEmpty($Data.virtualMachineResourceId) -and $ResourceIdDictionary.ContainsKey($Data.virtualMachineResourceId)) { $ResourceIdDictionary[$Data.virtualMachineResourceId] } else { 'obfuscated' }
+                if ($ResourceIdDictionary.ContainsKey($Data.virtualMachineResourceId)) { $ResourceIdDictionary[$Data.virtualMachineResourceId] } else { 'obfuscated' }
             }
-            else
-            {
-                if (![string]::IsNullOrEmpty($Data.virtualMachineResourceId)) { $Data.virtualMachineResourceId } else { 'None' }
-            }
+            else { $Data.virtualMachineResourceId }
 
             $Obj = @{
                 'ID'                        = $1.id;

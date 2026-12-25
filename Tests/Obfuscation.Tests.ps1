@@ -754,7 +754,7 @@ Describe "Cross-Reference Field Obfuscation" {
         if ($Checked -eq 0) { Set-ItResult -Skipped -Because "no Databricks had a non-null ManagedResourceGroup in this fixture" }
     }
 
-    It "Databricks: StorageAccount should be obfuscated or null" {
+    It "Databricks: StorageAccount should be a masked id, obfuscated or null" {
         $Resources = @($script:Inventory.Databricks) | Where-Object { $null -ne $_ }
         if ($Resources.Count -eq 0) { Set-ItResult -Skipped -Because "no Databricks resources in this fixture"; return }
         $Checked = 0
@@ -762,7 +762,7 @@ Describe "Cross-Reference Field Obfuscation" {
         {
             if ($null -ne $r -and ![string]::IsNullOrEmpty($r.StorageAccount))
             {
-                $r.StorageAccount | Should -BeIn @('obfuscated') -Because "Databricks StorageAccount should be obfuscated"
+                if ($r.StorageAccount -ne 'obfuscated') { @($script:Inventory.StorageAcc | ForEach-Object { $_.ID }) | Should -Contain $r.StorageAccount -Because "Databricks StorageAccount should be the masked ID of the account's own row" }
                 $Checked++
             }
         }

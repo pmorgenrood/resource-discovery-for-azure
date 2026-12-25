@@ -142,16 +142,18 @@ function Get-RdaLiveMaskFunction
 #   FreeText   Protect-FreeTextValue of the plain text.
 #   IdRef      the plain value is a full resource id: the id's masked form when the
 #              run knows the id, else 'obfuscated'; an empty value stays as it is.
-#              NoneIs: the plain value that means "no id" and the masked value for it.
+#              NoneIs: the value that means "no id", which stays too.
 #   NameOfId   the name token of the id in the row's field IdField (plain value),
 #              else 'obfuscated'; empty when that id is empty.
-#   ParentRef  the masked id of the row's own id cut at Cut, else 'obfuscated'.
-#   PoolRef    SQLDB ElasticPoolID: 'None' stays; else the masked id of the pool
-#              under the database's server, else 'obfuscated'.
+#   ParentRef  the masked id of the row's own id cut at the last Cut, else
+#              'obfuscated'. The plain value, an id or a name, is not read.
+#   PoolRef    SQLDB ElasticPoolID, the pool's name: 'None' stays; else the last part
+#              of the masked id of the pool under the database's server, which is the
+#              pool's name token, else 'obfuscated'.
 #   NameRef    the plain value is the name of a resource in one of Sections: the
 #              masked id of the one row of that name in the subscription (SameGroup:
 #              in the resource group), else 'obfuscated' (Resolve-RdaNameRef).
-#              Null/empty: EmptyIs, or kept when EmptyIs is not given.
+#              Null/empty: kept.
 #              WholeId: the collector writes the resource's whole id (a report of
 #              a build that wrote its name holds the name): a value that is an id
 #              is masked as IdRef masks it.
@@ -192,33 +194,34 @@ function Get-RdaOfflineFieldRule
         @{ Section = 'SQLMI'; Field = 'InstancePoolName'; Kind = 'IdRef' }
         @{ Section = 'Purview'; Field = 'CreatedBy'; Kind = 'FreeText' }
         @{ Section = 'Purview'; Field = 'FriendlyName'; Kind = 'FreeText' }
-        @{ Section = 'SQLVM'; Field = 'ParentVirtualMachine'; Kind = 'IdRef'; NoneIs = @('None', 'obfuscated'); Target = 'VirtualMachines' }
+        @{ Section = 'SQLVM'; Field = 'ParentVirtualMachine'; Kind = 'IdRef'; NoneIs = 'None'; Target = 'VirtualMachines' }
         @{ Section = 'SQLMIDB'; Field = 'ManagedInstance'; Kind = 'ParentRef'; Cut = '/databases/'; Target = 'SQLMI' }
         @{ Section = 'SQLDB'; Field = 'DatabaseServer'; Kind = 'ParentRef'; Cut = '/databases/'; Target = 'SQLSERVER' }
         @{ Section = 'SQLDB'; Field = 'ElasticPoolID'; Kind = 'PoolRef'; Target = 'SQLPOOL' }
         @{ Section = 'IOTHubs'; Field = 'EventsPath'; Kind = 'FreeText' }
         @{ Section = 'IOTHubs'; Field = 'HostName'; Kind = 'FreeText' }
-        @{ Section = 'Databricks'; Field = 'StorageAccount'; Kind = 'Value'; Value = 'obfuscated' }
-        @{ Section = 'MachineLearning'; Field = 'StorageAccount'; Kind = 'NameRef'; Sections = @('StorageAcc'); EmptyIs = 'obfuscated' }
-        @{ Section = 'MachineLearning'; Field = 'KeyVault'; Kind = 'NameRef'; Sections = @('Vault'); EmptyIs = 'obfuscated' }
-        # An insights name is unique only in its group, and the workspace's may be in another
-        # subscription: the plain name cannot prove which one, so it is always 'obfuscated'.
-        @{ Section = 'MachineLearning'; Field = 'ApplicationInsight'; Kind = 'Value'; Value = 'obfuscated' }
-        @{ Section = 'MachineLearning'; Field = 'ContainerRegistry'; Kind = 'NameRef'; Sections = @('REGISTRIES'); EmptyIs = 'obfuscated' }
+        @{ Section = 'Databricks'; Field = 'StorageAccount'; Kind = 'NameRef'; Sections = @('StorageAcc'); WholeId = $true; Target = 'StorageAcc' }
+        @{ Section = 'MachineLearning'; Field = 'StorageAccount'; Kind = 'NameRef'; Sections = @('StorageAcc'); WholeId = $true; Target = 'StorageAcc' }
+        @{ Section = 'MachineLearning'; Field = 'KeyVault'; Kind = 'NameRef'; Sections = @('Vault'); WholeId = $true; Target = 'Vault' }
+        # A report of a build that wrote the insights name holds the name: it is unique only in
+        # its group, so it proves no one resource, and a name is no id a run knows ('obfuscated').
+        @{ Section = 'MachineLearning'; Field = 'ApplicationInsight'; Kind = 'IdRef'; Target = 'AppInsights' }
+        @{ Section = 'MachineLearning'; Field = 'ContainerRegistry'; Kind = 'NameRef'; Sections = @('REGISTRIES'); WholeId = $true; Target = 'REGISTRIES' }
         @{ Section = 'MachineLearning'; Field = 'FriendlyName'; Kind = 'FreeText' }
         @{ Section = 'MachineLearning'; Field = 'Description'; Kind = 'FreeText' }
         @{ Section = 'CONTAINER'; Field = 'ContainerName'; Kind = 'FreeText' }
         @{ Section = 'CONTAINER'; Field = 'ContainerImage'; Kind = 'FreeText' }
         @{ Section = 'CONTAINER'; Field = 'Command'; Kind = 'FreeText' }
         @{ Section = 'AKS'; Field = 'NodePoolName'; Kind = 'FreeText' }
-        # VMSS.ps1 names an AKS cluster here, or a Service Fabric cluster no section holds:
-        # only a scale set in an AKS node group (mc_) is taken to be an AKS cluster's.
-        @{ Section = 'VMSS'; Field = 'AKS'; Kind = 'NameRef'; Sections = @('AKS'); GroupPrefix = 'mc_' }
+        # VMSS.ps1 writes an AKS cluster here, or a Service Fabric cluster no section holds. Of a
+        # name, only that of a scale set in an AKS node group (mc_) is taken to be an AKS cluster's.
+        @{ Section = 'VMSS'; Field = 'AKS'; Kind = 'NameRef'; Sections = @('AKS'); GroupPrefix = 'mc_'; WholeId = $true; Target = 'AKS' }
     )
 }
 
 # The full id a rule field of $Row points at ($null when none): the plain value for
-# IdRef, the row's own id cut for ParentRef, the pool under the row's server for PoolRef.
+# IdRef and for a NameRef that holds a whole id, the row's own id cut for ParentRef, the
+# pool under the row's server for PoolRef.
 function Get-RdaReferencedId
 {
     param([hashtable]$Rule, [hashtable]$Row)
@@ -226,9 +229,10 @@ function Get-RdaReferencedId
     $V = [string]$Row[$Rule.Field]
     switch ($Rule.Kind)
     {
-        'IdRef' { if ($null -ne $Rule.NoneIs -and $V -eq $Rule.NoneIs[0]) { return $null }; if ([string]::IsNullOrEmpty($V)) { return $null }; return $V }
-        'ParentRef' { return (([string]$Row['ID']) -split [regex]::Escape($Rule.Cut))[0] }
-        'PoolRef' { if ($V -in '', 'None') { return $null }; return ((([string]$Row['ID']) -split '/databases/')[0] + '/elasticpools/' + $V) }
+        'IdRef' { if ($null -ne $Rule.NoneIs -and $V -eq $Rule.NoneIs) { return $null }; if ([string]::IsNullOrEmpty($V)) { return $null }; return $V }
+        'NameRef' { if ($Rule.WholeId -and $V.StartsWith('/')) { return $V }; return $null }
+        'ParentRef' { return (([string]$Row['ID']) -replace ([regex]::Escape($Rule.Cut) + '[^/]*$'), '') }
+        'PoolRef' { if ($V -cin '', 'None') { return $null }; return ((([string]$Row['ID']) -replace '/databases/[^/]*$', '') + '/elasticpools/' + $V) }
     }
     return $null
 }
@@ -327,7 +331,7 @@ function Protect-RdaOfflineField
             'Walk' { , (Protect-SitePropertiesValue $Value) }
             'IdRef'
             {
-                if ($null -ne $Rule.NoneIs -and $Text -eq $Rule.NoneIs[0]) { $Rule.NoneIs[1] }
+                if ($null -ne $Rule.NoneIs -and $Text -eq $Rule.NoneIs) { $Value }
                 elseif ([string]::IsNullOrEmpty($Text)) { $Value }
                 else { Get-RdaKnownIdToken -Id $Text }
             }
@@ -338,16 +342,16 @@ function Protect-RdaOfflineField
                 elseif ($null -ne $Global:ResourceNameDictionary -and $Global:ResourceNameDictionary.ContainsKey($IdText)) { $Global:ResourceNameDictionary[$IdText] }
                 else { 'obfuscated' }
             }
-            'ParentRef' { Get-RdaKnownIdToken -Id (([string]$Plain['ID']) -split [regex]::Escape($Rule.Cut))[0] }
+            'ParentRef' { Get-RdaKnownIdToken -Id (([string]$Plain['ID']) -replace ([regex]::Escape($Rule.Cut) + '[^/]*$'), '') }
             'PoolRef'
             {
-                if ($Text -eq 'None') { 'None' }
-                elseif ([string]::IsNullOrEmpty($Text)) { 'obfuscated' }
-                else { Get-RdaKnownIdToken -Id ((([string]$Plain['ID']) -split '/databases/')[0] + '/elasticpools/' + $Text) }
+                # Case for case: 'none' is a pool of that name.
+                if ($Text -cin '', 'None') { $Value }
+                else { (Get-RdaKnownIdToken -Id ((([string]$Plain['ID']) -replace '/databases/[^/]*$', '') + '/elasticpools/' + $Text)).Split('/')[-1] }
             }
             'NameRef'
             {
-                if ([string]::IsNullOrEmpty($Text)) { if ($Rule.ContainsKey('EmptyIs')) { $Rule.EmptyIs } else { $Value } }
+                if ([string]::IsNullOrEmpty($Text)) { $Value }
                 elseif ($Rule.WholeId -and $Text.StartsWith('/')) { Get-RdaKnownIdToken -Id $Text }
                 elseif ($Rule.GroupPrefix -and -not $RowScope.ResourceGroup.StartsWith($Rule.GroupPrefix)) { 'obfuscated' }
                 else
@@ -377,16 +381,17 @@ function Protect-RdaOfflineField
             'WafList'
             {
                 # Frontdoor.ps1: 'False' (no policy read) and 'Unknown' stay; else one
-                # name per policy, joined with ', ', and an optional count of the
-                # endpoints without one. A policy is not an inventory row, so its
-                # name is written 'obfuscated', as a run writes an id it does not know.
+                # id per policy (a report of a build that wrote the names holds names),
+                # joined with ', ', and an optional count of the endpoints without one.
+                # A policy is not an inventory row, so a run's id for it is not known
+                # here, and it is written 'obfuscated', as a run writes such an id.
                 if ($null -eq $Value -or $Text -in @('', 'False', 'Unknown')) { $Value }
                 else
                 {
                     $Tail = ''
                     $Names = $Text
                     if ($Text -match '^(.*?)( \(\d+ of \d+ endpoints without WAF\))$') { $Names = $Matches[1]; $Tail = $Matches[2] }
-                    (@($Names -split ', ' | ForEach-Object { 'obfuscated' }) -join ', ') + $Tail
+                    (@($Names -split ', ' | ForEach-Object { Get-RdaKnownIdToken -Id $_ }) -join ', ') + $Tail
                 }
             }
             default { throw ('unknown field rule kind {0}' -f $Rule.Kind) }

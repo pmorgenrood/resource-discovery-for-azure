@@ -10,8 +10,8 @@
 #     link per frontend endpoint, so the property walk returns one id per linked
 #     endpoint. Two or more linked endpoints (a default endpoint and a custom
 #     domain, say) gave an array, which missed the dictionary lookup and wrote
-#     'obfuscated'. The column names every distinct policy (sorted by id, joined
-#     with ', '), each its own token under -Obfuscate, and says how many
+#     'obfuscated'. The column holds the id of every distinct policy (sorted,
+#     joined with ', '), each its masked id under -Obfuscate, and says how many
 #     endpoints have no policy, in plain runs too.
 #   - AVD Hostname: in a plain run it is the backing VM's name, so under
 #     -Obfuscate it must be the name token that VM's own row gets. It was a hash
@@ -103,34 +103,34 @@ Describe 'Front Door WAF policy column' {
         Get-WafColumn (New-FrontDoor 'fd-one' @($script:WafA)) $script:WafDict | Should -BeExactly $script:WafATok
     }
 
-    It 'names every policy, sorted by id, when endpoints link different policies (obfuscated and plain)' {
+    It 'holds every policy''s id, sorted, when endpoints link different policies (obfuscated and plain)' {
         Get-WafColumn (New-FrontDoor 'fd-split' @($script:WafA, $script:WafB)) $script:WafDict | Should -BeExactly "$($script:WafATok), $($script:WafBTok)"
-        Get-WafColumn (New-FrontDoor 'fd-split' @($script:WafA, $script:WafB)) $null | Should -BeExactly 'wafpolicya, wafpolicyb'
+        Get-WafColumn (New-FrontDoor 'fd-split' @($script:WafA, $script:WafB)) $null | Should -BeExactly "$($script:WafA), $($script:WafB)"
         Get-WafColumn (New-FrontDoor 'fd-split' @($script:WafB, $script:WafA, $script:WafB)) $script:WafDict | Should -BeExactly "$($script:WafATok), $($script:WafBTok)"
-        Get-WafColumn (New-FrontDoor 'fd-split' @($script:WafB, $script:WafA, $script:WafB)) $null | Should -BeExactly 'wafpolicya, wafpolicyb'
+        Get-WafColumn (New-FrontDoor 'fd-split' @($script:WafB, $script:WafA, $script:WafB)) $null | Should -BeExactly "$($script:WafA), $($script:WafB)"
     }
 
     It 'counts an endpoint with no link or an empty link id as without WAF' {
         Get-WafColumn (New-FrontDoor 'fd-mixed' @($null, '', $script:WafB)) $script:WafDict | Should -BeExactly "$($script:WafBTok) (2 of 3 endpoints without WAF)"
-        Get-WafColumn (New-FrontDoor 'fd-mixed' @($null, '', $script:WafB)) $null | Should -BeExactly 'wafpolicyb (2 of 3 endpoints without WAF)'
+        Get-WafColumn (New-FrontDoor 'fd-mixed' @($null, '', $script:WafB)) $null | Should -BeExactly "$($script:WafB) (2 of 3 endpoints without WAF)"
     }
 
     It 'says how many endpoints have no policy when two of three are unlinked (obfuscated and plain)' {
         $Fd = New-FrontDoor 'fd-partial' @('null', $null, $script:WafB)
         Get-WafColumn $Fd $script:WafDict | Should -BeExactly "$($script:WafBTok) (2 of 3 endpoints without WAF)"
-        Get-WafColumn $Fd $null | Should -BeExactly 'wafpolicyb (2 of 3 endpoints without WAF)'
+        Get-WafColumn $Fd $null | Should -BeExactly "$($script:WafB) (2 of 3 endpoints without WAF)"
     }
 
     It 'writes the policy, not its resource type, when an empty link comes first (obfuscated and plain)' {
         $Fd = New-FrontDoor 'fd-emptyfirst' @('', $script:WafB)
         Get-WafColumn $Fd $script:WafDict | Should -BeExactly "$($script:WafBTok) (1 of 2 endpoints without WAF)"
-        Get-WafColumn $Fd $null | Should -BeExactly 'wafpolicyb (1 of 2 endpoints without WAF)'
+        Get-WafColumn $Fd $null | Should -BeExactly "$($script:WafB) (1 of 2 endpoints without WAF)"
     }
 
-    It 'names both policies and the endpoint without one together (obfuscated and plain)' {
+    It 'holds both policies and the endpoint without one together (obfuscated and plain)' {
         $Fd = New-FrontDoor 'fd-both' @($script:WafB, 'null', $script:WafA)
         Get-WafColumn $Fd $script:WafDict | Should -BeExactly "$($script:WafATok), $($script:WafBTok) (1 of 3 endpoints without WAF)"
-        Get-WafColumn $Fd $null | Should -BeExactly 'wafpolicya, wafpolicyb (1 of 3 endpoints without WAF)'
+        Get-WafColumn $Fd $null | Should -BeExactly "$($script:WafA), $($script:WafB) (1 of 3 endpoints without WAF)"
     }
 
     It "writes 'False' when no endpoint has a link id" {
@@ -140,12 +140,12 @@ Describe 'Front Door WAF policy column' {
         Get-WafColumn (New-FrontDoor 'fd-none' @()) $null | Should -BeExactly 'False'
     }
 
-    It 'names the policy when two endpoints link it (plain)' {
-        Get-WafColumn (New-FrontDoor 'fd-two' @($script:WafA, $script:WafA)) $null | Should -BeExactly 'wafpolicya'
+    It 'holds the policy''s whole id when two endpoints link it (plain)' {
+        Get-WafColumn (New-FrontDoor 'fd-two' @($script:WafA, $script:WafA)) $null | Should -BeExactly $script:WafA
     }
 
-    It 'names the policy when one endpoint links it (plain)' {
-        Get-WafColumn (New-FrontDoor 'fd-one' @($script:WafA)) $null | Should -BeExactly 'wafpolicya'
+    It 'holds the policy''s whole id when one endpoint links it (plain)' {
+        Get-WafColumn (New-FrontDoor 'fd-one' @($script:WafA)) $null | Should -BeExactly $script:WafA
     }
 
     It "writes 'obfuscated' for a policy that is not in the dictionary (obfuscated)" {

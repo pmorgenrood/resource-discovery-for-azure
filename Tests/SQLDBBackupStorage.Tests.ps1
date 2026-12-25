@@ -72,7 +72,7 @@ BeforeAll {
             'ResourceGroup'     = 'rg-sql'
             'Name'              = $Name
             'Location'          = 'eastus'
-            'DatabaseServer'    = 'sql-01'
+            'DatabaseServer'    = $script:ServerPath
             'SecondaryLocation' = 'westus'
             'Status'            = 'Online'
             'Tier'              = 'GeneralPurpose'

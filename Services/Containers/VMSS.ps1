@@ -66,7 +66,9 @@ if ($Task -eq 'Processing')
 
             $RelatedAKSId = ($AKS | Where-Object { $_.properties.nodeResourceGroup -eq $1.resourceGroup }).id
             if ([string]::IsNullOrEmpty($RelatedAKSId)) { $RelatedId = ($SFC | Where-Object { $_.Properties.clusterEndpoint -in $1.properties.virtualMachineProfile.extensionProfile.extensions.properties.settings.clusterEndpoint }).id }else { $RelatedId = $RelatedAKSId }
-            $Related = if ([string]::IsNullOrEmpty($RelatedId)) { $RelatedId } elseif ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0) { if ($ResourceIdDictionary.ContainsKey($RelatedId)) { $ResourceIdDictionary[$RelatedId] } else { 'obfuscated' } } else { $RelatedId.split('/')[8] }
+            # The cluster's whole id, the first when several match; its masked id under -Obfuscate.
+            $RelatedId = @($RelatedId)[0]
+            $Related = if ([string]::IsNullOrEmpty($RelatedId)) { $RelatedId } elseif ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0) { if ($ResourceIdDictionary.ContainsKey($RelatedId)) { $ResourceIdDictionary[$RelatedId] } else { 'obfuscated' } } else { $RelatedId }
 
             # A missing timeCreated, or one that does not convert to a date, is
             # 'Unknown' rather than an exception that fails every scale set.

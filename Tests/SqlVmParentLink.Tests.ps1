@@ -88,13 +88,13 @@ Describe 'SQL VM parent-VM cross-reference (obfuscated)' {
         $Rec.ParentVirtualMachine | Should -BeExactly 'obfuscated' -Because 'an out-of-scope parent must not leak the real id'
     }
 
-    It "returns 'obfuscated' (never the real id) when obfuscation is on and the SQL VM has no parent id" {
+    It "emits 'None', as without obfuscation, when the SQL VM has no parent id" {
         $Dict = New-Object 'System.Collections.Generic.Dictionary[string,string]'
         $Dict[$script:VmRealId] = $script:VmObfToken
 
         $Rec = Invoke-SqlVmCollector -Resources @(New-SqlVmRecord -VmResourceId '') -Dictionary $Dict
 
-        $Rec.ParentVirtualMachine | Should -BeExactly 'obfuscated'
+        $Rec.ParentVirtualMachine | Should -BeExactly 'None'
     }
 }
 

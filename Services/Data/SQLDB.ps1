@@ -12,15 +12,21 @@ if ($Task -eq 'Processing')
         {
             $Sub1 = $SUB | Where-Object { $_.id -eq $1.subscriptionId }
             $Data = $1.PROPERTIES
-            $DBServer = [string]$1.id.split("/")[8]
-
-            if (![string]::IsNullOrEmpty($Data.elasticPoolId)) { $PoolId = $Data.elasticPoolId.Split("/")[10] } else { $PoolId = "None" }
+            # DatabaseServer is the server's whole id: the database's own id up to its
+            # last '/databases/'. ElasticPoolID is the pool's name, the last part of the
+            # pool's id ('None' for a database in no pool). Under -Obfuscate they are the
+            # server's masked id and the last part of the pool's masked id, or
+            # 'obfuscated' for one the dictionary does not hold.
+            $DBServer = $1.id -replace '/databases/[^/]*$', ''
+            $PoolId = if ([string]::IsNullOrEmpty($Data.elasticPoolId)) { 'None' } else { $Data.elasticPoolId.Split('/')[10] }
 
             if ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0)
             {
-                $ServerParentId = ($1.id -split '/databases/')[0]
-                $DBServer = if ($ResourceIdDictionary.ContainsKey($ServerParentId)) { $ResourceIdDictionary[$ServerParentId] } else { 'obfuscated' }
-                $PoolId = if ($PoolId -ne "None" -and ![string]::IsNullOrEmpty($Data.elasticPoolId) -and $ResourceIdDictionary.ContainsKey($Data.elasticPoolId)) { $ResourceIdDictionary[$Data.elasticPoolId] } else { if ($PoolId -ne "None") { 'obfuscated' } else { $PoolId } }
+                $DBServer = if ($ResourceIdDictionary.ContainsKey($DBServer)) { $ResourceIdDictionary[$DBServer] } else { 'obfuscated' }
+                if (-not [string]::IsNullOrEmpty($Data.elasticPoolId))
+                {
+                    $PoolId = if ($ResourceIdDictionary.ContainsKey($Data.elasticPoolId)) { $ResourceIdDictionary[$Data.elasticPoolId].Split('/')[-1] } else { 'obfuscated' }
+                }
             }
             # Backup storage redundancy: older API shapes name it storageAccountType,
             # current ones report currentBackupStorageRedundancy (in effect) and

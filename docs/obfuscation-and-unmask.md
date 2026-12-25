@@ -161,6 +161,38 @@ through `$ResourceIdDictionary` and emits the **same token** the target resource
 uses. So a relationship that existed in the real data still resolves to a single
 shared token in the obfuscated report.
 
+Such a field has one form. Without `-Obfuscate` it holds the target's whole id;
+with `-Obfuscate` it holds that id masked, the same value as the `ID` of the
+target's own row:
+
+| Inventory part | Field | Target |
+|---|---|---|
+| `VMDisk` | `AssociatedResource` | the VM |
+| `AvSet` | `VirtualMachines` | a VM of the set |
+| `VirtualMachines` | `Set` | the scale set |
+| `VMSS` | `AKS` | the AKS or Service Fabric cluster |
+| `ComputeSnapshots` | `SourceResourceId` | the disk |
+| `PublicIP` | `AssociatedResource` | the NAT gateway or IP configuration |
+| `AVD`, `AVDUsers` | `HostId` | the VM |
+| `AppServices` | `ServerFarmId` | the plan |
+| `SQLVM` | `ParentVirtualMachine` | the VM |
+| `SQLDB` | `DatabaseServer` | the server |
+| `SQLMIDB` | `ManagedInstance` | the managed instance |
+| `SQLMI` | `InstancePoolName` | the instance pool |
+| `MachineLearning` | `StorageAccount`, `KeyVault`, `ApplicationInsight`, `ContainerRegistry` | that resource |
+| `Databricks` | `StorageAccount` | the workspace's storage account in its managed resource group |
+| `Frontdoor` | `WebApplicationFirewall` | each WAF policy, joined with `, ` |
+
+Three fields hold a name instead. `ElasticPoolID` in `SQLDB` is the name of the
+database's elastic pool, and `Hostname` in `AVD` and `AVDUsers` the
+name of the session host's VM; with `-Obfuscate` each is that resource's name
+token, the last part of its masked id. `AutomationAccountName` in
+`AutomationAcc` is the name of a runbook's account; with `-Obfuscate` it is a
+token of its own, the same in every row of that account, and not the token in the
+account's id. The row's `ID` ties a runbook to its account.
+
+- If there is **no target**, the field holds the same with and without
+  `-Obfuscate`: empty, or `None` where the collector writes that word.
 - If the cross-reference target is **in scope** (was inventoried) → its shared
   token is used.
 - If the target is **out of scope / not in the dictionary** → the literal
@@ -348,7 +380,6 @@ the masked report has them:
 | `VirtualWAN` | `HUBName`, `LinkProviderName` | `obfuscated` |
 | `ExpressRoute` | `Provider` | `obfuscated` |
 | `ARO` | `Clusters` | `obfuscated` |
-| `Databricks` | `StorageAccount` | `obfuscated` |
 | `DataExplorerCluster` | `StateReason` | empty |
 | HTML report | tenant id | not shown |
 
