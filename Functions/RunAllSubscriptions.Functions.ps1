@@ -6286,6 +6286,8 @@ function Write-StreamState
 #                          SubscriptionId text, not empty, on a sign-in
 #                          ('(auth)') row, else text or empty when present
 #   Status, Reason         absent, or text
+#   ProxySignIn            $true when the network wait of the stream gave up on a
+#                          proxy that asks for a sign-in; any other value is $false
 #   Skipped, NoReport, Incomplete
 #                          absent, or lists of rows: Id text, Name text or
 #                          empty, and on Incomplete a Reason text or empty;
@@ -6592,6 +6594,7 @@ function Resolve-StreamSummary
         Reason                = $null
         Status                = if ($null -eq $Summary.Status) { '' } else { [string]$Summary.Status }
         StatusReason          = if ($null -eq $Summary.Reason) { '' } else { [string]$Summary.Reason }
+        ProxySignIn           = $Summary.ProxySignIn -is [bool] -and $Summary.ProxySignIn
         ResourceCounts        = @($ResourceCounts)
         Failed                = @($Failed)
         ConsumptionRecords    = $ConsumptionRecords
@@ -6607,6 +6610,17 @@ function Resolve-StreamSummary
     }
 }
 
+
+# How long Azure could not be reached before a run stopped, for the lines at its end:
+# the whole network wait, or no time when a proxy asked for a sign-in (HTTP 407), since
+# the wait then gives up after three checks (Wait-RdaNetworkRecovery sets the mark).
+function Get-NetworkStopTime
+{
+    param([bool]$ProxySignIn)
+    if ($ProxySignIn) { return '' }
+    return ' for 10 minutes'
+}
+function Test-NetworkStopProxySignIn { return [bool](Get-Variable -Name 'RdaNetworkProxySignIn' -Scope Global -ValueOnly -ErrorAction SilentlyContinue) }
 
 # The one rule for the consumption failure rows, the same for a sequential
 # and a parallel run: Subscriptions holds each real subscription whose

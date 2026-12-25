@@ -69,14 +69,14 @@ Describe 'The network guide' {
 
     It 'names the heading the run prints for the subscriptions it did not reach' {
         $Wrapper = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'Run-AllSubscriptions.ps1') -Raw
-        $Wrapper.Contains('Write-Host ("Not Collected:           {0} ({1}) - Azure could not be reached for 10 minutes', [System.StringComparison]::Ordinal) | Should -BeTrue
+        $Wrapper.Contains('Write-Host ("Not Collected:           {0} ({1}) - Azure could not be reached{2}', [System.StringComparison]::Ordinal) | Should -BeTrue
         $script:Guide.Contains('`Not Collected (network)`', [System.StringComparison]::Ordinal) | Should -BeFalse
         $Readme = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'README.md') -Raw
         $Readme.Contains('`Not Collected (network)`', [System.StringComparison]::Ordinal) | Should -BeFalse
         # Both name the heading as the run prints it, and the one for a report the stop left incomplete.
         $script:Flat.Contains('is named under `Not Collected`', [System.StringComparison]::Ordinal) | Should -BeTrue
         $Readme.Contains('are named under `Not Collected`', [System.StringComparison]::Ordinal) | Should -BeTrue
-        $Wrapper.Contains('Write-Host ("Stopped By Network:      {0} ({1}) - Azure could not be reached for 10 minutes', [System.StringComparison]::Ordinal) | Should -BeTrue
+        $Wrapper.Contains('Write-Host ("Stopped By Network:      {0} ({1}) - Azure could not be reached{2}', [System.StringComparison]::Ordinal) | Should -BeTrue
         $script:Flat.Contains('named under `Stopped By Network`', [System.StringComparison]::Ordinal) | Should -BeTrue
         $Readme.Contains('(`Stopped By Network`)', [System.StringComparison]::Ordinal) | Should -BeTrue
     }

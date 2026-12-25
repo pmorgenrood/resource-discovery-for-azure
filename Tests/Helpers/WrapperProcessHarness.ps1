@@ -200,6 +200,8 @@ if (@($Scenario.NetDownAfterZipIds) -contains $SubscriptionID)
         $Global:ConsumptionFailedSubs += [pscustomobject]@{ Name = $SubscriptionID; Id = $SubscriptionID; Message = 'stand-in: consumption stopped part-way'; Complete = $false; PageAtFailure = 2; RecordsCollected = 1 }
     }
     $null = Wait-RdaNetworkRecovery -Activity 'a stand-in call' -BudgetSeconds 1
+    # The mark that wait sets when a proxy that asks for a sign-in ended it, which takes 105 seconds.
+    if ($Scenario.ProxySignIn) { $Global:RdaNetworkProxySignIn = $true }
 }
 '@ | Set-Content -LiteralPath (Join-Path $ToolRoot 'ResourceInventory.ps1') -Encoding utf8
 

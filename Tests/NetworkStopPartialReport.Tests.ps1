@@ -145,6 +145,23 @@ Describe 'The last subscription, whose network wait gave up while it was collect
     }
 }
 
+Describe 'The time Azure could not be reached, in the lines at the end of a run the network stopped' -Skip:$IsWindows {
+
+    # The wait gives up after 1 minute 45 seconds when a proxy asks for a sign-in (HTTP 407), else after 10 minutes.
+    It '<Says> in a <Mode> run stopped by <Cause>' -ForEach @(
+        @{ Says = 'names 10 minutes'; Cause = 'a lost network'; Proxy = $false; Mode = 'sequential'; Streams = 1; Left = '2 (Sub B, Sub C)'; Time = ' for 10 minutes' }
+        @{ Says = 'names 10 minutes'; Cause = 'a lost network'; Proxy = $false; Mode = 'parallel'; Streams = 2; Left = '1 (Sub C)'; Time = ' for 10 minutes' }
+        @{ Says = 'names no time'; Cause = 'a proxy that asks for a sign-in'; Proxy = $true; Mode = 'sequential'; Streams = 1; Left = '2 (Sub B, Sub C)'; Time = '' }
+        @{ Says = 'names no time'; Cause = 'a proxy that asks for a sign-in'; Proxy = $true; Mode = 'parallel'; Streams = 2; Left = '1 (Sub C)'; Time = '' }
+    ) {
+        $Case = script:Invoke-Case -Scenario @{ NetDownAfterZipIds = @('sub-a'); ProxySignIn = $Proxy } -Streams $Streams
+        $Why = [string[]]$Case.Run.Text -join "`n"
+        $Case.Run.Text | Should -Contain ('Not Collected:           {0} - Azure could not be reached{1}, so the run stopped before it collected them; no failed run is counted for them' -f $Left, $Time) -Because $Why
+        $Case.Run.Text | Should -Contain ('Stopped By Network:      1 (Sub A) - Azure could not be reached{0} while they were collected; their reports are kept but incomplete; they stay on the retry list and no failed run is counted for them' -f $Time) -Because $Why
+        $Case.Run.ExitCode | Should -Be 2 -Because $Why
+    }
+}
+
 Describe 'A run whose network wait gave up during the up-front role checks' -Skip:$IsWindows {
 
     It 'stops with exit 1 and the network wording before it collects, and takes no failed run, in a run of three subscriptions' {

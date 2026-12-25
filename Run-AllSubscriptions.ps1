@@ -553,7 +553,9 @@ $NotAttemptedSubscriptions = @()
 # Network incomplete rows): kept, but incomplete, so the run exits 3 (5 with a
 # collector failure) and names them under Stopped By Network.
 $NetworkStopKept = @()
-$NetworkStopReason = 'not collected: Azure could not be reached for 10 minutes, so the run stopped; to go on, run the command this run prints at its end'
+# Set when a proxy that asks for a sign-in stopped a stream (Get-NetworkStopTime).
+$StreamProxySignIn = $false
+$NetworkStopReason = 'not collected: Azure could not be reached, so the run stopped; to go on, run the command this run prints at its end'
 # The subscriptions not collected because the sign-in ran out and could not be
 # renewed without a person (Get-RdaSignInLoss), { Id; Name; Reason; SignIn }: in
 # a sequential run the one whose collection met it and every one after it, and
@@ -3648,6 +3650,7 @@ else
                     # retry list when the stream's own state file cannot be read.
                     $StreamIncompleteIds += @($Read.Incomplete | ForEach-Object { $_.Id })
                     $StreamFailedEntries += @($Read.Incomplete)
+                    if ($Read.ProxySignIn) { $StreamProxySignIn = $true }
                     $StreamSignInIncomplete += @($Read.Incomplete | Where-Object { $null -ne $_ -and $_.SignInStopped -eq $true } | ForEach-Object { [string]$_.Id })
                     # Kept reports the network stop left incomplete (Network), as in a sequential run.
                     $NetworkStopKept += @($Read.Incomplete | Where-Object { $null -ne $_ -and $null -ne $_.PSObject.Properties['Network'] -and $_.Network -eq $true } | ForEach-Object { [pscustomobject]@{ Id = [string]$_.Id; Name = [string]$_.Name } })
@@ -5203,9 +5206,10 @@ elseif ($PendingRetryCount -gt 0)
         Write-Host ("Until their role check passes, every later run that continues this run checks them again. A run without -Resume continues it until it started more than {0} days ago (-ResumeMaxAgeDays), then starts a new run, which keeps them on the retry list; once one has failed 3 runs in a row it is no longer retried without -RetryLimitReached." -f $ResumeMaxAgeDays) -ForegroundColor Yellow
     }
 }
+$NetworkStopTime = Get-NetworkStopTime -ProxySignIn ($StreamProxySignIn -or (Test-NetworkStopProxySignIn))
 if ($NotAttemptedSubscriptions.Count -gt 0)
 {
-    Write-Host ("Not Collected:           {0} ({1}) - Azure could not be reached for 10 minutes, so the run stopped before it collected them; no failed run is counted for them" -f $NotAttemptedSubscriptions.Count, (@($NotAttemptedSubscriptions | ForEach-Object { $_.Name }) -join ', ')) -ForegroundColor Yellow
+    Write-Host ("Not Collected:           {0} ({1}) - Azure could not be reached{2}, so the run stopped before it collected them; no failed run is counted for them" -f $NotAttemptedSubscriptions.Count, (@($NotAttemptedSubscriptions | ForEach-Object { $_.Name }) -join ', '), $NetworkStopTime) -ForegroundColor Yellow
     # As every other line here that names a way on: only the new run when a run that continues this one is not safe.
     if ($ContinueUnsafe)
     {
@@ -5261,7 +5265,7 @@ if ($SignInStopSubscriptions.Count -gt 0)
 $NetworkStopKept = @($NetworkStopKept | Where-Object { $null -ne $_ } | Sort-Object -Property Id -Unique @NetworkStopSort)
 if ($NetworkStopKept.Count -gt 0)
 {
-    Write-Host ("Stopped By Network:      {0} ({1}) - Azure could not be reached for 10 minutes while they were collected; their reports are kept but incomplete; they stay on the retry list and no failed run is counted for them" -f [string]($NetworkStopKept.Count), [string](@($NetworkStopKept | ForEach-Object { $_.Name }) -join ', ')) -ForegroundColor Yellow
+    Write-Host ("Stopped By Network:      {0} ({1}) - Azure could not be reached{2} while they were collected; their reports are kept but incomplete; they stay on the retry list and no failed run is counted for them" -f [string]($NetworkStopKept.Count), [string](@($NetworkStopKept | ForEach-Object { $_.Name }) -join ', '), $NetworkStopTime) -ForegroundColor Yellow
     if ($ContinueUnsafe)
     {
         Write-Host ("Once Azure can be reached, start a new run to collect them again ({0}):" -f (Get-FreshOnlyReason)) -ForegroundColor Yellow

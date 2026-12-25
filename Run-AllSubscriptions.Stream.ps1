@@ -456,7 +456,7 @@ for ($i = 0; $i -lt $PairCount; $i++)
     # counted for it; -Resume collects it.
     if ($Global:RdaNetworkDown)
     {
-        $NotAttemptedSubs += [pscustomobject]@{ Id = $SubId; Name = $SubName; Reason = 'not collected: Azure could not be reached for 10 minutes, so this stream stopped; to go on, run the command the run prints at its end'; Network = $true }
+        $NotAttemptedSubs += [pscustomobject]@{ Id = $SubId; Name = $SubName; Reason = 'not collected: Azure could not be reached, so this stream stopped; to go on, run the command the run prints at its end'; Network = $true }
         continue
     }
 
@@ -586,7 +586,7 @@ for ($i = 0; $i -lt $PairCount; $i++)
             # rest of the slice is, so its outcome row is a NotAttempted one, not a
             # count (its write-ahead count is set back below).
             $ResourceCounts = @($ResourceCounts | Where-Object { $null -ne $_ -and [string]$_.Id -ne $SubId })
-            $NotAttemptedSubs += [pscustomobject]@{ Id = $SubId; Name = $SubName; Reason = 'not collected: Azure could not be reached for 10 minutes while it was collected, so this stream stopped; to go on, run the command the run prints at its end'; Network = $true }
+            $NotAttemptedSubs += [pscustomobject]@{ Id = $SubId; Name = $SubName; Reason = 'not collected: Azure could not be reached while it was collected, so this stream stopped; to go on, run the command the run prints at its end'; Network = $true }
         }
         elseif ($null -eq $NewReport)
         {
@@ -687,7 +687,7 @@ for ($i = 0; $i -lt $PairCount; $i++)
         }
         if ($Global:RdaNetworkDown)
         {
-            $NotAttemptedSubs += [pscustomobject]@{ Id = $SubId; Name = $SubName; Reason = 'not collected: Azure could not be reached for 10 minutes while it was collected, so this stream stopped; to go on, run the command the run prints at its end'; Network = $true }
+            $NotAttemptedSubs += [pscustomobject]@{ Id = $SubId; Name = $SubName; Reason = 'not collected: Azure could not be reached while it was collected, so this stream stopped; to go on, run the command the run prints at its end'; Network = $true }
         }
         elseif ($null -ne $Loss)
         {
@@ -768,6 +768,7 @@ $Summary = [pscustomobject]@{
     ConsumptionFailedSubs  = @($ConsumptionFailedSubs)
     MetricsFailedSubs      = @($MetricsFailedSubs)
     CollectorFailures      = @($CollectorFailures)
+    ProxySignIn            = Test-NetworkStopProxySignIn
 }
 try
 {
