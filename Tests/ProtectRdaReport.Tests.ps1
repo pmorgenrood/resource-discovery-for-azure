@@ -16,6 +16,7 @@ BeforeAll {
     . (Join-Path $script:RepoRoot 'Functions/RunAllSubscriptions.Functions.ps1')
     . (Join-Path $script:RepoRoot 'Functions/AllSubHtmlSummary.Functions.ps1')
     . (Join-Path $script:RepoRoot 'Functions/OfflineObfuscation.Functions.ps1')
+    . (Join-Path $script:RepoRoot 'Functions/InventoryJson.Functions.ps1')
     foreach ($Block in (Get-RdaLiveMaskFunction -RepoRoot $script:RepoRoot)) { . $Block }
 
     # -Environment: variables the child pwsh gets beside this process's own (LANG
@@ -752,6 +753,48 @@ Describe 'Get-RdaReportWord' {
         [System.IO.File]::WriteAllText($Clean, '<td>x</td><td>/virtualmachines/</td>')
         $Real = Get-RdaRealValueSet -ExtraValue @("/subscriptions/0/resourcegroups/rg-far-01/providers/microsoft.compute/virtualmachines/$Name", '/subscriptions/0/resourcegroups/rg-far-01/providers/microsoft.compute/virtualmachines/VirtualMachines')
         @(Test-RdaMaskedOutputLeak -Path $File, $Clean -RealValue $Real -Exempt $script:Words).File | Should -Be @(Split-Path -Path $File -Leaf)
+    }
+}
+
+Describe 'Get-RdaReportMaskedSign' {
+    BeforeDiscovery {
+        $Tok = 'prod_11111111-1111-1111-1111-111111111111'
+        $Sub = '/subscriptions/12345678-1234-1234-1234-123456789012'
+        $Vm = 'providers/microsoft.compute/virtualmachines'
+        $script:PlainRows = @(
+            @{ Case = 'a VM named obfuscated'; Row = @{ ID = "$Sub/resourcegroups/rg-a/$Vm/obfuscated"; Name = 'obfuscated'; ResourceGroup = 'rg-a'; Subscription = 'Sample' } }
+            @{ Case = 'a VM named like a token'; Row = @{ ID = "$Sub/resourcegroups/rg-a/$Vm/$Tok"; Name = $Tok; ResourceGroup = 'rg-a'; Subscription = 'Sample' } }
+            @{ Case = 'a VM and its group named like tokens'; Row = @{ ID = "$Sub/resourcegroups/$Tok/$Vm/$Tok"; Name = $Tok; ResourceGroup = $Tok; Subscription = 'Sample' } }
+            @{ Case = 'a subscription named like a token'; Row = @{ ID = "$Sub/resourcegroups/rg-a/$Vm/vm-a"; Name = 'vm-a'; ResourceGroup = 'rg-a'; Subscription = $Tok } }
+        )
+        $script:MaskedRows = @(
+            @{ Case = 'a masked id'; Row = @{ ID = "/subscriptions/$Tok/resourcegroups/$Tok/$Vm/$Tok"; Name = $Tok; ResourceGroup = $Tok; Subscription = $Tok } }
+            @{ Case = 'a masked id and no other field'; Row = @{ ID = "/subscriptions/$Tok/resourcegroups/$Tok/$Vm/$Tok" } }
+            @{ Case = 'an id an older version masked with a word in its tokens'; Row = @{ ID = "/subscriptions/$($Tok -replace '_', '_sub_')/resourcegroups/$($Tok -replace '_', '_rg_mc_')/$Vm/$Tok" } }
+            @{ Case = 'an id that is one token'; Row = @{ ID = $Tok } }
+            @{ Case = 'an id written obfuscated'; Row = @{ ID = 'obfuscated' } }
+            @{ Case = 'an id with no subscription and a masked name'; Row = @{ ID = "/providers/Microsoft.Capacity/reservationOrders/$Tok" } }
+            @{ Case = 'a name, a group and a subscription that are tokens, and no id'; Row = @{ Name = $Tok; ResourceGroup = $Tok; Subscription = $Tok } }
+            @{ Case = 'a name that is a token its own id does not hold'; Row = @{ ID = "$Sub/resourcegroups/rg-a/$Vm/vm-a"; Name = $Tok; ResourceGroup = 'rg-a'; Subscription = 'Sample' } }
+            @{ Case = 'a group that is a token its own id does not hold'; Row = @{ ID = "$Sub/resourcegroups/rg-a/$Vm/vm-a"; Name = 'vm-a'; ResourceGroup = $Tok; Subscription = 'Sample' } }
+        )
+    }
+
+    It 'reads a report with <Case> as plain' -ForEach $script:PlainRows {
+        Get-RdaReportMaskedSign -Inventory @{ VirtualMachines = @(@{ ID = '/subscriptions/12345678-1234-1234-1234-123456789012/resourcegroups/rg-a/providers/microsoft.compute/virtualmachines/vm-b'; Name = 'vm-b'; ResourceGroup = 'rg-a'; Subscription = 'Sample' }, $Row) } | Should -BeExactly ''
+    }
+
+    It 'reads a report where more than half of the resources have a token as masked, and says so: <Case>' -ForEach $script:PlainRows[1..3] {
+        $Plain = @{ ID = '/subscriptions/12345678-1234-1234-1234-123456789012/resourcegroups/rg-a/providers/microsoft.compute/virtualmachines/vm-b'; Name = 'vm-b'; ResourceGroup = 'rg-a'; Subscription = 'Sample' }
+        Get-RdaReportMaskedSign -Inventory @{ VirtualMachines = @($Row) } | Should -BeExactly 'most'
+        Get-RdaReportMaskedSign -Inventory @{ VirtualMachines = @($Plain, $Row); VMDisk = @($Row, $Plain, $Row) } | Should -BeExactly 'most'
+        Get-RdaReportMaskedSign -Inventory @{ VirtualMachines = @($Plain, $Row); VMDisk = @($Row, $Plain) } | Should -BeExactly ''
+        # A record with no id does not count.
+        Get-RdaReportMaskedSign -Inventory @{ VirtualMachines = @($Row); AVDUsers = @(@{ Name = 'a' }, @{ Name = 'b' }) } | Should -BeExactly 'most'
+    }
+
+    It 'reads a report with <Case> as masked' -ForEach $script:MaskedRows {
+        Get-RdaReportMaskedSign -Inventory @{ VirtualMachines = @(@{ ID = '/subscriptions/12345678-1234-1234-1234-123456789012/resourcegroups/rg-a/providers/microsoft.compute/virtualmachines/vm-b'; Name = 'vm-b'; ResourceGroup = 'rg-a'; Subscription = 'Sample' }, $Row) } | Should -BeExactly 'record'
     }
 }
 
@@ -3005,6 +3048,22 @@ Describe 'Protect-RdaReport.ps1 masks what a plain report holds only in part as 
         $InventoryText | Should -Not -Match '"virtualmachinescalesets"' -Because 'no field but an id holds the word'
         $Masked = ConvertFrom-RdaJsonText -Text $InventoryText
         foreach ($Section in @($Masked.Keys | Where-Object { $_ -ne 'Version' })) { foreach ($Row in @($Masked[$Section])) { foreach ($Field in 'Name', 'ResourceGroup', 'Subscription') { [string]$Row[$Field] | Should -Not -Be $Name }; [string]$Row['ID'] | Should -Not -Match ('/' + $Name + '\z') } }
+    }
+
+    It 'masks a report with a VM named <Case> in its inventory, metrics and bill, and gives it a new token' -ForEach @(
+        @{ Case = 'obfuscated'; Name = 'obfuscated' }
+        @{ Case = 'like a token'; Name = 'prod_11111111-1111-1111-1111-111111111111' }
+    ) {
+        $PlainInventory = ConvertFrom-RdaJsonText -Text (@((script:Read-Zip $script:PlainRun.ZipPath).GetEnumerator() | Where-Object { $_.Key -like 'Inventory_*' })[0].Value)
+        $OldId = [string]$PlainInventory['VirtualMachines'][0]['ID']
+        $OldName = [string]$PlainInventory['VirtualMachines'][0]['Name']
+        $NewId = $OldId.Substring(0, $OldId.LastIndexOf('/') + 1) + $Name
+        $Rename = { param($T) [regex]::Replace($T, ([regex]::Escape($OldId) + '(?![A-Za-z0-9_.-])'), $NewId, 'IgnoreCase').Replace(('"Name":"' + $OldName + '"'), ('"Name":"' + $Name + '"')) }
+        $M = & $script:Masked (& $script:Change @{ 'Inventory_*.json' = $Rename; 'Metrics_*.json' = $Rename; 'Consumption_*.csv' = $Rename })
+        $MaskedId = @($M.Dict.ResourceIdMap.Keys | Where-Object { $M.Dict.ResourceIdMap[$_] -eq $NewId })
+        $MaskedId.Count | Should -Be 1 -Because 'the VM of that name is masked, and Reveal gives it back'
+        $MaskedId[0].Split('/')[-1] | Should -Match '^(?:non)?prod_[0-9a-f-]{36}\z'
+        $MaskedId[0].Split('/')[-1] | Should -Not -Be $Name
     }
 
     It 'refuses a report whose logs, page or consumption hold text a run does not write there' {

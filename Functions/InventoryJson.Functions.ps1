@@ -2,12 +2,69 @@
 # =============================================================================
 # InventoryJson.Functions.ps1
 #
-# Write-InventoryJson, the one writer of Inventory_*.json. Dot-sourced by
-# ResourceInventory.ps1 and by Functions/RecoveryMerge.Functions.ps1, so a
-# recovery merge loaded on its own writes the same bytes as a normal run.
-# Definitions only - no top-level code, so loading it defines this one function
+# Write-InventoryJson, the one writer of Inventory_*.json, and
+# Test-RdaMaskedResourceId, Test-RdaMaskedInventoryRow and
+# Get-RdaMaskedInventorySign, which tell a masked record or inventory from a plain one. Dot-sourced by ResourceInventory.ps1, by
+# Protect-RdaReport.ps1 and by Functions/RecoveryMerge.Functions.ps1, so a
+# recovery merge loaded on its own writes the same bytes as a normal run and
+# reads a masked record as the offline mask does.
+# Definitions only - no top-level code, so loading it defines these functions
 # and changes nothing else in the caller's session.
 # =============================================================================
+
+# Whether $Id is an id as a -Obfuscate run writes one: a token in the place of the subscription,
+# one token for the whole of it (an id that does not read as a resource id), the word 'obfuscated',
+# or, in an id with no subscription ('/providers/...'), a token as one of its parts. A plain id has a
+# subscription GUID there, so a resource or a group really named like a token
+# ('prod_<guid>') does not make its id a masked one.
+function Test-RdaMaskedResourceId
+{
+    param([string]$Id)
+    $Token = '(?:(?:prod|nonprod)_(?:[a-z]+_)*|obfuscated_)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+    return ($Id -match ('^(?:/subscriptions/{0}(?:/|\z)|(?:{0}|obfuscated)\z|/providers/(?:[^/]+/)*{0}(?:/|\z))' -f $Token))
+}
+
+# Whether an inventory record is one a -Obfuscate run wrote: its id is a masked one, or its name,
+# resource group and subscription are all tokens (or the word 'obfuscated'), or its name or resource
+# group is a token its own id does not hold (Reveal.ps1 -Fields ResourceId turns only the ids back).
+# One such value alone is no sign: a plain report can hold a resource really named 'obfuscated' or
+# 'prod_<guid>', and its id then holds that name.
+function Test-RdaMaskedInventoryRow
+{
+    param([string]$Id, [string]$Name, [string]$ResourceGroup, [string]$Subscription)
+    if (Test-RdaMaskedResourceId -Id $Id) { return $true }
+    $Token = '^(?:(?:(?:prod|nonprod)_(?:[a-z]+_)*|obfuscated_)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|obfuscated)\z'
+    if ($Name -match $Token -and $ResourceGroup -match $Token -and $Subscription -match $Token) { return $true }
+    if ($Id -notmatch '^/subscriptions/') { return $false }
+    foreach ($Value in $Name, $ResourceGroup)
+    {
+        if ($Value -match $Token -and $Value -ine 'obfuscated' -and -not $Id.Contains($Value, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
+}
+
+# Whether the records of an inventory are those of a masked run, whole or turned back in part (Reveal.ps1):
+# 'record' when one record can only be a masked one (Test-RdaMaskedInventoryRow), 'most' when more than half of the
+# records with an id hold a token in their id, name, resource group or subscription, and '' for a plain report.
+# Once the groups and the subscriptions are turned back, a masked record reads like a plain one of a resource
+# really named like a token; in a plain report such records are few, in a masked one nearly all are.
+function Get-RdaMaskedInventorySign
+{
+    param([System.Collections.IEnumerable]$Record)
+    $Token = [regex]::new('(?<![a-z0-9])(?:(?:prod|nonprod)_(?:[a-z0-9]+_)*|obfuscated_)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![a-z0-9])', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant')
+    [long]$WithId = 0
+    [long]$WithToken = 0
+    foreach ($Row in $Record)
+    {
+        $Id = [string]$Row.ID; $Name = [string]$Row.Name; $ResourceGroup = [string]$Row.ResourceGroup; $Subscription = [string]$Row.Subscription
+        if (Test-RdaMaskedInventoryRow -Id $Id -Name $Name -ResourceGroup $ResourceGroup -Subscription $Subscription) { return 'record' }
+        if ([string]::IsNullOrEmpty($Id)) { continue }
+        $WithId++
+        if ($Token.IsMatch($Id) -or $Token.IsMatch($Name) -or $Token.IsMatch($ResourceGroup) -or $Token.IsMatch($Subscription)) { $WithToken++ }
+    }
+    if ($WithToken * 2 -gt $WithId) { return 'most' }
+    return ''
+}
 
 # Write the inventory object (one NoteProperty per collector) to $Path one property at a time,
 # so the whole document is never built as one string. The output is byte-for-byte what

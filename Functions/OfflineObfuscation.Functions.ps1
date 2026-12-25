@@ -409,26 +409,18 @@ function Get-RdaTokenRegex
     return $script:RdaTokenRegex
 }
 
-# True when a report's inventory already holds masked values (ids, names, groups or
-# subscriptions written as tokens), so it is not masked a second time.
-function Test-RdaReportMasked
+# The sign that a report's inventory is a masked one, whole or turned back in part, or ''
+# (Get-RdaMaskedInventorySign), so the report is not masked a second time.
+function Get-RdaReportMaskedSign
 {
     param($Inventory)
 
-    $TokenRegex = Get-RdaTokenRegex
+    $Record = [System.Collections.Generic.List[object]]::new()
     foreach ($Section in @($Inventory.Keys))
     {
-        foreach ($Row in @($Inventory[$Section]))
-        {
-            if ($Row -isnot [hashtable]) { continue }
-            foreach ($Field in 'ID', 'Name', 'ResourceGroup', 'Subscription')
-            {
-                $V = [string]$Row[$Field]
-                if ($V -match $TokenRegex -or $V -match '^obfuscated(_|$)') { return $true }
-            }
-        }
+        foreach ($Row in @($Inventory[$Section])) { if ($Row -is [hashtable]) { $Record.Add($Row) } }
     }
-    return $false
+    return (Get-RdaMaskedInventorySign -Record $Record)
 }
 
 # The resource names in a full id, given as its parts (the id split at '/'). After each

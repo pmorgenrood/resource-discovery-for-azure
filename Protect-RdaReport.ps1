@@ -28,9 +28,9 @@
     tokens and its own dictionary, and the tokens differ from run to run.
     Reveal.ps1 -InventoryRoot <OutputDirectory> maps the masked report back.
 
-    It refuses (exit 1, nothing left behind) a report that is already masked, a
-    file it cannot read whole, a file it does not know, and any output that still
-    holds a real name or id.
+    It refuses (exit 1, nothing left behind) a report that is already masked, also
+    when Reveal.ps1 turned a part of it back, a file it cannot read whole, a file
+    it does not know, and any output that still holds a real name or id.
 
 .PARAMETER Path
     The plain report: a consolidated zip, one report zip, or a folder holding
@@ -321,7 +321,11 @@ try
         if ($null -eq $Version) { $Version = $ReportVersion }
         $Rows = @{}
         foreach ($Key in @($Inventory.Keys)) { if ($Key -cne 'Version' -and $null -ne $Inventory[$Key]) { $Rows[$Key] = $Inventory[$Key] } }
-        if (Test-RdaReportMasked -Inventory $Rows) { Stop-RdaOfflineMask ("{0} is already masked (its inventory holds masked ids or names). Nothing was written." -f $ReportZip.Name) }
+        switch (Get-RdaReportMaskedSign -Inventory $Rows)
+        {
+            'record' { Stop-RdaOfflineMask ("{0} is already masked (its inventory holds masked ids or names). Nothing was written." -f $ReportZip.Name) }
+            'most' { Stop-RdaOfflineMask ("{0} reads as already masked: more than half of its resources have a masked name in their id, name, resource group or subscription (prod_ or nonprod_ and a GUID), as in a report Reveal.ps1 turned back in part. Mask the plain report of that run. If your resources are really named so, only an inventory run with -Obfuscate can mask them. Nothing was written." -f $ReportZip.Name) }
+        }
         # Every top-level key is a collector's section (an empty one too) or Version.
         if (@($Inventory.Keys | Where-Object { $_ -cne 'Version' -and -not $Shape.Sections.ContainsKey($_) }).Count -gt 0) { Stop-RdaOfflineMask ("{0}: the inventory holds a section no collector writes, so it cannot be masked as a run masks it. Nothing was written." -f $ReportZip.Name) }
         $UnknownShape = Get-RdaUnknownInventoryShape -Rows $Rows -Shape $Shape
@@ -341,7 +345,7 @@ try
             {
                 Stop-RdaOfflineMask ("{0}: {1} cannot be read whole, or is not the shape a run writes. Nothing was written." -f $ReportZip.Name, $MF.Name)
             }
-            foreach ($Rec in @($MObj['Metrics'])) { if ($Rec -is [hashtable] -and ([string]$Rec['ID'] -match $(Get-RdaTokenRegex))) { Stop-RdaOfflineMask ("{0} is already masked (its metrics hold masked ids). Nothing was written." -f $ReportZip.Name) } }
+            foreach ($Rec in @($MObj['Metrics'])) { if ($Rec -is [hashtable] -and (Test-RdaMaskedResourceId -Id ([string]$Rec['ID']))) { Stop-RdaOfflineMask ("{0} is already masked (its metrics hold masked ids). Nothing was written." -f $ReportZip.Name) } }
         }
 
         # The plain diagnostics log, read back into what the run had: phase times and
@@ -603,7 +607,6 @@ try
             $NegativeRows = [System.Collections.Generic.List[object]]::new()
             $NoMeterRows = [System.Collections.Generic.List[object]]::new()
             $NoIdRows = [System.Collections.Generic.List[object]]::new()
-            $TokenRegex = Get-RdaTokenRegex
             Import-Csv -LiteralPath $CsvIn | ForEach-Object {
                 $RowIndex++
                 if ($RowIndex % 250000 -eq 0) { Write-Host ("  {0}: {1} consumption rows masked" -f $ReportZip.Name, $RowIndex) }
@@ -669,7 +672,7 @@ try
                 $IsNoMeter = [string]::IsNullOrEmpty([string]$UsageRow.MeterId)
                 # Read from the plain id: the mask writes a stand-in for an empty one.
                 $IsNoId = [string]::IsNullOrEmpty([string]$UsageRow.ResourceId)
-                if ([string]$UsageRow.ResourceId -match $TokenRegex) { Stop-RdaOfflineMask ("{0} is already masked (its consumption holds masked ids). Nothing was written." -f $ReportZip.Name) }
+                if (Test-RdaMaskedResourceId -Id ([string]$UsageRow.ResourceId)) { Stop-RdaOfflineMask ("{0} is already masked (its consumption holds masked ids). Nothing was written." -f $ReportZip.Name) }
                 # A row with fewer cells than the header is cut off (a run writes every cell, "" when empty).
                 $Short = $false
                 foreach ($P in $UsageRow.PSObject.Properties) { if ($null -eq $P.Value) { $Short = $true } }

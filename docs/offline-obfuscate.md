@@ -54,7 +54,12 @@ To map the masked report back: `./Reveal.ps1 -InventoryRoot <OutputDirectory>`.
 
 It stops with exit code `1` and leaves nothing behind when:
 
-- the report is already masked (an id, name or log of it is masked);
+- the report is already masked: an id or a log of it is masked, or more than half of its resources have a token
+  (`prod_` or `nonprod_` and a GUID) in their id, name, resource group or subscription. So a masked report that
+  `Reveal.ps1` turned back in part stops too: mask the plain report of that run. A report turned back whole
+  (`-All`) is plain and can be masked. A few resources really named like a token are no sign. A plain report where
+  most resources, or their group or subscription, are really named so is refused, also a small one with one
+  resource: run the inventory again with `-Obfuscate`;
 - a file cannot be read whole (a cut-off inventory, metrics or consumption file, report page, run summary,
   diagnostics log or main summary), or the main summary's failure counts do not fit the run summary's;
 - the report holds a file it does not know how to mask, or text a run does not write where it is (a
