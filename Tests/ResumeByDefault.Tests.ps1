@@ -133,7 +133,13 @@ function Get-RdaStandInContext
 function Get-AzContext { [CmdletBinding()] param() Get-RdaStandInContext }
 function Set-AzContext { [CmdletBinding()] param($Subscription, $Tenant, $Context) Get-RdaStandInContext }
 function Import-AzContext { [CmdletBinding()] param($Path) Get-RdaStandInContext }
-function Save-AzContext { [CmdletBinding()] param($Path, [switch]$Force) Set-Content -LiteralPath $Path -Value '{}' }
+function Save-AzContext
+{
+    [CmdletBinding()] param($Path, [switch]$Force)
+    # SnapshotFails: the sign-in copy for a stream cannot be written.
+    if ((Get-RdaStandInScenario).SnapshotFails) { throw [System.IO.IOException]::new('stand-in: No space left on device') }
+    Set-Content -LiteralPath $Path -Value '{}'
+}
 function Disable-AzContextAutosave { [CmdletBinding()] param($Scope) }
 function Get-AzContextAutosaveSetting { [CmdletBinding()] param($Scope) [pscustomobject]@{ Mode = 'Process'; ContextFile = 'None'; CacheFile = 'None' } }
 function Connect-AzAccount { [CmdletBinding()] param($Tenant, [switch]$UseDeviceAuthentication) throw 'stand-in: no sign-in expected' }
@@ -205,6 +211,16 @@ if ((Get-RdaStandInScenario).BlockStateWrite)
     $Check = "foreach (`$P in @(`$PSBoundParameters['Path']) + @(`$PSBoundParameters['LiteralPath'])) { if ([string]`$P -match '[\\/]\.resume-state-[^\\/]+\.json\.tmp$' -and [string]`$P -notmatch '-stream-') { throw [System.IO.IOException]::new('No space left on device') } }"
     $Body = [regex]::new('(?m)^begin\r?\n\{').Replace([System.Management.Automation.ProxyCommand]::Create($Meta), [System.Text.RegularExpressions.MatchEvaluator]{ param($M) $M.Value + "`n" + $Check }, 1)
     Set-Item -Path 'Function:global:Set-Content' -Value ([scriptblock]::Create($Body))
+}
+# With LockedStreamFile (a stream number) in the scenario, that per-stream state
+# file cannot be removed, as one another program holds open on Windows. Every
+# other Remove-Item call goes through unchanged.
+if ($null -ne (Get-RdaStandInScenario).LockedStreamFile)
+{
+    $Meta = [System.Management.Automation.CommandMetadata]::new((Get-Command -Name 'Microsoft.PowerShell.Management\Remove-Item' -CommandType Cmdlet))
+    $Check = "foreach (`$P in @(`$PSBoundParameters['Path']) + @(`$PSBoundParameters['LiteralPath'])) { if ([string]`$P -like '*.resume-state-*-stream-$((Get-RdaStandInScenario).LockedStreamFile).json') { throw [System.IO.IOException]::new('stand-in: the file is being used by another process') } }"
+    $Body = [regex]::new('(?m)^begin\r?\n\{').Replace([System.Management.Automation.ProxyCommand]::Create($Meta), [System.Text.RegularExpressions.MatchEvaluator]{ param($M) $M.Value + "`n" + $Check }, 1)
+    Set-Item -Path 'Function:global:Remove-Item' -Value ([scriptblock]::Create($Body))
 }
 '@
     $Billing = @'
@@ -294,7 +310,7 @@ function global:Add-Type
     # The scenario: subscriptions by letter, and which of them fail, hang or are disabled.
     function script:Set-Scenario
     {
-        param([string[]]$Subs, [string[]]$Fail = @(), [string[]]$Hang = @(), [string[]]$Disabled = @(), [string[]]$NoZip = @(), [string[]]$ReadOnlyAfter = @(), [string]$FailReason, [switch]$BlockStateWrite, [string[]]$Denied = @(), [string[]]$RoleUnknown = @(), [switch]$ConsumptionDenied, [switch]$HangRoleCheck, [switch]$ListWarning, [switch]$LoseZipOnFold, [string]$CutAfter, [int]$CutStream = 1, [string]$CutKind = 'cut short')
+        param([string[]]$Subs, [string[]]$Fail = @(), [string[]]$Hang = @(), [string[]]$Disabled = @(), [string[]]$NoZip = @(), [string[]]$ReadOnlyAfter = @(), [string]$FailReason, [switch]$BlockStateWrite, [string[]]$Denied = @(), [string[]]$RoleUnknown = @(), [switch]$ConsumptionDenied, [switch]$HangRoleCheck, [switch]$ListWarning, [switch]$LoseZipOnFold, [string]$CutAfter, [int]$CutStream = 1, [string]$CutKind = 'cut short', [switch]$SnapshotFails, [object]$LockedStreamFile = $null)
         $Id = { param($L) $script:Subs[$L].Id }
         [pscustomobject]@{
             Tenant        = $script:Tenant
@@ -305,6 +321,8 @@ function global:Add-Type
             ReadOnlyAfterIds = @($ReadOnlyAfter | ForEach-Object { & $Id $_ })
             FailReason    = $FailReason
             BlockStateWrite = [bool]$BlockStateWrite
+            SnapshotFails = [bool]$SnapshotFails
+            LockedStreamFile = $LockedStreamFile
             DeniedIds     = @($Denied | ForEach-Object { & $Id $_ })
             RoleUnknownIds = @($RoleUnknown | ForEach-Object { & $Id $_ })
             ConsumptionDenied = [bool]$ConsumptionDenied
@@ -1115,6 +1133,29 @@ Describe 'A run that starts over for the age of the unfinished run leaves that r
         $R.Text | Should -Contain ('ERROR: The resume state file {0} could not be written with the retry entries of the per-stream files of an earlier run, so they are kept. Free disk space or fix the folder, then run again. Nothing was collected (exit 1).' -f $script:State)
         script:Get-Collected $R | Should -BeNullOrEmpty
         script:Get-StatePrint | Should -Be $Before
+        script:Assert-OldRunGoesOn
+    }
+
+    It 'that cannot take its place stops with exit 1 and leaves the unfinished run whole: <Case>' -ForEach @(
+        @{ Case = 'a per-stream file of that run is locked'; Main = $true; Files = 3; Scenario = @{ LockedStreamFile = 1 }; Line = 'ERROR: Could not remove the per-stream resume state file * of an earlier run: *being used by another process*' }
+        @{ Case = 'a per-stream file of that run is locked, and it has no resume state file'; Main = $false; Files = 2; Scenario = @{ LockedStreamFile = 1 }; Line = 'ERROR: Could not remove the per-stream resume state file * of an earlier run: *being used by another process*' }
+        @{ Case = 'the first sign-in copy for the streams cannot be written'; Main = $true; Files = 3; Scenario = @{ SnapshotFails = $true }; Line = 'ERROR: could not snapshot Az context for stream workers: *No space left on device*' }
+    ) {
+        script:Invoke-OldRun -Streams 2
+        if (-not $Main) { Remove-Item -LiteralPath $script:State -Force }
+        $Before = script:Get-StatePrint
+        $Before.Count | Should -Be $Files
+        script:Set-Scenario -Subs 'A', 'B', 'C', 'D' @Scenario
+        # Twice: a second try of the same command finds the unfinished run again.
+        foreach ($Try in 1, 2)
+        {
+            $R = script:Invoke-Wrapper -Streams 2
+            $R.ExitCode | Should -Be 1 -Because ("try {0}: {1}" -f $Try, ($R.Text -join ' | '))
+            @($R.Text | Where-Object { $_ -like $Line }).Count | Should -Be 1 -Because ($R.Text -join ' | ')
+            script:Get-Collected $R | Should -BeNullOrEmpty
+            script:Get-StatePrint | Should -Be $Before
+            @(Get-ChildItem -LiteralPath $script:Root -Force -File -Filter '.rda-stream-azcontext-*').Count | Should -Be 0
+        }
         script:Assert-OldRunGoesOn
     }
 

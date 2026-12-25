@@ -3254,11 +3254,9 @@ else
             }
             $StreamsStarted = $true
 
-            # The move of another run's files, then the new run id, after the
-            # Az context snapshot and the worker check, right before the streams
-            # start (see the run id note above).
+            # The move of another run's files, after the worker check. The new
+            # run id is written in the loop below.
             Move-OtherRunStreamStateFilesOrStop -Files $OtherRunStreamFiles
-            if ($RunRecordPending) { $RunRecordPending = $false; $RunId = [string]$RunRecord.RunId; $FailedAttempts = Start-RunCollection -Path $ResumeStateFile -Tenant $ResumeScope -Record $RunRecord -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports -RoleCheckAdded $RoleCheckAdded }
 
             # Round-robin split: sub 0 -> stream 0, sub 1 -> stream 1, ..., sub N -> stream (N % StreamCount).
             # This balances the slices regardless of how subscription sizes vary,
@@ -3324,6 +3322,30 @@ else
                 $SnapshotPath = New-AzContextSnapshotPath -InventoryRoot $InventoryRoot
                 $AzContextSnapshots += $SnapshotPath
 
+                # Write the snapshot. The first is written by Save-AzContext;
+                # the others get the same bytes.
+                try
+                {
+                    $Snapshot = Save-StreamAzContextSnapshot -Path $SnapshotPath -Content $SnapshotContent
+                }
+                catch
+                {
+                    Write-Host ("ERROR: could not snapshot Az context for stream workers: {0}" -f $_.Exception.Message) -ForegroundColor Red
+                    Write-Host "Re-run with -ParallelStreams 1 to use the sequential code path." -ForegroundColor Yellow
+                    Exit-Wrapper -Code 1
+                }
+                $SnapshotContent = $Snapshot.Content
+                if (-not $Snapshot.OwnerOnly -and $SnapshotsOwnerOnly)
+                {
+                    $SnapshotsOwnerOnly = $false
+                    Write-Host ("WARNING: could not make the Az context snapshots in {0} readable by this user only. Each holds an Azure token cache until its stream has read it." -f $InventoryRoot) -ForegroundColor Yellow
+                }
+
+                # The new run id, once, after the first snapshot is written and
+                # right before the first stream starts (see the run id note
+                # above): a stop before this leaves an earlier run's state whole.
+                if ($RunRecordPending) { $RunRecordPending = $false; $RunId = [string]$RunRecord.RunId; $FailedAttempts = Start-RunCollection -Path $ResumeStateFile -Tenant $ResumeScope -Record $RunRecord -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports -RoleCheckAdded $RoleCheckAdded }
+
                 # Pass arguments to the worker via a single hashtable so the worker
                 # script's named parameters bind correctly. Start-Job's -FilePath
                 # mode passes ArgumentList positionally which collides with our
@@ -3368,25 +3390,6 @@ else
                 # state, which names the stream's state file.
                 if ($Service.Count -gt 0) { $WorkerArgs.Service = [string[]]$Service; $WorkerArgs.ResumeScope = $ResumeScope }
                 if (-not [string]::IsNullOrEmpty($ObfuscationDictionary)) { $WorkerArgs.ObfuscationDictionary = $ObfuscationDictionary }
-
-                # Write the snapshot. The first is written by Save-AzContext;
-                # the others get the same bytes.
-                try
-                {
-                    $Snapshot = Save-StreamAzContextSnapshot -Path $SnapshotPath -Content $SnapshotContent
-                }
-                catch
-                {
-                    Write-Host ("ERROR: could not snapshot Az context for stream workers: {0}" -f $_.Exception.Message) -ForegroundColor Red
-                    Write-Host "Re-run with -ParallelStreams 1 to use the sequential code path." -ForegroundColor Yellow
-                    Exit-Wrapper -Code 1
-                }
-                $SnapshotContent = $Snapshot.Content
-                if (-not $Snapshot.OwnerOnly -and $SnapshotsOwnerOnly)
-                {
-                    $SnapshotsOwnerOnly = $false
-                    Write-Host ("WARNING: could not make the Az context snapshots in {0} readable by this user only. Each holds an Azure token cache until its stream has read it." -f $InventoryRoot) -ForegroundColor Yellow
-                }
 
                 # Named after its stream: the job's Id is not the stream number.
                 $Jobs += Start-Job -Name ('stream-{0}' -f $S) -ScriptBlock {

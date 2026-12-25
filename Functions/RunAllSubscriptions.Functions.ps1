@@ -3403,25 +3403,70 @@ function Add-RoleCheckRunCount
 # A run that starts over for the age of the unfinished run held that run's files
 # until here ($EarlierRunHeld). It writes its whole state in one write, and only
 # once the file holds it are that run's per-stream files removed, so a stop
-# between the two loses no record of either run.
+# between the two loses no record of either run. When one of them cannot be
+# removed, that run's files are put back as they were ($Before).
 function Start-RunCollection
 {
     param([string]$Path, [string]$Tenant, [object]$Record, [string[]]$Ids = @(), [object]$FailedAttempts, [object]$Reports, [object]$RoleCheckAdded)
     $List = @(Add-RoleCheckRunCount -FailedAttempts $FailedAttempts -Added $RoleCheckAdded)
     $Held = [bool](Get-ResumeStateRunList -Name 'EarlierRunHeld')
+    $Before = if ($Held) { Get-ReplacedStateFile -Path $Path }
     $script:EarlierRunHeld = $false
     Write-StartOfRunId -Path $Path -Tenant $Tenant -Record $Record -Ids $Ids -FailedAttempts $List -Reports $Reports -WithLists:$Held
     if (@(@($RoleCheckAdded) | Where-Object { $null -ne $_ }).Count -gt 0) { Save-CompletedSubscriptionIds -Path $Path -Tenant $Tenant -Ids $Ids -FailedAttempts $List -Reports $Reports }
-    if ($Held) { Remove-ReplacedStreamStateFiles -Path $Path -Tenant $Tenant -Record $Record -FailedAttempts $List }
+    if ($Held) { Remove-ReplacedStreamStateFiles -Path $Path -Tenant $Tenant -Record $Record -FailedAttempts $List -Before $Before }
     return $List
+}
+
+# One resume state file of the unfinished run as it is on disk, so it can be put
+# back (Restore-ReplacedStateFile): { Path, Bytes, WrittenAt }, Bytes being $null
+# when there is no such file. A file that cannot be read stops the run here, with
+# nothing changed.
+function Get-ReplacedStateFile
+{
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return [pscustomobject]@{ Path = $Path; Bytes = $null; WrittenAt = $null } }
+    try { return [pscustomobject]@{ Path = $Path; Bytes = [System.IO.File]::ReadAllBytes($Path); WrittenAt = [System.IO.File]::GetLastWriteTimeUtc($Path) } }
+    catch
+    {
+        Write-Host ("ERROR: Could not read the resume state file {0} of an earlier run: {1}. Fix the cause, then run again. Nothing was collected (exit 1)." -f $Path, $_.Exception.InnerException.Message) -ForegroundColor Red
+        Exit-Wrapper -Code 1
+    }
+}
+
+# Puts files of the unfinished run back as Get-ReplacedStateFile read them, each
+# through a temporary file, so none is ever cut short; a file that was not there is
+# removed. Returns $true when every one is back.
+function Restore-ReplacedStateFile
+{
+    param([object[]]$Files)
+    $Back = $true
+    foreach ($File in @($Files | Where-Object { $null -ne $_ }))
+    {
+        try
+        {
+            if ($null -eq $File.Bytes) { Remove-Item -LiteralPath $File.Path -Force -ErrorAction Stop; continue }
+            [System.IO.File]::WriteAllBytes($File.Path + '.tmp', $File.Bytes)
+            [System.IO.File]::SetLastWriteTimeUtc($File.Path + '.tmp', $File.WrittenAt)
+            [System.IO.File]::Move($File.Path + '.tmp', $File.Path, $true)
+        }
+        catch
+        {
+            $Back = $false
+            Remove-ResumeStateTempPath -Path ($File.Path + '.tmp')
+        }
+    }
+    return $Back
 }
 
 # The per-stream files of the unfinished run that this run replaces: removed once
 # the resume state file on disk holds this run's id and its retry list, which has
-# their entries. When it does not, or one cannot be removed, the run stops here.
+# their entries. When it does not, the run stops here. When one cannot be removed,
+# the run stops too, and that run's resume state file ($Before) and the files
+# already removed are put back, so it can still be continued.
 function Remove-ReplacedStreamStateFiles
 {
-    param([string]$Path, [string]$Tenant, [object]$Record, [object]$FailedAttempts)
+    param([string]$Path, [string]$Tenant, [object]$Record, [object]$FailedAttempts, [object]$Before)
     $Files = @(Get-StreamResumeStateFiles -InventoryRoot (Split-Path -Path $Path -Parent) -Tenant $Tenant)
     if ($Files.Count -eq 0) { return }
     if ([string](Get-ResumeStateRunId -Path $Path -Tenant $Tenant) -ne [string]$Record.RunId -or -not (Test-ResumeStateSaved -Path $Path -Tenant $Tenant -FailedAttempts $FailedAttempts))
@@ -3429,12 +3474,22 @@ function Remove-ReplacedStreamStateFiles
         Write-Host ("ERROR: The resume state file {0} could not be written with the retry entries of the per-stream files of an earlier run, so they are kept. Free disk space or fix the folder, then run again. Nothing was collected (exit 1)." -f $Path) -ForegroundColor Red
         Exit-Wrapper -Code 1
     }
+    $Removed = @($Before)
     foreach ($File in $Files)
     {
-        try { Remove-Item -LiteralPath $File.FullName -Force -ErrorAction Stop }
+        try
+        {
+            $Copy = Get-ReplacedStateFile -Path $File.FullName
+            Remove-Item -LiteralPath $File.FullName -Force -ErrorAction Stop
+            $Removed += $Copy
+        }
         catch
         {
-            Write-Host ("ERROR: Could not remove the per-stream resume state file {0} of an earlier run: {1}. Remove it, then run again. Nothing was collected (exit 1)." -f $File.FullName, $_.Exception.Message) -ForegroundColor Red
+            $Reason = $_.Exception.Message
+            $Back = Restore-ReplacedStateFile -Files $Removed
+            Write-Host ("ERROR: Could not remove the per-stream resume state file {0} of an earlier run: {1}. Remove it, then run again. Nothing was collected (exit 1)." -f $File.FullName, $Reason) -ForegroundColor Red
+            if ($Back) { Write-Host "  The unfinished run is kept as it was. When another program holds the file, close that program first. To continue the unfinished run, run the same command with -Resume." -ForegroundColor Yellow }
+            else { Write-Host "  The resume state of the unfinished run could not be put back, so the next run collects every subscription again." -ForegroundColor Yellow }
             Exit-Wrapper -Code 1
         }
     }
