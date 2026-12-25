@@ -10,9 +10,9 @@
 # print the missing zip on its 'Reporting Data File:' line and exit 0. It now
 # ends with a red 'No report was written' line and exits 2. A run that writes
 # its zip, including one over a subscription with no resources, still exits 0.
-# Under -RunAllSubs the exit code is unchanged; the wrapper checks each
-# subscription's zip itself. Its last line also says 'No report was written'
-# and names no zip.
+# Under -RunAllSubs the error that stopped the run goes to the caller:
+# Run-AllSubscriptions.ps1 names the subscription as failed with it. No line
+# of such a run names a zip.
 #
 # A run that stops during setup (output folder not writable, Azure CLI not
 # installed, service principal sign-in without a secret, -ResourceGroup without
@@ -171,9 +171,12 @@ if ($TenantID) { $Params.TenantID = $TenantID }
 if ($Appid) { $Params.Appid = $Appid }
 Set-Location $(if ($Cwd) { $Cwd } else { $Tree })
 $global:LASTEXITCODE = 0
-& (Join-Path $Tree 'ResourceInventory.ps1') @Params
+# Run-AllSubscriptions.ps1 calls the script inside a try, so a run under -RunAllSubs is called so here too.
+$Stop = ''
+if ($RunAllSubs) { try { & (Join-Path $Tree 'ResourceInventory.ps1') @Params } catch { $Stop = [string]$_.Exception.Message } }
+else { & (Join-Path $Tree 'ResourceInventory.ps1') @Params }
 $Code = $LASTEXITCODE
-@{ ExitCode = $Code } | ConvertTo-Json -Compress | Set-Content -LiteralPath $StateFile
+@{ ExitCode = $Code; Stop = $Stop } | ConvertTo-Json -Compress | Set-Content -LiteralPath $StateFile
 exit $Code
 '@ | Set-Content -Path $script:Harness -Encoding utf8
 
@@ -294,15 +297,12 @@ Describe 'Direct run that writes its report' {
 }
 
 Describe 'Run under -RunAllSubs stopped by the collector circuit breaker' {
-    # The exit code stays 0 (the wrapper checks each zip itself), but the last line
-    # never names a zip the run did not write.
-    It 'keeps its exit code 0, says no report was written and names no zip; the wrapper checks the zip' {
+    # The wrapper records the subscription as failed with this error, and checks each zip itself.
+    It 'gives the error to its caller and names no zip' {
         $Run = Invoke-StandInRun -Service $script:BreakerServices -RunAllSubs
         $Run.Zip.Count | Should -Be 0
         $Run.Console | Should -Not -Match 'Reporting Data File: '
-        $Run.LastLine | Should -Match 'No report was written: .*ResourcesReport_.*\.zip was not created'
-        $Run.State.ExitCode | Should -Be 0
-        $Run.ProcessExit | Should -Be 0
+        $Run.State.Stop | Should -Match '^Stopping: \d+ collectors failed in a row'
     }
 }
 

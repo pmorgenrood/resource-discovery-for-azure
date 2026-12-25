@@ -2712,6 +2712,49 @@ function Get-ConsumptionMissingEntries
     @(Get-ConsumptionIncompleteEntries -Entries $Missing)
 }
 
+# Throws when the usage file $Path, to which a run wrote $Rows rows, cannot be read back at
+# its end: it was deleted, emptied, hidden or closed to the run. The report would then have
+# the header alone in place of its bill, and nothing would say so. The run reads the file
+# without -Force, so a hidden one is lost to it, and it counts as lost here too.
+function Assert-RdaUsageFile
+{
+    param([Parameter(Mandatory = $true)][string]$Path, [int]$Rows)
+    $Lost = if (-not (Test-Path -LiteralPath $Path)) { 'the file is not there' }
+    else
+    {
+        try
+        {
+            if ((Get-Item -LiteralPath $Path -ErrorAction Stop).Length -eq 0) { 'the file is empty' }
+            else { [System.IO.File]::OpenRead($Path).Dispose() }
+        }
+        catch { $_.Exception.GetBaseException().Message }
+    }
+    if ($Lost) { throw ('The usage file {0} cannot be read back, so the {1} usage row(s) this run wrote would be missing from the report: {2}' -f $Path, $Rows, $Lost) }
+}
+
+# The failure entries of the subscriptions of a direct run that the consumption
+# phase did not come to the end of: not in $Ended (their ids) and with no entry in
+# $Entries yet. $StopError is the error that ended the phase, when one did. None
+# when the phase was skipped for the sign-in (the '(auth)' entry stands for each).
+function Get-ConsumptionNotEndedEntries
+{
+    param([object[]]$Subscriptions, [string[]]$Ended, [object[]]$Entries, $StopError, [string]$ReportFolder)
+    $Known = @(@($Ended) + @(@($Entries) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.Id }))
+    if ($Known -contains '(auth)') { return }
+    $Reason = if ($null -ne $StopError) { (Hide-RdaProxySignIn -Text $StopError.Exception.Message) -replace '\s*[\r\n]+\s*', ' ' } else { 'the consumption phase ended before it' }
+    foreach ($Sub in @(@($Subscriptions) | Where-Object { $null -ne $_ -and $Known -notcontains [string]$_.Id }))
+    {
+        [pscustomobject]@{
+            Name         = [string]$Sub.Name
+            Id           = [string]$Sub.Id
+            Message      = ("{0} (the consumption phase stopped before its end; this subscription's consumption is INCOMPLETE)" -f $Reason)
+            Facts        = $(if ($null -ne $StopError) { Get-RdaErrorFacts $StopError } else { '' })
+            Complete     = $false
+            ReportFolder = $ReportFolder
+        }
+    }
+}
+
 # The last lines of a run in which the billing download of one or more
 # subscriptions failed or stopped part-way: each subscription, then $Advice
 # (the command that collects them again). Shared by Run-AllSubscriptions.ps1

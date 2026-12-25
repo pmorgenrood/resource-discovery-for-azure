@@ -277,7 +277,7 @@ function Test-SubscriptionRoleAccessAll { }
                 '$SkipMetrics = [switch]$true'
                 '$SkipConsumption = [switch]$true'
                 '$Obfuscate = [switch]$false'
-                '$RunAllSubs = [switch]$false'
+                ('$RunAllSubs = [switch]${0}' -f (-not $Direct.IsPresent))
                 $script:RunStubs
                 $script:VariablesText
                 $script:InitializeInventoryProcessingText
@@ -301,6 +301,10 @@ function Test-SubscriptionRoleAccessAll { }
             '    $global:LASTEXITCODE = 0'
             '    $Escaped = $null'
             '    $Output = $null'
+            # Under -RunAllSubs the error log lies beside the run folder, one name for these runs.
+            $(if ($Direct) { '    $ErrorLog = Join-Path (Split-Path -Parent $RunFile) ''ErrorLog_ResourcesReport_test.log''' }
+                else { '    $ErrorLog = Join-Path (Split-Path -Parent (Split-Path -Parent $RunFile)) ''ErrorLog_ResourcesReport_test_test.log''' })
+            '    if (Test-Path -LiteralPath $ErrorLog) { Remove-Item -LiteralPath $ErrorLog }'
             $(if ($Direct)
                 {
                     '    $Output = & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $RunFile *>&1 | Out-String'
@@ -322,7 +326,7 @@ function Test-SubscriptionRoleAccessAll { }
             '        Inventory            = if (Test-Path -LiteralPath $Inventory) { Get-Content -LiteralPath $Inventory -Raw | ConvertFrom-Json } else { $null }'
             '        ReportState          = if (Test-Path -LiteralPath $ReportState) { Get-Content -LiteralPath $ReportState -Raw | ConvertFrom-Json } else { $null }'
             '        Output               = $Output'
-            '        ErrorLog             = if (Test-Path -LiteralPath (Join-Path $RunDir ''ErrorLog_ResourcesReport_test.log'')) { Get-Content -LiteralPath (Join-Path $RunDir ''ErrorLog_ResourcesReport_test.log'') -Raw } else { $null }'
+            '        ErrorLog             = if (Test-Path -LiteralPath $ErrorLog) { Get-Content -LiteralPath $ErrorLog -Raw } else { $null }'
             '        Files                = @(Get-ChildItem -LiteralPath $RunDir -Force | ForEach-Object { $_.Name } | Sort-Object)'
             '    }'
             '}'

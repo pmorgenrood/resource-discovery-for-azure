@@ -2492,3 +2492,18 @@ function Export-MarketplaceConsumption
 
     return $Rows.Count
 }
+
+# The error of a step of ResourceInventory.ps1, printed and logged as $Message ({0} is the
+# error) so that the run goes on to its own end. With -PassOn (a run under -RunAllSubs) it
+# goes to the caller instead: Run-AllSubscriptions.ps1 names the subscription as failed.
+function Write-RdaStepError
+{
+    param(
+        [Parameter(Mandatory = $true)][System.Management.Automation.ErrorRecord]$ErrorRecord,
+        [Parameter(Mandatory = $true)][string]$Message,
+        [string]$Severity = 'Error',
+        [switch]$PassOn
+    )
+    if ($PassOn) { throw $ErrorRecord }
+    Write-Log -Message ($Message -f ([string]$ErrorRecord.Exception.Message -replace '\s*[\r\n]+\s*', ' ')) -Severity $Severity
+}

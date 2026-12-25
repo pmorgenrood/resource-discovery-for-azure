@@ -77,6 +77,11 @@ if ($PSVersionTable.PSVersion.Major -lt 7 -or ($PSVersionTable.PSVersion.Major -
     exit 1
 }
 
+# A caller's session can have strict mode on, where reading a value that is not set is an
+# error. Such an error would end this run (the trap further down), so it is off in here;
+# the caller keeps its own setting.
+Set-StrictMode -Off
+
 $FunctionsFile = Join-Path $PSScriptRoot 'Functions/ResourceInventory.Functions.ps1'
 if (-not (Test-Path -LiteralPath $FunctionsFile -PathType Leaf))
 {
@@ -966,9 +971,9 @@ Function RunInventorySetup()
             Write-Log -Message ('  Install-Module -Name {0} -Repository PSGallery -Force -AllowClobber -SkipPublisherCheck' -f ($RequiredAzSubModules -join ',')) -Severity 'Error'
             Write-Log -Message ('Or install the full rollup (larger, slower first import): Install-Module -Name Az -Repository PSGallery -Force -AllowClobber -SkipPublisherCheck') -Severity 'Error'
             Write-Log -Message ('Or in Cloud Shell, the Az module is already preinstalled - if it is missing your shell environment is broken.') -Severity 'Error'
-            # exit, not throw: the production 'SilentlyContinue' preference
-            # suppresses a bare throw and the run would go on to sign in and
-            # collect without the modules its collectors need.
+            # exit, not throw: the lines above name what is missing and how to
+            # get it. A throw would add the line of an unexpected error and end
+            # a direct run with exit 2.
             exit 1
         }
 
@@ -1620,11 +1625,11 @@ Function RunInventorySetup()
 
     # Every resource discovery query goes through here. Invoke-AzGraphQuerySafe
     # throws when a Resource Graph call still fails after its retries or returns
-    # output that cannot be parsed. Unless -Debug is passed this script runs with
-    # ErrorActionPreference SilentlyContinue, and under that preference a throw
-    # that nothing catches does not stop the run: a direct run would leave the
-    # page out of the inventory with no error, or retry a lasting failure without
-    # end. A direct run stops here with exit 1 before any report is written.
+    # output that cannot be parsed. A direct run stops here with exit 1 before any
+    # report is written, so a page that was not read is never left out of the
+    # inventory without a word. The line printed here says which subscriptions the
+    # stop holds for and what to do; the throw alone would end the run too, but
+    # with exit 2 and the line of an unexpected error.
     # Under -RunAllSubs the error is passed on, so Run-AllSubscriptions.ps1
     # records the subscription as failed with this reason and -ResumeFailedOnly
     # retries it; the other subscriptions carry on.
@@ -2600,10 +2605,10 @@ function ExecuteInventoryProcessing()
             $Modules = @($Modules | Where-Object { $ServicePick.Selected -contains $_.BaseName })
 
             # Every name must be a collector: a direct run's pre-flight and the wrapper stop on any other name
-            # before they sign in, so this is the last guard (a -RunAllSubs run started by hand). A throw here
-            # would not stop the run under the default SilentlyContinue preference (the run would go on and end
-            # with exit 0 and no report), so it exits 1 before any collector runs; the wrapper reads a non-zero
-            # exit as a failed subscription.
+            # before they sign in, so this is the last guard (a -RunAllSubs run started by hand). It names the
+            # collectors there are and exits 1 before any collector runs, where a throw would end the run with
+            # the line of an unexpected error. The wrapper reads a non-zero exit as a failed subscription.
+            # (Under -RunAllSubs the trap of this script takes no error: it goes on to the caller.)
             $UnmatchedServices = @($ServicePick.Unmatched)
             if (@($Modules).Count -eq 0 -or @($UnmatchedServices).Count -gt 0)
             {
@@ -2757,9 +2762,9 @@ function ExecuteInventoryProcessing()
         $Global:SmaResources.Version = $Global:Version
 
         # Write-InventoryJson removes its temporary file and throws when the write fails (out of
-        # memory on a large estate, a full disk, a value ConvertTo-Json rejects). The script runs
-        # with ErrorActionPreference 'silentlycontinue', and on a direct run no caller catches
-        # the throw, so nothing would show it: log the real cause here first, then throw it on.
+        # memory on a large estate, a full disk, a value ConvertTo-Json rejects). The real cause
+        # is logged here first, then thrown on: a direct run takes it at the end of the collection
+        # and makes no report, and under -RunAllSubs the caller names the subscription as failed.
         # Fail-safe rule for the files a stopped or failed write leaves: this run names them itself,
         # with Write-Log, and reads nothing from a PowerShell stream for that (a profile, a default
         # parameter value, -WarningAction or -InformationAction can silence any stream). Before the
@@ -3527,6 +3532,7 @@ function ExecuteInventoryProcessing()
                     ReportFolder     = $ConsumptionReportFolder
                 }
             }
+            $script:ConsumptionEnded = @($script:ConsumptionEnded) + [string]$sub.Id
         }
 
         $DebugPreference = "Continue"
@@ -3584,7 +3590,31 @@ function ExecuteInventoryProcessing()
     if (!$SkipConsumption.IsPresent)
     {
         $ConsumptionPhaseTimer = [System.Diagnostics.Stopwatch]::StartNew()
-        GetResorceConsumption
+        # Each subscription the phase came to the end of (GetResorceConsumption).
+        $script:ConsumptionEnded = @()
+        $ConsumptionStop = $null
+        $RowsBefore = [int]$Global:ConsumptionRecordCount
+        try
+        {
+            GetResorceConsumption
+            $script:UsageRowsWritten = [int]$Global:ConsumptionRecordCount - $RowsBefore
+        }
+        catch
+        {
+            # Run-AllSubscriptions.ps1 takes it and collects the subscription again.
+            if ($RunAllSubs.IsPresent) { throw }
+            $ConsumptionStop = $_
+        }
+        if (-not $RunAllSubs.IsPresent)
+        {
+            # Read after the phase, whatever ended it: a subscription it did not come to
+            # the end of is incomplete, as after a failed download.
+            foreach ($NotEnded in @(Get-ConsumptionNotEndedEntries -Subscriptions @($Global:Subscriptions | Where-Object { [string]::IsNullOrEmpty($SubscriptionID) -or $_.Id -eq $SubscriptionID }) -Ended $script:ConsumptionEnded -Entries $Global:ConsumptionFailedSubs -StopError $ConsumptionStop -ReportFolder (Get-ReportFolderName)))
+            {
+                Write-Log -Message ("Consumption query failed for {0}: {1}" -f $NotEnded.Name, $NotEnded.Message) -Severity 'Error'
+                $Global:ConsumptionFailedSubs = @($Global:ConsumptionFailedSubs) + $NotEnded
+            }
+        }
         $ConsumptionPhaseTimer.Stop()
         $script:PhaseTimings['Consumption / cost collection (billing)'] = $ConsumptionPhaseTimer.Elapsed
     }
@@ -3602,7 +3632,7 @@ function FinalizeOutputs
             # Summary.ps1 would only fail with 'Inventory JSON not found'; say why there is no report.
             Write-Log -Message ("No HTML report: the inventory {0} was not written. See the error above." -f $Global:JsonFile) -Severity 'Error'
             throw ("No HTML report: the inventory {0} was not written." -f $Global:JsonFile)
-            # Under 'silentlycontinue' with no caller catching it (a direct run), the throw does not stop here.
+            # The caller of FinalizeOutputs takes the throw. Where nothing takes it, the step still stops here.
             return
         }
 
@@ -3659,6 +3689,41 @@ function FinalizeOutputs
     ProcessSummary
 }
 
+# An error that nothing else takes must not end a direct run as a success. Under
+# 'silentlycontinue' such an error (a command that is not there, a throw) skips
+# its own line and the run goes on with no word, so it is taken here, wherever in
+# this script or in a function it calls it comes up: it is printed and logged, and
+# the run ends with exit 2, or with 3 or 5 when the lines on missing data are
+# printed already. Under -RunAllSubs it goes on to the caller, as without this
+# trap: Run-AllSubscriptions.ps1 names the subscription as failed and keeps it on
+# its retry list.
+# https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_trap
+trap
+{
+    if ($RunAllSubs.IsPresent) { break }
+    # The first line of the stack names the function's own line, also for a command that is not there.
+    $StopAt = if ([string]$_.ScriptStackTrace -match '\A.*?([^\\/\r\n]+): line (\d+)\r?(\n|\z)') { ' at line {0} of {1}' -f $Matches[2], $Matches[1] } else { '' }
+    $StopText = 'The run stopped on an error{0}: {1}' -f $StopAt, ([string]$_.Exception.Message -replace '\s*[\r\n]+\s*', ' ')
+    # The functions files did not load whole, so nothing of theirs is used.
+    if (-not (Get-Command -Name 'Exit-RdaProcess' -ErrorAction Ignore))
+    {
+        Write-Host ("ERROR: {0}. No report was written. Download the tool again, then re-run." -f $StopText.TrimEnd('.')) -ForegroundColor Red
+        exit 2
+    }
+    Write-Log -Message $StopText -Severity 'Error'
+    if ($ZipWritten -and (Test-Path -LiteralPath $Global:ZipOutputFile))
+    {
+        Write-Log -Message ("The report {0} was written, but the run stopped before its end. Run the same command again." -f $Global:ZipOutputFile) -Severity 'Error'
+        $StopCode = if (-not $DataIncomplete) { 2 } elseif ($CollectorFailureCount -gt 0) { 5 } else { 3 }
+    }
+    else
+    {
+        Write-Log -Message 'No report was written: the run stopped before its end. See the error above, fix the cause and re-run.' -Severity 'Error'
+        $StopCode = 2
+    }
+    Exit-RdaProcess -Code $StopCode -OwnsProcess ([bool]$DirectRunOwnsProcess)
+}
+
 # The VM size lookup's sizes, holds and wait budget (Get-RdaVmSizeSkus) belong to
 # this run of the script, in every mode: under -RunAllSubs the wrapper or a stream
 # runs it once per subscription, so the lists and flags of the subscription before
@@ -3668,6 +3733,8 @@ $Global:RdaVmSizeSkuCache = @{}
 # (GetResorceConsumption), in every mode: the wrapper or a stream reads it after each
 # subscription (Test-MarketplaceNotOffered), a direct run prints it at its end.
 $Global:MarketplaceNotOfferedSubs = @()
+# The usage rows this call wrote, for the look at the usage file before the zip.
+$script:UsageRowsWritten = 0
 
 if (-not $RunAllSubs.IsPresent)
 {
@@ -3794,8 +3861,8 @@ if (-not $RunAllSubs.IsPresent)
             $FreeMB = [math]::Round($Drive.Free / 1MB, 0)
             if ($FreeMB -lt 100)
             {
-                # exit, not throw: the production 'SilentlyContinue' preference
-                # suppresses a bare throw, and the run would go on.
+                # exit, not throw: the catch below takes a throw as free space that
+                # could not be read. It only warns, and the run would go on.
                 Write-Host ("ERROR: Pre-flight: free disk space at {0} is {1} MB; the script needs at least 100 MB to start. Free space and re-run." -f $PreFlightInventoryRoot, $FreeMB) -ForegroundColor Red
                 exit 1
             }
@@ -3831,8 +3898,8 @@ if (-not $RunAllSubs.IsPresent)
         $ProbeError = $_.Exception.Message
         try { if (Test-Path -LiteralPath $ProbePath) { Remove-Item -LiteralPath $ProbePath -Force -ErrorAction SilentlyContinue } }
         catch { Write-Verbose ("Probe cleanup failed at {0}: {1}" -f $ProbePath, $_.Exception.Message) }
-        # A top-level throw does not stop the run under the default SilentlyContinue
-        # preference, so stop here the way the -Service and -ObfuscationDictionary checks do.
+        # Stop here with exit 1, the way the -Service and -ObfuscationDictionary checks do:
+        # a throw would end the run with exit 2 and the line of an unexpected error.
         Write-Host ("ERROR: Pre-flight: cannot write to {0}: {1}. This usually means readonly directory, denied permissions, antivirus or DLP product blocking writes, or a stale handle. Verify the directory is writable and re-run." -f $PreFlightInventoryRoot, $ProbeError) -ForegroundColor Red
         exit 1
     }
@@ -3870,18 +3937,23 @@ $Global:Runtime = Measure-Command -Expression {
     RunInventorySetup
 
     $Global:PowerShellTranscriptFile = ($Global:DefaultPath + "Transcript_Log_" + $Global:ReportName + "_" + $Global:CurrentDateTime + ".txt")
-    Start-Transcript -LiteralPath $Global:PowerShellTranscriptFile -UseMinimalHeader
+    # The transcript is a local log: a direct run goes on without one.
+    try { Start-Transcript -LiteralPath $Global:PowerShellTranscriptFile -UseMinimalHeader }
+    catch { Write-RdaStepError -ErrorRecord $_ -Message 'No transcript of this run: {0}' -Severity 'Warning' -PassOn:$RunAllSubs }
 }
 
 # Reset, so a run whose processing step stops does not show the time of an earlier run in
 # the same session.
 $Global:ReportingRunTime = $null
+$ProcessingEnded = $false
 try
 {
     $Global:ReportingRunTime = Measure-Command -Expression {
         ExecuteInventoryProcessing
     }
+    $ProcessingEnded = $true
 }
+catch { Write-RdaStepError -ErrorRecord $_ -Message 'The collection stopped before its end, so this run makes no report: {0}' -PassOn:$RunAllSubs }
 finally
 {
     try { Stop-Transcript }
@@ -3891,7 +3963,18 @@ finally
     $null = Hide-RdaProxySignInInFile -Path $Global:PowerShellTranscriptFile
 }
 
-FinalizeOutputs
+# No HTML report from an inventory whose run stopped after it was written.
+if ($ProcessingEnded -or -not (Test-Path -LiteralPath $Global:JsonFile))
+{
+    $Global:HtmlReportFailed = $false
+    try { FinalizeOutputs }
+    catch
+    {
+        # A missing inventory and a failed Summary.ps1 are named by FinalizeOutputs itself.
+        if ($RunAllSubs.IsPresent -or (-not $Global:HtmlReportFailed -and (Test-Path -LiteralPath $Global:JsonFile))) { Write-RdaStepError -ErrorRecord $_ -Message 'HTML report generation FAILED: {0}' -PassOn:$RunAllSubs }
+        $Global:HtmlReportFailed = $true
+    }
+}
 
 # Without the inventory or a finished HTML report there is no report to compress (the zip
 # step below then says so), so the run does not announce it.
@@ -3955,6 +4038,9 @@ if ($ConsumptionCreated)
         $ConsumptionEmpty = $true
     }
 }
+
+# Usage rows this call wrote and cannot read back are not a run without usage.
+if ($script:UsageRowsWritten -gt 0) { Assert-RdaUsageFile -Path $Global:ConsumptionFileCsv -Rows $script:UsageRowsWritten }
 
 if ($SkipConsumption.IsPresent -or !$ConsumptionCreated -or $ConsumptionEmpty)
 {
@@ -4062,8 +4148,8 @@ if (-not $RunAllSubs.IsPresent -and -not $ZipWritten)
     Exit-RdaProcess -Code 2 -OwnsProcess ([bool]$DirectRunOwnsProcess)
 }
 
-# A run can reach this line with no zip: when a step above failed, its throw does not stop
-# the script under 'silentlycontinue'. So name the zip only when this run wrote it.
+# Under -RunAllSubs a run can reach this line with no zip: a zip step that failed printed
+# its error above and the run went on. So name the zip only when this run wrote it.
 # The exit code stays as it is: the wrapper checks the zip itself.
 if ($ZipWritten)
 {

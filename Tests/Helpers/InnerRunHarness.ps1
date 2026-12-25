@@ -19,6 +19,8 @@
 #   -Obfuscate       pass -Obfuscate.
 #   -NoResources     the subscriptions hold no resources and have no usage.
 #   -DebugOutput     pass -Debug.
+#   -SkipMetrics     pass -SkipMetrics.
+#   -SkipConsumption pass -SkipConsumption.
 #   -UseBatchMetrics pass -UseBatchMetrics. The disk is then attached (so it has
 #                    metrics), Microsoft.Insights reads NotRegistered at the
 #                    preflight and Registered after it (registered meanwhile),
@@ -54,6 +56,8 @@ param(
     [switch]$Obfuscate,
     [switch]$NoResources,
     [switch]$DebugOutput,
+    [switch]$SkipMetrics,
+    [switch]$SkipConsumption,
     [switch]$UseBatchMetrics,
     [string]$BatchSwitchName = 'UseBatchMetrics',
     [string]$CloudName = 'AzureCloud',
@@ -192,6 +196,8 @@ if ($Out) { $Params.OutputDirectory = $Out }
 if ($ResourceGroup) { $Params.ResourceGroup = $ResourceGroup }
 if ($Obfuscate) { $Params.Obfuscate = $true }
 if ($DebugOutput) { $Params.Debug = $true }
+if ($SkipMetrics) { $Params.SkipMetrics = $true }
+if ($SkipConsumption) { $Params.SkipConsumption = $true }
 if ($UseBatchMetrics) { $Params[$BatchSwitchName] = $true }
 if ($RunAllSubs)
 {
