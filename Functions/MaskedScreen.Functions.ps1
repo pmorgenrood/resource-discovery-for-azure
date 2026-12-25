@@ -386,7 +386,8 @@ namespace RdaMaskedScreen
         // The names file: one row for each token, on disk before the line that shows the token.
         private string namesPath;
         private long namesRead;
-        private readonly List<string> waiting = new List<string>();
+        // The rows no file holds yet, each with its key in 'written'.
+        private readonly List<KeyValuePair<string, string>> waiting = new List<KeyValuePair<string, string>>();
         private readonly HashSet<string> written = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         private readonly List<StreamWriter> transcripts = new List<StreamWriter>();
@@ -441,6 +442,9 @@ namespace RdaMaskedScreen
         }
 
         public string NamesPath { get { return namesPath; } }
+
+        // Why the names file could not be written at the last try, in the words of the system. Null when it could.
+        public string NamesProblem { get; private set; }
 
         // Whether a token was given that no names file holds yet.
         public bool RowsWaiting { get { lock (gate) { return waiting.Count > 0; } } }
@@ -570,13 +574,40 @@ namespace RdaMaskedScreen
         // ---- The names file -------------------------------------------------------
 
         // Use this file from now on: its rows are read, so a run that goes on after a stop, and
-        // each stream, keeps the tokens; the rows made so far are written to it.
+        // each stream, keeps the tokens; the rows made so far are written to it. A file that
+        // cannot be written (read-only, or open in another program) is still read.
         public void OpenNames(string path)
         {
             lock (gate)
             {
                 namesPath = path;
                 namesRead = 0;
+                NamesProblem = null;
+                Save();
+                if (NamesProblem == null) { return; }
+                try { using (FileStream file = new FileStream(namesPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) { ReadRows(file); } }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+
+        // The rows that still wait, once more: for the end of a run and of a stream.
+        public void SaveNames()
+        {
+            lock (gate)
+            {
+                if (waiting.Count == 0) { return; }
+                NamesProblem = null;
+                Save();
+            }
+        }
+
+        // A write can fail with more than an IOException: over the file size limit of the
+        // process .NET gives an ArgumentOutOfRangeException. The rows wait then too.
+        private void Save()
+        {
+            try
+            {
                 using (FileStream file = OpenNamesFile())
                 {
                     if (file == null) { return; }
@@ -584,20 +615,29 @@ namespace RdaMaskedScreen
                     WriteRows(file);
                 }
             }
+            catch (Exception problem) { NamesProblem = problem.Message; }
         }
 
         private FileStream OpenNamesFile()
         {
             if (namesPath == null) { return null; }
-            // Another stream may hold the file for the moment it takes to write a row.
-            for (int tries = 0; tries < 200; tries++)
+            // Another stream may hold the file for the moment it takes to read it and write a row.
+            // After a second in vain the next tries are short: each new token comes here.
+            for (int left = NamesProblem == null ? 200 : 4; ; left--)
             {
-                try { return new FileStream(namesPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None); }
-                catch (FileNotFoundException) { return null; }
-                catch (IOException) { System.Threading.Thread.Sleep(5); }
-                catch (UnauthorizedAccessException) { return null; }
+                string problem;
+                try
+                {
+                    FileStream file = new FileStream(namesPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                    NamesProblem = null;
+                    return file;
+                }
+                catch (FileNotFoundException error) { problem = error.Message; left = 0; }
+                catch (UnauthorizedAccessException error) { problem = error.Message; left = 0; }
+                catch (IOException error) { problem = error.Message; }
+                if (left <= 1) { NamesProblem = problem; return null; }
+                System.Threading.Thread.Sleep(5);
             }
-            return null;
         }
 
         private void ReadRows(FileStream file)
@@ -614,12 +654,15 @@ namespace RdaMaskedScreen
             }
             // Only whole rows: a run that was killed can leave part of one.
             int end = Array.LastIndexOf(bytes, (byte)'\n', have - 1) + 1;
+            HashSet<string> there = waiting.Count > 0 ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) : null;
             foreach (string line in Encoding.UTF8.GetString(bytes, 0, end).Split('\n'))
             {
                 List<string> cells = Cells(line.TrimEnd('\r'));
                 if (cells.Count != 4 || !Token.IsMatch(cells[0])) { continue; }
                 string token = cells[0], kind = cells[1], name = cells[2], id = cells[3];
-                written.Add(token + "|" + (id.Length > 0 ? id : name));
+                string key = token + "|" + (id.Length > 0 ? id : name);
+                written.Add(key);
+                if (there != null) { there.Add(key); }
                 stay.Add(IdPart(token));
                 if (kind == "Tenant" || kind == "Subscription")
                 {
@@ -635,6 +678,7 @@ namespace RdaMaskedScreen
                 else if (kind == "Resource" || kind == "Resource group") { Earlier(token, name, id); }
                 else { if (!others.ContainsKey(name)) { others[name] = token; } }
             }
+            if (there != null) { waiting.RemoveAll(delegate(KeyValuePair<string, string> row) { return there.Contains(row.Key); }); }
             namesRead += end;
         }
 
@@ -672,8 +716,9 @@ namespace RdaMaskedScreen
         private bool AddRow(string token, string kind, string name, string id)
         {
             if (kind == "Resource" || kind == "Resource group") { Earlier(token, name, id ?? ""); }
-            if (!written.Add(token + "|" + (string.IsNullOrEmpty(id) ? name : id))) { return false; }
-            waiting.Add(Cell(token) + "," + Cell(kind) + "," + Cell(name) + "," + Cell(id));
+            string key = token + "|" + (string.IsNullOrEmpty(id) ? name : id);
+            if (!written.Add(key)) { return false; }
+            waiting.Add(new KeyValuePair<string, string>(key, Cell(token) + "," + Cell(kind) + "," + Cell(name) + "," + Cell(id)));
             return true;
         }
 
@@ -682,7 +727,7 @@ namespace RdaMaskedScreen
             if (waiting.Count == 0) { return; }
             StringBuilder text = new StringBuilder();
             if (file.Length == 0) { text.Append("\"Token\",\"Kind\",\"Name\",\"Id\"\n"); }
-            foreach (string row in waiting) { text.Append(row).Append('\n'); }
+            foreach (KeyValuePair<string, string> row in waiting) { text.Append(row.Value).Append('\n'); }
             byte[] bytes = new UTF8Encoding(false).GetBytes(text.ToString());
             // Over the part of a row that a killed run left, if there is one.
             file.SetLength(namesRead);
@@ -695,17 +740,7 @@ namespace RdaMaskedScreen
 
         private void Row(string token, string kind, string name, string id)
         {
-            if (!AddRow(token, kind, name, id)) { return; }
-            try
-            {
-                using (FileStream file = OpenNamesFile())
-                {
-                    if (file == null) { return; }
-                    ReadRows(file);
-                    WriteRows(file);
-                }
-            }
-            catch (IOException) { }
+            if (AddRow(token, kind, name, id)) { Save(); }
         }
 
         private string Use(Known known)
@@ -764,7 +799,7 @@ namespace RdaMaskedScreen
                     if (file != null) { WriteRows(file); }
                 }
             }
-            catch (IOException) { if (!others.TryGetValue(value, out token)) { throw; } }
+            catch (Exception problem) { NamesProblem = problem.Message; if (!others.TryGetValue(value, out token)) { throw; } }
             return token;
         }
 
@@ -1450,7 +1485,7 @@ function Global:Get-RdaScreenLine
 }
 
 # Says how many lines the filter failed on, once for each, and once when real names
-# could not be saved: at the end of the run, before its transcript closes. Nothing
+# could not be saved, after a last try: at the end of the run, before its transcript closes. Nothing
 # when there are none. A stream says nothing: the run that started it counts them.
 function Global:Write-RdaMaskFaultCount
 {
@@ -1462,6 +1497,7 @@ function Global:Write-RdaMaskFaultCount
         $Screen.FailedTold = $Screen.Failed
         Write-Host ('WARNING: {0} line(s) of this run could not be masked and are left out of the screen and the logs.' -f $Count) -ForegroundColor Yellow
     }
+    $Screen.SaveNames()
     if ($Screen.Unsaved -and -not $Screen.UnsavedTold)
     {
         $Screen.UnsavedTold = $true
@@ -1470,12 +1506,13 @@ function Global:Write-RdaMaskFaultCount
 }
 
 # What a stream's summary says of its own masked screen, for the count above: how
-# many lines it left out, and whether real names could not be saved. $null in a run
-# without -Obfuscate.
+# many lines it left out, and whether real names could not be saved, after a last
+# try. $null in a run without -Obfuscate.
 function Get-RdaMaskTotal
 {
     $Screen = Get-RdaMaskedScreen
     if ($null -eq $Screen) { return }
+    $Screen.SaveNames()
     return [pscustomobject]@{ LeftOut = $Screen.Failed; Unsaved = $Screen.Unsaved }
 }
 
@@ -1762,8 +1799,9 @@ function Get-RdaSubscriptionTokenMap
 }
 
 # Opens this run's names file and says what the person must know: when it cannot
-# be made (the run goes on, and nothing leads back from its tokens), and when
-# other users of the machine may read it. Nothing in a run without -Obfuscate.
+# be made (the run goes on, and nothing leads back from its tokens), when the file
+# of a run that goes on cannot be written, and when other users of the machine may
+# read it. Nothing in a run without -Obfuscate.
 function Start-RdaPrivateName
 {
     param([Parameter(Mandatory = $true)][string]$InventoryRoot, [AllowNull()][AllowEmptyString()][string]$RunId)
@@ -1773,6 +1811,8 @@ function Start-RdaPrivateName
     {
         $Names = Open-RdaPrivateName -InventoryRoot $InventoryRoot -RunId $RunId
         Write-Host ('Real names of the tokens: {0} (stays on this machine; do not share it)' -f $Names.Path) -ForegroundColor DarkGray
+        $Problem = (Get-RdaMaskedScreen).NamesProblem
+        if ($Problem) { Write-Host ('WARNING: the file with the real names cannot be written: {0}. The run goes on and shows tokens. It tries again until its end: close the file in other programs, and make it writable, or the tokens that are new in this run lead back to no name.' -f $Problem.TrimEnd('.')) -ForegroundColor Yellow }
         if (-not $Names.OwnerOnly) { Write-Host ('WARNING: other users of this machine may be able to read {0}. It holds the real names of this run.' -f $Names.Path) -ForegroundColor Yellow }
     }
     catch { Write-Host ('WARNING: the file with the real names of this run could not be made in {0}: {1}. The run goes on, but its tokens lead back to no name.' -f $InventoryRoot, $_.Exception.Message) -ForegroundColor Yellow }
@@ -1902,6 +1942,28 @@ function Sync-RdaMaskedGroup
     }
 }
 
+# The rows of a names file, also while another program has it open. When it cannot be
+# read: none, and its name goes into $Unread.
+function Read-RdaPrivateNameRow
+{
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Generic.List[string]]$Unread)
+    try
+    {
+        $File = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+        try { [System.IO.StreamReader]::new($File).ReadToEnd() | ConvertFrom-Csv -ErrorAction Stop } finally { $File.Dispose() }
+    }
+    catch { $Unread.Add((Split-Path -Path $Path -Leaf)) }
+}
+
+# Why a typed token cannot be used that no names file of the folder holds.
+function Get-RdaUnknownTokenProblem
+{
+    param([Parameter(Mandatory = $true)][string]$InventoryRoot, [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Generic.List[string]]$Unread)
+    $Text = 'it is a token of a masked run, and no PrivateNames_*.csv file in {0} holds it' -f $InventoryRoot
+    if ($Unread.Count -gt 0) { $Text += ' ({0} could not be read)' -f ($Unread -join ', ') }
+    return $Text
+}
+
 # The real name of a resource group a person typed as a token of a masked run: the
 # answer of Resolve-RdaTypedToken. Only a text of the exact form of a token is
 # looked up, and the row of the subscription of the run ($SubscriptionID) comes
@@ -1913,14 +1975,15 @@ function Resolve-RdaTypedGroup
     $Typed = ([string]$Value).Trim()
     $Answer = [pscustomobject]@{ Value = $Value; Token = $null; Name = ''; Known = $false; IsToken = $false; Problem = $null }
     if ($Typed -notmatch '^(?:prod|nonprod|name)_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$') { return $Answer }
+    $Unread = [System.Collections.Generic.List[string]]::new()
     $Found = @(foreach ($File in @(Get-ChildItem -LiteralPath $InventoryRoot -Filter 'PrivateNames_*.csv' -File -ErrorAction SilentlyContinue | Sort-Object -Property LastWriteTimeUtc -Descending))
         {
-            $Rows = @(try { Import-Csv -LiteralPath $File.FullName -ErrorAction Stop } catch { $null = $_ })
+            $Rows = @(Read-RdaPrivateNameRow -Path $File.FullName -Unread $Unread)
             $Rows | Where-Object { $null -ne $_.PSObject.Properties['Token'] -and [string]$_.Token -eq $Typed -and [string]$_.Kind -in 'Resource group', 'Name' -and -not [string]::IsNullOrEmpty([string]$_.Name) }
         })
     $Own = @($Found | Where-Object { -not [string]::IsNullOrEmpty($SubscriptionID) -and ([string]$_.Id).StartsWith(('/subscriptions/{0}/' -f $SubscriptionID), [System.StringComparison]::OrdinalIgnoreCase) })
     $Row = @($Own + $Found)[0]
-    if ($null -eq $Row) { $Answer.Problem = ('it is a token of a masked run, and no PrivateNames_*.csv file in {0} holds it' -f $InventoryRoot); return $Answer }
+    if ($null -eq $Row) { $Answer.Problem = Get-RdaUnknownTokenProblem -InventoryRoot $InventoryRoot -Unread $Unread; return $Answer }
     # The rule of the -ResourceGroup parameter.
     if ([string]$Row.Name -notmatch '^[\p{L}\p{Nd}_.()-]{1,90}(?<!\.)\z') { $Answer.Problem = 'the name behind this token has signs that -ResourceGroup does not take'; return $Answer }
     $Answer.Value = [string]$Row.Name
@@ -1946,9 +2009,10 @@ function Resolve-RdaTypedToken
     $Typed = ([string]$Value).Trim()
     $Answer = [pscustomobject]@{ Value = $Value; Token = $null; Name = ''; Known = $false; IsToken = $false; Problem = $null }
     if ($Typed -notmatch ('^(?:[a-z]+_)*' + $Guid + '$')) { return $Answer }
+    $Unread = [System.Collections.Generic.List[string]]::new()
     foreach ($File in @(Get-ChildItem -LiteralPath $InventoryRoot -Filter 'PrivateNames_*.csv' -File -ErrorAction SilentlyContinue | Sort-Object -Property LastWriteTimeUtc -Descending))
     {
-        $Rows = @(try { Import-Csv -LiteralPath $File.FullName -ErrorAction Stop } catch { $null = $_ })
+        $Rows = @(Read-RdaPrivateNameRow -Path $File.FullName -Unread $Unread)
         foreach ($Row in $Rows)
         {
             if ($null -eq $Row.PSObject.Properties['Token'] -or $Kind -notcontains [string]$Row.Kind) { continue }
@@ -1963,7 +2027,7 @@ function Resolve-RdaTypedToken
         }
         if ($Answer.Known) { return $Answer }
     }
-    if ($Typed -match '_') { $Answer.Problem = ('it is a token of a masked run, and no PrivateNames_*.csv file in {0} holds it' -f $InventoryRoot) }
+    if ($Typed -match '_') { $Answer.Problem = Get-RdaUnknownTokenProblem -InventoryRoot $InventoryRoot -Unread $Unread }
     return $Answer
 }
 

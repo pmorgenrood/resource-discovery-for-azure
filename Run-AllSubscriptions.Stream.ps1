@@ -93,7 +93,12 @@ param (
     [string]   $TimeLimitEnd = '',
     # The parent's file of the real names behind the tokens of a -Obfuscate run:
     # this stream reads its tokens from it and adds its own.
-    [string]   $PrivateNamesPath = ''
+    [string]   $PrivateNamesPath = '',
+    # The tokens the parent of a -Obfuscate run gave the tenant and each of
+    # $SubscriptionIds (in that order), so this stream masks their names whether
+    # or not it can open that file.
+    [string]   $TenantToken = '',
+    [string[]] $SubscriptionTokens = @()
 )
 
 # A Ctrl+C in a terminal reaches every process started from it, this worker
@@ -161,12 +166,16 @@ if ($Obfuscate)
         Start-RdaMaskedScreen -ToolFolder $PSScriptRoot -KeepPath $InventoryRoot
         # The parent says once, for the whole run, what the streams could not mask or save.
         $script:RdaMaskedScreen.HandsOver = $true
-        if (-not [string]::IsNullOrEmpty($PrivateNamesPath)) { $script:RdaMaskedScreen.OpenNames($PrivateNamesPath) }
-        else
+        # First what the parent knows, then the file, which another program can hold.
+        if (-not [string]::IsNullOrEmpty($TenantToken)) { $script:RdaMaskedScreen.AddTenant($TenantID, $TenantToken) }
+        for ($I = 0; $I -lt $SubscriptionTokens.Count; $I++)
         {
-            Add-RdaMaskedTenant -TenantID $TenantID -InventoryRoot $InventoryRoot
-            Add-RdaMaskedSubscription -Subscriptions @(for ($I = 0; $I -lt $SubscriptionIds.Count; $I++) { [pscustomobject]@{ Id = $SubscriptionIds[$I]; Name = $SubscriptionNames[$I] } })
+            if (-not [string]::IsNullOrEmpty($SubscriptionTokens[$I])) { $script:RdaMaskedScreen.AddSubscription($SubscriptionIds[$I], $SubscriptionNames[$I], $SubscriptionTokens[$I]) }
         }
+        if (-not [string]::IsNullOrEmpty($PrivateNamesPath)) { $script:RdaMaskedScreen.OpenNames($PrivateNamesPath) }
+        # One that came without a token.
+        Add-RdaMaskedTenant -TenantID $TenantID -InventoryRoot $InventoryRoot
+        Add-RdaMaskedSubscription -Subscriptions @(for ($I = 0; $I -lt $SubscriptionIds.Count; $I++) { [pscustomobject]@{ Id = $SubscriptionIds[$I]; Name = $SubscriptionNames[$I] } })
     }
     catch
     {

@@ -434,7 +434,7 @@ Describe 'The -Service helpers' {
         $Names[-4..-1] | Should -Be @('RetryLimitReached', 'Service', 'ObfuscationDictionary', 'TimeLimitMinutes')
         $Worker = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:RepoRoot 'Run-AllSubscriptions.Stream.ps1'), [ref]$null, [ref]$null)
         $WNames = @($Worker.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
-        $WNames[-8..-1] | Should -Be @('MetricsBatchPerCallSubscriptionIds', 'Service', 'ObfuscationDictionary', 'ResumeScope', 'MetricsProgressFolder', 'TimeLimitMinutes', 'TimeLimitEnd', 'PrivateNamesPath')
+        $WNames[-10..-1] | Should -Be @('MetricsBatchPerCallSubscriptionIds', 'Service', 'ObfuscationDictionary', 'ResumeScope', 'MetricsProgressFolder', 'TimeLimitMinutes', 'TimeLimitEnd', 'PrivateNamesPath', 'TenantToken', 'SubscriptionTokens')
     }
 
     It 'the Windows PowerShell relaunch passes a list as one text split by commas' {

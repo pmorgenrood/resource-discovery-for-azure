@@ -3552,8 +3552,15 @@ else
                 if ($Resume) { $WorkerArgs.Resume = $true }
                 if ($ResumeFailedOnly) { $WorkerArgs.ResumeFailedOnly = $true }
                 if ($DeviceLogin) { $WorkerArgs.DeviceLogin = $true }
-                # A masked stream reads and adds to this run's names file, so every stream uses the same tokens.
-                if ($Obfuscate) { $WorkerArgs.Obfuscate = $true; $WorkerArgs.PrivateNamesPath = [string]$RdaMaskedScreen.NamesPath }
+                # A masked stream gets the tokens of its tenant and subscriptions, and reads and adds
+                # to this run's names file, so every stream uses the same tokens.
+                if ($Obfuscate)
+                {
+                    $WorkerArgs.Obfuscate = $true
+                    $WorkerArgs.PrivateNamesPath = [string]$RdaMaskedScreen.NamesPath
+                    $WorkerArgs.TenantToken = [string]$RdaMaskedScreen.TokenOf($TenantID)
+                    $WorkerArgs.SubscriptionTokens = [string[]]@($SliceIds | ForEach-Object { [string]$RdaMaskedScreen.TokenOf([string]$_) })
+                }
                 if ($SkipMetrics) { $WorkerArgs.SkipMetrics = $true }
                 if ($SkipConsumption) { $WorkerArgs.SkipConsumption = $true }
                 if ($IncludeNetworkResources) { $WorkerArgs.IncludeNetworkResources = $true }

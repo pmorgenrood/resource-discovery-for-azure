@@ -364,6 +364,89 @@ Describe 'The names file' {
         @(Write-RdaMaskFaultCount 6>&1 | ForEach-Object { [string]$_ }) | Should -Be @($Want)
     }
 
+    It 'writes at the end of a run and of a stream what it could not write while another program had it open' {
+        $Path = (Open-RdaPrivateName -InventoryRoot $script:Root -RunId $script:RunId).Path
+        foreach ($End in { @(Write-RdaMaskFaultCount 6>&1).Count }, { [int](Get-RdaMaskTotal).Unsaved })
+        {
+            $Mail = 'anna.{0}@contoso.example' -f [guid]::NewGuid().ToString('N')
+            $Held = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+            try
+            {
+                Protect-RdaText -Text "mail $Mail" | Should -Match ('^mail user_' + $script:Guid + '$')
+                $Global:RdaMaskedScreen.Unsaved | Should -BeTrue
+            }
+            finally { $Held.Dispose() }
+            & $End | Should -Be 0
+            @(Import-Csv -LiteralPath $Path | Where-Object Name -EQ $Mail).Count | Should -Be 1
+        }
+    }
+
+    It 'waits a second for a file in use once, not for each new token' {
+        $Path = (Open-RdaPrivateName -InventoryRoot $script:Root -RunId $script:RunId).Path
+        $Held = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        try
+        {
+            $Clock = [System.Diagnostics.Stopwatch]::StartNew()
+            foreach ($N in 1..30) { $null = Protect-RdaText -Text "mail user$N@contoso.example" }
+            $Clock.Elapsed.TotalSeconds | Should -BeLessThan 15
+        }
+        finally { $Held.Dispose() }
+        # Once it is free, the next new token takes the waiting ones along.
+        $null = Protect-RdaText -Text 'mail last@contoso.example'
+        @(Import-Csv -LiteralPath $Path | Where-Object Kind -EQ 'User').Count | Should -Be 31
+    }
+
+    It 'is read when it cannot be written: a run that goes on knows its names and says why it cannot save new ones (<Kind>)' -ForEach @(@{ Kind = 'read-only' }, @{ Kind = 'in use' }) {
+        if ($Kind -eq 'read-only' -and -not $IsWindows -and (& id -u) -eq '0') { Set-ItResult -Skipped -Because 'this user can write a read-only file'; return }
+        $Path = (Open-RdaPrivateName -InventoryRoot $script:Root -RunId $script:RunId).Path
+        $Line = Protect-RdaText -Text 'Contoso Retail (EU): vm-payroll-01 is busy'
+        $Global:RdaMaskedScreen = script:New-Screen -NoNames
+        $Held = $null
+        try
+        {
+            if ($Kind -eq 'in use') { $Held = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::Read) }
+            else { Set-ItemProperty -LiteralPath $Path -Name IsReadOnly -Value $true }
+            $Shown = @(Start-RdaPrivateName -InventoryRoot $script:Root -RunId $script:RunId 6>&1 | ForEach-Object { [string]$_ })
+            @($Shown | Where-Object { $_ -match '^WARNING: the file with the real names cannot be written: .+[^.]\. The run goes on and shows tokens\. It tries again until its end: close the file in other programs, and make it writable, or the tokens that are new in this run lead back to no name\.$' }).Count | Should -Be 1 -Because ($Shown -join "`n")
+            Protect-RdaText -Text 'Contoso Retail (EU): vm-payroll-01 is busy' | Should -BeExactly $Line
+            # A token a person types is found in it too.
+            (Resolve-RdaTypedToken -Value $script:RetailToken -InventoryRoot $script:Root).Value | Should -BeExactly $script:Retail
+        }
+        finally { if ($null -ne $Held) { $Held.Dispose() } else { Set-ItemProperty -LiteralPath $Path -Name IsReadOnly -Value $false } }
+    }
+
+    It 'keeps showing tokens when the file reaches the size limit of the process, and says why it cannot be written' -Skip:(-not $IsLinux -or -not (Get-Command -Name prlimit -CommandType Application -ErrorAction Ignore)) {
+        $Path = (Open-RdaPrivateName -InventoryRoot $script:Root -RunId $script:RunId).Path
+        $Script = Join-Path $script:Base 'size-limit.ps1'
+        Set-Content -LiteralPath $Script -Value @(
+            'param($Tool, $Path)'
+            '. (Join-Path $Tool "Functions/Common.Functions.ps1")'
+            '. (Join-Path $Tool "Functions/MaskedScreen.Functions.ps1")'
+            'Start-RdaMaskedScreen -ToolFolder $Tool -KeepPath (Split-Path -Path $Path)'
+            '$RdaMaskedScreen.OpenNames($Path)'
+            '$null = & prlimit --pid $PID ("--fsize={0}:" -f (Get-Item -LiteralPath $Path).Length)'
+            'foreach ($N in "anna", "bert") { "shown: " + $RdaMaskedScreen.Protect("mail $N.berg@contoso.example") }'
+            '"unsaved: {0}, problem told: {1}, left out: {2}" -f $RdaMaskedScreen.Unsaved, (-not [string]::IsNullOrEmpty($RdaMaskedScreen.NamesProblem)), $RdaMaskedScreen.Failed'
+            '$null = & prlimit --pid $PID "--fsize=unlimited:"'
+            '$RdaMaskedScreen.SaveNames()'
+            '"unsaved: {0}" -f $RdaMaskedScreen.Unsaved'
+        )
+        # A process over its file size limit is ended by a signal unless it ignores it.
+        $Out = @(& bash -c 'trap "" XFSZ; exec "$@"' run (Join-Path $PSHOME 'pwsh') -NoLogo -NoProfile -NonInteractive -File $Script $script:RepoRoot $Path 2>&1 | ForEach-Object { [string]$_ })
+        @($Out | Where-Object { $_ -match ('^shown: mail user_' + $script:Guid + '$') }).Count | Should -Be 2 -Because ($Out -join "`n")
+        $Out | Should -Contain 'unsaved: True, problem told: True, left out: 0'
+        $Out[-1] | Should -Be 'unsaved: False'
+        @(Import-Csv -LiteralPath $Path | Where-Object Kind -EQ 'User').Count | Should -Be 2
+    }
+
+    It 'gets no second row for what a run knew before it opened the file' {
+        $Path = (Open-RdaPrivateName -InventoryRoot $script:Root -RunId $script:RunId).Path
+        $Before = Get-Content -LiteralPath $Path -Raw
+        $Global:RdaMaskedScreen = script:New-Screen
+        $null = Open-RdaPrivateName -InventoryRoot $script:Root -RunId $script:RunId
+        Get-Content -LiteralPath $Path -Raw | Should -BeExactly $Before
+    }
+
     It 'takes the rights of others off a file that was made with them, before it writes a name' -Skip:$IsWindows {
         $Path = Join-Path $script:Root 'PrivateNames_3f9a1c2e.csv'
         New-Item -ItemType File -Path $Path | Out-Null
@@ -511,6 +594,14 @@ Describe 'A token a person types' {
         $Answer = Resolve-RdaTypedToken -Value $script:RetailToken -InventoryRoot $script:Root
         $Answer.Problem | Should -Match 'it is a token of a masked run, and no PrivateNames_\*\.csv file in .* holds it'
         $Answer.Known | Should -BeFalse
+    }
+
+    It 'names a file that could not be read when no other holds the token' -Skip:$IsWindows {
+        if ((& id -u) -eq '0') { Set-ItResult -Skipped -Because 'this user can read any file'; return }
+        chmod 000 $script:Names.Path
+        try { $Answer = Resolve-RdaTypedToken -Value $script:RetailToken -InventoryRoot $script:Root }
+        finally { chmod 600 $script:Names.Path }
+        $Answer.Problem | Should -Match ('holds it \({0} could not be read\)$' -f [regex]::Escape((Split-Path -Path $script:Names.Path -Leaf)))
     }
 
     It 'goes to Azure as typed when it is an id no file holds, and the refusal then names the token' {

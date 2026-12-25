@@ -7,7 +7,8 @@
 # end of the run, when the names of an earlier subscription's resources are no
 # longer in the list the run works with, in the retry list, and in a run that
 # goes on after a stop. What the run decides from such a text is the same as in a
-# run without -Obfuscate.
+# run without -Obfuscate. A run that goes on while its PrivateNames_*.csv file
+# cannot be written shows tokens all the same, in each of its streams.
 #
 # The seam: the whole tool, Run-AllSubscriptions.ps1 with the real
 # ResourceInventory.ps1, as its own pwsh process against stand-in Azure
@@ -156,6 +157,58 @@ Describe 'A text a -Obfuscate run keeps for later' -Skip:$IsWindows {
         $Line.Count | Should -Be 1 -Because $Older.Why
         $Line[0] | Should -Match 'last reason: the reason is in the logs of the run that failed\.'
         script:Get-RealText -Run $Older | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'A -Obfuscate run that goes on while its names file cannot be written' -Skip:$IsWindows {
+
+    BeforeAll { Add-Type -AssemblyName System.IO.Compression.FileSystem }
+
+    It 'shows tokens only, the same in each stream, and says why it cannot write it (<Kind>, <Streams> stream(s))' -ForEach @(
+        @{ Kind = 'read-only'; Streams = 1 }
+        @{ Kind = 'read-only'; Streams = 2 }
+        @{ Kind = 'open in another program'; Streams = 2 }
+        @{ Kind = 'locked by another program'; Streams = 2 }
+        @{ Kind = 'a folder in its place'; Streams = 2 }
+    ) {
+        if ($Kind -eq 'read-only' -and (& id -u) -eq '0') { Set-ItResult -Skipped -Because 'this user can write a read-only file'; return }
+        $Case = 'names-{0}-{1}' -f $Kind.Replace(' ', '-'), $Streams
+        # Killed in its first subscription, so the next run has all three to collect.
+        $First = script:Invoke-Case -Case $Case -KillOnceIds $script:Alder -Arguments @('-Obfuscate')
+        Get-ChildItem -LiteralPath $First.Root -Filter '.run-lock-*.json' -File -Force | Remove-Item -Force
+        $Path = @(Get-ChildItem -LiteralPath $First.Root -Filter 'PrivateNames_*.csv' -File)[0].FullName
+        $Before = Get-Content -LiteralPath $Path -Raw
+        $Held = $null
+        try
+        {
+            switch ($Kind)
+            {
+                'read-only' { chmod 400 $Path }
+                'open in another program' { $Held = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::Read) }
+                'locked by another program' { $Held = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None) }
+                default { Remove-Item -LiteralPath $Path; New-Item -ItemType Directory -Path $Path | Out-Null }
+            }
+            $Second = script:Invoke-Case -Case $Case -Streams $Streams -KillOnceIds $script:Alder -Arguments @('-Obfuscate', '-Resume')
+        }
+        finally { if ($null -ne $Held) { $Held.Dispose() } }
+        $Second.Ended | Should -BeTrue -Because $Second.Why
+        script:Get-RealText -Run $Second | Should -BeNullOrEmpty
+        # As a run whose file is well: every collector of the second subscription fails.
+        $Second.ExitCode | Should -Be 2 -Because $Second.Why
+        $Lines = [string[]]$Second.Text
+        if ($Kind -eq 'a folder in its place') { @($Lines | Where-Object { $_ -match '^WARNING: the file with the real names of this run could not be made in ' }).Count | Should -Be 1 -Because $Second.Why }
+        else
+        {
+            Get-Content -LiteralPath $Path -Raw | Should -BeExactly $Before
+            @($Lines | Where-Object { $_ -match '^WARNING: the file with the real names cannot be written: .*\. The run goes on and shows tokens\. It tries again until its end: ' }).Count | Should -Be 1 -Because $Second.Why
+            @($Lines | Where-Object { $_ -match '^WARNING: some tokens of this run lead back to no name: their real names could not be written to ' }).Count | Should -Be 1 -Because $Second.Why
+        }
+        # Each stream has the tokens of the run that started it: those of the file, when that could be read.
+        $Tokens = @($Lines | ForEach-Object { if ($_ -match '^\s+\[Pass\] ((?:prod|nonprod)_[0-9a-f-]{36}) ') { $Matches[1] } } | Sort-Object -Unique)
+        $Tokens.Count | Should -Be 3 -Because $Second.Why
+        if ($Kind -in 'read-only', 'open in another program') { $Tokens | Should -Be @($Before | ConvertFrom-Csv | Where-Object Kind -EQ 'Subscription' | ForEach-Object Token | Sort-Object) }
+        $Start = if ($Streams -gt 1) { '^\[stream-\d\] processing ' } else { '^Processing subscription: ' }
+        foreach ($Token in $Tokens) { @($Lines | Where-Object { $_ -match $Start -and $_.Contains($Token) }).Count | Should -Be 1 -Because $Second.Why }
     }
 }
 

@@ -323,6 +323,11 @@ Import-Csv -LiteralPath './InventoryReports/PrivateNames_<run key>.csv' |
   for example).
 - Each run has its own file. A run that continues an unfinished run adds to that
   run's file. The file stays after the run, like the dictionary, and is in no zip.
+- The file holds each name as it is. A spreadsheet program can take a name that
+  starts with `=`, `+`, `-` or `@` for a formula: import the columns as text.
+- Close the file before you continue a run with `-Resume`: a program that has it
+  open can keep the run from writing to it. The run says so at its start, still
+  shows tokens only, and tries again until its end.
 - `-SubscriptionID` and `-TenantID`, and `-ResourceGroup` and `-Appid` of
   `ResourceInventory.ps1`, take a token of a file in the inventory folder (your
   `-OutputDirectory`, when the run had one) as the real id or name. A run started
