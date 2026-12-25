@@ -408,7 +408,10 @@ function New-ServiceTable
     # deterministic: without a secondary key, equal-frequency columns fall back
     # to the enumeration order of an unordered hashtable, which varies run to
     # run and made columns (e.g. OSName) drift in and out of the 12-column cap.
-    $Remaining = $ColCounts.GetEnumerator() | Sort-Object -Property @{ Expression = 'Value'; Descending = $true }, @{ Expression = 'Key'; Descending = $false } | ForEach-Object { $_.Key }
+    # The names are ordered letter by letter, not by the language of the computer.
+    $Remaining = [string[]]@($ColCounts.Keys)
+    [array]::Sort($Remaining, [System.StringComparer]::OrdinalIgnoreCase)
+    $Remaining = @($Remaining | Sort-Object -Stable -Property @{ Expression = { $ColCounts[$_] }; Descending = $true })
     $Columns += $Remaining
 
     # Drop columns that hold only complex objects: their fields in one cell are
@@ -886,11 +889,11 @@ $PartialFailureList = @($CollectorFailureList | Where-Object { $null -ne $_.PSOb
 $CollectorFailureList = @($CollectorFailureList | Where-Object { -not ($null -ne $_.PSObject.Properties['Incomplete'] -and $_.Incomplete -eq $true) })
 if ($CollectorFailureList.Count -gt 0)
 {
-    $CollectorNames = @($CollectorFailureList | ForEach-Object { if ([string]::IsNullOrWhiteSpace([string]$_.Module)) { '(unnamed collector)' } else { [string]$_.Module } } | Sort-Object -Unique)
+    $CollectorNames = @([System.Collections.Generic.SortedSet[string]]::new([string[]]@($CollectorFailureList | ForEach-Object { if ([string]::IsNullOrWhiteSpace([string]$_.Module)) { '(unnamed collector)' } else { [string]$_.Module } }), [System.StringComparer]::OrdinalIgnoreCase))
     $CollectorNameList = (($CollectorNames | ForEach-Object { '<code>' + (ConvertTo-HtmlSafe $_) + '</code>' }) -join ', ')
     $CollectorBanner = ('<div class="coverage-banner"><span class="coverage-icon">&#9888;</span><div><b>Incomplete collection:</b> {0} resource type(s) could not be collected and are MISSING from this report - not empty because there are none, but because the collector errored: {1}. See the Diagnostics log in this bundle for the underlying error, then re-run.</div></div>' -f $CollectorNames.Count, $CollectorNameList)
 }
-$PartialNames = @($PartialFailureList | ForEach-Object { if ([string]::IsNullOrWhiteSpace([string]$_.Module)) { '(unnamed collector)' } else { [string]$_.Module } } | Sort-Object -Unique)
+$PartialNames = @([System.Collections.Generic.SortedSet[string]]::new([string[]]@($PartialFailureList | ForEach-Object { if ([string]::IsNullOrWhiteSpace([string]$_.Module)) { '(unnamed collector)' } else { [string]$_.Module } }), [System.StringComparer]::OrdinalIgnoreCase))
 if ($PartialNames.Count -gt 0)
 {
     $PartialNameList = (($PartialNames | ForEach-Object { '<code>' + (ConvertTo-HtmlSafe $_) + '</code>' }) -join ', ')

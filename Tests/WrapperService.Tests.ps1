@@ -556,6 +556,47 @@ Describe 'A run with -Service' -Skip:$IsWindows {
         Test-Path -LiteralPath $script:State | Should -BeFalse
     }
 
+    It 'does not take the state file of a run whose names are in another order: it collects every subscription, and the run after it finds its own file' {
+        # A version that sorted the names by the language of the computer could write such a file.
+        $Arguments = @('-Service', 'MySQLflexible,MySQL', '-SkipMetrics', '-SkipConsumption')
+        $OwnState = script:Get-ServiceState 'mysql,mysqlflexible'
+        $OtherState = script:Get-ServiceState 'mysqlflexible,mysql'
+        $AfterA = { (script:Test-Hanging 'B') -and ((script:Read-StateAt $OwnState).Completed -join ',') -eq $script:Subs['A'].Id }
+        script:Set-Scenario -Subs 'A', 'B', 'C' -Hang 'B'
+        $null = script:Invoke-Wrapper -Arguments $Arguments -EndWhen $AfterA
+        $Raw = Get-Content -LiteralPath $OwnState -Raw
+        $Raw.Contains('/service/mysql,mysqlflexible', [System.StringComparison]::Ordinal) | Should -BeTrue
+        Set-Content -LiteralPath $OtherState -Value $Raw.Replace('/service/mysql,mysqlflexible', '/service/mysqlflexible,mysql') -Encoding utf8 -NoNewline
+        Remove-Item -LiteralPath $OwnState -Force
+        Remove-Item -LiteralPath (Join-Path $script:CaseHome ('hang-' + $script:Subs['B'].Id)) -Force
+        $OtherHash = script:Get-FileHashOrNone $OtherState
+
+        script:Set-Scenario -Subs 'A', 'B', 'C'
+        script:Clear-Calls
+        $R = script:Invoke-Wrapper -Arguments $Arguments
+        $R.ExitCode | Should -Be 0
+        $R.Text | Should -Contain 'Starting a new run.'
+        script:Get-Collected $R | Should -Be (script:Get-Ids 'A', 'B', 'C')
+        script:Get-NewestBundleReportIds | Should -Be (script:Get-Ids 'A', 'B', 'C')
+        script:Read-StateAt $OwnState | Should -BeNullOrEmpty
+
+        # The next run is stopped too, and the one after it goes on from its own file.
+        script:Set-Scenario -Subs 'A', 'B', 'C' -Hang 'B'
+        $null = script:Invoke-Wrapper -Arguments $Arguments -EndWhen $AfterA
+        script:Set-Scenario -Subs 'A', 'B', 'C'
+        script:Clear-Calls
+        $R2 = script:Invoke-Wrapper -Arguments $Arguments
+        $R2.ExitCode | Should -Be 0
+        @($R2.Text | Where-Object { $_ -like 'Continuing the run started*' }) | Should -HaveCount 1
+        script:Get-Collected $R2 | Should -Be (script:Get-Ids 'B', 'C')
+        script:Read-StateAt $OwnState | Should -BeNullOrEmpty
+
+        # No run read or changed the other file, and no order of the names on the command line leads to it.
+        script:Get-FileHashOrNone $OtherState | Should -Be $OtherHash
+        . (Join-Path $script:RepoRoot 'Functions/RunAllSubscriptions.Functions.ps1')
+        foreach ($Order in 'MySQL,MySQLflexible', 'MySQLflexible,MySQL') { Get-ResumeStateScope -Tenant $script:Tenant -Service $Order | Should -BeExactly ($script:Tenant + '/service/mysql,mysqlflexible') }
+    }
+
     It 'an interrupted parallel -Service run names its stream state files with its own key, and continues with the same names' {
         script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -Hang 'C', 'D'
         $ServiceFilter = '.resume-state-{0}-stream-*.json' -f (script:Get-Key ('{0}/service/avd' -f $script:Tenant))

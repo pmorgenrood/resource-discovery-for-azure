@@ -4862,7 +4862,8 @@ function Get-ObfuscationDictionaryProblem
 function Get-ResumeStateScope
 {
     param([Parameter(Mandatory = $true)][string]$Tenant, [string]$SubscriptionID, [string[]]$Service = @())
-    $Names = @(@($Service) | ForEach-Object { ([string]$_).Split(',') } | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_.Length -gt 0 } | Sort-Object -Unique -Culture ([cultureinfo]::InvariantCulture))
+    # Ordered letter by letter, so a computer in another language finds the same files.
+    $Names = @([System.Collections.Generic.SortedSet[string]]::new([string[]]@(@($Service) | ForEach-Object { ([string]$_).Split(',') } | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_.Length -gt 0 }), [System.StringComparer]::Ordinal))
     if ([string]::IsNullOrWhiteSpace($SubscriptionID) -and $Names.Count -eq 0) { return $Tenant }
     $Key = $Tenant.Trim().ToLowerInvariant()
     if (-not [string]::IsNullOrWhiteSpace($SubscriptionID)) { $Key += '/subscriptions/' + $SubscriptionID.Trim().ToLowerInvariant() }

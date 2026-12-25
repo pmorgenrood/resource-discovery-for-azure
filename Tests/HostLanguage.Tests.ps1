@@ -30,7 +30,7 @@ BeforeAll {
     $script:Root = Split-Path -Path $PSScriptRoot -Parent
     $script:Child = Join-Path $TestDrive 'child.ps1'
     Set-Content -LiteralPath $script:Child -Encoding utf8 -Value @'
-param([string]$Culture, [string]$Root, [string]$Work)
+param([string]$Culture, [string]$Root, [string]$Work, [string]$Loop)
 [System.Globalization.CultureInfo]::CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo($Culture)
 [System.Globalization.CultureInfo]::CurrentUICulture = [System.Globalization.CultureInfo]::GetCultureInfo($Culture)
 $ErrorActionPreference = 'Stop'
@@ -74,7 +74,7 @@ $Give.PageDate = [regex]::Match($PageText, '<b>Generated:</b> ([^<]*)').Groups[1
 $Table = $PageText.Substring($PageText.IndexOf('id="svc-storageacc"', [System.StringComparison]::Ordinal))
 $Table = $Table.Substring(0, $Table.IndexOf('</table>', [System.StringComparison]::Ordinal))
 $Give.Columns = @([regex]::Matches($Table, '<th data-col="([^"]*)">') | ForEach-Object { $_.Groups[1].Value }) -join ','
-$Give.Failed = @([regex]::Matches($PageText, '<code>([^<]*)</code>') | ForEach-Object { $_.Groups[1].Value }) -join ','
+$Give.Failed = @([regex]::Matches($PageText, '<code>([^<-][^<]*)</code>') | ForEach-Object { $_.Groups[1].Value }) -join ','
 $Give.VmGap = $PageText.Contains('1 running VMs were discovered in the inventory', [System.StringComparison]::Ordinal)
 $Main = Join-Path $Work 'main.html'
 New-RdaAllSubHtmlSummary -RunOutputDirectory (Join-Path $Work 'run') -HtmlFile $Main *> $null
@@ -96,8 +96,33 @@ $A = '-NonInteractive'
 $null = $A
 $Give.NonInteractive = [bool](. ([scriptblock]::Create($Check.Clauses[0].Item1.Extent.Text)))
 
+# --- Order ---
+$Give.Scope = [string](Get-ResumeStateScope -Tenant 't' -Service @('MySQLflexible', 'MySQL', 'AAA', 'Zed', 'mysql'))
+# The names of all collectors, sorted by the language of the computer: the key of an unfinished
+# run of an older version on an English computer.
+$AllNames = @(Get-ChildItem -LiteralPath (Join-Path $Root 'Services') -Filter '*.ps1' -Recurse -File | ForEach-Object { $_.BaseName.ToLowerInvariant() })
+$Give.ScopeByLanguage = 't/service/' + (@($AllNames | Sort-Object -Unique) -join ',')
+$Give.ScopeOfAll = [string](Get-ResumeStateScope -Tenant 't' -Service $AllNames)
+$LoopScript = Join-Path $Loop 'order.ps1'
+Set-Content -LiteralPath $LoopScript -Encoding utf8 -Value @(
+    'function Write-Log { param($Message, $Severity, [switch]$NoConsole, [switch]$ToDebugLog) $null = $Message, $Severity, $NoConsole, $ToDebugLog }'
+    'function Write-RdaProgress { param($Activity, $CurrentItem, $Index, $Total, [switch]$BarOnly, [switch]$Completed) $null = $Activity, $CurrentItem, $Index, $Total, $BarOnly, $Completed }'
+    '$ErrorActionPreference = ''SilentlyContinue'''
+    '$Service = $null; $SubscriptionID = $null; $Subscriptions = @(); $Resources = @(); $Obfuscate = [switch]$false; $ResourceIdDictionary = $null'
+    (& $Function 'CreateResourceJobs')
+    'CreateResourceJobs *> $null'
+    '$Global:SmaResources.PSObject.Properties.Name'
+)
+$Give.Sections = @(& $LoopScript) -join ','
+# The files as Get-ChildItem lists them in this language, each with its folder.
+$Give.Listed = @(Get-ChildItem -LiteralPath (Join-Path $Loop 'Services') -Filter '*.ps1' -Recurse | ForEach-Object { '{0}/{1}' -f $_.Directory.Name, $_.BaseName })
 'RESULT:' + ($Give | ConvertTo-Json -Depth 5 -Compress)
 '@
+
+    # One copy of the collectors for all languages: a file system can list the folders of another copy in another order.
+    $script:Loop = Join-Path $TestDrive 'loop'
+    $null = New-Item -ItemType Directory -Path $script:Loop -Force
+    Copy-Item -LiteralPath (Join-Path $script:Root 'Services') -Destination (Join-Path $script:Loop 'Services') -Recurse
 
     $script:Ran = @{}
     # What the child gives back for one language. Each language runs once.
@@ -107,9 +132,9 @@ $Give.NonInteractive = [bool](. ([scriptblock]::Create($Check.Clauses[0].Item1.E
         if (-not $script:Ran.ContainsKey($Culture))
         {
             $Work = Join-Path $TestDrive ('w-' + $Culture)
-            $null = New-Item -ItemType Directory -Path (Join-Path $Work 'loop') -Force
+            $null = New-Item -ItemType Directory -Path $Work -Force
             $Before = [datetime]::UtcNow
-            $Out = @(& (Join-Path $PSHOME 'pwsh') -NoProfile -NonInteractive -File $script:Child -Culture $Culture -Root $script:Root -Work $Work 2>&1 | ForEach-Object { [string]$_ })
+            $Out = @(& (Join-Path $PSHOME 'pwsh') -NoProfile -NonInteractive -File $script:Child -Culture $Culture -Root $script:Root -Work $Work -Loop $script:Loop 2>&1 | ForEach-Object { [string]$_ })
             $Line = @($Out | Where-Object { $_.StartsWith('RESULT:', [System.StringComparison]::Ordinal) })
             if ($Line.Count -ne 1) { throw ('No result under {0}: {1}' -f $Culture, ($Out -join ' ')) }
             $script:Ran[$Culture] = [pscustomobject]@{ Value = ($Line[0].Substring(7) | ConvertFrom-Json); Before = $Before; After = [datetime]::UtcNow }
@@ -188,5 +213,56 @@ Describe 'Words in capital letters on a computer set to <Culture>' -ForEach $scr
 
     It 'counts a VM in the state VM RUNNING as running' {
         $script:Value.VmGap | Should -BeTrue
+    }
+}
+
+Describe 'Order on a computer set to <Culture>' -ForEach $script:Languages {
+    BeforeAll {
+        $script:Value = (Get-LanguageResult -Culture $Culture).Value
+    }
+
+    It 'orders the columns of a report table by name' {
+        $script:Value.Columns | Should -BeExactly 'Name,aaVersion,Identity,StorageProfile,SystemData,zone'
+    }
+
+    It 'orders the names of failed collectors' {
+        $script:Value.Failed | Should -BeExactly 'StorageAcc,SynapseWorkspace,Sile,Sykes'
+    }
+
+    It 'orders the sections of the inventory file as on an English computer' {
+        $Sections = @($script:Value.Sections.Split(','))
+        $Files = @(Get-ChildItem -LiteralPath (Join-Path $script:Root 'Services') -Filter '*.ps1' -Recurse -File)
+        $Sections.Count | Should -Be $Files.Count
+        [array]::IndexOf($Sections, 'MySQL') | Should -BeLessThan ([array]::IndexOf($Sections, 'MySQLflexible'))
+        $script:Value.Sections | Should -BeExactly (Get-LanguageResult -Culture 'en-US').Value.Sections
+    }
+
+    It 'keeps the folder order of Get-ChildItem and orders the files of each folder letter by letter' {
+        $Folders = [ordered]@{}
+        foreach ($Listed in $script:Value.Listed)
+        {
+            $Folder, $Name = $Listed.Split('/')
+            if (-not $Folders.Contains($Folder)) { $Folders[$Folder] = [System.Collections.Generic.List[string]]::new() }
+            $Folders[$Folder].Add($Name)
+        }
+        $Folders.Count | Should -BeGreaterThan 5
+        $Wanted = @(foreach ($Names in $Folders.Values)
+            {
+                $Names.Sort([System.StringComparer]::OrdinalIgnoreCase)
+                $Names
+            })
+        $script:Value.Sections | Should -BeExactly ($Wanted -join ',')
+    }
+
+    It 'gives a run with -Service the same resume key, so another computer can go on with it' {
+        $script:Value.Scope | Should -BeExactly 't/service/aaa,mysql,mysqlflexible,zed'
+        $script:Value.ScopeOfAll | Should -BeExactly (Get-LanguageResult -Culture 'en-US').Value.ScopeByLanguage
+    }
+}
+
+Describe 'Order of the sections on an English computer' {
+    It 'is the order in which Get-ChildItem lists the collectors' {
+        $Value = (Get-LanguageResult -Culture 'en-US').Value
+        $Value.Sections | Should -BeExactly (@($Value.Listed | ForEach-Object { $_.Split('/')[1] }) -join ',')
     }
 }

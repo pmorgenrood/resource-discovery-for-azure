@@ -2605,6 +2605,17 @@ function ExecuteInventoryProcessing()
             $Modules = Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'Services') -Filter '*.ps1' -Recurse
         }
 
+        # The order of the sections in the inventory file. The folders keep the order Get-ChildItem gives
+        # them. Inside a folder it lists by the language of the computer, so the files of each folder are
+        # ordered letter by letter here.
+        $ModuleFolders = @($Modules | ForEach-Object { $_.DirectoryName } | Select-Object -Unique)
+        $Modules = @(foreach ($ModuleFolder in $ModuleFolders)
+            {
+                $ModulePaths = [string[]]@($Modules | Where-Object { $_.DirectoryName -ceq $ModuleFolder } | ForEach-Object { $_.FullName })
+                [array]::Sort($ModulePaths, [System.StringComparer]::OrdinalIgnoreCase)
+                $ModulePaths | ForEach-Object { [System.IO.FileInfo]::new($_) }
+            })
+
         if ($Service -and @($Service).Count -gt 0)
         {
             $AvailableServices = @($Modules | ForEach-Object { $_.BaseName } | Sort-Object)
