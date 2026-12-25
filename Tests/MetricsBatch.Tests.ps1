@@ -35,6 +35,7 @@ BeforeAll {
     $script:RepoRoot = Split-Path $PSScriptRoot -Parent
     $script:MetricsScript = Join-Path $script:RepoRoot 'Extension/Metrics.ps1'
     . (Join-Path $script:RepoRoot 'Functions/Common.Functions.ps1')
+    . (Join-Path $script:RepoRoot 'Functions/MetricsProgress.Functions.ps1')
 
     $script:SubscriptionId = '12345678-1234-1234-1234-123456789012'
     $script:OtherSubscriptionId = '87654321-4321-4321-4321-210987654321'
@@ -295,7 +296,7 @@ Export-ModuleMember -Function Get-AzMetric
     # the records and the debug log lines.
     function Invoke-MetricsRun
     {
-        param([object[]]$Resources, [string]$RunName, [switch]$Batch, [string]$BatchName = 'UseBatchMetrics', [hashtable]$Control = @{}, [int]$Concurrency = 16, [switch]$Obfuscate, [hashtable]$Dictionaries, [string[]]$PerCallSubscriptions = @(), [object[]]$Subscriptions = $script:Subscriptions, [int]$CallTimeout = 120, [string]$Endpoint = $script:Endpoint, [switch]$KeepOffRegions)
+        param([object[]]$Resources, [string]$RunName, [switch]$Batch, [string]$BatchName = 'UseBatchMetrics', [hashtable]$Control = @{}, [int]$Concurrency = 16, [switch]$Obfuscate, [hashtable]$Dictionaries, [string[]]$PerCallSubscriptions = @(), [object[]]$Subscriptions = $script:Subscriptions, [int]$CallTimeout = 120, [string]$Endpoint = $script:Endpoint, [switch]$KeepOffRegions, $Progress = $null)
 
         # Each run starts as a new run does, with no region whose batch endpoint did
         # not answer; -KeepOffRegions runs it as the next subscription of the same run.
@@ -323,6 +324,7 @@ Export-ModuleMember -Function Get-AzMetric
             MetricsCallTimeoutSeconds  = $CallTimeout
         }
         $Arguments[$BatchName] = [bool]$Batch
+        if ($null -ne $Progress) { $Arguments['MetricsProgress'] = $Progress }
         if ($PerCallSubscriptions.Count -gt 0) { $Arguments['MetricsBatchPerCallSubscriptionIds'] = $PerCallSubscriptions }
         if ($Obfuscate)
         {
@@ -582,6 +584,22 @@ Describe 'Metrics.ps1 with -UseBatchMetrics' {
         @($Run.Posts | ForEach-Object { @(($_.Body | ConvertFrom-Json).resourceids).Count } | Sort-Object) | Should -Be @(20, 50, 50)
         $Run.Records.Count | Should -Be 480
         $Run.Calls.Count | Should -Be 0
+    }
+
+    It 'keeps the answers of batch requests, and a later start sends batch requests only for the rest' {
+        $Disks = @(1..120 | ForEach-Object { New-TestDisk -Name ('disk-{0:d3}' -f $_) })
+        $Folder = Join-Path $TestDrive ('kept/.metrics-progress-0123456789ab-{0}' -f [guid]::NewGuid())
+        $New = { New-RdaMetricsProgress -Folder $Folder -SubscriptionId $script:SubscriptionId -LookbackDays 31 }
+        $Whole = Invoke-MetricsRun -Resources $Disks -RunName 'batch-kept' -Batch -Progress (& $New)
+        $Parts = @(Get-ChildItem -LiteralPath $Folder -Recurse -File -Filter 'part-*')
+        $Parts.Count | Should -Be 2
+        $Lost = [int]($Parts[0].Name -split '-')[1]
+        $Parts[0].Delete()
+        $Run = Invoke-MetricsRun -Resources $Disks -RunName 'batch-kept-next' -Batch -Progress (& $New)
+
+        $Run.Calls.Count | Should -Be 0
+        @($Run.Posts | ForEach-Object { ($_.Body | ConvertFrom-Json).resourceids } | Select-Object -Unique).Count | Should -Be $Lost
+        Assert-SameRecords -Expected $Whole -Actual $Run
     }
 
     It 'maps answers back whatever the case of the returned id, and keeps the original id' {

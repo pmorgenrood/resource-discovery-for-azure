@@ -41,7 +41,12 @@ param ($TenantID,
     # subscriptions its preflight left without Microsoft.Insights, whose
     # metrics stay on the per-resource path this run. Last, so the position
     # of every earlier parameter stays as it was.
-    [string[]]$MetricsBatchPerCallSubscriptionIds)
+    [string[]]$MetricsBatchPerCallSubscriptionIds,
+    # Internal, set by Run-AllSubscriptions.ps1: the folder that keeps this
+    # run's metric answers while they are collected, so that a run that was
+    # stopped goes on with them (Functions/MetricsProgress.Functions.ps1).
+    # Without it nothing is kept.
+    [string]$MetricsProgressFolder)
 
 # PowerShell 7.2 or later on every platform, checked first, before any module
 # or sign-in step can stop the run with other advice: the Az modules this tool
@@ -103,6 +108,7 @@ if (-not (Test-Path -LiteralPath $InventoryJsonFunctionsFile -PathType Leaf))
     exit 1
 }
 . $InventoryJsonFunctionsFile
+if (-not [string]::IsNullOrEmpty($MetricsProgressFolder)) { . (Join-Path $PSScriptRoot 'Functions/MetricsProgress.Functions.ps1') }
 # -Debug:$false is bound too, so read the value, not only whether it was passed.
 $DebugMode = $PSBoundParameters.ContainsKey('Debug') -and [bool]$PSBoundParameters['Debug']
 # Whether a direct run may end its pwsh process when a given-up Azure call
@@ -2490,7 +2496,17 @@ function ExecuteInventoryProcessing()
 
             $Global:AzMetrics = New-Object PSObject
             $Global:AzMetrics | Add-Member -MemberType NoteProperty -Name Metrics -Value NotSet
-            $Global:AzMetrics.Metrics = & $MetricPath -Subscriptions $Subscriptions -Resources $Resources -Task "Processing" -ConcurrencyLimit $ConcurrencyLimit -FilePath $MetricsFilePath -ResourceIdDictionary $(if ($Obfuscate.IsPresent) { $ResourceIdDictionary } else { $null }) -ResourceNameDictionary $(if ($Obfuscate.IsPresent) { $ResourceNameDictionary } else { $null }) -ResourceSubDictionary $(if ($Obfuscate.IsPresent) { $ResourceSubscriptionDictionary } else { $null }) -ResourceGroupDictionary $(if ($Obfuscate.IsPresent) { $ResourceResourceGroupDictionary } else { $null }) -Obfuscate $Obfuscate.IsPresent -MetricsLookbackDays $MetricsLookbackDays -UseBatchMetrics:$UseBatchMetrics.IsPresent -MetricsBatchPerCallSubscriptionIds @($MetricsBatchPerCallSubscriptionIds | Where-Object { $_ })
+            $MetricsProgress = if (-not [string]::IsNullOrEmpty($MetricsProgressFolder)) { New-RdaMetricsProgress -Folder $MetricsProgressFolder -SubscriptionId $SubscriptionID -LookbackDays $MetricsLookbackDays } else { $null }
+            # However the metrics step ends (Ctrl+C among it), what was answered
+            # since its last save is saved.
+            try
+            {
+                $Global:AzMetrics.Metrics = & $MetricPath -Subscriptions $Subscriptions -Resources $Resources -Task "Processing" -ConcurrencyLimit $ConcurrencyLimit -FilePath $MetricsFilePath -ResourceIdDictionary $(if ($Obfuscate.IsPresent) { $ResourceIdDictionary } else { $null }) -ResourceNameDictionary $(if ($Obfuscate.IsPresent) { $ResourceNameDictionary } else { $null }) -ResourceSubDictionary $(if ($Obfuscate.IsPresent) { $ResourceSubscriptionDictionary } else { $null }) -ResourceGroupDictionary $(if ($Obfuscate.IsPresent) { $ResourceResourceGroupDictionary } else { $null }) -Obfuscate $Obfuscate.IsPresent -MetricsLookbackDays $MetricsLookbackDays -UseBatchMetrics:$UseBatchMetrics.IsPresent -MetricsBatchPerCallSubscriptionIds @($MetricsBatchPerCallSubscriptionIds | Where-Object { $_ }) -MetricsProgress $MetricsProgress
+            }
+            finally
+            {
+                if ($null -ne $MetricsProgress) { Save-RdaMetricsProgress -Progress $MetricsProgress }
+            }
         }
     }
 

@@ -27,7 +27,11 @@ param(
     [int]$MetricsCallTimeoutSeconds = 120,
     # Internal: the fewest seconds between two progress lines of the metrics
     # phase. Tests lower it.
-    [int]$MetricsProgressSeconds = 300
+    [int]$MetricsProgressSeconds = 300,
+    # The answers of this subscription kept on disk while they are collected
+    # (New-RdaMetricsProgress, Functions/MetricsProgress.Functions.ps1), or
+    # $null when nothing is kept.
+    $MetricsProgress
 )
 
 
@@ -921,11 +925,220 @@ if ($Task -eq 'Processing' -or $Task -eq 'Estimate')
     # and none was found is the exception (see the end of the phase).
     $MetricGoneIds = [System.Collections.Concurrent.ConcurrentBag[string]]::new()
 
+    # The one copy of Add-MetricRecord, defined in each parallel runspace that builds
+    # records (the per-resource requests and, with -UseBatchMetrics, the batch
+    # requests), so both write exactly the same records. It reads $DiagBag,
+    # $MetricBag and, when answers are kept on disk, $AnsweredBag from the
+    # runspace that defines it. New-MetricRecord is the shape of a record, for a
+    # new answer and for a saved one.
+    $AddMetricRecordSource = @'
+function New-MetricRecord
+{
+    param($Def, $Percentile, $Value, $Count, $TotalCount, $Series, [bool]$Failed)
+    return @{
+        'ID'                   = $Def.Id;
+        'Subscription'         = $Def.SubName;
+        'ResourceGroup'        = $Def.ResourceGroup;
+        'Name'                 = $Def.Name;
+        'Location'             = $Def.Location;
+        'Service'              = $Def.Service;
+        'Metric'               = $Def.MetricName;
+        'MetricAggregate'      = $Def.Aggregation;
+        'MetricTimeGrain'      = $Def.Interval;
+        'MetricMeasure'        = $Def.Measure;
+        'MetricPercentile'     = $Percentile;
+        'MetricValue'          = $Value;
+        'MetricCount'          = $Count;
+        'MetricTotalCount'     = $TotalCount;
+        'MetricSeries'         = $Series;
+        'MetricError'          = $Failed;
+    }
+}
+
+# Adds the result record and the diagnostics record for one definition.
+# $MetricQuery is the response for this metric alone, whether it was
+# requested on its own or together with other metrics of the resource.
+# The reported time is $ExtraSeconds plus, when given, the time on
+# $CallStopwatch when the record is added.
+function Add-MetricRecord
+{
+    param($Def, $Request, $MetricQuery, [System.Diagnostics.Stopwatch]$CallStopwatch, [double]$ExtraSeconds = 0)
+
+    $ElapsedSeconds = $ExtraSeconds
+    $MetricError = $false
+    $CallOutcome = $Request.Outcome
+    $CallErrorMsg = $null
+    $MetricTimeSeries = $null
+
+    try
+    {
+        if (-not $Request.Succeeded)
+        {
+            throw $Request.ErrorMessage
+        }
+
+        $MetricTotalCount = @($MetricQuery.Data).Count
+
+        $MetricQueryResults = 0
+        $MetricTimeSeries = 0
+
+        switch ($Def.Aggregation)
+        {
+            'Average'
+            {
+                $MetricQueryResults = $MetricQuery.Data.Average
+            }
+            'Maximum'
+            {
+                $MetricQueryResults = $MetricQuery.Data.Maximum
+            }
+            'Count'
+            {
+                # .Data has a Count of its own, the number of data points, so read the
+                # property of each point. A point without one reads as $null, not as 1.
+                $MetricQueryResults = foreach ($DataPoint in $MetricQuery.Data) { $DataPoint.PSObject.Properties['Count'].Value }
+            }
+            'Total'
+            {
+                $MetricQueryResults = $MetricQuery.Data.Total
+            }
+            'Minimum'
+            {
+                $MetricQueryResults = $MetricQuery.Data.Minimum
+            }
+        }
+
+        $MetricQueryResultsCount = ($MetricQueryResults.Where({ $_ -ne $null }).Count)
+
+        if ($MetricQueryResultsCount -eq 0)
+        {
+            $MetricQueryResults = 0
+            $MetricQueryResultsCount = 0
+            $MetricPercentileIndex = 0
+            $MetricPercentile = 0
+        }
+        else
+        {
+            $MetricQueryResultsSorted = $MetricQueryResults | Sort-Object
+            $MetricPercentileIndex = [math]::Ceiling(0.95 * $MetricQueryResultsSorted.Count) - 1
+            $MetricPercentile = $MetricQueryResultsSorted[$MetricPercentileIndex]
+
+            if ($Def.Series -eq 'true')
+            {
+                $MetricTimeSeries = $MetricQueryResults.Where({ $_ -ne $null })
+            }
+
+            switch ($Def.Measure)
+            {
+                'Average' { $MetricQueryResults = ($MetricQueryResults | Measure-Object -Average).Average }
+                'Maximum' { $MetricQueryResults = ($MetricQueryResults | Measure-Object -Maximum).Maximum }
+                'Sum' { $MetricQueryResults = ($MetricQueryResults | Measure-Object -Sum).Sum }
+                'Minimum' { $MetricQueryResults = ($MetricQueryResults | Measure-Object -Minimum).Minimum }
+                'Largest' { $MetricQueryResults = ($MetricQueryResults | Sort-Object -Descending)[0] }
+            }
+        }
+    }
+    catch
+    {
+        $MetricQueryResults = 0
+        $MetricQueryResultsCount = 0
+        $MetricTotalCount = 0
+        $MetricPercentileIndex = 0
+        $MetricPercentile = 0
+
+        $MetricError = $true
+        if ($CallOutcome -eq 'Success') { $CallOutcome = 'Error' }
+        $CallErrorMsg = $_.Exception.Message
+    }
+
+    if ($null -ne $CallStopwatch)
+    {
+        $ElapsedSeconds += $CallStopwatch.Elapsed.TotalSeconds
+    }
+
+    $DiagBag.Add([PSCustomObject]@{
+            MetricIndex = $Def.MetricIndex
+            Service     = $Def.Service
+            Name        = $Def.Name
+            Metric      = $Def.MetricName
+            Interval    = $Def.Interval
+            Outcome     = $CallOutcome
+            Attempts    = $Request.Attempts
+            ElapsedSec  = [math]::Round($ElapsedSeconds, 2)
+            Error       = $CallErrorMsg
+            # For the summary only: a 404 on a resource Resource Graph lists as being deleted is said so in plain words.
+            Id          = $Def.Id
+            NotFound    = [bool]$Request.NotFound
+        })
+
+
+    $Obj = New-MetricRecord -Def $Def -Percentile $MetricPercentile -Value $MetricQueryResults -Count $MetricQueryResultsCount -TotalCount $MetricTotalCount -Series $MetricTimeSeries -Failed $MetricError
+
+    $MetricBag.Add($Obj)
+    # Only a good answer is kept, once its record is whole.
+    if ($null -ne $AnsweredBag -and -not $MetricError) { $AnsweredBag.Add([pscustomobject]@{ Def = $Def; Record = $Obj }) }
+}
+'@
+
+    # Writes the records collected so far as one Metrics_*.json file, masked when
+    # the run is, and empties the list.
+    $RangeIdx = 1
+    function Write-MetricRecordFile
+    {
+        if ($Obfuscate)
+        {
+            Protect-RdaMetricRecord -Metrics $Tmp.Metrics -ResourceIdDictionary $ResourceIdDictionary -ResourceNameDictionary $ResourceNameDictionary -ResourceSubDictionary $ResourceSubDictionary -ResourceGroupDictionary $ResourceGroupDictionary
+        }
+
+        $OutputPath = $FilePath + "_" + $RangeIdx + ".json"
+        $Tmp | ConvertTo-Json -depth 5 -compress | Out-File -LiteralPath $OutputPath -Encoding utf8
+        $Tmp.Metrics.Clear()
+    }
+
+    # The answers an earlier start of this subscription saved: their records are
+    # written as this run's own, one saved part at a time so that only one is in
+    # memory, and only the other definitions are asked for. They count as the
+    # answers they are, in every number below.
+    $MetricDefsToAsk = $MetricDefs
+    $SavedAnswers = 0
+    if ($null -ne $MetricsProgress -and $MetricCount -gt 0)
+    {
+        . ([scriptblock]::Create($AddMetricRecordSource))
+        Initialize-RdaMetricsProgress -Progress $MetricsProgress -MetricDefs $MetricDefs -LookbackStart $MetricStartTime -OneDayStart $MetricTimeOneDay -End $MetricEndTime
+        $HasAnswer = [bool[]]::new($MetricCount)
+        foreach ($PartFile in @(Get-RdaMetricsProgressFile -Progress $MetricsProgress -Kind 'part'))
+        {
+            foreach ($Answer in @(Read-RdaMetricsProgressPart -Progress $MetricsProgress -File $PartFile))
+            {
+                $HasAnswer[$Answer.Place] = $true
+                $SavedAnswers++
+                $Tmp.Metrics.Add((New-MetricRecord -Def $MetricDefs[$Answer.Place] -Percentile $Answer.Values[1] -Value $Answer.Values[2] -Count $Answer.Values[3] -TotalCount $Answer.Values[4] -Series $Answer.Values[5] -Failed $false))
+            }
+            if ($Tmp.Metrics.Count -eq 0) { continue }
+            Write-MetricRecordFile
+            $RangeIdx++
+        }
+        # Only the list of keys is this big, and nothing reads it after this.
+        $MetricsProgress.Index = $null
+        $MetricsProgress.Same = $null
+        if ($SavedAnswers -gt 0)
+        {
+            $DiagTotal = $SavedAnswers
+            $DiagOutcomeCounts['Success'] = $SavedAnswers
+            $MetricDefsToAsk = [System.Collections.Generic.List[object]]::new()
+            for ($i = 0; $i -lt $MetricCount; $i++) { if (-not $HasAnswer[$i]) { $MetricDefsToAsk.Add($MetricDefs[$i]) } }
+        }
+        $OpenIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($Def in $MetricDefsToAsk) { [void]$OpenIds.Add([string]$Def.Id) }
+        Write-RdaMetricsProgressLine -Progress $MetricsProgress -Restored ($MetricsProgress.Resources - $OpenIds.Count)
+        $OpenIds = $null
+    }
+
     # $MetricCount is $MetricDefs.Count, set above. The guard keeps a run with no
     # definitions from building groups or making any Get-AzMetric call.
-    if ($MetricCount -gt 0)
+    if ($MetricCount -gt 0 -and $MetricDefsToAsk.Count -gt 0)
     {
-        $MetricGroups = Group-MetricDefinition -MetricDefs $MetricDefs
+        $MetricGroups = Group-MetricDefinition -MetricDefs $MetricDefsToAsk
     }
     else
     {
@@ -1106,157 +1319,22 @@ if ($Task -eq 'Processing' -or $Task -eq 'Estimate')
         }
     }
 
-    # The one copy of Add-MetricRecord, defined in each parallel runspace that builds
-    # records (the per-resource requests and, with -UseBatchMetrics, the batch
-    # requests), so both write exactly the same records. It reads $DiagBag and
-    # $MetricBag from the runspace that defines it.
-    $AddMetricRecordSource = @'
-# Adds the result record and the diagnostics record for one definition.
-# $MetricQuery is the response for this metric alone, whether it was
-# requested on its own or together with other metrics of the resource.
-# The reported time is $ExtraSeconds plus, when given, the time on
-# $CallStopwatch when the record is added.
-function Add-MetricRecord
-{
-    param($Def, $Request, $MetricQuery, [System.Diagnostics.Stopwatch]$CallStopwatch, [double]$ExtraSeconds = 0)
-
-    $ElapsedSeconds = $ExtraSeconds
-    $MetricError = $false
-    $CallOutcome = $Request.Outcome
-    $CallErrorMsg = $null
-    $MetricTimeSeries = $null
-
-    try
-    {
-        if (-not $Request.Succeeded)
-        {
-            throw $Request.ErrorMessage
-        }
-
-        $MetricTotalCount = @($MetricQuery.Data).Count
-
-        $MetricQueryResults = 0
-        $MetricTimeSeries = 0
-
-        switch ($Def.Aggregation)
-        {
-            'Average'
-            {
-                $MetricQueryResults = $MetricQuery.Data.Average
-            }
-            'Maximum'
-            {
-                $MetricQueryResults = $MetricQuery.Data.Maximum
-            }
-            'Count'
-            {
-                # .Data has a Count of its own, the number of data points, so read the
-                # property of each point. A point without one reads as $null, not as 1.
-                $MetricQueryResults = foreach ($DataPoint in $MetricQuery.Data) { $DataPoint.PSObject.Properties['Count'].Value }
-            }
-            'Total'
-            {
-                $MetricQueryResults = $MetricQuery.Data.Total
-            }
-            'Minimum'
-            {
-                $MetricQueryResults = $MetricQuery.Data.Minimum
-            }
-        }
-
-        $MetricQueryResultsCount = ($MetricQueryResults.Where({ $_ -ne $null }).Count)
-
-        if ($MetricQueryResultsCount -eq 0)
-        {
-            $MetricQueryResults = 0
-            $MetricQueryResultsCount = 0
-            $MetricPercentileIndex = 0
-            $MetricPercentile = 0
-        }
-        else
-        {
-            $MetricQueryResultsSorted = $MetricQueryResults | Sort-Object
-            $MetricPercentileIndex = [math]::Ceiling(0.95 * $MetricQueryResultsSorted.Count) - 1
-            $MetricPercentile = $MetricQueryResultsSorted[$MetricPercentileIndex]
-
-            if ($Def.Series -eq 'true')
-            {
-                $MetricTimeSeries = $MetricQueryResults.Where({ $_ -ne $null })
-            }
-
-            switch ($Def.Measure)
-            {
-                'Average' { $MetricQueryResults = ($MetricQueryResults | Measure-Object -Average).Average }
-                'Maximum' { $MetricQueryResults = ($MetricQueryResults | Measure-Object -Maximum).Maximum }
-                'Sum' { $MetricQueryResults = ($MetricQueryResults | Measure-Object -Sum).Sum }
-                'Minimum' { $MetricQueryResults = ($MetricQueryResults | Measure-Object -Minimum).Minimum }
-                'Largest' { $MetricQueryResults = ($MetricQueryResults | Sort-Object -Descending)[0] }
-            }
-        }
-    }
-    catch
-    {
-        $MetricQueryResults = 0
-        $MetricQueryResultsCount = 0
-        $MetricTotalCount = 0
-        $MetricPercentileIndex = 0
-        $MetricPercentile = 0
-
-        $MetricError = $true
-        if ($CallOutcome -eq 'Success') { $CallOutcome = 'Error' }
-        $CallErrorMsg = $_.Exception.Message
-    }
-
-    if ($null -ne $CallStopwatch)
-    {
-        $ElapsedSeconds += $CallStopwatch.Elapsed.TotalSeconds
-    }
-
-    $DiagBag.Add([PSCustomObject]@{
-            MetricIndex = $Def.MetricIndex
-            Service     = $Def.Service
-            Name        = $Def.Name
-            Metric      = $Def.MetricName
-            Interval    = $Def.Interval
-            Outcome     = $CallOutcome
-            Attempts    = $Request.Attempts
-            ElapsedSec  = [math]::Round($ElapsedSeconds, 2)
-            Error       = $CallErrorMsg
-            # For the summary only: a 404 on a resource Resource Graph lists as being deleted is said so in plain words.
-            Id          = $Def.Id
-            NotFound    = [bool]$Request.NotFound
-        })
-
-
-    $Obj = @{
-        'ID'                   = $Def.Id;
-        'Subscription'         = $Def.SubName;
-        'ResourceGroup'        = $Def.ResourceGroup;
-        'Name'                 = $Def.Name;
-        'Location'             = $Def.Location;
-        'Service'              = $Def.Service;
-        'Metric'               = $Def.MetricName;
-        'MetricAggregate'      = $Def.Aggregation;
-        'MetricTimeGrain'      = $Def.Interval;
-        'MetricMeasure'        = $Def.Measure;
-        'MetricPercentile'     = $MetricPercentile;
-        'MetricValue'          = $MetricQueryResults;
-        'MetricCount'          = $MetricQueryResultsCount;
-        'MetricTotalCount'     = $MetricTotalCount;
-        'MetricSeries'         = $MetricTimeSeries;
-        'MetricError'          = $MetricError;
-    }
-
-    $MetricBag.Add($Obj)
-}
-'@
-
     $PhaseStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
     Write-MetricsDiag ("Starting metrics collection: {0} metric definition(s), ThrottleLimit={1}, per-call timeout={2}s, max retries={3}, throttle retries={5} (honours Retry-After up to {6}s), lookback={4} day(s)." -f $MetricCount, $ConcurrencyLimit, $MetricTimeoutSeconds, $MetricMaxRetries, [math]::Abs($MetricsLookbackPeriodDays), $MetricMaxThrottleRetries, $MetricMaxRetryAfterSeconds)
 
     $RangeBatch = [math]::Min($MetricCount , 250)
-    $RangeIdx = 1
-    $MetricsProcessed = 0
+    $MetricsProcessed = $SavedAnswers
+    # The good answers not on disk yet, and their save: at the end of each batch,
+    # and inside one when requests are slow (every 5 minutes), so that a stop
+    # costs minutes. $null and nothing when no answers are kept.
+    # (Not the value of an if statement, which would read the bag out.)
+    $MetricAnsweredBag = $null
+    if ($null -ne $MetricsProgress) { $MetricAnsweredBag = $MetricsProgress.Answered }
+    function Save-MetricAnswer
+    {
+        param([switch]$IfDue)
+        if ($null -ne $MetricsProgress) { Save-RdaMetricsProgress -Progress $MetricsProgress -IfDue:$IfDue }
+    }
     $BatchGroups = [System.Collections.Generic.List[object]]::new()
     $BatchDefCount = 0
     # Phase seconds at the last progress line (none yet).
@@ -1358,6 +1436,7 @@ function Add-MetricRecord
                         $DiagBag = $using:MetricDiagnostics
                         $AbandonedCalls = $using:RdaAbandonedQueue
                         $MetricBag = ($using:Tmp).Metrics
+                        $AnsweredBag = $using:MetricAnsweredBag
                         $NetworkHeldUnits = $using:NetworkHeld
                         $NetworkHeldFailureQueue = $using:NetworkHeldFailures
                         $NetworkWaitOn = [bool]$using:BatchNetworkWaitOn
@@ -1370,8 +1449,8 @@ function Add-MetricRecord
                             Set-Item -Path function:Get-RdaExceptionChain -Value ([scriptblock]::Create($NetFnDef.Chain))
                             Set-Item -Path function:Test-RdaNetworkFailure -Value ([scriptblock]::Create($NetFnDef.Test))
                         }
-                        # Add-MetricRecord, defined by the source text below, reads these two.
-                        $null = $DiagBag, $MetricBag
+                        # Add-MetricRecord, defined by the source text below, reads these.
+                        $null = $DiagBag, $MetricBag, $AnsweredBag
                         . ([scriptblock]::Create($using:AddMetricRecordSource))
 
                         function Add-BatchCount([int]$Index, [long]$By)
@@ -1788,7 +1867,9 @@ function Add-MetricRecord
                         Add-BatchCount 4 $AnsweredDefs
                         $Response = $null
                         $Entries = $null
-                    } -ThrottleLimit $ConcurrencyLimit
+                        # One output for each request done: this thread then looks at the clock.
+                        $true
+                    } -ThrottleLimit $ConcurrencyLimit | ForEach-Object { Save-MetricAnswer -IfDue }
 
                     foreach ($TenantKey in @($TokenWorked.Keys)) { $MetricBatchTokenRenewed.Remove($TenantKey) }
                     foreach ($TenantKey in @($TenantsOff.Keys)) { $MetricBatchTokens[$TenantKey] = $null }
@@ -1884,6 +1965,7 @@ function Add-MetricRecord
                 $DiagBag = $using:MetricDiagnostics
                 $AbandonedCalls = $using:RdaAbandonedQueue
                 $MetricBag = ($using:Tmp).Metrics
+                $AnsweredBag = $using:MetricAnsweredBag
                 $RequestCounts = $using:MetricRequestCounts
                 $FailedGroupIds = $using:MetricFailedGroupIds
                 $GoneIds = $using:MetricGoneIds
@@ -2425,8 +2507,8 @@ function Add-MetricRecord
                     return $Request
                 }
 
-                # Add-MetricRecord, defined by the source text below, reads these two.
-                $null = $DiagBag, $MetricBag
+                # Add-MetricRecord, defined by the source text below, reads these.
+                $null = $DiagBag, $MetricBag, $AnsweredBag
                 . ([scriptblock]::Create($using:AddMetricRecordSource))
 
                 $GroupDefs = @($_)
@@ -2538,7 +2620,8 @@ function Add-MetricRecord
                 $Request = $null
                 $ReturnedMetrics = $null
                 $SingleRequest = $null
-
+                # One output for each group done: this thread then looks at the clock.
+                $true
             }
 
             $NetworkWaits = 0
@@ -2547,7 +2630,7 @@ function Add-MetricRecord
                 $NetworkRetry = [System.Collections.Concurrent.ConcurrentBag[object]]::new()
                 $NetworkRetryFailures = [System.Collections.Concurrent.ConcurrentQueue[object]]::new()
                 $MetricNetworkWaitOn = -not $MetricNetworkGaveUp -and $null -ne $MetricNetworkFnDef -and $NetworkWaits -lt $MetricNetworkMaxWaits
-                $DispatchItems | ForEach-Object -Parallel $PerResourceWork -ThrottleLimit $ConcurrencyLimit
+                $DispatchItems | ForEach-Object -Parallel $PerResourceWork -ThrottleLimit $ConcurrencyLimit | ForEach-Object { Save-MetricAnswer -IfDue }
                 $DispatchItems = @($NetworkRetry.ToArray())
                 if ($DispatchItems.Count -gt 0)
                 {
@@ -2587,14 +2670,8 @@ function Add-MetricRecord
 
             Write-Verbose ("[Metrics] Batch {0} complete in {1}s. Cumulative diagnostics: {2} metric definition record(s) so far." -f $RangeIdx, [math]::Round($BatchStopwatch.Elapsed.TotalSeconds, 1), $DiagTotal)
 
-            if ($Obfuscate)
-            {
-                Protect-RdaMetricRecord -Metrics $Tmp.Metrics -ResourceIdDictionary $ResourceIdDictionary -ResourceNameDictionary $ResourceNameDictionary -ResourceSubDictionary $ResourceSubDictionary -ResourceGroupDictionary $ResourceGroupDictionary
-            }
-
-            $OutputPath = $FilePath + "_" + $RangeIdx + ".json"
-            $Tmp | ConvertTo-Json -depth 5 -compress | Out-File -LiteralPath $OutputPath -Encoding utf8
-            $Tmp.Metrics.Clear()
+            Save-MetricAnswer
+            Write-MetricRecordFile
 
             # The bar is not drawn in every host (a stream process, a transcript), so a
             # long phase also says where it is, on the console and in the debug log: at
@@ -2625,7 +2702,7 @@ function Add-MetricRecord
     # Outcomes are recorded per metric definition; one request can answer several,
     # so the request count is reported on the next line.
     Write-MetricsDiag ("Metric definitions: {0} | Success: {1} | Timeout: {2} | Throttled: {3} | Error: {4} | Elapsed: {5}s" -f $DiagTotal, $OkCount, $TimeoutCount, $ThrottledCount, $ErrorCount, [math]::Round($PhaseStopwatch.Elapsed.TotalSeconds, 1))
-    Write-MetricsDiag ("Azure Monitor requests: {0} for {1} metric definition(s), of which {2} single-metric fallback request(s); retries not counted" -f $MetricRequestCounts[0], $MetricCount, $MetricRequestCounts[1])
+    Write-MetricsDiag ("Azure Monitor requests: {0} for {1} metric definition(s), of which {2} single-metric fallback request(s); retries not counted" -f $MetricRequestCounts[0], ($MetricCount - $SavedAnswers), $MetricRequestCounts[1])
     if ($UseBatchMetrics)
     {
         # The per-resource requests above include those made for what the batch could not answer.
@@ -2699,7 +2776,7 @@ function Add-MetricRecord
         }
     }
 
-    if ($DiagTotal -gt 0)
+    if ($DiagSlowest.Count -gt 0)
     {
         $Slowest = $DiagSlowest
         Write-MetricsDiag ("Slowest 5 metric definitions:")
@@ -2757,6 +2834,7 @@ function Add-MetricRecord
     $WarningPreference = "Continue"
 
     $MetricDefs = $null;
+    $MetricDefsToAsk = $null
     $MetricGroups = $null
     $MetricBatchTokens = $null
     $BatchTokenValues = $null
