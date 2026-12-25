@@ -40,7 +40,9 @@
 
     Every other file is listed in manifest.csv and not copied: Consumption,
     Inventory and Metrics files, report zips, HTML reports, the obfuscation
-    dictionary. Files and folders whose name says they can hold a sign-in (the
+    dictionary. A .metrics-progress-<run key>-<run id> folder (the metric answers
+    kept for a run that goes on: hashes and numbers, no names) is named, not
+    entered. Files and folders whose name says they can hold a sign-in (the
     Az context copies a parallel run writes, token caches, keys, credential
     files) are listed by name (a file also by size and time) and never opened
     (in a report folder's name, and in the names of its logs and of a direct run's
@@ -273,6 +275,9 @@ $ResumePattern = '^(' + (@(
 $SummaryZipPattern = '^(AllSubscriptions_ResourcesReport_' + $TimePart + $NextNamePart + '\.zip|rda-build-[0-9a-f]{32}\.partial)\z'
 # The folder a run stages its RunSummary.log in: .rda-bundle-<run key, 8 hex>-<4 hex> (Run-AllSubscriptions.ps1).
 $BundleFolderPattern = '^\.rda-bundle-[0-9a-f]{8}-[0-9a-f]{4}\z'
+# The folder that keeps metric answers while they are collected (Functions/MetricsProgress.Functions.ps1).
+$MetricsProgressPattern = '^\.metrics-progress-[0-9a-f]{12}-' + $GuidPart + '\z'
+$MetricsProgressAction = 'folder not listed (metric answers kept for a run that goes on: hashes and numbers, no names)'
 $MaxDepth = 3
 $MaxSummaryBytes = 50MB
 $ShowHashAbove = 200MB
@@ -651,6 +656,7 @@ while ($Pending.Count -gt 0)
         if ($IsDir)
         {
             if (Test-RdaSignInName $Child.Name -ReportNamed:($Current.Depth -eq 0 -and [regex]::IsMatch($Child.Name, $ReportFolderPattern))) { $Found.Add([pscustomobject]@{ Rel = $Rel + '/'; Info = $null; Depth = $Current.Depth; Action = 'folder not read (may hold a sign-in)' }) }
+            elseif ($Current.Depth -eq 0 -and $Child.Name -cmatch $MetricsProgressPattern) { $Found.Add([pscustomobject]@{ Rel = $Rel + '/'; Info = $null; Depth = $Current.Depth; Action = $MetricsProgressAction }) }
             elseif ($Current.Depth + 1 -gt $MaxDepth) { $Found.Add([pscustomobject]@{ Rel = $Rel + '/'; Info = $null; Depth = $Current.Depth; Action = 'folder not listed (too deep)' }) }
             else { $Pending.Push([pscustomobject]@{ Dir = $Child; Rel = $Rel; Depth = $Current.Depth + 1 }) }
             continue
@@ -737,7 +743,7 @@ try
         if ($null -eq $Item.Info)
         {
             if ($Item.Action -eq 'folder could not be read') { $Counts.Failed++ }
-            elseif ($Item.Action -eq 'folder not listed (too deep)') { $Counts.Listed++ }
+            elseif ($Item.Action -in 'folder not listed (too deep)', $MetricsProgressAction) { $Counts.Listed++ }
             else { $Counts.NotRead++ }
             $Rows.Add([pscustomobject]$Row)
             continue
@@ -929,7 +935,8 @@ try
         '                 return is shown with a leading '' so a spreadsheet keeps it as text)'
         ''
         'Not in this zip: Consumption, Inventory and Metrics files, report zips, HTML reports, the'
-        'obfuscation dictionary, environment variables (this script reads none; a transcript can hold what was'
+        'obfuscation dictionary, the .metrics-progress-* folders (metric answers kept for a run that goes on:'
+        'hashes and numbers, no names), environment variables (this script reads none; a transcript can hold what was'
         'printed after a stop, see below), any file or folder whose name says it can hold'
         'a sign-in or a key (listed by name, a file also by size and time; never opened), and any log, resume file or RunSummary.log whose text'
         'looks like a token or key. Links were not followed; named pipes, sockets and devices found when the folder was read were not opened.'
@@ -987,7 +994,7 @@ if ($Counts.RunSummary -gt 0) { Write-Host ("  RunSummary.log copied:  {0}" -f $
 elseif ($SummaryNotCopied -gt 0) { Write-Host ("  RunSummary.log:         {0} found, none copied (see manifest.csv)" -f $SummaryNotCopied) -ForegroundColor Yellow }
 elseif ($SummaryUnread -gt 0) { Write-Host ("  RunSummary.log:         none copied: {0} summary source(s) could not be read (see manifest.csv)" -f $SummaryUnread) -ForegroundColor Yellow }
 else { Write-Host '  RunSummary.log:         none found (normal for a run stopped with Ctrl+C before its last step)' }
-Write-Host ("  Listed only, not copied: {0} (report data, zips, deeper folders and other files: see manifest.csv)" -f $Counts.Listed)
+Write-Host ("  Listed only, not copied: {0} (report data, zips, kept metric answers, deeper folders and other files: see manifest.csv)" -f $Counts.Listed)
 Write-Host ("  Not read:               {0} (links, named pipes, sockets and devices, files and folders replaced after the folder was read, and files or folders whose name says they can hold a sign-in)" -f $Counts.NotRead)
 if ($Counts.Failed -gt 0) { Write-Host ("  Could not be read:      {0} (files or folders; see manifest.csv)" -f $Counts.Failed) -ForegroundColor Yellow }
 if ($Counts.Withheld -gt 0) { Write-Host ("  Withheld:               {0} (its text looks like a token or key; see manifest.csv)" -f $Counts.Withheld) -ForegroundColor Yellow }

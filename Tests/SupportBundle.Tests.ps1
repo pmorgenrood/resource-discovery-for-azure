@@ -1089,6 +1089,19 @@ Describe 'New-RdaSupportBundle.ps1' {
             Get-ZipEntryText $Result.Path 'README.txt' | Should -Match 'up to 3 folders down'
         }
 
+        It 'names the folder of kept metric answers, does not copy or list what is in it, and says so in README.txt' {
+            $Root = New-StoppedRunRoot $script:TestRoot
+            $Kept = '.metrics-progress-0123456789ab-11111111-2222-4333-8444-555555555555'
+            New-TestFile ([System.IO.Path]::Combine($Root, $Kept, 'metrics-progress.json')) 'marker text'
+            New-TestFile ([System.IO.Path]::Combine($Root, $Kept, ('a' * 32), ('part-1-{0}.json.gz' -f ('b' * 32)))) 'kept answers'
+            $Result = Invoke-Bundle -InventoryRoot $Root -OutputPath (New-OutputFolder)
+            $Manifest = @((Get-ZipEntryText $Result.Path 'manifest.csv') | ConvertFrom-Csv)
+            ($Manifest | Where-Object { $_.Path -ceq "$Kept/" }).Action | Should -Be 'folder not listed (metric answers kept for a run that goes on: hashes and numbers, no names)'
+            @($Manifest | Where-Object { $_.Path -like "$Kept/?*" }) | Should -BeNullOrEmpty
+            Get-AllZipText $Result.Path | Should -Not -Match 'marker text|kept answers'
+            Get-ZipEntryText $Result.Path 'README.txt' | Should -Match '\.metrics-progress-\* folders'
+        }
+
         It 'copies DebugLog and ErrorLog files of a report folder' {
             $Root = New-StoppedRunRoot $script:TestRoot
             New-TestFile (Join-Path $Root 'ResourcesReport202612022200000001a2b/DebugLog_ResourcesReport_202612022200000001a2b.log') 'inner debug'
