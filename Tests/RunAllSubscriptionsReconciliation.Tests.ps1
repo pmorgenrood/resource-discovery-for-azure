@@ -1011,7 +1011,7 @@ Describe 'Consumption check is not part of the wrapper functions file' {
     }
 }
 
-Describe 'Interrupted-parallel-run stream-state fold-in (F2)' {
+Describe 'Interrupted-parallel-run stream-state fold-in' {
     # Reproduces the exact startup fold-in Run-AllSubscriptions.ps1 performs when
     # -Resume/-ResumeFailedOnly runs after a PARALLEL run was killed before its
     # end-of-run merge: discover per-stream files, read their Completed /

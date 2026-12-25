@@ -465,13 +465,12 @@ Describe "Reveal-Obfuscation dictionary handling and source safety" {
 }
 
 # =============================================================================
-# FreeText round-trip via FreeTextMap (P3) — fixture-independent
+# FreeText round-trip via FreeTextMap — fixture-independent
 # -----------------------------------------------------------------------------
-# Task 5.2 | Requirements 5.2, 5.3 | Property: P3
 #
 # Closes a coverage gap. The live-dictionary determinism block in
 # Obfuscation.Tests.ps1 ("FreeText: each real free-text value maps to exactly
-# one token", P1 / Req 5.3) SKIPS whenever the run's FreeTextMap is empty —
+# one token") SKIPS whenever the run's FreeTextMap is empty —
 # which it is for the current obfuscated fixture — and the reveal FreeText
 # tests above exercise only a single token occurrence. These assertions depend
 # on neither: they build a self-contained obfuscated bundle whose FreeText
@@ -480,18 +479,18 @@ Describe "Reveal-Obfuscation dictionary handling and source safety" {
 # matching FreeTextMap, then run the real Reveal-Obfuscation substitution path
 # and prove the round-trip:
 #   - the tokens are present in the obfuscated ZIP and resolve to real values
-#     via FreeTextMap (Req 5.2), each stored value being a real value — not a
+#     via FreeTextMap, each stored value being a real value — not a
 #     token, null, or the 'obfuscated' sentinel (lossless intent);
 #   - a real value that appears more than once carries a single shared token
-#     (Req 5.3) and every occurrence round-trips back to that same real value,
-#     i.e. reveal(obfuscate(x)) == x (P3).
+#     and every occurrence round-trips back to that same real value,
+#     i.e. reveal(obfuscate(x)) == x.
 # The real->token determinism itself is asserted against a live dictionary by
-# the P1 FreeTextMap block in Obfuscation.Tests.ps1; this block is its
+# the FreeTextMap block in Obfuscation.Tests.ps1; this block is its
 # fixture-independent round-trip counterpart and does not duplicate it. No
 # customer data: tokens are runtime GUIDs, the only literal GUID is the Azure
 # docs placeholder, and the free-text values are synthetic.
 # =============================================================================
-Describe "Reveal-Obfuscation FreeText round-trip via FreeTextMap (P3)" {
+Describe "Reveal-Obfuscation FreeText round-trip via FreeTextMap" {
 
     BeforeAll {
         $SubGuid = '12345678-1234-1234-1234-123456789012'   # Azure docs placeholder
@@ -578,20 +577,20 @@ Describe "Reveal-Obfuscation FreeText round-trip via FreeTextMap (P3)" {
         }
     }
 
-    It "a real value seen more than once carries a single shared token in the obfuscated ZIP (Req 5.3)" {
+    It "a real value seen more than once carries a single shared token in the obfuscated ZIP" {
         # vmA and vmB shared one real free-text value -> one shared token.
         $script:P3Inventory.VirtualMachines[0].CreatedBy | Should -Be $script:P3Inventory.VirtualMachines[1].CreatedBy
         $script:P3Inventory.VirtualMachines[0].CreatedBy | Should -Be $script:P3TokShared
     }
 
-    It "every occurrence of the shared token round-trips to the same real value (P3)" {
+    It "every occurrence of the shared token round-trips to the same real value" {
         $script:P3Revealed.VirtualMachines[0].CreatedBy | Should -Be $script:P3RealShared
         $script:P3Revealed.VirtualMachines[1].CreatedBy | Should -Be $script:P3RealShared
         # both came back to the SAME real value from a single shared token
         $script:P3Revealed.VirtualMachines[0].CreatedBy | Should -Be $script:P3Revealed.VirtualMachines[1].CreatedBy
     }
 
-    It "a distinct free-text value round-trips to its own real value (P3)" {
+    It "a distinct free-text value round-trips to its own real value" {
         $script:P3Revealed.VirtualMachines[2].RoleName | Should -Be $script:P3RealOther
     }
 
@@ -603,11 +602,11 @@ Describe "Reveal-Obfuscation FreeText round-trip via FreeTextMap (P3)" {
 }
 
 # =============================================================================
-# Explicit -Fields subset reveal isolation (P4) — Task 7.2 | Requirements 7.2, 7.3
+# Explicit -Fields subset reveal isolation
 # -----------------------------------------------------------------------------
-# Task 7.1 (the "default fields" Describe near the top) covers the no--Fields
+# The "default fields" Describe near the top covers the no--Fields
 # default (ResourceGroup + Subscription). These blocks close the EXPLICIT-subset
-# gap for Property P4 (selective isolation / no bleed): for each single dimension
+# gap (selective isolation / no bleed): for each single dimension
 # named explicitly on its own via -Fields, and for a multi-dimension subset,
 # assert the named dimension(s) round-trip to the real value AND every OTHER
 # dimension's token is left unchanged (still masked).
@@ -627,7 +626,7 @@ Describe "Reveal-Obfuscation FreeText round-trip via FreeTextMap (P3)" {
 # no-bleed dimensions for those three. The ResourceGroup-only, Subscription-only,
 # Tag-only single-dimension cases and the two-dimension subset are entirely new.
 # =============================================================================
-Describe "Reveal-Obfuscation explicit -Fields subset isolation (P4)" {
+Describe "Reveal-Obfuscation explicit -Fields subset isolation" {
 
     Context "single dimension: -Fields ResourceGroup" {
 
@@ -793,20 +792,19 @@ Describe "Reveal-Obfuscation explicit -Fields subset isolation (P4)" {
 
 # =============================================================================
 # Full reveal -All: overrides -Fields + lossy-fields warning
-#   Task 8 | Requirements 8.1, 8.3 | Property: P3
 # -----------------------------------------------------------------------------
 # The "Reveal-Obfuscation -All full reveal" Describe above already asserts that
-# -All restores all six dictionary-backed dimensions in one pass (Req 8.1/8.2,
-# P3) and leaves the lossy 'obfuscated' sentinel unrecovered (Req 8.3). These
-# blocks close the two remaining Req 8 gaps, reusing the top-level synthetic
+# -All restores all six dictionary-backed dimensions in one pass
+# and leaves the lossy 'obfuscated' sentinel unrecovered. These
+# blocks close the two remaining gaps, reusing the top-level synthetic
 # fixture (vm01 carries all six revealable dimensions plus an 'obfuscated'
 # sentinel) and the Invoke-Reveal helper:
-#   - Req 8.1 (override): passing '-All -Fields Subscription' must STILL reveal
+#   - override: passing '-All -Fields Subscription' must STILL reveal
 #     every dimension, not just Subscription. If -Fields had won, RG / Name / Id
 #     / Tag / FreeText would remain tokenized; asserting they are all revealed
 #     proves -All clobbered the explicit -Fields value. Invoke-Reveal forwards
 #     both switches, so this exercises the real precedence path.
-#   - Req 8.3 (warning): on completion under -All the reveal script surfaces a
+#   - warning: on completion under -All the reveal script surfaces a
 #     lossy-fields notice (a yellow host line naming values nulled at
 #     obfuscation time / stamped 'obfuscated' as unrecoverable). This captures
 #     the script's merged output stream (*>&1 - the same capture the rest of
@@ -816,7 +814,7 @@ Describe "Reveal-Obfuscation explicit -Fields subset isolation (P4)" {
 # No production/reveal-logic change - assertions only. No customer data: reuses
 # runtime-GUID tokens and the Azure docs placeholder GUID from the fixture.
 # =============================================================================
-Describe "Reveal-Obfuscation -All overrides -Fields and warns of lossy fields (Req 8.1, 8.3, P3)" {
+Describe "Reveal-Obfuscation -All overrides -Fields and warns of lossy fields" {
 
     Context "-All overrides an explicit -Fields value" {
 
@@ -877,7 +875,7 @@ Describe "Reveal-Obfuscation -All overrides -Fields and warns of lossy fields (R
 }
 
 # =============================================================================
-# Structural preservation (P5) — Task 9.1 | Requirements 7.4 | Property: P5
+# Structural preservation
 # -----------------------------------------------------------------------------
 # Reveal-Obfuscation.ps1 preserves structure by extracting the input ZIP
 # (Expand-Archive, line 304), rewriting each member IN PLACE under its original
@@ -886,10 +884,10 @@ Describe "Reveal-Obfuscation -All overrides -Fields and warns of lossy fields (R
 # and re-zipping the same temp tree (Compress-Archive line 397) — so member
 # names never change and every member stays valid in its own format.
 #
-# These assertions close the P5 gap left by the rest of this file: the default
+# These assertions close the gap left by the rest of this file: the default
 # "produces valid JSON that re-parses" check is incidental (it only inspects the
 # Inventory object the helper already parsed), and the CSV/HTML checks above are
-# value/escaping (P9) assertions, not structure-parity ones. NONE of them (a)
+# value/escaping assertions, not structure-parity ones. NONE of them (a)
 # compare the revealed ZIP's member SET/filenames to the input ZIP's, (b) assert
 # every JSON member re-parses with no error, (c) compare revealed CSV column
 # headers to the INPUT's headers, or (d) check the HTML member is well-formed.
@@ -900,7 +898,7 @@ Describe "Reveal-Obfuscation -All overrides -Fields and warns of lossy fields (R
 # change — assertions only. No customer data: reuses runtime-GUID tokens and the
 # Azure docs placeholder GUID from the fixture; revealed values are synthetic.
 # =============================================================================
-Describe "Reveal-Obfuscation structural preservation (P5, Req 7.4)" {
+Describe "Reveal-Obfuscation structural preservation" {
 
     BeforeAll {
         # Reveal with the default fields (ResourceGroup + Subscription) into a
@@ -974,7 +972,7 @@ Describe "Reveal-Obfuscation structural preservation (P5, Req 7.4)" {
 }
 
 # =============================================================================
-# No-op byte equality (P6) — Task 9.2 | Requirements 9.4 | Property: P6
+# No-op byte equality
 # -----------------------------------------------------------------------------
 # Reveal-Obfuscation.ps1 leaves a member with NO selected tokens byte-for-byte
 # unchanged: it re-writes a member only when that member's per-file hit counter
@@ -985,11 +983,11 @@ Describe "Reveal-Obfuscation structural preservation (P5, Req 7.4)" {
 # the extract -> (no change) -> re-zip -> extract round-trip with identical
 # bytes.
 #
-# This closes the P6 gap the rest of this file leaves open. The nearest existing
+# This closes the gap the rest of this file leaves open. The nearest existing
 # checks assert something different:
 #   - "does not mutate the input zip" hashes the INPUT zip (input immutability,
 #     not an output member being unchanged);
-#   - the P5 structural block compares member SET/filenames, JSON re-parse, CSV
+#   - the structural block compares member SET/filenames, JSON re-parse, CSV
 #     header/row parity, and HTML well-formedness — none of which is a byte
 #     comparison (a re-quoted or re-encoded member can pass all four yet differ
 #     byte-for-byte);
@@ -1011,7 +1009,7 @@ Describe "Reveal-Obfuscation structural preservation (P5, Req 7.4)" {
 # production/reveal-logic change — assertions only. No customer data: reuses
 # runtime-GUID tokens and the Azure docs placeholder GUID from the fixture.
 # =============================================================================
-Describe "Reveal-Obfuscation no-op byte equality (P6, Req 9.4)" {
+Describe "Reveal-Obfuscation no-op byte equality" {
 
     BeforeAll {
         # Reveal ONLY Tag: the tag token is present only in the Inventory JSON,
@@ -1048,7 +1046,7 @@ Describe "Reveal-Obfuscation no-op byte equality (P6, Req 9.4)" {
 }
 
 # =============================================================================
-# Per-format escaping safety (P9) — Task 10 | Requirements 9.1, 9.2, 9.3
+# Per-format escaping safety
 # -----------------------------------------------------------------------------
 # Reveal-Obfuscation.ps1 escapes each revealed value to match its destination
 # member's format so a real value carrying format-significant characters cannot
@@ -1063,7 +1061,7 @@ Describe "Reveal-Obfuscation no-op byte equality (P6, Req 9.4)" {
 #   - .html  -> [System.Net.WebUtility]::HtmlEncode (line 328) so '&', '<', '>'
 #               and '"' become entities, matching the report's own encoding.
 #
-# This closes the P9 gap the rest of this file leaves open. The existing
+# This closes the gap the rest of this file leaves open. The existing
 # escaping checks in the "default fields" Describe exercise only a SUBSET of the
 # format-significant characters and only two of the three formats:
 #   - the HTML check uses $RealSubName ('Contoso, Inc. (Prod) & Co'), so only
@@ -1079,14 +1077,14 @@ Describe "Reveal-Obfuscation no-op byte equality (P6, Req 9.4)" {
 # (plus '>'), embeds the SAME token in a JSON member, a CSV member and an HTML
 # member, runs the real Reveal-Obfuscation.ps1 FreeText substitution path, and
 # asserts per format:
-#   - JSON  (Req 9.1): the member re-parses via ConvertFrom-Json AND the revealed
+#   - JSON: the member re-parses via ConvertFrom-Json AND the revealed
 #     field equals the exact real value (proving proper string-literal escaping
 #     of the quote/backslash/newline/'<'/'&').
-#   - CSV   (Req 9.2): Import-Csv yields the SAME column set, the row count is
+#   - CSV: Import-Csv yields the SAME column set, the row count is
 #     unchanged, the neighbouring column is untouched (columns did not split on
 #     the embedded comma/quote/newline) and the revealed field round-trips to the
 #     exact real value.
-#   - HTML  (Req 9.3): the member is well-formed ([xml] load) AND the raw member
+#   - HTML: the member is well-formed ([xml] load) AND the raw member
 #     contains the value entity-encoded exactly as [System.Net.WebUtility]::HtmlEncode
 #     produces (matching the report's own encoding), with the token consumed.
 #
@@ -1095,7 +1093,7 @@ Describe "Reveal-Obfuscation no-op byte equality (P6, Req 9.4)" {
 # inside the synthetic ARM paths, and the free-text value is synthetic. The
 # dedicated fixture lives under its own temp dir and is removed in AfterAll.
 # =============================================================================
-Describe "Reveal-Obfuscation per-format escaping safety (P9, Req 9.1/9.2/9.3)" {
+Describe "Reveal-Obfuscation per-format escaping safety" {
 
     BeforeAll {
         $SubGuid = '12345678-1234-1234-1234-123456789012'   # Azure docs placeholder
@@ -1171,7 +1169,7 @@ Describe "Reveal-Obfuscation per-format escaping safety (P9, Req 9.1/9.2/9.3)" {
         }
     }
 
-    Context "JSON member (Req 9.1: string-literal escaped, stays valid)" {
+    Context "JSON member (string-literal escaped, stays valid)" {
 
         It "re-parses via ConvertFrom-Json without error" {
             { Get-Content -Path $script:P9JsonFile -Raw | ConvertFrom-Json } | Should -Not -Throw
@@ -1188,7 +1186,7 @@ Describe "Reveal-Obfuscation per-format escaping safety (P9, Req 9.1/9.2/9.3)" {
         }
     }
 
-    Context "CSV member (Req 9.2: re-quoted, columns stay intact)" {
+    Context "CSV member (re-quoted, columns stay intact)" {
 
         BeforeAll { $script:P9Csv = @(Import-Csv -Path $script:P9CsvFile) }
 
@@ -1210,7 +1208,7 @@ Describe "Reveal-Obfuscation per-format escaping safety (P9, Req 9.1/9.2/9.3)" {
         }
     }
 
-    Context "HTML member (Req 9.3: entity-encoded, stays well-formed)" {
+    Context "HTML member (entity-encoded, stays well-formed)" {
 
         BeforeAll { $script:P9Html = Get-Content -Path $script:P9HtmlFile -Raw }
 
@@ -1235,27 +1233,26 @@ Describe "Reveal-Obfuscation per-format escaping safety (P9, Req 9.1/9.2/9.3)" {
 }
 
 # =============================================================================
-# Input / dictionary resolution and failure paths — Task 11
-# Requirements 10.1, 10.2, 10.3, 7.6, 12.4
+# Input / dictionary resolution and failure paths
 # -----------------------------------------------------------------------------
 # Purely-additive coverage for the reveal tool's resolution and failure
 # contract. These close gaps left by the existing "dictionary handling and
 # source safety" Describe (which asserts single-dictionary auto-discovery,
-# input-zip immutability, and the unresolvable-dictionary throw / Req 10.3),
+# input-zip immutability, and the unresolvable-dictionary throw),
 # without duplicating any of them:
 #
-#   - Req 10.1  auto-discovery picks the NEWEST ObfuscationDictionary_*.json
+#   - auto-discovery picks the NEWEST ObfuscationDictionary_*.json
 #               among SEVERAL of differing timestamps under -SearchDirectory
 #               (the existing test proves discovery works with a lone file; it
 #               does NOT prove "newest wins"). Reveal-Obfuscation.ps1:122-123
 #               sorts by LastWriteTime -Descending and takes -First 1.
-#   - Req 10.2  a missing input ZIP throws an error that NAMES the file
+#   - a missing input ZIP throws an error that NAMES the file
 #               (Reveal-Obfuscation.ps1:115-119).
-#   - Req 7.6   a field selection yielding zero token mappings throws
+#   - a field selection yielding zero token mappings throws
 #               "Nothing to reveal" (Reveal-Obfuscation.ps1:277-280) AND emits
 #               NO output ZIP (the throw precedes temp-dir creation:299,
 #               extraction:304 and Compress-Archive:397).
-#   - Req 12.4  the temp extraction dir (Reveal_<guid> under the system temp
+#   - the temp extraction dir (Reveal_<guid> under the system temp
 #               path, Reveal-Obfuscation.ps1:299) is removed by the finally
 #               block (410) on BOTH a successful reveal and a failed one.
 #
@@ -1264,9 +1261,9 @@ Describe "Reveal-Obfuscation per-format escaping safety (P9, Req 9.1/9.2/9.3)" {
 # inside the synthetic ARM paths, and reveal tokens are runtime GUIDs (reusing
 # $script:TokRg from the top-level fixture). No customer data.
 # =============================================================================
-Describe "Reveal-Obfuscation input/dictionary resolution and failure paths (Task 11)" {
+Describe "Reveal-Obfuscation input/dictionary resolution and failure paths" {
 
-    Context "auto-discovery picks the newest dictionary (Req 10.1)" {
+    Context "auto-discovery picks the newest dictionary" {
 
         BeforeAll {
             $Base = '/subscriptions/12345678-1234-1234-1234-123456789012/resourceGroups'   # Azure docs placeholder
@@ -1306,7 +1303,7 @@ Describe "Reveal-Obfuscation input/dictionary resolution and failure paths (Task
         }
     }
 
-    Context "missing input ZIP (Req 10.2)" {
+    Context "missing input ZIP" {
 
         It "throws an error that names the missing input file" {
             $MissingZip = Join-Path $script:TmpDir 'no-such-report_doesnotexist.zip'
@@ -1317,7 +1314,7 @@ Describe "Reveal-Obfuscation input/dictionary resolution and failure paths (Task
         }
     }
 
-    Context "zero-mapping field selection (Req 7.6)" {
+    Context "zero-mapping field selection" {
 
         BeforeAll {
             # Core-maps-only dictionary (no TagMap), so selecting ONLY Tag yields
@@ -1339,7 +1336,7 @@ Describe "Reveal-Obfuscation input/dictionary resolution and failure paths (Task
         }
     }
 
-    Context "temp extraction dir cleanup (Req 12.4)" {
+    Context "temp extraction dir cleanup" {
 
         BeforeAll { $script:SysTemp = [System.IO.Path]::GetTempPath() }
 
@@ -1367,33 +1364,32 @@ Describe "Reveal-Obfuscation input/dictionary resolution and failure paths (Task
 }
 
 # =============================================================================
-# Backward compatibility with older / partial dictionaries — Task 12
-# Requirements 11.1, 11.2, 11.3
+# Backward compatibility with older / partial dictionaries
 # -----------------------------------------------------------------------------
 # Purely-additive coverage for graceful degradation against older-shaped
 # dictionaries. Reveal-Obfuscation.ps1 confirms the contract:
-#   - Req 11.1  Subscription reveal prefers SubscriptionNameMap; when a token
+#   - Subscription reveal prefers SubscriptionNameMap; when a token
 #               has no friendly name it falls back to the /subscriptions/<guid>
 #               GUID (Reveal-Obfuscation.ps1:219-221) and, once the pass
 #               completes, emits a Write-Warning naming the missing
 #               SubscriptionNameMap (272-274).
-#   - Req 11.2  -Fields Tag against a dictionary with no TagMap emits a
+#   - -Fields Tag against a dictionary with no TagMap emits a
 #               Write-Warning and skips Tag (empty TagMap loop adds nothing,
 #               229-235) WITHOUT throwing - the run still succeeds for the other
 #               selected dimensions. (Tag alone would hit the "Nothing to
 #               reveal" throw at 277-280, so it is asserted alongside a
 #               resolvable dimension, matching the tool's real behavior.)
-#   - Req 11.3  with the four core maps present but the optional maps
+#   - with the four core maps present but the optional maps
 #               (SubscriptionNameMap / TagMap / FreeTextMap) absent, the tool
 #               proceeds and reverses the dimensions it can - ResourceGroup
 #               (196-203) and ResourceId (234-241) still resolve off the core
 #               maps.
 #
 # Non-duplication: the existing "older / partial dictionaries" Describe already
-# asserts (a) Subscription falls back to the GUID (Req 11.1 value) and (b) tag
-# values stay masked with no TagMap (Req 11.2 skip). This block adds ONLY the
-# previously-unasserted pieces: the Req 11.1 WARNING, the Req 11.2 WARNING plus
-# an explicit does-NOT-throw, and the Req 11.3 proceed-with-reversible-dimensions
+# asserts (a) Subscription falls back to the GUID and (b) tag
+# values stay masked with no TagMap. This block adds ONLY the
+# previously-unasserted pieces: the WARNING of each of these two plus
+# an explicit does-NOT-throw for Tag, and the proceed-with-reversible-dimensions
 # assertions (ResourceGroup + ResourceId revealed from a core-maps-only dict).
 #
 # Warnings are captured off the script's warning stream (3>&1, filtered to
@@ -1406,7 +1402,7 @@ Describe "Reveal-Obfuscation input/dictionary resolution and failure paths (Task
 # $script:TokName / $script:TokTag), and the only literal GUID is the Azure docs
 # placeholder inside the synthetic ARM paths. No customer data.
 # =============================================================================
-Describe "Reveal-Obfuscation backward compatibility with older dictionaries (Req 11.1, 11.2, 11.3)" {
+Describe "Reveal-Obfuscation backward compatibility with older dictionaries" {
 
     BeforeAll {
         $BcBase = '/subscriptions/12345678-1234-1234-1234-123456789012/resourceGroups'   # Azure docs placeholder
@@ -1462,7 +1458,7 @@ Describe "Reveal-Obfuscation backward compatibility with older dictionaries (Req
         } | ConvertTo-Json -Depth 6 | Set-Content -Path $script:BcCoreOnlyDict -Encoding utf8
     }
 
-    Context "SubscriptionNameMap absent -> GUID fallback + warning (Req 11.1)" {
+    Context "SubscriptionNameMap absent -> GUID fallback + warning" {
 
         It "reveals the subscription GUID (not a friendly name) from an older dictionary" {
             $R = Invoke-Reveal -Fields @('Subscription') -DictPath $script:BcLegacyDict
@@ -1476,7 +1472,7 @@ Describe "Reveal-Obfuscation backward compatibility with older dictionaries (Req
         }
     }
 
-    Context "TagMap absent + -Fields Tag -> skip with warning, no failure (Req 11.2)" {
+    Context "TagMap absent + -Fields Tag -> skip with warning, no failure" {
 
         It "does not throw when Tag is requested alongside a resolvable dimension but TagMap is absent" {
             $Out = Join-Path $script:TmpDir ("bc_notag_nothrow_" + [guid]::NewGuid().ToString('N').Substring(0, 8) + ".zip")
@@ -1498,7 +1494,7 @@ Describe "Reveal-Obfuscation backward compatibility with older dictionaries (Req
         }
     }
 
-    Context "core maps present, optional maps absent -> proceed with reversible dimensions (Req 11.3)" {
+    Context "core maps present, optional maps absent -> proceed with reversible dimensions" {
 
         It "still reveals ResourceGroup from a core-maps-only dictionary" {
             $R = Invoke-Reveal -Fields @('ResourceGroup') -DictPath $script:BcCoreOnlyDict
@@ -1518,7 +1514,7 @@ Describe "Reveal-Obfuscation backward compatibility with older dictionaries (Req
     }
 }
 
-Describe 'Reveal atomic output packaging (F3)' {
+Describe 'Reveal atomic output packaging' {
     # The engine compresses to a sibling *.partial.zip and atomically renames it
     # to the final name on success, so a hard kill mid-compress can only truncate
     # the .partial.zip, never the final output the all-subscriptions -Resume and

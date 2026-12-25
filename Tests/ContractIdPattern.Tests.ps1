@@ -18,10 +18,10 @@ BeforeAll {
         Contract     = "/subscriptions/prod_$G/resourcegroups/nonprod_$G/providers/microsoft.compute/virtualmachines/prod_$G"
         ContractMc   = "/subscriptions/prod_$G/resourcegroups/prod_mc_$G/providers/microsoft.compute/virtualmachinescalesets/prod_vmss_$G"
         ContractKid  = "/subscriptions/prod_$G/resourcegroups/prod_$G/providers/microsoft.sql/servers/prod_$G/databases/prod_$G"
-        G1System     = "/subscriptions/prod_$G/resourcegroups/prod_$G/providers/microsoft.servicebus/namespaces/`$system"
-        G1Nested     = "/subscriptions/prod_$G/resourcegroups/prod_$G/providers/microsoft.servicebus/namespaces/prod_$G/topics/`$system"
-        G2NoRg       = "/subscriptions/prod_$G/providers/microsoft.insights/pricings/prod_$G"
-        F2Fallback   = "/subscriptions/prod_sub_$G/resourcegroups/prod_rg_$G/providers/microsoft.compute/virtualmachines/prod_$G"
+        SystemQueue  = "/subscriptions/prod_$G/resourcegroups/prod_$G/providers/microsoft.servicebus/namespaces/`$system"
+        SystemTopic  = "/subscriptions/prod_$G/resourcegroups/prod_$G/providers/microsoft.servicebus/namespaces/prod_$G/topics/`$system"
+        SubScope     = "/subscriptions/prod_$G/providers/microsoft.insights/pricings/prod_$G"
+        TypedTokens  = "/subscriptions/prod_sub_$G/resourcegroups/prod_rg_$G/providers/microsoft.compute/virtualmachines/prod_$G"
         SystemOther  = "/subscriptions/prod_$G/resourcegroups/prod_$G/providers/microsoft.storage/storageaccounts/`$system"
         SubTokenOnly = "/subscriptions/prod_sub_$G/resourcegroups/prod_$G/providers/microsoft.compute/virtualmachines/prod_$G"
         Flat         = "prod_$G"
@@ -37,21 +37,21 @@ Describe 'Get-RdaContractIdPattern' {
         $script:Ids[$_] | Should -Match (Get-RdaContractIdPattern)
     }
 
-    It 'refuses <_> by default' -ForEach @('G1System', 'G2NoRg', 'F2Fallback', 'SystemOther', 'SubTokenOnly', 'Flat', 'RealName', 'NoProvider', 'FlatSentinel') {
+    It 'refuses <_> by default' -ForEach @('SystemQueue', 'SubScope', 'TypedTokens', 'SystemOther', 'SubTokenOnly', 'Flat', 'RealName', 'NoProvider', 'FlatSentinel') {
         $script:Ids[$_] | Should -Not -Match (Get-RdaContractIdPattern)
     }
 
     It 'takes a subscription-scope id only with -AllowParked' {
-        $script:Ids.G2NoRg | Should -Match (Get-RdaContractIdPattern -AllowParked)
-        $script:Ids.G2NoRg | Should -Not -Match (Get-RdaContractIdPattern -AllowMetricFallback)
+        $script:Ids.SubScope | Should -Match (Get-RdaContractIdPattern -AllowParked)
+        $script:Ids.SubScope | Should -Not -Match (Get-RdaContractIdPattern -AllowMetricFallback)
     }
 
-    It 'takes the F2 fallback tokens only with -AllowMetricFallback' {
-        $script:Ids.F2Fallback | Should -Match (Get-RdaContractIdPattern -AllowMetricFallback)
-        $script:Ids.F2Fallback | Should -Not -Match (Get-RdaContractIdPattern -AllowParked)
+    It 'takes the sub_ and rg_ tokens only with -AllowMetricFallback' {
+        $script:Ids.TypedTokens | Should -Match (Get-RdaContractIdPattern -AllowMetricFallback)
+        $script:Ids.TypedTokens | Should -Not -Match (Get-RdaContractIdPattern -AllowParked)
     }
 
-    It 'still refuses <_> with every named shape allowed' -ForEach @('G1System', 'G1Nested', 'SystemOther', 'SubTokenOnly', 'Flat', 'RealName', 'NoProvider', 'FlatSentinel') {
+    It 'still refuses <_> with every named shape allowed' -ForEach @('SystemQueue', 'SystemTopic', 'SystemOther', 'SubTokenOnly', 'Flat', 'RealName', 'NoProvider', 'FlatSentinel') {
         $script:Ids[$_] | Should -Not -Match (Get-RdaContractIdPattern -AllowParked -AllowMetricFallback)
     }
 

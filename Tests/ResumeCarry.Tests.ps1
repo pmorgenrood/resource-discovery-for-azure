@@ -457,7 +457,7 @@ Describe 'Exit code when an earlier report is missing from the consolidated zip'
         Get-WrapperExitCode -AuthSkipped $true -CollectorsFailed $false | Should -Be 3
     }
 
-    It 'the wrapper prints the FAILED banner for an uncarried report and stops with exit 2 before the consolidated zip is built (ruling 1: a missing report stops the run)' {
+    It 'the wrapper prints the FAILED banner for an uncarried report and stops with exit 2 before the consolidated zip is built' {
         $Lines = Get-Content -LiteralPath $script:WrapperPath
         $Banner = ($Lines | Select-String -SimpleMatch 'FAILED (earlier report not carried) =' | Select-Object -First 1).LineNumber
         $Build = ($Lines | Select-String -SimpleMatch '# Consolidate per-subscription ZIPs into a single outer ZIP' | Select-Object -First 1).LineNumber

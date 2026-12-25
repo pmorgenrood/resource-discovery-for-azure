@@ -112,8 +112,7 @@ Describe "Consumption Prefix Consistency" {
 }
 
 # ---------------------------------------------------------------------------
-# Task 3 additive coverage (Property P7 — prefix fidelity + type hints).
-# Requirements 3.1, 3.2, 3.3, 3.4.
+# Prefix fidelity and type hints.
 #
 # The existing Describe blocks above validate that whatever prefix appears in
 # the fixture is well-formed and consistent, but they cannot exercise the
@@ -121,18 +120,18 @@ Describe "Consumption Prefix Consistency" {
 # only prod-classified resources (empty TagMap/FreeTextMap, prod-only sample
 # data). These blocks close that gap two ways, without weakening anything above:
 #   1. Classifier-logic assertions that exercise the EXACT prefix regex the
-#      source uses, so the full non-prod set (3.1) and the prod default (3.2)
+#      source uses, so the full non-prod set and the prod default
 #      are verified independently of fixture contents. The same regex literal is
 #      used per class in ResourceInventory.ps1 (resource name L639, subscription
-#      L659, resource group L668, tag value L1011), which is Requirement 3.3.
-#   2. Fixture-content assertions that lock the type-hint contract (3.4): the
+#      L659, resource group L668, tag value L1011).
+#   2. Fixture-content assertions that lock the type-hint contract: the
 #      databricks/aks/vmss hints appear only on resource NAME tokens. An ID is a
 #      masked ARM id whose last segment is the resource's own name token
 #      (Get-ObfuscatedResourceId), so it carries the name's hint there and
 #      nowhere else: never on its subscription or resource group segment.
 # ---------------------------------------------------------------------------
 
-Describe "Classifier Fidelity — non-prod set and prod default (P7)" {
+Describe "Classifier Fidelity — non-prod set and prod default" {
     BeforeAll {
         # Mirror of the prod/nonprod classifier used identically across all four
         # classes in ResourceInventory.ps1 (L639 name, L659 subscription,
@@ -149,7 +148,7 @@ Describe "Classifier Fidelity — non-prod set and prod default (P7)" {
         }
     }
 
-    It "classifies non-prod keyword '<Keyword>' as nonprod_ (Req 3.1)" -ForEach @(
+    It "classifies non-prod keyword '<Keyword>' as nonprod_" -ForEach @(
         @{ Keyword = 'dev'; Sample = 'app-dev-01' }
         @{ Keyword = 'test'; Sample = 'test-db-01' }
         @{ Keyword = 'qa'; Sample = 'qa-web-01' }
@@ -162,7 +161,7 @@ Describe "Classifier Fidelity — non-prod set and prod default (P7)" {
         (script:Get-ExpectedObfuscationPrefix $Sample) | Should -Be 'nonprod_' -Because "'$Sample' matches the non-prod set member '$Keyword'"
     }
 
-    It "classifies segment hint '<Hint>' as nonprod_ (Req 3.1)" -ForEach @(
+    It "classifies segment hint '<Hint>' as nonprod_" -ForEach @(
         @{ Hint = 'd- (start)'; Sample = 'd-app01' }
         @{ Hint = 't- (start)'; Sample = 't-svc01' }
         @{ Hint = 's- (start)'; Sample = 's-node01' }
@@ -173,7 +172,7 @@ Describe "Classifier Fidelity — non-prod set and prod default (P7)" {
         (script:Get-ExpectedObfuscationPrefix $Sample) | Should -Be 'nonprod_' -Because "'$Sample' matches the '(^|-)([dts])-' segment hint ($Hint)"
     }
 
-    It "classifies neutral value '<Sample>' as prod_ (Req 3.2)" -ForEach @(
+    It "classifies neutral value '<Sample>' as prod_" -ForEach @(
         @{ Sample = 'webapp01' }
         @{ Sample = 'storageacct' }
         @{ Sample = 'sqlserver1' }
@@ -182,7 +181,7 @@ Describe "Classifier Fidelity — non-prod set and prod default (P7)" {
         (script:Get-ExpectedObfuscationPrefix $Sample) | Should -Be 'prod_' -Because "'$Sample' matches no non-prod set member or segment hint"
     }
 
-    It "applies the same classifier to all four classes (Req 3.3) — class '<Class>'" -ForEach @(
+    It "applies the same classifier to all four classes — class '<Class>'" -ForEach @(
         @{ Class = 'ResourceID/Name'; NonProd = 'app-dev-01'; Prod = 'app-prod-01' }
         @{ Class = 'Subscription'; NonProd = 'test-sub'; Prod = 'core-sub' }
         @{ Class = 'ResourceGroup'; NonProd = 'rg-uat-01'; Prod = 'rg-shared-01' }
@@ -193,7 +192,7 @@ Describe "Classifier Fidelity — non-prod set and prod default (P7)" {
     }
 }
 
-Describe "Type Hint Fidelity — name tokens only (P7 / Req 3.4)" {
+Describe "Type Hint Fidelity — name tokens only" {
     It "obfuscated IDs never carry a databricks/aks/vmss type hint outside a resource name segment" {
         # The hint is only ever put on a resource NAME token (New-ObfuscatedNameToken
         # and the per-resource loop of RunInventorySetup). A masked ARM id holds
