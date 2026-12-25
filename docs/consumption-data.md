@@ -201,7 +201,8 @@ error that says to run `Connect-AzAccount`), a bad request (400) or not found
 an error inside it. Every other failure is retried, for example 429
 throttling, a timeout, a server error (5xx), a transfer cut off part-way
 (`Error while copying content to a stream`), a sign-in service error that
-names only its code, or an error that is not recognised. The **same** page is retried (the previous page's
+names only its code, or an error that is not recognised. A call that gives back
+nothing at all, not even an empty page, is retried too. The **same** page is retried (the previous page's
 `ContinuationToken` is preserved), so no rows are duplicated or skipped. This
 is the rule the up-front consumption data check uses. Either way
 a page that still fails is handled by the per-subscription failure path (see

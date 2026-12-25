@@ -523,6 +523,32 @@ Describe 'Consumption phase (GetResorceConsumption in ResourceInventory.ps1)' {
         @($Global:ConsumptionFailedSubs).Count | Should -Be 1
     }
 
+    # An empty page is an answer object with no row. $null is no answer: it must not end the pull as if no page were left.
+    It 'asks for the same page again when Azure gives back nothing at all: <Case>' -ForEach @(
+        @{ Case = 'the first page, each time'; Answers = @('none', 'none', 'none', 'none'); Rows = 0; Page = 1 }
+        @{ Case = 'the second page, each time'; Answers = @('page', 'none', 'none', 'none', 'none'); Rows = 1; Page = 2 }
+        @{ Case = 'the first page, once'; Answers = @('none', 'page', 'last'); Rows = 2 }
+        @{ Case = 'the second page, once'; Answers = @('page', 'none', 'last'); Rows = 2 }
+    ) {
+        $script:ConsumptionWindow = Get-ConsumptionWindow -Now ([datetime]'2026-10-27T10:00:00')
+        $script:Answers = $Answers
+        $script:Tokens = [System.Collections.Generic.List[string]]::new()
+        Mock Start-Sleep { }
+        Mock Get-UsageAggregates {
+            $script:Tokens.Add([string]$ContinuationToken)
+            $Answer = $script:Answers[$script:Tokens.Count - 1]
+            if ($Answer -eq 'none') { return $null }
+            [pscustomobject]@{ UsageAggregations = @(New-UsageRow -ResourceUri ('/subscriptions/sub-a/resourceGroups/rg-one/providers/Microsoft.Network/networkSecurityGroups/nsg-{0}' -f $Answer)); ContinuationToken = $(if ($Answer -eq 'page') { 'page-2' }) }
+        }
+        GetResorceConsumption
+        $First = [array]::IndexOf($Answers, 'page')
+        $script:Tokens | Should -Be @(for ($i = 0; $i -lt $Answers.Count; $i++) { if ($First -ge 0 -and $i -gt $First) { 'page-2' } else { '' } })
+        Should -Invoke Start-Sleep -Times ([math]::Min(3, @($Answers | Where-Object { $_ -eq 'none' }).Count)) -Exactly
+        $Global:ConsumptionRecordCount | Should -Be $Rows
+        @($Global:ConsumptionFailedSubs | Where-Object { $null -ne $_ }).Count | Should -Be ([int]($null -ne $Page))
+        if ($Page) { $Global:ConsumptionFailedSubs[0].Message | Should -BeExactly ('Azure gave back nothing (stopped at consumption page {0}, after {1} record(s); this subscription''s consumption is INCOMPLETE)' -f $Page, $Rows) }
+    }
+
     It 'waits for the network and asks for the same page with the same token, writing it once and counting no attempt' {
         $script:ConsumptionWindow = Get-ConsumptionWindow -Now ([datetime]'2026-10-27T10:00:00')
         $Global:RdaNetworkDown = $false
@@ -669,6 +695,7 @@ Describe 'Consumption phase (GetResorceConsumption in ResourceInventory.ps1)' {
         @{ Case = 'a host with another calendar'; Wrapped = $false; Culture = 'th-TH' }
     ) {
         $script:Wrapped = $Wrapped
+        Mock Get-UsageAggregates { [pscustomobject]@{ UsageAggregations = @(); ContinuationToken = $null } }
         $SavedRunAllSubs = Get-Variable -Name RunAllSubs -Scope Script -ValueOnly -ErrorAction SilentlyContinue
         $script:ConsumptionWindow = Get-ConsumptionWindow -Now ([datetime]'2026-10-27T10:00:00')
         [System.Threading.Thread]::CurrentThread.CurrentCulture = $Culture
@@ -705,10 +732,10 @@ Describe 'Consumption phase (GetResorceConsumption in ResourceInventory.ps1)' {
         @{ Case = 'two rows are not in the pull, and the day has one of them when its next-page marker comes twice'; First = @(7); Second = @('6+', '6+'); Short = 2; Unsure = $true; Line = 'Azure sent a next-page marker of 2026-10-25 a second time' }
         @{ Case = 'two rows are not in the pull, and the day has more pages than the limit'; First = @(7); Second = @('5+'); Short = 2; Unsure = $true; Line = 'the days have more than 1 pages'; MaxPages = 1 }
         @{ Case = 'two rows are not in the pull, and a row of the day cannot be read the second time'; First = @(7); Second = @('5!'); Short = 2; Unsure = $true; Line = 'a usage row has no quantity or no usage time' }
-        @{ Case = 'two rows are not in the pull, and Azure gives back nothing the second time'; First = @(7); Second = @('none'); Short = 2; Unsure = $true; Line = 'no answer for 2026-10-25 (Azure gave back nothing)' }
+        @{ Case = 'two rows are not in the pull, and Azure gives back nothing the second time'; First = @(7); Second = @('none', 'none', 'none', 'none'); Short = 2; Unsure = $true; Waits = 3; Line = 'no answer for 2026-10-25 (Azure gave back nothing)' }
         @{ Case = 'two rows are not in the pull, and the day has no row the second time'; First = @(7); Second = @(0); Short = 2; Unsure = $true; Line = 'it had usage before the pull and has none after it' }
         @{ Case = 'two rows are not in the pull, and the day lacks two rows of the pull as well the second time'; First = @(7); Second = @(3); Short = 2; Unsure = $true; Line = 'it lacks usage that the pull has' }
-        @{ Case = 'Azure gives back nothing for the day'; First = @('none'); Second = @(); Short = 0; Line = 'no answer for 2026-10-25 (Azure gave back nothing)' }
+        @{ Case = 'Azure gives back nothing for the day'; First = @('none', 'none'); Second = @(); Short = 0; Waits = 1; Line = 'no answer for 2026-10-25' }
         @{ Case = 'two rows of a first read in part are not in the pull, and Azure has them still'; First = @('7+', -1, -1); Second = @(7); Short = 2; Waits = 1; Line = 'no answer for 2026-10-25' }
     ) {
         $script:ReadLastDay = $true
@@ -1295,7 +1322,7 @@ Describe 'Consumption phase (GetResorceConsumption in ResourceInventory.ps1)' {
         @{ Case = 'a day ends on a full page'; Days = 6; Reason = 'the usage of 2026-10-01 ended on a full page with no next-page marker'; Change = { param($Page) $Page.UsageAggregations = @($Page.UsageAggregations) + @(1..40 | ForEach-Object { New-UsageRow -ResourceUri "y$_" }) } }
         @{ Case = 'a day has a marker sent twice'; Days = 7; Reason = 'Azure sent a next-page marker of 2026-10-01 a second time'; Change = { param($Page) $Page.ContinuationToken = 'same' } }
         # The pull does not have the usage of that day, and an answer with no row would be the same as the pull.
-        @{ Case = 'a day the pull has no usage of comes back with nothing at all'; Days = 12; Reason = 'no answer for 2026-10-07 (Azure gave back nothing)'; Change = { }; Nothing = '2026-10-07' }
+        @{ Case = 'a day the pull has no usage of comes back with nothing at all'; Days = 15; Reason = 'no answer for 2026-10-07 (Azure gave back nothing)'; Change = { }; Nothing = '2026-10-07' }
         @{ Case = 'a day is refused'; Days = 6; Reason = 'no answer for 2026-10-01 (stand-in: refused (403 Forbidden))'; Change = $null }
     ) {
         $script:ConsumptionWindow = Get-ConsumptionWindow -Now ([datetime]'2026-10-27T10:00:00')
@@ -1339,6 +1366,7 @@ Describe 'Consumption phase (GetResorceConsumption in ResourceInventory.ps1)' {
 
     It 'takes a day with no usage row as read, and a day with no answer as not read' {
         $script:NoAnswerDay = ''
+        Mock Start-Sleep { }
         Mock Get-UsageAggregates { if ($script:NoAnswerDay -and $ReportedStartTime -eq [datetime]$script:NoAnswerDay) { $null } else { [pscustomobject]@{ UsageAggregations = @(); ContinuationToken = $null } } }
         $Days = @{ Subscription = $Global:Subscriptions[0]; Start = [datetime]'2026-10-01'; End = [datetime]'2026-10-04' }
         $Read = Read-ConsumptionDay @Days

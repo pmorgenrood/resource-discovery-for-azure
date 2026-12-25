@@ -2141,7 +2141,11 @@ function Get-MarketplaceUsageSummary
 # in the time limit of a usage page (Invoke-RdaBoundedCommand). Throws what the call
 # throws once it is not asked again. With -RetryOnce it is asked again once at most, by
 # the same rule. With -Failed (a table) no error of the call is thrown, for a caller that
-# goes on without the page: the last one is put there as Error.
+# goes on without the page: the last one is put there as Error. A page with
+# no usage is an answer with no row: the cmdlet gives an answer object for each HTTP 200 and
+# an error for any other status
+# (https://github.com/Azure/azure-sdk-for-net/blob/6fe785ef9f703b5133eb4d40b360c4c62cf1e697/src/ResourceManagement/Commerce/UsageAggregates/Generated/UsageAggregationManagementClient.cs),
+# so nothing at all is no answer, and the page is asked for again.
 function Read-ConsumptionUsagePage
 {
     param(
@@ -2182,6 +2186,7 @@ function Read-ConsumptionUsagePage
             $Page = Invoke-RdaBoundedCommand -CommandName 'Get-UsageAggregates' -Parameters $Parameters -TimeoutSeconds (Get-RdaCallTimeoutSeconds -Kind Consumption) -Failed $Failed
             # Thrown and caught in this function, so the rules below are the same for both forms.
             if ($null -ne $Failed -and $null -ne $Failed['Error']) { throw $Failed['Error'] }
+            if ($null -eq $Page) { throw 'Azure gave back nothing' }
             return $Page
         }
         catch
@@ -2346,13 +2351,9 @@ function Compare-ConsumptionRowSum
 # (https://learn.microsoft.com/en-us/previous-versions/azure/reference/mt219001(v=azure.100)).
 # Settled is $true only when every day ends on a page that is not full, with no next-page
 # marker sent twice, below $MaxPages pages in all. Else Reason says why not, and the days
-# after that one are not read. A day with no usage is an answer with no row: the cmdlet
-# gives an answer object for each HTTP 200 and an error for any other status
-# (https://github.com/Azure/azure-sdk-for-net/blob/6fe785ef9f703b5133eb4d40b360c4c62cf1e697/src/ResourceManagement/Commerce/UsageAggregates/Generated/UsageAggregationManagementClient.cs),
-# so nothing at all is no answer. RowSum has the rows read (Add-ConsumptionRowSum), with
-# -CountRows as New-ConsumptionRowSum gives it. -RetryOnce: each page is asked
-# for again once at most, and Reason has no text of the error.
-# Never throws.
+# after that one are not read. RowSum has the rows read (Add-ConsumptionRowSum), with -CountRows
+# as New-ConsumptionRowSum gives it. -RetryOnce: each page is asked
+# for again once at most, and Reason has no text of the error. Never throws.
 function Read-ConsumptionDay
 {
     param(
@@ -2389,7 +2390,6 @@ function Read-ConsumptionDay
                     $Read.Reason = 'no answer for {0}{1}' -f $DayText, $(if (-not $RetryOnce) { ' ({0})' -f $Failed['Error'].Exception.Message } elseif ($null -ne $Status) { ' (HTTP {0})' -f $Status })
                     return $Read
                 }
-                if ($null -eq $Data) { throw 'Azure gave back nothing' }
                 $Rows = @($Data.UsageAggregations.Properties | Where-Object { $null -ne $_ })
                 Add-ConsumptionRowSum -RowSum $Read.RowSum -Rows $Rows
                 if ($Read.RowSum.Full) { $Read.Reason = 'more than {0:N0} usage rows by {1}' -f $Read.RowSum.Most, $DayText; return $Read }
