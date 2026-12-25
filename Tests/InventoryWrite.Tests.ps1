@@ -266,6 +266,7 @@ function Test-SubscriptionRoleAccessAll { }
             $Harness = @(
                 '$ErrorActionPreference = ''silentlycontinue'''
                 ('. {0}' -f (& $Q $script:CommonFunctions))
+                ('. {0}' -f (& $Q (Join-Path $script:RepoRoot 'Functions/MaskedScreen.Functions.ps1')))
                 ('. {0}' -f (& $Q $script:InventoryFunctions))
                 ('. {0}' -f (& $Q $script:InventoryJsonFunctions))
                 'function GetLocalVersion { ''1.2.3'' }'
@@ -999,6 +1000,8 @@ Describe 'ResourceInventory.ps1 start-up loads Write-InventoryJson' {
         Set-Content -LiteralPath $ChildFile -Encoding utf8 -Value @(
             $Prelude
             ('$RepoRoot = {0}' -f (& $Q $Root))
+            # As under Run-AllSubscriptions.ps1; a direct run would set up the masked screen here.
+            '$RunAllSubs = [switch]$true'
             (($Load -join [Environment]::NewLine) -replace '\$PSScriptRoot', '$RepoRoot')
             'Write-Output ''REACHED_END'''
         )

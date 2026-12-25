@@ -35,6 +35,7 @@ BeforeAll {
     $script:InventoryScript = Join-Path $script:RepoRoot 'ResourceInventory.ps1'
     . (Join-Path $script:RepoRoot 'Functions/ResourceInventory.Functions.ps1')
     . (Join-Path $script:RepoRoot 'Functions/Common.Functions.ps1')
+    . (Join-Path $script:RepoRoot 'Functions/MaskedScreen.Functions.ps1')
 
     # Lift ResourceInventoryLoop and Invoke-DiscoveryGraphQuery (every
     # discovery query goes through it) out of ResourceInventory.ps1 so the

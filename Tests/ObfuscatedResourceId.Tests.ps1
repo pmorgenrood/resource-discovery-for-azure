@@ -34,6 +34,11 @@ BeforeAll {
         . ([scriptblock]::Create($WriteFn[0].Extent.Text))
     }
 
+    # Nothing is masked on a screen here (Functions/MaskedScreen.Functions.ps1 is not loaded).
+    function Sync-RdaMaskedSubscription { }
+    function Sync-RdaMaskedGroup { }
+    function Get-RdaMaskedScreen { }
+
     $script:Sub = '12345678-1234-1234-1234-123456789012'   # Azure docs placeholder
     $script:Base = "/subscriptions/$script:Sub/resourcegroups/rg-demo/providers"
     # A token the product writes: lower case (matched letter for letter even

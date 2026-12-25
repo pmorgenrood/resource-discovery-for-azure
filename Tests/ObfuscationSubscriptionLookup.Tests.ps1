@@ -21,6 +21,11 @@ BeforeAll {
         . ([scriptblock]::Create($Fn[0].Extent.Text))
     }
 
+    # Nothing is masked on a screen here (Functions/MaskedScreen.Functions.ps1 is not loaded).
+    function Sync-RdaMaskedSubscription { }
+    function Sync-RdaMaskedGroup { }
+    function Get-RdaMaskedScreen { }
+
     # The -Obfuscate dictionary build of RunInventorySetup, run as a function.
     $Setup = $Ast.Find({ param($N) $N -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $N.Name -eq 'RunInventorySetup' }, $true)
     $Build = @($Setup.Body.FindAll({ param($N) $N -is [System.Management.Automation.Language.IfStatementAst] -and $N.Clauses[0].Item1.Extent.Text -eq '$Obfuscate.IsPresent' -and $N.Extent.Text -match 'foreach \(\$resourceItem in \$(Global:Resources|TokenLoopRows)\)|Add-RdaObfuscationToken -Rows \$TokenLoopRows' }, $true))

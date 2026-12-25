@@ -21,6 +21,7 @@ BeforeAll {
     # Get-RunSummaryLogContent, which the fold block calls, uses the metrics
     # helpers of Functions/Common.Functions.ps1; the wrapper loads both files.
     . (Join-Path $RepoRoot 'Functions/Common.Functions.ps1')
+    . (Join-Path $RepoRoot 'Functions/MaskedScreen.Functions.ps1')
     . $script:FunctionsPath
     Add-Type -AssemblyName System.IO.Compression.FileSystem
 
