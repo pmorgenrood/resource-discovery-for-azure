@@ -350,6 +350,18 @@ Describe 'End banners: a subscription for which no Azure Monitor request was sen
         )
     }
 
+    It 'names the records of failed metrics in the report only when a request failed or a resource was not found (<Case>)' -ForEach @(
+        @{ Case = 'no request was sent'; Ids = @('sub-k'); Notes = 0 }
+        @{ Case = 'resources not found'; Ids = @('sub-g'); Notes = 1 }
+        @{ Case = 'requests failed'; Ids = @('sub-t'); Notes = 1 }
+        @{ Case = 'all three'; Ids = @('sub-k', 'sub-g', 'sub-t'); Notes = 1 }
+    ) {
+        $Global:MetricsFailedSubs = @($script:AllThree | Where-Object { $Ids -contains $_.Id })
+        $Lines = Invoke-Block $script:ConsoleText
+        @($Lines | Where-Object { $_ -match '^Metrics Incomplete:' }).Count | Should -Be 1
+        @($Lines | Where-Object { $_ -eq '  Note: the failed metrics are in the output report with MetricError set.' }).Count | Should -Be $Notes
+    }
+
     It 'lists each subscription under its own reason in the console banner next to the other two' {
         $Lines = @(Write-MetricsIncompleteBanner -Entries $script:AllThree -Advice @('advice') 6>&1 | ForEach-Object { [string]$_ })
         $Lines | Should -Be @(

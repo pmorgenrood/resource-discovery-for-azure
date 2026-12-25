@@ -5022,7 +5022,8 @@ if ($MetricsIncompleteList.Count -gt 0)
     {
         Write-Host ("  - {0} ({1}): {2}" -f $m.Name, $m.Id, $m.Message) -ForegroundColor Yellow
     }
-    Write-Host "  Note: the failed metrics are in the output report with MetricError set." -ForegroundColor Yellow
+    # No record is in the report of a subscription for which no request was sent.
+    if (@($MetricsIncompleteList | Where-Object { -not (Test-MetricsNotSentEntry -Entry $_) }).Count -gt 0) { Write-Host "  Note: the failed metrics are in the output report with MetricError set." -ForegroundColor Yellow }
     Write-Host ""
 }
 if ($SizesIncompleteList.Count -gt 0)
