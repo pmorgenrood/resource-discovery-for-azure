@@ -428,13 +428,13 @@ Describe 'The -Service helpers' {
         $Settings['ObfuscationDictionary'] | Should -BeExactly $Path
     }
 
-    It 'keeps -Service and then -ObfuscationDictionary as the last parameters of the wrapper, and the stream worker''s new ones last' {
+    It 'keeps -Service, -ObfuscationDictionary and then -TimeLimitMinutes as the last parameters of the wrapper, and the stream worker''s new ones last' {
         $Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:RepoRoot 'Run-AllSubscriptions.ps1'), [ref]$null, [ref]$null)
         $Names = @($Ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
-        $Names[-3..-1] | Should -Be @('RetryLimitReached', 'Service', 'ObfuscationDictionary')
+        $Names[-4..-1] | Should -Be @('RetryLimitReached', 'Service', 'ObfuscationDictionary', 'TimeLimitMinutes')
         $Worker = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:RepoRoot 'Run-AllSubscriptions.Stream.ps1'), [ref]$null, [ref]$null)
         $WNames = @($Worker.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
-        $WNames[-5..-1] | Should -Be @('MetricsBatchPerCallSubscriptionIds', 'Service', 'ObfuscationDictionary', 'ResumeScope', 'MetricsProgressFolder')
+        $WNames[-7..-1] | Should -Be @('MetricsBatchPerCallSubscriptionIds', 'Service', 'ObfuscationDictionary', 'ResumeScope', 'MetricsProgressFolder', 'TimeLimitMinutes', 'TimeLimitEnd')
     }
 
     It 'the Windows PowerShell relaunch passes a list as one text split by commas' {

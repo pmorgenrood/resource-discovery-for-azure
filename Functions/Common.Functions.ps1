@@ -2326,10 +2326,10 @@ function Format-RunDataSwitches
 {
     param([System.Collections.IDictionary]$Settings)
     if ($null -eq $Settings) { return '' }
-    # SubscriptionID, Service and ObfuscationDictionary are values, not
-    # switches: the command that takes them names them itself
+    # SubscriptionID, Service, ObfuscationDictionary and TimeLimitMinutes are
+    # values, not switches: the command that takes them names them itself
     # (Get-WrapperRunCommand, Get-DirectRunRetryCommand).
-    return -join @(foreach ($Name in @($Settings.Keys)) { if ([string]$Name -notin @('SubscriptionID', 'Service', 'ObfuscationDictionary') -and $Settings[$Name]) { ' -' + $Name } })
+    return -join @(foreach ($Name in @($Settings.Keys)) { if ([string]$Name -notin @('SubscriptionID', 'Service', 'ObfuscationDictionary', 'TimeLimitMinutes') -and $Settings[$Name]) { ' -' + $Name } })
 }
 
 # The collectors a -Service list picks, from $Names (the base names of the

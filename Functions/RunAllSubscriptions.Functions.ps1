@@ -140,6 +140,14 @@ function Exit-WrapperInterrupted
     Exit-Wrapper -Code 130
 }
 
+# The line a run prints when it starts no new subscription for its time limit
+# (-TimeLimitMinutes), on the screen of a sequential run and of each stream.
+function Get-TimeLimitLine
+{
+    param([int]$Minutes)
+    return ('Time limit: {0} minute(s) (-TimeLimitMinutes) are over; no new subscription is started.' -f [string]$Minutes)
+}
+
 # How many streams a host with this many logical CPUs and this much memory (GB,
 # 0 when unknown) runs: one per 2 CPUs, at most 6, and no more than the memory
 # holds. 2 GB is left to the operating system. A stream needs up to about
@@ -1840,7 +1848,8 @@ function Get-WrapperRunCommand
     # -Service and -ObfuscationDictionary follow, quoted (Format-CommandValue).
     if ($null -ne $Settings -and $Settings.Contains('Service') -and @($Settings['Service']).Count -gt 0) { $SubArg += ' -Service ' + (@(@($Settings['Service']) | ForEach-Object { Format-CommandValue ([string]$_) }) -join ',') }
     if ($null -ne $Settings -and $Settings.Contains('ObfuscationDictionary') -and -not [string]::IsNullOrWhiteSpace([string]$Settings['ObfuscationDictionary'])) { $SubArg += ' -ObfuscationDictionary ' + (Format-CommandValue ([string]$Settings['ObfuscationDictionary'])) }
-    return ('./Run-AllSubscriptions.ps1 -TenantID {0}{1}{2}{3}' -f $TenantID, $SubArg, $ModeArg, (Format-RunDataSwitches -Settings $Settings))
+    $LimitArg = if ($null -ne $Settings -and $Settings.Contains('TimeLimitMinutes')) { ' -TimeLimitMinutes {0}' -f [string]$Settings['TimeLimitMinutes'] } else { '' }
+    return ('./Run-AllSubscriptions.ps1 -TenantID {0}{1}{2}{3}{4}' -f $TenantID, $SubArg, $ModeArg, (Format-RunDataSwitches -Settings $Settings), $LimitArg)
 }
 
 # A UTC time as the start lines show it: '29 Oct 2026 14:02 UTC'.
@@ -6455,7 +6464,13 @@ function Resolve-StreamSummary
                 $Network = $Row.PSObject.Properties['Network']
                 $Checked | Add-Member -NotePropertyName Network -NotePropertyValue ($null -ne $Network -and $Network.Value -is [bool] -and $Network.Value)
             }
-            if ($Name -eq 'NotAttempted') { $Checked | Add-Member -NotePropertyName SignIn -NotePropertyValue (& $SignInKind $Row) }
+            if ($Name -eq 'NotAttempted')
+            {
+                $Checked | Add-Member -NotePropertyName SignIn -NotePropertyValue (& $SignInKind $Row)
+                # One the time limit of the run left not started: not collected, not failed.
+                $TimeLimit = $Row.PSObject.Properties['TimeLimit']
+                $Checked | Add-Member -NotePropertyName TimeLimit -NotePropertyValue ($null -ne $TimeLimit -and $TimeLimit.Value -is [bool] -and $TimeLimit.Value)
+            }
             $Rows += $Checked
         }
         if ($BadRows -gt 0) { return (& $NotConfirmed ('{0} of its {1} row(s) have no Id, or a Name or Reason that is not text' -f $BadRows, $Name)) }

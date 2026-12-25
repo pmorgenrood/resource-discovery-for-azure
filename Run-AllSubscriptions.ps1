@@ -180,9 +180,20 @@ param (
     # ObfuscationDictionary_*.json of that subscription's earlier masked run,
     # so this run reuses its tokens and its rows join the earlier report's.
     # The run stops with exit 1 before it signs in when the file is missing, is
-    # not such a dictionary, or holds no id of the subscription. Last, so the
-    # positions of the parameters above stay.
-    [string]$ObfuscationDictionary
+    # not such a dictionary, or holds no id of the subscription. After
+    # -Service, so the positions of the parameters above stay.
+    [string]$ObfuscationDictionary,
+
+    # A time limit for the whole run, in minutes from its start; none when not
+    # given. Once it is over the run starts no new subscription: the ones being
+    # collected are finished, the report is made of what the run has, and the run
+    # ends with exit code 2, keeps its resume state and prints the command that
+    # goes on. Each run, and each parallel stream, collects at least one
+    # subscription, so runs that end this way one after another do come to the
+    # end. No wait is cut short. Last, so the positions of the parameters above
+    # stay.
+    [ValidateRange(1, 2147483647)]
+    [int]$TimeLimitMinutes
 )
 
 # This script runs with its own error preference, the PowerShell default. A
@@ -504,6 +515,12 @@ $Global:RdaStreamProcess = $false
 Disable-ConsoleQuickEdit
 
 $RunStartTime = Get-Date
+# When the time limit of the run is over (-TimeLimitMinutes), $null without one,
+# in UTC, so a change to or from summer time does not move it. The subscriptions
+# that were not started for it ({ Id; Name }): no failed run is counted for
+# them, and a run that continues this one collects them.
+$TimeLimitEnd = if ($PSBoundParameters.ContainsKey('TimeLimitMinutes')) { [datetime]::UtcNow.AddMinutes($TimeLimitMinutes) } else { $null }
+$TimeLimitSubscriptions = @()
 # This run's id. It is in each stream summary's file name and in the summary
 # the stream writes, so when two runs share one inventory root, each removes,
 # reads and accepts only its own stream summaries.
@@ -1308,6 +1325,8 @@ $RetryCommandSettings = Get-RetryCommandSettings -Settings $RunDataSettings -Dev
 # Printed commands keep the metrics method; it is not a run-data setting (the
 # records are the same either way), so a resumed run may change it.
 if ($UseBatchMetrics) { $RetryCommandSettings['UseBatchMetrics'] = $true }
+# The time limit too, so a command copied from the screen runs as this run did.
+if ($null -ne $TimeLimitEnd) { $RetryCommandSettings['TimeLimitMinutes'] = $TimeLimitMinutes }
 # What the resume state and the per-stream state files say about the
 # unfinished run, and how this run starts from it (Get-RunStartView, read
 # only; -PreflightOnly reads it the same way).
@@ -2575,6 +2594,8 @@ if ($ParallelStreams -le 1)
     if ($RunRecordPending) { $RunRecordPending = $false; $RunId = [string]$RunRecord.RunId; $FailedAttempts = Start-RunCollection -Path $ResumeStateFile -Tenant $ResumeScope -Record $RunRecord -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports -RoleCheckAdded $RoleCheckAdded }
     $SubTotal = @($Subscriptions).Count
     $SubIndex = 0
+    # Whether this run has started a subscription (see the time limit below).
+    $OneStarted = $false
     foreach ($Sub in $Subscriptions)
     {
         $SubIndex++
@@ -2608,6 +2629,17 @@ if ($ParallelStreams -le 1)
             $SignInStopSubscriptions += [pscustomobject]@{ Id = $Sub.Id; Name = $Sub.Name; Reason = $SignInLostReason }
             continue
         }
+
+        # The time limit of the run is over: the rest is not started, but at least
+        # one subscription is, so a run always comes further than the one before.
+        # Before the count below, so no failed run is counted for them.
+        if ($OneStarted -and $null -ne $TimeLimitEnd -and [datetime]::UtcNow -ge $TimeLimitEnd)
+        {
+            if ($TimeLimitSubscriptions.Count -eq 0) { Write-Host (Get-TimeLimitLine -Minutes $TimeLimitMinutes) -ForegroundColor Yellow }
+            $TimeLimitSubscriptions += [pscustomobject]@{ Id = $Sub.Id; Name = $Sub.Name }
+            continue
+        }
+        $OneStarted = $true
 
         # Write-ahead count (fail-safe rule): one more failed run is saved and
         # read back before the sub is collected (Save-WriteAheadAttempt); only a
@@ -3393,6 +3425,7 @@ else
                 # A -Service run: its collectors, and the key of its own resume
                 # state, which names the stream's state file.
                 if ($Service.Count -gt 0) { $WorkerArgs.Service = [string[]]$Service; $WorkerArgs.ResumeScope = $ResumeScope }
+                if ($null -ne $TimeLimitEnd) { $WorkerArgs.TimeLimitMinutes = $TimeLimitMinutes; $WorkerArgs.TimeLimitEnd = $TimeLimitEnd.ToString('o', [cultureinfo]::InvariantCulture) }
                 if (-not [string]::IsNullOrEmpty($ObfuscationDictionary)) { $WorkerArgs.ObfuscationDictionary = $ObfuscationDictionary }
 
                 # Named after its stream: the job's Id is not the stream number.
@@ -3566,6 +3599,12 @@ else
                         if ($n.Network -eq $true)
                         {
                             $NotAttemptedSubscriptions += [pscustomobject]@{ Id = [string]$n.Id; Name = [string]$n.Name; Reason = [string]$n.Reason }
+                            continue
+                        }
+                        # Not started because the time limit of the run was over (TimeLimit).
+                        if ($n.TimeLimit -eq $true)
+                        {
+                            $TimeLimitSubscriptions += [pscustomobject]@{ Id = [string]$n.Id; Name = [string]$n.Name }
                             continue
                         }
                         # Not collected because the stream's sign-in ran out (its reason
@@ -4734,6 +4773,7 @@ if ($ResumeFailedOnly)
 # ($NotCollected), one the network stop left uncollected that has no entry in
 # the retry list (the one being collected when the wait gave up keeps its
 # entry, and in a -ResumeFailedOnly run each of them is an entry), one the
+# time limit left not started that has no entry either, one the
 # lost sign-in left not started that has no entry either (named under Sign-In
 # Ran Out), or one that failed in a stream that could not save it, so it
 # stands under Subscriptions Failed but is not on the list. While it holds,
@@ -4742,7 +4782,8 @@ $OnRetryListIds = @($FailedAttempts | Where-Object { $null -ne $_ } | ForEach-Ob
 $FailedOffRetryList = @($FailedSubscriptionDetail | Where-Object { $null -ne $_ -and $OnRetryListIds -notcontains [string]$_.Id })
 $NotReachedOffRetryList = @($NotAttemptedSubscriptions | Where-Object { $null -ne $_ -and $OnRetryListIds -notcontains [string]$_.Id })
 $SignInStopOffRetryList = @($SignInStopSubscriptions | Where-Object { $null -ne $_ -and $OnRetryListIds -notcontains [string]$_.Id })
-$OnNoRetryList = $NotCollected.Count -gt 0 -or $NotReachedOffRetryList.Count -gt 0 -or $SignInStopOffRetryList.Count -gt 0 -or $FailedOffRetryList.Count -gt 0
+$TimeLimitOffRetryList = @($TimeLimitSubscriptions | Where-Object { $null -ne $_ -and $OnRetryListIds -notcontains [string]$_.Id })
+$OnNoRetryList = $NotCollected.Count -gt 0 -or $NotReachedOffRetryList.Count -gt 0 -or $TimeLimitOffRetryList.Count -gt 0 -or $SignInStopOffRetryList.Count -gt 0 -or $FailedOffRetryList.Count -gt 0
 # Every entry keeps the state, those past the limit included: clearing the
 # state would forget their count, so the next -Resume would collect them again
 # from the first attempt and the limit would never end the cycle. They leave
@@ -5133,6 +5174,20 @@ if ($NotAttemptedSubscriptions.Count -gt 0)
         Write-Host ('  ' + (Get-WrapperRunCommand -TenantID $TenantID -Mode '-Resume' -Settings $RetryCommandSettings)) -ForegroundColor Yellow
     }
 }
+if ($TimeLimitSubscriptions.Count -gt 0)
+{
+    Write-Host ("Not Collected:           {0} ({1}) - the time limit of {2} minute(s) (-TimeLimitMinutes) was over before the run started them; no failed run is counted for them" -f [string]($TimeLimitSubscriptions.Count), (@($TimeLimitSubscriptions | ForEach-Object { $_.Name }) -join ', '), [string]$TimeLimitMinutes) -ForegroundColor Yellow
+    if ($ContinueUnsafe)
+    {
+        Write-Host ("Start a new run to collect them ({0}):" -f (Get-FreshOnlyReason)) -ForegroundColor Yellow
+        Write-Host ('  ' + $FreshCommand) -ForegroundColor Yellow
+    }
+    else
+    {
+        Write-Host "Run this command to go on:" -ForegroundColor Yellow
+        Write-Host ('  ' + (Get-WrapperRunCommand -TenantID $TenantID -Mode '-Resume' -Settings $RetryCommandSettings)) -ForegroundColor Yellow
+    }
+}
 # Sorted with en-US rules. In .NET globalization-invariant mode (some slim
 # containers) no culture can be made by name and such a sort throws; there the
 # host's own culture is the invariant one, so the sort is given no -Culture.
@@ -5226,7 +5281,7 @@ $SubscriptionsFailed = @($FailedSubscriptions | Where-Object { $null -ne $_ }).C
 # The other causes of 2 (a missing report, as for the verification gap).
 $ExitTwoReasons = @()
 # Whether this run clears the resume state when it ends (the test of the clear below).
-$ClearStateDue = { $FailedSubscriptions.Count -eq 0 -and $RetryOwedCount -eq 0 -and $NotCollected.Count -eq 0 -and $ZipOwedIds.Count -eq 0 -and $null -eq $BundleBuildError -and -not ($MissingReportCount -gt 0) -and $UnreadableStreamSummaries.Count -eq 0 -and $LeftStreamFiles.Count -eq 0 -and -not $RunEndUnreadable -and $NotAttemptedSubscriptions.Count -eq 0 -and $SignInStopSubscriptions.Count -eq 0 -and $NetworkStopKept.Count -eq 0 -and (Test-Path -LiteralPath $ResumeStateFile -PathType Leaf) }
+$ClearStateDue = { $FailedSubscriptions.Count -eq 0 -and $RetryOwedCount -eq 0 -and $NotCollected.Count -eq 0 -and $ZipOwedIds.Count -eq 0 -and $null -eq $BundleBuildError -and -not ($MissingReportCount -gt 0) -and $UnreadableStreamSummaries.Count -eq 0 -and $LeftStreamFiles.Count -eq 0 -and -not $RunEndUnreadable -and $NotAttemptedSubscriptions.Count -eq 0 -and $TimeLimitSubscriptions.Count -eq 0 -and $SignInStopSubscriptions.Count -eq 0 -and $NetworkStopKept.Count -eq 0 -and (Test-Path -LiteralPath $ResumeStateFile -PathType Leaf) }
 # Read here, before RunSummary.log goes into the zip: a save of the resume state that failed in this run, with no
 # later save that worked, gives 2, with or without a state file, so the log in the zip, the last lines and the
 # exit code agree. While the file is there and the run keeps it, the FAILED banner below says what to do. No
@@ -5255,6 +5310,7 @@ if ($null -ne $BundleBuildError -or $InventoryFolderGone) { $ExitTwoReasons += '
 # or incomplete metrics give 3 (5 with a collector failure).
 if ($MissingReportCount -gt 0) { $ExitTwoReasons += 'a report of this run is missing from the consolidated zip (see FAILED (report missing) below)' }
 if ($NotAttemptedSubscriptions.Count -gt 0) { $ExitTwoReasons += 'a subscription was not collected because Azure could not be reached (see Not Collected)' }
+if ($TimeLimitSubscriptions.Count -gt 0) { $ExitTwoReasons += 'the time limit (-TimeLimitMinutes) was over before every subscription was collected (see Not Collected); the resume state is kept' }
 if ($SignInStopSubscriptions.Count -gt 0) { $ExitTwoReasons += 'a subscription was not collected because the sign-in to Azure ran out (see Sign-In Ran Out)' }
 if ($ZipOwedIds.Count -gt 0) { $ExitTwoReasons += 'the reports of subscriptions completed earlier in the run are not in this -ResumeFailedOnly zip (see Not finished above)' }
 # A -ResumeFailedOnly run that retried its list and leaves a subscription not
@@ -5312,6 +5368,10 @@ if ($null -ne $OuterZipFile -and (Test-Path -LiteralPath $OuterZipFile))
         #    runs emit counts only (the wrapper holds no per-sub obfuscation
         #    dictionary); default runs include per-sub detail.
         $ConsumptionRecordTotal = if ($null -ne $Global:ConsumptionRecordCount) { [int]$Global:ConsumptionRecordCount } else { 0 }
+        # The commands in the log go without the time limit: a reader of the log
+        # continues the run with the settings of its data only.
+        $LogCommandSettings = [ordered]@{}
+        foreach ($Key in @($RetryCommandSettings.Keys | Where-Object { $_ -and $_ -ne 'TimeLimitMinutes' })) { $LogCommandSettings[$Key] = $RetryCommandSettings[$Key] }
         $RunSummaryLines = Get-RunSummaryLogContent `
             -InvocationParameters $PSBoundParameters `
             -Version $BundleVer `
@@ -5333,9 +5393,9 @@ if ($null -ne $OuterZipFile -and (Test-Path -LiteralPath $OuterZipFile))
             -HostVCpu $AutoTune.VCpu -HostRamGB $AutoTune.RamGB `
             -Streams $ParallelStreams -StreamsSource $StreamsSrc `
             -Concurrency $ConcurrencyLimit -ConcurrencySource $ConcurrencySrc `
-            -CommandSettings $RetryCommandSettings `
-            -WorkLeft:(($FailedSubscriptions.Count -gt 0) -or ($NotAttemptedSubscriptions.Count -gt 0) -or ($SignInStopSubscriptions.Count -gt 0) -or ($RetryOwedCount -gt 0) -or ($NotCollected.Count -gt 0) -or ($ZipOwedIds.Count -gt 0) -or ($MissingReportCount -gt 0)) `
-            -NotListedOnly:((@($RetryNotListed).Count -gt 0) -and (@($RetryNotListed).Count -eq $RetryOwedCount) -and ($FailedSubscriptions.Count -eq 0) -and ($NotAttemptedSubscriptions.Count -eq 0) -and ($SignInStopSubscriptions.Count -eq 0) -and ($NotCollected.Count -eq 0) -and ($ZipOwedIds.Count -eq 0) -and ($MissingReportCount -eq 0)) `
+            -CommandSettings $LogCommandSettings `
+            -WorkLeft:(($FailedSubscriptions.Count -gt 0) -or ($NotAttemptedSubscriptions.Count -gt 0) -or ($TimeLimitSubscriptions.Count -gt 0) -or ($SignInStopSubscriptions.Count -gt 0) -or ($RetryOwedCount -gt 0) -or ($NotCollected.Count -gt 0) -or ($ZipOwedIds.Count -gt 0) -or ($MissingReportCount -gt 0)) `
+            -NotListedOnly:((@($RetryNotListed).Count -gt 0) -and (@($RetryNotListed).Count -eq $RetryOwedCount) -and ($FailedSubscriptions.Count -eq 0) -and ($NotAttemptedSubscriptions.Count -eq 0) -and ($TimeLimitSubscriptions.Count -eq 0) -and ($SignInStopSubscriptions.Count -eq 0) -and ($NotCollected.Count -eq 0) -and ($ZipOwedIds.Count -eq 0) -and ($MissingReportCount -eq 0)) `
             -ExitCodeLines $ExitCodeLines `
             -FreshOnly:$ContinueUnsafe `
             -Obfuscated:$Obfuscate

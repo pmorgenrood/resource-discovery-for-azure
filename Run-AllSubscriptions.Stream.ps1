@@ -81,12 +81,16 @@ param (
     [string]   $ObfuscationDictionary = '',
     # The key of the parent's resume state (Get-ResumeStateScope), which names
     # this stream's state file: a -Service run has its own. Empty: the tenant.
+    # After the parameters above, so the position of every earlier one stays.
     [string]   $ResumeScope = '',
     # The parent's folder of metric answers kept while they are collected
     # (Functions/MetricsProgress.Functions.ps1), forwarded to every
     # ResourceInventory.ps1. Empty: nothing is kept.
-    # Last, so the position of every earlier parameter stays as it was.
-    [string]   $MetricsProgressFolder = ''
+    [string]   $MetricsProgressFolder = '',
+    # The parent's -TimeLimitMinutes and when it is over (UTC, the round-trip
+    # form); 0 and empty when the run has none.
+    [int]      $TimeLimitMinutes = 0,
+    [string]   $TimeLimitEnd = ''
 )
 
 # ---------------------------------------------------------------------------
@@ -427,6 +431,11 @@ $PairCount = [Math]::Min($SubscriptionIds.Count, $SubscriptionNames.Count)
 $StreamSignInLost = $false
 $StreamSignInKind = $null
 $SignInCheck = New-RdaSignInCheckState
+# When the time limit of the run is over ($null without one), and whether this
+# stream has started a subscription (see the loop).
+$StreamTimeLimitEnd = if ($TimeLimitEnd) { [datetime]::Parse($TimeLimitEnd, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind) } else { $null }
+$OneStarted = $false
+$TimeLimitSaid = $false
 for ($i = 0; $i -lt $PairCount; $i++)
 {
     $SubId = $SubscriptionIds[$i]
@@ -458,6 +467,17 @@ for ($i = 0; $i -lt $PairCount; $i++)
         $NotAttemptedSubs += [pscustomobject]@{ Id = $SubId; Name = $SubName; Reason = (Get-RdaSignInLostReason); SignIn = [string]$StreamSignInKind }
         continue
     }
+
+    # The time limit of the run is over: the rest of the slice is not started, but
+    # each stream collects at least one subscription, as a sequential run does.
+    # The parent names it as not collected; nothing is counted for it.
+    if ($OneStarted -and $null -ne $StreamTimeLimitEnd -and [datetime]::UtcNow -ge $StreamTimeLimitEnd)
+    {
+        if (-not $TimeLimitSaid) { Write-Stream (Get-TimeLimitLine -Minutes $TimeLimitMinutes) 'Yellow'; $TimeLimitSaid = $true }
+        $NotAttemptedSubs += [pscustomobject]@{ Id = $SubId; Name = $SubName; Reason = 'not collected: the time limit of the run was over'; TimeLimit = $true }
+        continue
+    }
+    $OneStarted = $true
 
     # Write-ahead count (fail-safe rule, see the wrapper): one more failed run of
     # the sub is written to this stream's state file, and read back, before it
