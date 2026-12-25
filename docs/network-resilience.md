@@ -40,6 +40,7 @@ network did not carry it:
 - the connection or the request timed out;
 - the answer was cut off before its end;
 - a TLS handshake was cut off by a lost link (an I/O or socket error, with no certificate or trust error);
+- a proxy asks for a sign-in (HTTP `407`) in place of the tunnel to Azure;
 - the call did not answer within this tool's own time limit for it (metric
   requests aside, see below). A slow answer does not prove the network is down,
   so such a call waits for the network only once; a second time limit on the
@@ -52,7 +53,7 @@ These failures do **not** start the network wait. Each keeps the retries its cal
 - any answer from Azure that carries an HTTP status: for example `401`, `403`,
   `404`, `429` (throttled) or `5xx` (an Azure error);
 - a TLS failure on a certificate, trust or protocol rule, and a handshake error with no cause;
-- a proxy that refuses the tunnel to Azure (for example HTTP `407`, proxy sign-in needed);
+- a proxy that refuses the tunnel to Azure for another reason than a missing sign-in (for example HTTP `403`);
 - any other error.
 
 The failure is read from the error's type and code, which are the same on
@@ -71,8 +72,15 @@ has the same form, so it starts the network wait too; on PowerShell 7.4 it is a
 TLS failure, which does not.
 
 Behind a proxy, a refusal by the proxy is an answer of the proxy, not a lost
-network, so it is not waited for: check that PowerShell reaches Azure through the
-proxy before a long run. The HTTP client takes the proxy from the `HTTPS_PROXY`,
+network, so it is not waited for, except for a proxy that asks for a sign-in
+(HTTP `407`): no call reaches Azure then, whatever the subscription, so the run
+waits, for a proxy that renews its sign-in. When three health checks in a row, at
+15, 45 and 105 seconds, get `407` for Azure Resource Manager, the wait gives up
+and the run stops as in [When the wait gives up](#when-the-wait-gives-up). When
+Azure Resource Manager answers and only another host gets `407`, that host counts
+as silent (see
+[When only the other host stays silent](#when-only-the-other-host-stays-silent)).
+Check that PowerShell reaches Azure through the proxy before a long run. The HTTP client takes the proxy from the `HTTPS_PROXY`,
 `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` environment variables, or, when they are
 not set, from the user's proxy settings on Windows and the system's on macOS
 ([HttpClient.DefaultProxy](https://learn.microsoft.com/en-us/dotnet/api/system.net.http.httpclient.defaultproxy)).
@@ -248,6 +256,9 @@ at once):
 
 A direct `ResourceInventory.ps1` run says instead:
 `Once Azure can be reached, run the same ResourceInventory.ps1 command again.`
+When a proxy asked for a sign-in at three checks in a row, the wait gives up at the
+third, and the line ends with
+`The proxy between this machine and Azure asks for a sign-in (HTTP 407): see "Behind a proxy" in the README.`
 
 Once the network is marked down, the process sends no further up-front check,
 switch to a subscription, usage page, Marketplace usage page, Foundry account

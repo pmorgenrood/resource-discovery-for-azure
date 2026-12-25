@@ -14,7 +14,7 @@
 # retries. The failure shape: a VM size lookup that gives it no retry, so one
 # such failure leaves a region's VMs and scale sets with blank CPU and memory.
 # These tests prove that such a failure is retried with the short backoff, that
-# a proxy that answers with a status (407) still fails at once, and that a reset
+# a proxy that answers with a status (403) still fails at once, and that a reset
 # link inside the tunnel still waits for the network.
 #
 # The seam: stand-ins for Get-AzContext and Get-AzComputeResourceSku replaced
@@ -77,10 +77,21 @@ Describe 'Get-RdaVmSizeSkus after a failure with no HTTP status' -Skip:($null -e
         @(Get-MetricsIncompleteEntries -Entries $Global:MetricsFailedSubs).Count | Should -Be 1
     }
 
-    It 'fails at once when the proxy answers with a status (HTTP 407)' {
+    It 'waits for the network when the proxy asks for a sign-in (HTTP 407)' {
         Mock Get-AzComputeResourceSku {
             $script:Calls++
-            throw [System.Net.Http.HttpRequestException]::new([System.Net.Http.HttpRequestError]::ProxyTunnelError, 'Proxy authentication required.', $null, [System.Net.HttpStatusCode]::ProxyAuthenticationRequired)
+            if ($script:Calls -eq 1) { throw [System.Net.Http.HttpRequestException]::new([System.Net.Http.HttpRequestError]::ProxyTunnelError, "The proxy tunnel request to proxy 'http://proxy.example.test:8080/' failed with status code '407'.", $null, $null) }
+            New-SizeList
+        }
+        @(Get-RdaVmSizeSkus -Location 'eastus')[0].Name | Should -Be 'Standard_D2'
+        Should -Invoke Wait-RdaNetworkRecovery -Times 1 -Exactly
+        Should -Invoke Start-Sleep -Times 0 -Exactly
+    }
+
+    It 'fails at once when the proxy answers with a status (HTTP 403)' {
+        Mock Get-AzComputeResourceSku {
+            $script:Calls++
+            throw [System.Net.Http.HttpRequestException]::new([System.Net.Http.HttpRequestError]::ProxyTunnelError, 'Forbidden by the proxy.', $null, [System.Net.HttpStatusCode]::Forbidden)
         }
         Get-RdaVmSizeSkus -Location 'eastus' | Should -BeNullOrEmpty
         Should -Invoke Get-AzComputeResourceSku -Times 1 -Exactly

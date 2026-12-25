@@ -541,11 +541,12 @@ Describe 'Test-RdaNetworkFailure' {
 
     # PowerShell 7.4 (.NET 8) reports an HTTP proxy refusing CONNECT as a bare
     # ProxyTunnelError and 7.5 (.NET 9) adds the status; a SOCKS handshake that ended
-    # early wraps a plain IOException. None proves the network is down, so each call's
+    # early wraps a plain IOException. None proves the network is down (a proxy that asks
+    # for a sign-in, HTTP 407, is the exception: ProxySignIn.Tests.ps1), so each call's
     # own short retries handle them instead of the ~10-minute network wait.
     It 'leaves a proxy tunnel failure to the caller''s retries: <Case>' -Skip:($null -eq ('System.Net.Http.HttpRequestError' -as [type])) -ForEach @(
         @{ Case = 'bare ProxyTunnelError (.NET 8)'; Make = { [System.Net.Http.HttpRequestException]::new([System.Net.Http.HttpRequestError]::ProxyTunnelError, 'request failed', $null, $null) } }
-        @{ Case = 'ProxyTunnelError with status 407 (.NET 9)'; Make = { [System.Net.Http.HttpRequestException]::new([System.Net.Http.HttpRequestError]::ProxyTunnelError, 'request failed', $null, [System.Net.HttpStatusCode]::ProxyAuthenticationRequired) } }
+        @{ Case = 'ProxyTunnelError with status 403 (.NET 9)'; Make = { [System.Net.Http.HttpRequestException]::new([System.Net.Http.HttpRequestError]::ProxyTunnelError, 'request failed', $null, [System.Net.HttpStatusCode]::Forbidden) } }
         @{ Case = 'SOCKS handshake that ended early'; Make = { [System.Net.Http.HttpRequestException]::new([System.Net.Http.HttpRequestError]::ProxyTunnelError, 'request failed', [System.IO.IOException]::new('handshake ended early'), $null) } }
     ) {
         Test-RdaNetworkFailure -Exception (& $Make) | Should -BeFalse

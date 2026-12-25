@@ -5170,6 +5170,16 @@ function Global:Test-RdaNetworkFailure
     $Chain = Get-RdaExceptionChain -Exception $Exception
     if (@($Chain | Where-Object { $_ -is [System.Management.Automation.PipelineStoppedException] }).Count -gt 0) { return $false }
     if (@($Chain | Where-Object { $_ -is [System.Exception] -and $null -ne $_.Data -and $_.Data.Contains('RdaNetworkWarning') }).Count -gt 0) { return $true }
+    # A proxy that asks for a sign-in (HTTP 407) in place of the tunnel: no request
+    # reaches Azure until it has one, whatever the call, so it reads as a lost
+    # network. The same rule as Test-RdaProxySignIn, written out here since
+    # Extension/Metrics.ps1 copies this function by its text.
+    foreach ($Ex in $Chain)
+    {
+        if ($Ex -isnot [System.Net.Http.HttpRequestException]) { continue }
+        if ($null -ne $Ex.PSObject.Properties['HttpRequestError'] -and [string]$Ex.HttpRequestError -eq 'ProxyTunnelError' -and $null -ne $Ex.PSObject.Properties['StatusCode'] -and [string]$Ex.StatusCode -eq 'ProxyAuthenticationRequired') { return $true }
+        if ([string]$Ex.Message -match "proxy tunnel request to proxy .*failed with status code '407'") { return $true }
+    }
     foreach ($Ex in $Chain)
     {
         $Props = $Ex.PSObject.Properties
@@ -5201,7 +5211,7 @@ function Global:Test-RdaNetworkFailure
         {
             $HasCode = $true
             # ProxyTunnelError is left out: from an HTTP proxy it is a refusal (an HTTP
-            # answer); a lost link inside a SOCKS failure is still found further down the chain.
+            # answer; the one that asks for a sign-in is read above); a lost link inside a SOCKS failure is still found further down the chain.
             if (@('NameResolutionError', 'ConnectionError', 'ResponseEnded') -contains [string]$Ex.HttpRequestError) { return $true }
             # Decided after the whole chain is read (below).
             if ([string]$Ex.HttpRequestError -eq 'SecureConnectionError') { $TlsFailed = $true }
@@ -5254,11 +5264,32 @@ function Global:Test-RdaNetworkFailure
     return $false
 }
 
+# $true when a proxy answered with HTTP 407 (it asks for a sign-in) in place of the
+# tunnel to the host. .NET says so in the exception of the HTTP client: from .NET 9
+# on with the code ProxyTunnelError and the status 407, before that in its text
+# only ("The proxy tunnel request to proxy '<proxy>' failed with status code
+# '407'."), which .NET has in English only. The text holds the address of the proxy,
+# so it is read here and never handed on.
+function Global:Test-RdaProxySignIn
+{
+    param([object]$Exception)
+    if ($Exception -is [System.Management.Automation.ErrorRecord]) { $Exception = $Exception.Exception }
+    if ($Exception -isnot [System.Exception]) { return $false }
+    foreach ($Ex in (Get-RdaExceptionChain -Exception $Exception))
+    {
+        if ($Ex -isnot [System.Net.Http.HttpRequestException]) { continue }
+        if ($null -ne $Ex.PSObject.Properties['HttpRequestError'] -and [string]$Ex.HttpRequestError -eq 'ProxyTunnelError' -and $null -ne $Ex.PSObject.Properties['StatusCode'] -and [string]$Ex.StatusCode -eq 'ProxyAuthenticationRequired') { return $true }
+        if ([string]$Ex.Message -match "proxy tunnel request to proxy .*failed with status code '407'") { return $true }
+    }
+    return $false
+}
+
 # $true when the text of a warning says that the network did not carry a request:
 # the message of the exception a cmdlet caught, which is all a warning keeps of it.
 # The words are those of Linux, macOS and Windows for a failed name lookup or
 # connection (Test-RdaNetworkFailure reads the same ones), and .NET's for a request
-# that ran out of time or was cut off. A text with a Microsoft Entra code (AADSTS)
+# that ran out of time or was cut off, or that a proxy refused since it asks for a
+# sign-in (HTTP 407). A text with a Microsoft Entra code (AADSTS)
 # is an answer, so it never is one. On a system in another language the words of the
 # system are not found, and the warning is read as any other.
 function Global:Test-RdaNetworkWarningText
@@ -5266,7 +5297,7 @@ function Global:Test-RdaNetworkWarningText
     param([string]$Text)
     if ([string]::IsNullOrWhiteSpace($Text) -or $Text.Contains('AADSTS')) { return $false }
     if (Test-RdaNetworkFailure -Exception ([System.Exception]::new($Text))) { return $true }
-    return [regex]::IsMatch($Text, 'resource temporarily unavailable|(connection|operation) timed out|connection attempt failed|HttpClient\.Timeout|(task|operation) was canceled|error occurred while sending the request', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant')
+    return [regex]::IsMatch($Text, 'resource temporarily unavailable|(connection|operation) timed out|connection attempt failed|HttpClient\.Timeout|(task|operation) was canceled|error occurred while sending the request|proxy tunnel request to proxy .*failed with status code ''407''', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant')
 }
 
 # Asks Azure Resource Manager for its root page, without signing in, through
@@ -5278,7 +5309,8 @@ function Global:Test-RdaNetworkWarningText
 # certificate checks on it comes from that host or from a proxy that the machine
 # trusts, so the host counts as reached. A 407 is a proxy's. A failed check says in
 # NameNotFound whether the name lookup answered that the host has no address (a
-# lookup that got no answer is not that).
+# lookup that got no answer is not that), and in ProxySignIn whether a proxy asked
+# for a sign-in in place of the tunnel to the host (Test-RdaProxySignIn).
 function Global:Test-RdaAzureEndpoint
 {
     param(
@@ -5346,6 +5378,10 @@ function Global:Test-RdaAzureEndpoint
         $Step = 'HTTPS failed'
         $Chain = Get-RdaExceptionChain -Exception $_.Exception
         $NoAddress = @($Chain | Where-Object { $_ -is [System.Net.Sockets.SocketException] -and [string]$_.SocketErrorCode -in 'HostNotFound', 'NoData' }).Count -gt 0
+        if (Test-RdaProxySignIn -Exception $_.Exception)
+        {
+            return [pscustomobject]@{ Ok = $false; Status = $null; Failure = 'the proxy asks for a sign-in (HTTP 407)'; NameNotFound = $false; ProxySignIn = $true }
+        }
         foreach ($Ex in $Chain)
         {
             if ($Ex -is [System.Threading.Tasks.TaskCanceledException] -or $Ex -is [System.TimeoutException]) { $Step = ('no answer within {0} s' -f $TimeoutSeconds.ToString([cultureinfo]::InvariantCulture)); break }
@@ -5418,6 +5454,11 @@ function Global:Get-RdaElapsedSeconds
 # - A host name with no address (a wrong address in the settings) is given up after
 #   three checks in a row that find none while Azure Resource Manager answers: at
 #   105 s. A name that is back within that time costs nothing more.
+# A proxy that asks for a sign-in (HTTP 407) when a check asks Azure Resource Manager
+# ends the wait after three such checks in a row, at 105 s: a proxy that renews its
+# sign-in is back by then, and one that needs a user and a password does not get
+# them by waiting. It ends as a lost network does, and the last line names the
+# proxy. When only the other host gets it, that host is silent, as above.
 # shortcut: each stream waits and checks on its own, so one outage logs once per
 # stream; upgrade to a shared pause file in the inventory folder if one report
 # per run is needed.
@@ -5469,6 +5510,7 @@ function Global:Wait-RdaNetworkRecovery
         $Global:RdaOtherHostWaitSeconds = $Before + [math]::Min((Get-RdaElapsedSeconds -Clock $Clock), $BudgetSeconds + [double](Get-RdaCallTimeoutSeconds -Kind Probe))
     }
     $NoAddressChecks = 0
+    $ProxyChecks = 0
     $Planned = 0
     $Clock = [System.Diagnostics.Stopwatch]::StartNew()
     # In a parallel run only this stream pauses and the others go on; a
@@ -5528,6 +5570,8 @@ function Global:Wait-RdaNetworkRecovery
             return $true
         }
         Write-Log -Message ('[network] health check {0}: {1}' -f $Check, $Probe.Failure) -Severity 'Warning'
+        $ProxyChecks = if ($null -ne $Probe.PSObject.Properties['ProxySignIn'] -and $Probe.ProxySignIn) { $ProxyChecks + 1 } else { 0 }
+        if ($ProxyChecks -ge 3) { break }
         if ($null -eq $Probe.PSObject.Properties['HostOnly']) { $NoAddressChecks = 0; continue }
         $HostHeld = $true
         $NoAddressChecks = if ($Probe.NoAddress) { $NoAddressChecks + 1 } else { 0 }
@@ -5585,6 +5629,7 @@ function Global:Wait-RdaNetworkRecovery
     # ResourceInventory.ps1 has no -Resume, so a direct run is told to run its own
     # command again.
     $Advice = if ([bool](Get-Variable -Name 'RdaDirectRun' -Scope Global -ValueOnly -ErrorAction SilentlyContinue)) { 'Once Azure can be reached, run the same ResourceInventory.ps1 command again.' } else { 'Once Azure can be reached, run the command this run prints at its end to go on.' }
+    if ($ProxyChecks -ge 3) { $Advice += ' The proxy between this machine and Azure asks for a sign-in (HTTP 407): see "Behind a proxy" in the README.' }
     Write-Log -Message ('[network] Azure could not be reached for {0}; stopping safely. {1}' -f (& $Taken), $Advice) -Severity 'Error'
     return $false
 }
