@@ -813,9 +813,9 @@ Describe 'Save-CompletedSubscriptionIds keeps the old state when its write fails
     It 'a write that stops part-way (a full disk) leaves the old state, warns, and leaks no error' {
         # The write leaves a cut temp file and a non-terminating error, as
         # Set-Content does when the disk fills.
-        Mock Set-Content -MockWith {
-            [System.IO.File]::WriteAllText([string]$(if ($PesterBoundParameters.ContainsKey('LiteralPath')) { $PesterBoundParameters['LiteralPath'] } else { $PesterBoundParameters['Path'] }), '{"TenantID": "t", "Compl')
-            Write-Error 'stand-in: no space left on the disk'
+        Mock Write-RdaTextFile -MockWith {
+            [System.IO.File]::WriteAllText([string]$Path, '{"TenantID": "t", "Compl')
+            throw 'stand-in: no space left on the disk'
         }
         Mock Write-Host -MockWith { }
         $Out = @(Save-CompletedSubscriptionIds -Path $script:KeepPath -Tenant 't' -Ids @('done-1', 'done-2') 2>&1)
@@ -865,7 +865,7 @@ Describe 'A resume state warning that cannot be written' {
     It 'Write-StreamState does not throw when its warning cannot be written' {
         # The worker's line prefix, which Write-Stream reads from its caller.
         Set-Variable -Name Tag -Value '[stream-0]'
-        Mock Set-Content -MockWith { throw 'stand-in: the folder is gone' }
+        Mock Write-RdaTextFile -MockWith { throw 'stand-in: the folder is gone' }
         Mock Write-Host -MockWith { throw 'stand-in: the console cannot be written' }
         $Path = Join-Path $script:TestRoot 'gone-stream/state.json'
         { Write-StreamState -Path $Path -Completed @('a') -FailedAttempts @() } | Should -Not -Throw

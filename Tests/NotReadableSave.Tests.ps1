@@ -24,7 +24,7 @@ Describe 'A save after the access check''s own save did not reach the disk' {
         $Path = Join-Path $Root '.resume-state-t.json'
         Save-CompletedSubscriptionIds -Path $Path -Tenant 't' -Ids @('sub-a') -FailedAttempts @() -Reports @() -NotReadable @()
         $script:FailWrites = $true
-        Mock Set-Content -ParameterFilter { $script:FailWrites -and [string]$LiteralPath -like '*.tmp' } -MockWith { throw 'stand-in: disk full' }
+        Mock Write-RdaTextFile -ParameterFilter { $script:FailWrites -and [string]$Path -like '*.tmp' } -MockWith { throw 'stand-in: disk full' }
         Save-CompletedSubscriptionIds -Path $Path -Tenant 't' -Ids @('sub-a') -FailedAttempts @() -Reports @() -NotReadable @('sub-x')
         @(Get-NotReadableSubscriptionIds -Path $Path -Tenant 't') | Should -BeNullOrEmpty -Because 'that save did not reach the disk'
         $script:FailWrites = $false

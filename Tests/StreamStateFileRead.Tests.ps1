@@ -172,7 +172,7 @@ Describe 'The end-of-run merge of the per-stream resume state files' {
 
     It 'keeps a file it read when the resume state on disk does not hold its records, and names it as left' {
         $Good = script:New-StreamFile -RunId 'test-run' -Dir $script:Dir -N 0 -Text '{ "Completed": [ "sub-a" ], "FailedAttempts": [] }'
-        Mock Set-Content -ParameterFilter { [string]$Path -like '*.tmp' -or [string]$LiteralPath -like '*.tmp' } -MockWith { throw 'stand-in: disk full' }
+        Mock Write-RdaTextFile -ParameterFilter { [string]$Path -like '*.tmp' } -MockWith { throw 'stand-in: disk full' }
         $R = & $script:MergeBlock $script:Dir 't' $script:State
         Test-Path -LiteralPath $Good | Should -BeTrue -Because 'it holds the only copy of its records'
         @($R.Left) | Should -Be @($Good)
@@ -338,10 +338,10 @@ Describe 'The retry-list writer when a write of the resume state stops part way'
         Save-CompletedSubscriptionIds -Path $State -Tenant 't' -Ids @('sub-good') -FailedAttempts @()
         $Good = Get-Content -LiteralPath $State -Raw
         # What a full disk does: part of the file is written, and the error does not stop the pipeline.
-        Mock Set-Content -ParameterFilter { [string]$LiteralPath -like '*.tmp' -or [string]$Path -like '*.tmp' } -MockWith {
-            $Target = if ($LiteralPath) { [string]$LiteralPath } else { [string]$Path }
+        Mock Write-RdaTextFile -ParameterFilter { [string]$Path -like '*.tmp' } -MockWith {
+            $Target = [string]$Path
             [System.IO.File]::WriteAllText($Target, '{"Compl')
-            Write-Error 'stand-in: No space left on device'
+            throw 'stand-in: No space left on device'
         }
         Update-ResumeStateRetryList -Path $State -Tenant 't' -Ids @() -FailedAttempts @([pscustomobject]@{ Id = 'sub-good'; Name = 'Sub Good'; LastFailedAt = (Get-Date).ToString('o'); Reason = 'skipped by the up-front role check'; Attempts = 1 }) 2>$null
         Get-Content -LiteralPath $State -Raw | Should -Be $Good
@@ -399,7 +399,7 @@ Describe 'The shape of a per-stream file and the read-back of the end-of-run mer
     It 'keeps a file whose newer retry entry did not reach the state, though the state already has that id' {
         Save-CompletedSubscriptionIds -Path $script:State -Tenant 't' -Ids @() -FailedAttempts @([pscustomobject]@{ Id = 'sub-x'; Name = 'Sub X'; LastFailedAt = '2026-11-01T00:00:00.0000000Z'; Reason = 'old'; Attempts = 1 })
         $File = script:New-StreamFile -RunId 'test-run' -Dir $script:Dir -N 0 -Text '{ "Completed": [], "FailedAttempts": [ { "Id": "sub-x", "Name": "Sub X", "LastFailedAt": "2026-11-09T00:00:00.0000000Z", "Reason": "new", "Attempts": 2 } ] }'
-        Mock Set-Content -ParameterFilter { [string]$Path -like '*.tmp' -or [string]$LiteralPath -like '*.tmp' } -MockWith { throw 'stand-in: disk full' }
+        Mock Write-RdaTextFile -ParameterFilter { [string]$Path -like '*.tmp' } -MockWith { throw 'stand-in: disk full' }
         $R = & $script:MergeBlock $script:Dir 't' $script:State
         Test-Path -LiteralPath $File | Should -BeTrue -Because 'it holds the only copy of the newer entry'
         @($R.Left) | Should -Be @($File)

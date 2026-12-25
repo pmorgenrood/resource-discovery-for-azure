@@ -822,7 +822,7 @@ Describe 'A failed attempt, or a run that leaves no zip, clears the completed re
         $S = script:Read-State -Path $script:State
         if ($SaveFails)
         {
-            Mock Set-Content -ParameterFilter { [string]$LiteralPath -like '*.resume-state-*.tmp' } -MockWith { throw 'stand-in: disk full' }
+            Mock Write-RdaTextFile -ParameterFilter { [string]$Path -like '*.resume-state-*.tmp' } -MockWith { throw 'stand-in: disk full' }
             $Before = @(Get-ChildItem -LiteralPath $script:Root -Directory -Filter 'ResourcesReport*').Count
             { & $script:SeqBlock $script:FailRoot @($script:A) $false $S.Completed @() $S.Reports $script:Root $script:State 't' $false 6>$null } | Should -Throw 'Exit-Wrapper 2'
             @(Get-ChildItem -LiteralPath $script:Root -Directory -Filter 'ResourcesReport*').Count | Should -Be $Before -Because 'sub-a was not collected'
@@ -1246,7 +1246,7 @@ Describe 'A failed attempt, or a run that leaves no zip, clears the completed re
         $Summary = Join-Path $script:Root '.rda-stream-0-summary.json'
         # The first save of the stream file (sub-a's count) does not reach the disk; later ones do.
         $Global:RdaStreamSaves = 0
-        Mock Set-Content -ParameterFilter { [string]$LiteralPath -like '*.resume-state-e3b98a4da31a-stream-*.json.tmp' -and (++$Global:RdaStreamSaves) -eq 1 } -MockWith { throw 'stand-in: disk full' }
+        Mock Write-RdaTextFile -ParameterFilter { [string]$Path -like '*.resume-state-e3b98a4da31a-stream-*.json.tmp' -and (++$Global:RdaStreamSaves) -eq 1 } -MockWith { throw 'stand-in: disk full' }
         $WorkerArgs = @{
             RunId = 'test-run'
             TenantID = 't'; StreamId = '0'; InventoryRoot = $script:Root; ScriptRoot = $script:FailRoot
@@ -1392,7 +1392,7 @@ Describe 'A failed attempt, or a run that leaves no zip, clears the completed re
         $S = script:Read-State -Path $script:State
         $script:ResumeStateSaveFailed = $false
         $Global:RdaSaves = 0
-        Mock Set-Content -ParameterFilter { [string]$LiteralPath -like '*.resume-state-*.tmp' -and (++$Global:RdaSaves) -gt 1 } -MockWith { throw 'stand-in: disk full' }
+        Mock Write-RdaTextFile -ParameterFilter { [string]$Path -like '*.resume-state-*.tmp' -and (++$Global:RdaSaves) -gt 1 } -MockWith { throw 'stand-in: disk full' }
         $null = & $script:SeqBlock $script:FailRoot @($script:A) $false $S.Completed @(Get-FailedAttempts -Path $script:State -Tenant 't') $S.Reports $script:Root $script:State 't' $false 6>$null
         Remove-Variable -Name RdaSaves -Scope Global -ErrorAction SilentlyContinue
         (script:Read-State -Path $script:State).Completed | Should -BeNullOrEmpty -Because 'the write-ahead save took the completion out'

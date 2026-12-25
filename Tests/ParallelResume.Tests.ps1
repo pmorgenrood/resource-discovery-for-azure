@@ -83,6 +83,17 @@ BeforeAll {
         Copy-Item -LiteralPath (Join-Path $script:RepoRoot $Item) -Destination $script:ToolRoot -Recurse -Force
     }
     $script:Wrapper = Join-Path $script:ToolRoot 'Run-AllSubscriptions.ps1'
+    # With BlockStateWrite in the scenario, every write of the resume state file
+    # fails as it does on a full disk. Every other write goes through unchanged.
+    Add-Content -LiteralPath (Join-Path $script:ToolRoot 'Functions/Common.Functions.ps1') -Encoding utf8 -Value @'
+Set-Item -LiteralPath function:Write-RealTextFile -Value ${function:Write-RdaTextFile}
+function Write-RdaTextFile
+{
+    param([string]$Path, [AllowEmptyString()][string[]]$Text)
+    if ($Path -match '[\\/]\.resume-state-[^\\/]+\.json\.tmp$' -and $Path -notmatch '-stream-' -and (Get-Content -LiteralPath $env:RDA_STANDIN_AZURE -Raw | ConvertFrom-Json).BlockStateWrite) { throw [System.IO.IOException]::new('No space left on device') }
+    Write-RealTextFile @PSBoundParameters
+}
+'@
     $StandInInner = @'
 param([string]$TenantID, [string]$SubscriptionID, [switch]$RunAllSubs, [switch]$Obfuscate, [switch]$SkipMetrics, [switch]$SkipConsumption, [switch]$DeviceLogin, [int]$ConcurrencyLimit)
 $Scenario = Get-Content -LiteralPath $env:RDA_STANDIN_AZURE -Raw | ConvertFrom-Json
@@ -218,16 +229,6 @@ function Invoke-AzRestMethod
         return & $Answer 200 @{ value = @(@{ properties = @{ quantity = 1.5; meterCategory = 'Stand-in'; instanceData = '' } }) }
     }
     return & $Answer 404 @{ error = @{ code = 'NotFound'; message = 'stand-in: no answer for this path' } }
-}
-# With BlockStateWrite in the scenario, every write of the resume state file
-# fails as it does on a full disk: Set-Content throws on its temporary file.
-# Every other Set-Content call goes through unchanged.
-if ((Get-RdaStandInScenario).BlockStateWrite)
-{
-    $Meta = [System.Management.Automation.CommandMetadata]::new((Get-Command -Name 'Microsoft.PowerShell.Management\Set-Content' -CommandType Cmdlet))
-    $Check = "foreach (`$P in @(`$PSBoundParameters['Path']) + @(`$PSBoundParameters['LiteralPath'])) { if ([string]`$P -match '[\\/]\.resume-state-[^\\/]+\.json\.tmp$' -and [string]`$P -notmatch '-stream-') { throw [System.IO.IOException]::new('No space left on device') } }"
-    $Body = [regex]::new('(?m)^begin\r?\n\{').Replace([System.Management.Automation.ProxyCommand]::Create($Meta), [System.Text.RegularExpressions.MatchEvaluator]{ param($M) $M.Value + "`n" + $Check }, 1)
-    Set-Item -Path 'Function:global:Set-Content' -Value ([scriptblock]::Create($Body))
 }
 '@
     $Billing = @'
@@ -2036,6 +2037,7 @@ Describe 'A run that stops before it starts collecting keeps the earlier run id'
 
 Describe 'The per-stream and resume state helpers' {
     BeforeAll {
+        . (Join-Path $script:RepoRoot 'Functions/Common.Functions.ps1')
         . (Join-Path $script:RepoRoot 'Functions/RunAllSubscriptions.Functions.ps1')
         $script:UnitDir = Join-Path $script:TestBase ('unit-' + [guid]::NewGuid().ToString().Substring(0, 8))
         New-Item -ItemType Directory -Path $script:UnitDir -Force | Out-Null

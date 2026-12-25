@@ -691,7 +691,7 @@ Describe 'Retry limit on the parallel path' {
     It 'a parallel run whose streams cannot save their state collects nothing and names each sub; the next -Resume collects each once, runs clean and clears the state' {
         $Global:RdaRlFailIds = @()
         $Global:RdaRlBreakStreamSave = $true
-        Mock Set-Content -ParameterFilter { $Global:RdaRlBreakStreamSave -and [string]$LiteralPath -like '*.resume-state-e3b98a4da31a-stream-*.json.tmp' } -MockWith { throw 'stand-in: disk full' }
+        Mock Write-RdaTextFile -ParameterFilter { $Global:RdaRlBreakStreamSave -and [string]$Path -like '*.resume-state-e3b98a4da31a-stream-*.json.tmp' } -MockWith { throw 'stand-in: disk full' }
         $R1 = script:Invoke-Run -Subs @($script:A, $script:B) -Streams 2
         $Global:RdaRlBreakStreamSave = $false
         @($R1.Calls) | Should -BeNullOrEmpty -Because 'no stream could save the write-ahead count, so none collected'
@@ -714,7 +714,7 @@ Describe 'Retry limit on the parallel path' {
         $Global:RdaRlBreakStreamSave = $true
         $Global:RdaRlAfterFirst = $AfterFirst
         # With AfterFirst, a stream's first save (the write-ahead count of its first sub) reaches the disk.
-        Mock Set-Content -ParameterFilter { $Global:RdaRlBreakStreamSave -and [string]$LiteralPath -like '*.resume-state-e3b98a4da31a-stream-*.json.tmp' -and (-not $Global:RdaRlAfterFirst -or (Test-Path -LiteralPath ([string]$LiteralPath -replace '\.tmp$', ''))) } -MockWith { throw 'stand-in: disk full' }
+        Mock Write-RdaTextFile -ParameterFilter { $Global:RdaRlBreakStreamSave -and [string]$Path -like '*.resume-state-e3b98a4da31a-stream-*.json.tmp' -and (-not $Global:RdaRlAfterFirst -or (Test-Path -LiteralPath ([string]$Path -replace '\.tmp$', ''))) } -MockWith { throw 'stand-in: disk full' }
         $R1 = script:Invoke-Run -Subs @($script:A, $script:X) -Streams 2 -Resume -Interrupted
         $Global:RdaRlBreakStreamSave = $false
         $Global:RdaRlFailIds = @()
@@ -1206,7 +1206,7 @@ Describe 'A subscription past the retry limit that is no longer listed' {
         $Global:RdaRlFailIds = @('sub-x')
         $null = script:Invoke-Run -Subs @($script:A, $script:B, $script:X)
         $Global:RdaRlFailIds = @()
-        Mock Set-Content -ParameterFilter { [string]$LiteralPath -like '*.resume-state-*.tmp' } -MockWith { throw 'stand-in: disk full' }
+        Mock Write-RdaTextFile -ParameterFilter { [string]$Path -like '*.resume-state-*.tmp' } -MockWith { throw 'stand-in: disk full' }
         Mock Remove-Item -ParameterFilter { [string]$LiteralPath -eq $script:State } -MockWith { throw 'stand-in: read-only' }
         # Sub X is deleted: a complete listing no longer has it.
         $R1 = script:Invoke-Run -Subs @($script:A, $script:B) -ResumeFailedOnly
@@ -1229,7 +1229,7 @@ Describe 'A subscription past the retry limit that is no longer listed' {
         $Edited = [regex]::Replace($Kept, '(?s)"FailedAttempts": \[.*?\],(\s*)"NotReadableSubscriptionIds": \[[^\]]*\]', '"FailedAttempts": [],$1"NotReadableSubscriptionIds": ["sub-y"]')
         $Edited | Should -Not -Be $Kept
         Set-Content -LiteralPath $script:State -Value $Edited -Encoding utf8
-        Mock Set-Content -ParameterFilter { [string]$LiteralPath -like '*.resume-state-*.tmp' } -MockWith { throw 'stand-in: disk full' }
+        Mock Write-RdaTextFile -ParameterFilter { [string]$Path -like '*.resume-state-*.tmp' } -MockWith { throw 'stand-in: disk full' }
         # Sub Y is deleted: a complete listing does not have it.
         $R1 = script:Invoke-Run -Subs @($script:A, $script:B, $script:X) -ResumeFailedOnly
         $R1.ExitCode | Should -Be 2

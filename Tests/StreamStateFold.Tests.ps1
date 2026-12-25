@@ -367,9 +367,9 @@ Describe 'A temporary state file whose write fails without stopping' {
         $Path = Join-Path $Root '.resume-state-e3b98a4da31a-stream-0.json'
         Set-Content -LiteralPath $Path -Value '{"Completed":["sub-good"]}' -NoNewline
         # What a full disk does: part of the file is written, and the error does not stop the pipeline.
-        Mock Set-Content -ParameterFilter { $LiteralPath -like '*.tmp' } -MockWith {
-            [System.IO.File]::WriteAllText($LiteralPath, '{"Compl')
-            Write-Error 'stand-in: No space left on device'
+        Mock Write-RdaTextFile -ParameterFilter { $Path -like '*.tmp' } -MockWith {
+            [System.IO.File]::WriteAllText($Path, '{"Compl')
+            throw 'stand-in: No space left on device'
         }
         if ($Name -eq 'per-stream')
         {
@@ -393,7 +393,7 @@ Describe 'Write-StreamState' {
         Write-StreamState -Path $Path -Completed @('sub-a') -FailedAttempts @() -Reports @() 6>$null
         $Before = Get-Content -LiteralPath $Path -Raw
         # The write stops part-way, as when the stream is killed during it.
-        Mock Set-Content { $Target = if ($LiteralPath) { $LiteralPath } else { $Path }; [System.IO.File]::WriteAllText([string]$Target, '{ "Tena'); throw 'stand-in: stopped during the write' }
+        Mock Write-RdaTextFile { [System.IO.File]::WriteAllText([string]$Path, '{ "Tena'); throw 'stand-in: stopped during the write' }
         Write-StreamState -Path $Path -Completed @('sub-a', 'sub-b') -FailedAttempts @() -Reports @() 6>$null
         Get-Content -LiteralPath $Path -Raw | Should -Be $Before
         @(Get-StreamResumeStateFiles -InventoryRoot $Dir -Tenant 't').Count | Should -Be 1
@@ -562,7 +562,7 @@ Describe 'The stream worker and the Az context snapshot use literal paths' {
         $Worker = Get-Content -LiteralPath (Join-Path $RepoRoot 'Run-AllSubscriptions.Stream.ps1') -Raw
         $Wrapper = Get-Content -LiteralPath (Join-Path $RepoRoot 'Run-AllSubscriptions.ps1') -Raw
         $Worker | Should -Not -Match ([regex]::Escape('Set-Content -Path $StreamSummaryPath'))
-        ([regex]::Matches($Worker, [regex]::Escape('Set-Content -LiteralPath $StreamSummaryPath'))).Count | Should -Be 3
+        ([regex]::Matches($Worker, [regex]::Escape('Write-RdaTextFile -Path $StreamSummaryPath'))).Count | Should -Be 3
         $Wrapper | Should -Not -Match ([regex]::Escape('Test-Path -Path $AzContextSnapshot'))
         $Wrapper | Should -Not -Match ([regex]::Escape('Remove-Item -Path $AzContextSnapshot'))
     }

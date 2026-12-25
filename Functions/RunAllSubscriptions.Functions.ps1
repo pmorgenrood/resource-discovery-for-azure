@@ -693,7 +693,7 @@ function Save-StreamSummaryOnlyState
         }
         $State.Completed = @($CompletedIds | Where-Object { $_ })
         $State.FailedAttempts = @($FailedAttempts | Where-Object { $_ })
-        $State | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $TmpPath -Encoding utf8 -ErrorAction Stop
+        Write-RdaTextFile -Path $TmpPath -Text ($State | ConvertTo-Json -Depth 6)
         [System.IO.File]::Move($TmpPath, $Path, $true)
         return $Path
     }
@@ -1291,8 +1291,7 @@ function Save-CompletedSubscriptionIds
     foreach ($Key in @($RunInfo.Keys)) { $State | Add-Member -NotePropertyName $Key -NotePropertyValue $RunInfo[$Key] -Force }
     try
     {
-        # Every error stops here: a write error of Set-Content (a full disk)
-        # does not stop by default, and must not reach the move below.
+        # Every error stops here, so none reaches the move below.
         $ErrorActionPreference = 'Stop'
         # Atomic write: serialize to a sibling temp file, then swap it into place
         # with File.Move(overwrite). A move within the same volume is a rename,
@@ -1304,9 +1303,10 @@ function Save-CompletedSubscriptionIds
         # a large tenant / Cloud Shell run that gets killed). The temp file shares
         # the target directory so the move stays on the same volume.
         $TmpPath = "$Path.tmp"
-        # Stop on a failed write (a full disk leaves a cut temp file), so the
-        # move below never puts it over the good state.
-        $State | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $TmpPath -Encoding utf8 -ErrorAction Stop
+        # Write-RdaTextFile throws when the file is not whole on the disk (a full
+        # disk leaves a cut temp file), so the move below never puts it over the
+        # good state.
+        Write-RdaTextFile -Path $TmpPath -Text ($State | ConvertTo-Json -Depth 4)
         [System.IO.File]::Move($TmpPath, $Path, $true)
         # Each save writes the whole state this run holds, so one that reaches
         # the disk makes the file right again after an earlier one failed.
@@ -1710,7 +1710,7 @@ function Set-ResumeStateRunId
     try
     {
         $TmpPath = "$Path.tmp"
-        $State | ConvertTo-Json -Depth 6 | Set-Content -Path $TmpPath -Encoding utf8
+        Write-RdaTextFile -Path $TmpPath -Text ($State | ConvertTo-Json -Depth 6)
         [System.IO.File]::Move($TmpPath, $Path, $true)
     }
     catch
@@ -1789,11 +1789,13 @@ function Write-StartOfRunId
     try
     {
         $TmpPath = "$Path.tmp"
-        $State | ConvertTo-Json -Depth 6 | Set-Content -Path $TmpPath -Encoding utf8 -ErrorAction Stop
+        Write-RdaTextFile -Path $TmpPath -Text ($State | ConvertTo-Json -Depth 6)
         [System.IO.File]::Move($TmpPath, $Path, $true)
     }
     catch
     {
+        # The warnings below say what it means for the next run.
+        Write-Host ('WARNING: The write of the resume state file {0} at the start of this run failed: {1}' -f $Path, $_.Exception.Message) -ForegroundColor Yellow
         Remove-ResumeStateTempPath -Path "$Path.tmp"
         # As after a failed Save-CompletedSubscriptionIds: the wrapper reads this at the end of the run, and a
         # later save of the whole state that reaches the disk clears it.
@@ -3346,7 +3348,7 @@ function Clear-StreamStateCompletions
             if ($null -eq $Obj) { throw 'it can no longer be read' }
             $Obj.Completed = @(@($Obj.Completed) | Where-Object { $Wanted -notcontains [string]$_ })
             if ($Obj.PSObject.Properties['Reports']) { $Obj.Reports = @(@($Obj.Reports) | Where-Object { $null -ne $_ -and -not ($_.PSObject.Properties['Id'] -and $Wanted -contains [string]$_.Id) }) }
-            $Obj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "$Path.tmp" -Encoding utf8 -ErrorAction Stop
+            Write-RdaTextFile -Path "$Path.tmp" -Text ($Obj | ConvertTo-Json -Depth 6)
             [System.IO.File]::Move("$Path.tmp", $Path, $true)
         }
         catch
@@ -3612,12 +3614,12 @@ function Update-ResumeStateRetryList
     $State | Add-Member -NotePropertyName LastUpdated -NotePropertyValue (Get-Date).ToString('o') -Force
     try
     {
-        # Every error stops here: a write error of Set-Content (a full disk)
-        # does not stop by default, and must not reach the move below, which
-        # would put a cut-short file over the last good one.
+        # Every error stops here, a failed write of Write-RdaTextFile (a full
+        # disk) too: the move below would put a cut-short file over the last
+        # good one.
         $ErrorActionPreference = 'Stop'
         $TmpPath = "$Path.tmp"
-        $State | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $TmpPath -Encoding utf8
+        Write-RdaTextFile -Path $TmpPath -Text ($State | ConvertTo-Json -Depth 6)
         [System.IO.File]::Move($TmpPath, $Path, $true)
     }
     catch
@@ -6242,7 +6244,7 @@ function Write-StreamState
     $State.Reports = @($Reports)
     try
     {
-        $State | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "$Path.tmp" -Encoding utf8 -ErrorAction Stop
+        Write-RdaTextFile -Path "$Path.tmp" -Text ($State | ConvertTo-Json -Depth 6)
         # Swapped into place in one rename, as Save-CompletedSubscriptionIds
         # does: a stream stopped during the write (Ctrl+C, a killed process)
         # leaves the file it had, never one cut short, which the next run could
@@ -6251,10 +6253,8 @@ function Write-StreamState
     }
     catch
     {
-        # A failed write (the folder is gone, or the swap of the temp file) must stop
-        # here, or it is a silent
-        # non-terminating error and this warning never runs. The wrapper then
-        # takes the subscription from the stream summary: one that worked is in
+        # A failed write (the folder is gone, the disk is full, or the swap of the
+        # temp file) is named. The wrapper then takes the subscription from the stream summary: one that worked is in
         # its success rows, which clear its failure entry so -ResumeFailedOnly
         # does not run it again; one that failed is in its Failed rows, which
         # the wrapper adds to the resume state for -ResumeFailedOnly. Should

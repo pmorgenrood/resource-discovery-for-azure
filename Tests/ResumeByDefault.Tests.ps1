@@ -60,6 +60,17 @@ BeforeAll {
         Copy-Item -LiteralPath (Join-Path $script:RepoRoot $Item) -Destination $script:ToolRoot -Recurse -Force
     }
     $script:Wrapper = Join-Path $script:ToolRoot 'Run-AllSubscriptions.ps1'
+    # With BlockStateWrite in the scenario, every write of the resume state file
+    # fails as it does on a full disk. Every other write goes through unchanged.
+    Add-Content -LiteralPath (Join-Path $script:ToolRoot 'Functions/Common.Functions.ps1') -Encoding utf8 -Value @'
+Set-Item -LiteralPath function:Write-RealTextFile -Value ${function:Write-RdaTextFile}
+function Write-RdaTextFile
+{
+    param([string]$Path, [AllowEmptyString()][string[]]$Text)
+    if ($Path -match '[\\/]\.resume-state-[^\\/]+\.json\.tmp$' -and $Path -notmatch '-stream-' -and (Get-Content -LiteralPath $env:RDA_STANDIN_AZURE -Raw | ConvertFrom-Json).BlockStateWrite) { throw [System.IO.IOException]::new('No space left on device') }
+    Write-RealTextFile @PSBoundParameters
+}
+'@
     $StandInInner = @'
 param([string]$TenantID, [string]$SubscriptionID, [switch]$RunAllSubs, [switch]$Obfuscate, [switch]$SkipMetrics, [switch]$SkipConsumption, [switch]$DeviceLogin, [int]$ConcurrencyLimit, [string]$ConsumptionWindowStart, [string]$ConsumptionWindowEnd)
 # One file per call (streams run at once, so one shared file could lose a line):
@@ -201,16 +212,6 @@ function Invoke-AzRestMethod
         return & $Answer 200 @{ value = @(@{ properties = @{ quantity = 1.5; meterCategory = 'Stand-in'; instanceData = '' } }) }
     }
     return & $Answer 404 @{ error = @{ code = 'NotFound'; message = 'stand-in: no answer for this path' } }
-}
-# With BlockStateWrite in the scenario, every write of the resume state file
-# fails as it does on a full disk: Set-Content throws on its temporary file.
-# Every other Set-Content call goes through unchanged.
-if ((Get-RdaStandInScenario).BlockStateWrite)
-{
-    $Meta = [System.Management.Automation.CommandMetadata]::new((Get-Command -Name 'Microsoft.PowerShell.Management\Set-Content' -CommandType Cmdlet))
-    $Check = "foreach (`$P in @(`$PSBoundParameters['Path']) + @(`$PSBoundParameters['LiteralPath'])) { if ([string]`$P -match '[\\/]\.resume-state-[^\\/]+\.json\.tmp$' -and [string]`$P -notmatch '-stream-') { throw [System.IO.IOException]::new('No space left on device') } }"
-    $Body = [regex]::new('(?m)^begin\r?\n\{').Replace([System.Management.Automation.ProxyCommand]::Create($Meta), [System.Text.RegularExpressions.MatchEvaluator]{ param($M) $M.Value + "`n" + $Check }, 1)
-    Set-Item -Path 'Function:global:Set-Content' -Value ([scriptblock]::Create($Body))
 }
 # With LockedStreamFile (a stream number) in the scenario, that per-stream state
 # file cannot be removed, as one another program holds open on Windows. Every
@@ -1707,15 +1708,15 @@ Describe 'Resolve-RunStart and its readers' {
         $Written.ConsumptionWindowEnd | Should -Be '2026-10-29'
         # The write of the temporary file puts '{' where it writes and then
         # fails, as on a full disk. Only that call is replaced (a Pester mock,
-        # for this test only); every other Set-Content is the cmdlet.
-        Mock Set-Content -ParameterFilter { ([string]$LiteralPath).EndsWith('.json.tmp', [System.StringComparison]::OrdinalIgnoreCase) } -MockWith { [System.IO.File]::WriteAllText([string]$LiteralPath, '{'); throw [System.IO.IOException]::new('No space left on device') }
+        # for this test only).
+        Mock Write-RdaTextFile -ParameterFilter { ([string]$Path).EndsWith('.json.tmp', [System.StringComparison]::OrdinalIgnoreCase) } -MockWith { [System.IO.File]::WriteAllText([string]$Path, '{'); throw [System.IO.IOException]::new('No space left on device') }
         Write-StreamState -Path $File -Completed @('sub-a', 'sub-b') -FailedAttempts @() -Reports @() 6>$null
-        Should -Invoke Set-Content -Times 1 -Exactly -ParameterFilter { ([string]$LiteralPath).EndsWith('.json.tmp', [System.StringComparison]::OrdinalIgnoreCase) }
+        Should -Invoke Write-RdaTextFile -Times 1 -Exactly -ParameterFilter { ([string]$Path).EndsWith('.json.tmp', [System.StringComparison]::OrdinalIgnoreCase) }
         [System.IO.File]::ReadAllBytes($File) | Should -Be $Earlier
         Test-Path -LiteralPath "$File.tmp" | Should -BeFalse
-        # A later Set-Content of another file writes it.
+        # A later write of another file writes it.
         $After = Join-Path $Dir 'after.txt'
-        Set-Content -LiteralPath $After -Value 'written'
+        Write-RdaTextFile -Path $After -Text 'written'
         [System.IO.File]::ReadAllText($After).TrimEnd() | Should -Be 'written'
     }
 
@@ -2067,7 +2068,7 @@ $Move = @(Move-OtherRunStreamStateFiles -Files @([System.IO.FileInfo]::new((Join
     It 'Save-StreamSummaryOnlyState names the reason when its write fails without throwing, under the error preference the wrapper runs with, and leaves no file' {
         $Dir = Join-Path $script:TestBase ('summaryfail-' + [guid]::NewGuid().ToString().Substring(0, 6))
         New-Item -ItemType Directory -Path $Dir -Force | Out-Null
-        Mock Set-Content { Write-Error 'stand-in: no space left on the disk' } -ParameterFilter { [string]$LiteralPath -like '*-stream-summary-*.tmp' }
+        Mock Write-RdaTextFile { throw 'stand-in: no space left on the disk' } -ParameterFilter { [string]$Path -like '*-stream-summary-*.tmp' }
         $Saved = $ErrorActionPreference
         try
         {

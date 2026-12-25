@@ -166,21 +166,17 @@ if ((Get-RdaStandInScenario).ResumeRemoveFail -or (Get-RdaStandInScenario).Resum
 }
 # With SummaryStateFail, the wrapper cannot write the stream resume state file
 # for the records held only in the stream summaries (as on a full disk).
-if ((Get-RdaStandInScenario).SummaryStateFail)
+# The temp file of that write is a link to /dev/full, which answers every write
+# with "no space left" (on macOS, which has no such file, the link cannot be
+# written to either).
+if ((Get-RdaStandInScenario).SummaryStateFail -and -not $Global:RdaStandInSummaryStateBreakpoint)
 {
-    function Set-Content
-    {
-        [CmdletBinding()] param([Parameter(Position = 0)]$Path, $LiteralPath, [Parameter(Position = 1, ValueFromPipeline = $true)][object[]]$Value, $Encoding, [switch]$Force, [switch]$NoNewline)
-        begin { $Lines = @() }
-        process { $Lines += @($Value) }
-        end
-        {
-            $Target = if ($PSBoundParameters.ContainsKey('LiteralPath')) { [string]$LiteralPath } else { [string]$Path }
-            if ($Target -like '*.resume-state-*-stream-summary-*') { throw 'stand-in: no space left on the disk' }
-            $Pass = @{} + $PSBoundParameters
-            $Pass['Value'] = $Lines
-            Microsoft.PowerShell.Management\Set-Content @Pass
-        }
+    $Global:RdaStandInSummaryStateBreakpoint = $true
+    $null = Set-PSBreakpoint -Command Write-RdaTextFile -Action {
+        # The action runs in this module's scope, so the path is read from the call.
+        $Write = @(Get-PSCallStack | Where-Object { $_.FunctionName -eq 'Write-RdaTextFile' }) | Select-Object -First 1
+        $WritePath = if ($null -ne $Write) { [string]$Write.InvocationInfo.BoundParameters['Path'] } else { '' }
+        if ($WritePath -like '*.resume-state-*-stream-summary-*') { $null = New-Item -ItemType SymbolicLink -Path $WritePath -Target '/dev/full' -Force }
     }
 }
 # With StreamNarrationFail, a stream worker's "done:" line cannot be written

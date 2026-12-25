@@ -177,11 +177,11 @@ if ($SubscriptionIds.Count -eq 0)
     {
         Write-Stream ("WARNING: could not remove Az context snapshot at {0}: {1}. It holds an Azure token cache; remove it with: {2}" -f $Failure.Path, $Failure.Message, (Get-RemoveFileCommand -Path $Failure.Path)) 'Yellow'
     }
-    # -ErrorAction Stop: a failed write is otherwise a non-terminating error,
-    # and the worker would end with exit 0 and no summary.
+    # Write-RdaTextFile throws when the summary is not whole on the disk, so a
+    # full disk does not end the worker with exit 0 and an empty or cut summary.
     try
     {
-        @{
+        $Summary = @{
             RunId                 = $RunId
             StreamId              = $StreamId
             Tenant                = $TenantID
@@ -200,7 +200,8 @@ if ($SubscriptionIds.Count -eq 0)
             MetricsFailedSubs     = @()
             CollectorFailures     = @()
             ProxySignIn           = $false
-        } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $StreamSummaryPath -Encoding utf8 -ErrorAction Stop
+        }
+        Write-RdaTextFile -Path $StreamSummaryPath -Text ($Summary | ConvertTo-Json -Depth 5)
     }
     catch
     {
@@ -273,10 +274,10 @@ catch
         $PriorDone = @((Read-StreamState -Path (Get-ResumeStatePath -InventoryRoot $InventoryRoot -Tenant $StateKey -Stream $StreamId) -RunId $RunId).Completed)
     }
     # Write a minimum stream summary so the parent doesn't think the stream
-    # disappeared silently. -ErrorAction Stop, so a failed write is named.
+    # disappeared silently. A failed write is named.
     try
     {
-        @{
+        $Summary = @{
             RunId         = $RunId
             StreamId      = $StreamId
             Tenant        = $TenantID
@@ -306,7 +307,8 @@ catch
             MetricsFailedSubs     = @()
             CollectorFailures     = @()
             ProxySignIn           = $false
-        } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $StreamSummaryPath -Encoding utf8 -ErrorAction Stop
+        }
+        Write-RdaTextFile -Path $StreamSummaryPath -Text ($Summary | ConvertTo-Json -Depth 5)
     }
     catch
     {
@@ -793,9 +795,9 @@ $Summary = [pscustomobject]@{
 }
 try
 {
-    # -ErrorAction Stop: a failed write is otherwise a non-terminating error
-    # that skips this catch, and the worker said "complete" with exit 0.
-    $Summary | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $StreamSummaryPath -Encoding utf8 -ErrorAction Stop
+    # Throws when the summary is not whole on the disk, so the worker does not
+    # say "complete" with exit 0 over an empty or cut one.
+    Write-RdaTextFile -Path $StreamSummaryPath -Text ($Summary | ConvertTo-Json -Depth 6)
 }
 catch
 {

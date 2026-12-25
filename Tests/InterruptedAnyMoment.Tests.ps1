@@ -136,22 +136,16 @@ if ($env:RDA_STANDIN_HOLDSTATE)
 {
     # The save of the resume state that follows the start of this subscription is
     # stopped with half of its text on disk.
-    function Global:Set-Content
+    function Global:Write-RdaTextFile
     {
-        [CmdletBinding()] param([Parameter(Position = 0)][string[]]$Path, [string[]]$LiteralPath, [Parameter(Position = 1, ValueFromPipeline = $true)][object]$Value, [object]$Encoding, [switch]$NoNewline, [switch]$Force)
-        begin { $All = @() }
-        process { $All += $Value }
-        end
+        param([string]$Path, [string[]]$Text)
+        $All = $Text -join "`n"
+        if ($Path -like '*.resume-state-*' -and $All.Contains($env:RDA_STANDIN_HOLDSTATE))
         {
-            $File = [string]@(@($LiteralPath) + @($Path) | Where-Object { $_ })[0]
-            $Text = $All -join "`n"
-            if ($File -like '*.resume-state-*' -and $Text.Contains($env:RDA_STANDIN_HOLDSTATE))
-            {
-                [System.IO.File]::WriteAllText($File, $Text.Substring(0, [int]($Text.Length / 2)))
-                Hold-StandIn
-            }
-            [System.IO.File]::WriteAllText($File, $Text + "`n")
+            [System.IO.File]::WriteAllText($Path, $All.Substring(0, [int]($All.Length / 2)))
+            Hold-StandIn
         }
+        [System.IO.File]::WriteAllText($Path, $All + "`n")
     }
 }
 if ($env:RDA_STANDIN_NOCOMPILE)
