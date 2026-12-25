@@ -17,6 +17,7 @@ BeforeAll {
     $script:MetricsScript = Join-Path $script:RepoRoot 'Extension/Metrics.ps1'
     . (Join-Path $script:RepoRoot 'Functions/Common.Functions.ps1')
     . (Join-Path $script:RepoRoot 'Functions/MetricsProgress.Functions.ps1')
+    . (Join-Path $script:RepoRoot 'Functions/RunAllSubscriptions.Functions.ps1')
     $script:SubId = '12345678-1234-1234-1234-123456789012'
     $script:SavedDebugLogFile = $Global:DebugLogFile
     $script:SavedModulePath = $env:PSModulePath
@@ -476,6 +477,32 @@ Describe 'Saving while requests are still answered' {
         $ByKey = @{}
         foreach ($N in 1..3000) { $ByKey[(Get-RdaMetricsProgressKey -Def ([pscustomobject]@{ Id = "/r/$N"; MetricName = 'm'; Aggregation = 'Maximum'; Interval = '1:00:00'; Measure = 'Maximum'; StartTime = $Utc; EndTime = $Utc; Series = 'true' }))] = $N }
         @($Kept | Where-Object { $N = $ByKey[[string]$_[0]]; $_.Count -ne 6 -or $_[1] -ne $N -or $_[2] -ne $N -or $_[3] -ne 5 -or $_[4] -ne 5 -or @($_[5]).Count -ne 5 }).Count | Should -Be 0
+    }
+}
+
+Describe 'The time limit of the run between two batches' {
+    AfterEach { $Global:RdaNetworkDown = $false }
+
+    It 'ends the step only when the limit is over, this start saved a part and Azure can be reached: <Case>' -TestCases @(
+        @{ Case = 'all three'; Minutes = -1; Parts = 1; Down = $false; Ends = $true },
+        @{ Case = 'no limit'; Minutes = $null; Parts = 1; Down = $false; Ends = $false },
+        @{ Case = 'not over'; Minutes = 5; Parts = 1; Down = $false; Ends = $false },
+        @{ Case = 'no part saved'; Minutes = -1; Parts = 0; Down = $false; Ends = $false },
+        @{ Case = 'Azure not reached'; Minutes = -1; Parts = 1; Down = $true; Ends = $false }
+    ) {
+        param($Case, $Minutes, $Parts, $Down, $Ends)
+        $Limit = if ($null -ne $Minutes) { [datetime]::UtcNow.AddMinutes($Minutes) } else { $null }
+        $Progress = New-RdaMetricsProgress -Folder (Join-Path $TestDrive 'none') -SubscriptionId $script:SubId -LookbackDays 31 -TimeLimitEnd $Limit
+        $Progress.Parts = $Parts
+        $Global:RdaNetworkDown = $Down
+        $Ended = $null
+        try { Stop-RdaMetricsAtTimeLimit -Progress $Progress } catch { $Ended = $_ }
+        ($null -ne $Ended -and (Test-RdaTimeLimitStop -ErrorRecord $Ended)) | Should -Be $Ends
+    }
+
+    It 'takes no other error for that end' {
+        $Other = try { throw 'The time limit of the run is over' } catch { $_ }
+        Test-RdaTimeLimitStop -ErrorRecord $Other | Should -BeFalse
     }
 }
 

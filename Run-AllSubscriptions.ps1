@@ -185,13 +185,13 @@ param (
     [string]$ObfuscationDictionary,
 
     # A time limit for the whole run, in minutes from its start; none when not
-    # given. Once it is over the run starts no new subscription: the ones being
-    # collected are finished, the report is made of what the run has, and the run
-    # ends with exit code 2, keeps its resume state and prints the command that
-    # goes on. Each run, and each parallel stream, collects at least one
-    # subscription, so runs that end this way one after another do come to the
-    # end. No wait is cut short. Last, so the positions of the parameters above
-    # stay.
+    # given. Once it is over the run starts no new subscription: one whose metrics
+    # are being collected ends after the batch in work, any other is finished, the
+    # report is made of what the run has, and the run ends with exit code 2, keeps
+    # its resume state and prints the command that goes on. Each run, and each
+    # parallel stream, collects at least one subscription or saves a batch of its
+    # metrics, so runs that end this way one after another do come to the end. No
+    # wait is cut short. Last, so the positions of the parameters above stay.
     [ValidateRange(1, 2147483647)]
     [int]$TimeLimitMinutes
 )
@@ -511,7 +511,7 @@ Disable-ConsoleQuickEdit
 $RunStartTime = Get-Date
 # When the time limit of the run is over (-TimeLimitMinutes), $null without one,
 # in UTC, so a change to or from summer time does not move it. The subscriptions
-# that were not started for it ({ Id; Name }): no failed run is counted for
+# that were not collected for it ({ Id; Name }): no failed run is counted for
 # them, and a run that continues this one collects them.
 $TimeLimitEnd = if ($PSBoundParameters.ContainsKey('TimeLimitMinutes')) { [datetime]::UtcNow.AddMinutes($TimeLimitMinutes) } else { $null }
 $TimeLimitSubscriptions = @()
@@ -2507,6 +2507,7 @@ if ($IncludeNetworkResources) { $InventoryPassthrough['IncludeNetworkResources']
 if ($UseBatchMetrics) { $InventoryPassthrough['UseBatchMetrics'] = $true }
 if ($UseBatchMetrics -and $MetricsBatchPerCallIds.Count -gt 0) { $InventoryPassthrough['MetricsBatchPerCallSubscriptionIds'] = [string[]]$MetricsBatchPerCallIds }
 if (-not $SkipMetrics -and -not [string]::IsNullOrEmpty($MetricsProgressFolder)) { $InventoryPassthrough['MetricsProgressFolder'] = $MetricsProgressFolder }
+if ($null -ne $TimeLimitEnd) { $InventoryPassthrough['MetricsTimeLimitEnd'] = $TimeLimitEnd }
 if ($Service.Count -gt 0) { $InventoryPassthrough['Service'] = [string[]]$Service }
 if (-not [string]::IsNullOrEmpty($ObfuscationDictionary)) { $InventoryPassthrough['ObfuscationDictionary'] = $ObfuscationDictionary }
 # Always forward ConcurrencyLimit so the operator can tune metrics-phase
@@ -2828,6 +2829,17 @@ if ($ParallelStreams -le 1)
         catch
         {
             $SubscriptionHandled = $true
+            # The time limit of the run ended its metrics between two batches: not a
+            # failure. It is named with the subscriptions the run does not start, and
+            # its write-ahead count is taken back (an entry it had keeps its count).
+            if (Test-RdaTimeLimitStop -ErrorRecord $_)
+            {
+                Write-Host (Get-TimeLimitSubscriptionLine -Minutes $TimeLimitMinutes -Name $Sub.Name) -ForegroundColor Yellow
+                $TimeLimitSubscriptions += [pscustomobject]@{ Id = $Sub.Id; Name = $Sub.Name }
+                $FailedAttempts = Restore-FailedAttemptCount -Existing $FailedAttempts -Before $FailedBeforeWriteAhead -Id $Sub.Id -DropNew
+                Save-CompletedSubscriptionIds -Path $ResumeStateFile -Tenant $ResumeScope -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports
+                continue
+            }
             $SubThrew = $true
             # Noted as failed first, so an error while the text below is made cannot lose
             # it; taken back below when the network or the sign-in stopped it.
@@ -3062,9 +3074,9 @@ else
         {
             Write-Host "Only one subscription to process; running sequentially." -ForegroundColor Yellow
         }
-        if ($PendingSubscriptions.Count -gt 0)
+        # At most one: a loop, so its catch can leave it as in the sequential branch.
+        foreach ($Sub in $PendingSubscriptions)
         {
-            $Sub = $PendingSubscriptions[0]
             # Write-ahead count, as in the sequential branch.
             $FailedBeforeWriteAhead = $FailedAttempts
             $WriteAhead = Save-WriteAheadAttempt -Path $ResumeStateFile -Tenant $ResumeScope -Id $Sub.Id -Name $Sub.Name -CompletedIds $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports
@@ -3164,6 +3176,15 @@ else
             catch
             {
                 $SubscriptionHandled = $true
+                # The time limit of the run, as in the sequential branch.
+                if (Test-RdaTimeLimitStop -ErrorRecord $_)
+                {
+                    Write-Host (Get-TimeLimitSubscriptionLine -Minutes $TimeLimitMinutes -Name $Sub.Name) -ForegroundColor Yellow
+                    $TimeLimitSubscriptions += [pscustomobject]@{ Id = $Sub.Id; Name = $Sub.Name }
+                    $FailedAttempts = Restore-FailedAttemptCount -Existing $FailedAttempts -Before $FailedBeforeWriteAhead -Id $Sub.Id -DropNew
+                    Save-CompletedSubscriptionIds -Path $ResumeStateFile -Tenant $ResumeScope -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports
+                    continue
+                }
                 $SubThrew = $true
                 # Noted as failed first, so an error while the text below is made cannot lose
                 # it; taken back below when the network or the sign-in stopped it.
@@ -3645,7 +3666,7 @@ else
                             $NotAttemptedSubscriptions += [pscustomobject]@{ Id = [string]$n.Id; Name = [string]$n.Name; Reason = [string]$n.Reason }
                             continue
                         }
-                        # Not started because the time limit of the run was over (TimeLimit).
+                        # Not collected because the time limit of the run was over (TimeLimit).
                         if ($n.TimeLimit -eq $true)
                         {
                             $TimeLimitSubscriptions += [pscustomobject]@{ Id = [string]$n.Id; Name = [string]$n.Name }
@@ -5266,7 +5287,7 @@ if ($NotAttemptedSubscriptions.Count -gt 0)
 }
 if ($TimeLimitSubscriptions.Count -gt 0)
 {
-    Write-Host ("Not Collected:           {0} ({1}) - the time limit of {2} minute(s) (-TimeLimitMinutes) was over before the run started them; no failed run is counted for them" -f [string]($TimeLimitSubscriptions.Count), (@($TimeLimitSubscriptions | ForEach-Object { $_.Name }) -join ', '), [string]$TimeLimitMinutes) -ForegroundColor Yellow
+    Write-Host ("Not Collected:           {0} ({1}) - the time limit of {2} minute(s) (-TimeLimitMinutes) was over before the run collected them; no failed run is counted for them" -f [string]($TimeLimitSubscriptions.Count), (@($TimeLimitSubscriptions | ForEach-Object { $_.Name }) -join ', '), [string]$TimeLimitMinutes) -ForegroundColor Yellow
     if ($ContinueUnsafe)
     {
         Write-Host ("Start a new run to collect them ({0}):" -f (Get-FreshOnlyReason)) -ForegroundColor Yellow

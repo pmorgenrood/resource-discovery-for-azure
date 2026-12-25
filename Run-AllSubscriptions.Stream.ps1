@@ -457,6 +457,7 @@ $SignInCheck = New-RdaSignInCheckState
 # When the time limit of the run is over ($null without one), and whether this
 # stream has started a subscription (see the loop).
 $StreamTimeLimitEnd = if ($TimeLimitEnd) { [datetime]::Parse($TimeLimitEnd, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind) } else { $null }
+if ($null -ne $StreamTimeLimitEnd) { $InventoryPassthrough['MetricsTimeLimitEnd'] = $StreamTimeLimitEnd }
 $OneStarted = $false
 $TimeLimitSaid = $false
 # The subscription collected just before, when some of its data is missing, as in a sequential run.
@@ -651,6 +652,17 @@ for ($i = 0; $i -lt $PairCount; $i++)
     catch
     {
         $ErrRecord = $_
+        # The time limit of the run ended its metrics between two batches: not a
+        # failure, as in a sequential run. The parent names it as not collected.
+        if (Test-RdaTimeLimitStop -ErrorRecord $ErrRecord)
+        {
+            Write-Stream (Get-TimeLimitSubscriptionLine -Minutes $TimeLimitMinutes -Name $SubName) 'Yellow'
+            $TimeLimitSaid = $true
+            $NotAttemptedSubs += [pscustomobject]@{ Id = $SubId; Name = $SubName; Reason = 'not collected: the time limit of the run was over'; TimeLimit = $true }
+            $FailedAttempts = Restore-FailedAttemptCount -Existing $FailedAttempts -Before $Undo.Failed -Id $SubId -DropNew
+            Write-StreamState -Path $StreamStateFile -Completed @($Completed) -FailedAttempts $FailedAttempts -Reports $Reports
+            continue
+        }
         Write-Stream ("ERROR processing {0}: {1}" -f $SubName, $ErrRecord.Exception.Message) 'Red'
 
         # Build a structured failure record. Append to a per-stream failures log

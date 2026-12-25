@@ -46,7 +46,11 @@ param ($TenantID,
     # run's metric answers while they are collected, so that a run that was
     # stopped goes on with them (Functions/MetricsProgress.Functions.ps1).
     # Without it nothing is kept.
-    [string]$MetricsProgressFolder)
+    [string]$MetricsProgressFolder,
+    # Internal, set by Run-AllSubscriptions.ps1 with -TimeLimitMinutes: when that
+    # limit is over (UTC). The metrics step can then end after a batch, with what
+    # it read kept in the folder above.
+    [Nullable[datetime]]$MetricsTimeLimitEnd)
 
 # PowerShell 7.2 or later on every platform, checked first, before any module
 # or sign-in step can stop the run with other advice: the Az modules this tool
@@ -2504,7 +2508,7 @@ function ExecuteInventoryProcessing()
 
             $Global:AzMetrics = New-Object PSObject
             $Global:AzMetrics | Add-Member -MemberType NoteProperty -Name Metrics -Value NotSet
-            $MetricsProgress = if (-not [string]::IsNullOrEmpty($MetricsProgressFolder)) { New-RdaMetricsProgress -Folder $MetricsProgressFolder -SubscriptionId $SubscriptionID -LookbackDays $MetricsLookbackDays } else { $null }
+            $MetricsProgress = if (-not [string]::IsNullOrEmpty($MetricsProgressFolder)) { New-RdaMetricsProgress -Folder $MetricsProgressFolder -SubscriptionId $SubscriptionID -LookbackDays $MetricsLookbackDays -TimeLimitEnd $MetricsTimeLimitEnd } else { $null }
             # However the metrics step ends (Ctrl+C among it), what was answered
             # since its last save is saved.
             try

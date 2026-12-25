@@ -2691,6 +2691,9 @@ function Add-MetricRecord
             Save-MetricAnswer
             Write-MetricRecordFile
 
+            # With metrics left, the time limit of the run can end the step here.
+            if ($null -ne $MetricsProgress -and $MetricsProcessed -lt $MetricCount) { Stop-RdaMetricsAtTimeLimit -Progress $MetricsProgress }
+
             # The bar is not drawn in every host (a stream process, a transcript), so a
             # long phase also says where it is, on the console and in the debug log: at
             # the end of a batch, once $MetricsProgressSeconds have passed since the

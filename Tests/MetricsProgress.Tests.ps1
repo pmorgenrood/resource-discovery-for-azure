@@ -4,6 +4,10 @@
 #   - The run that continues writes the same metric records as a run that was
 #     never stopped: none twice, none missing, one time window for all of them.
 #   - It asks Azure Monitor only for what the stopped run had not saved.
+#   - The time limit of a run (-TimeLimitMinutes) can end a subscription between
+#     two batches of its metrics: named under Not Collected, with no failed run
+#     counted. Each such run saves a batch at least, so the printed command, run
+#     again and again, comes to the end.
 #
 # Every run is Run-AllSubscriptions.ps1 with the real ResourceInventory.ps1 and
 # Extension/Metrics.ps1, as its own pwsh process, against stand-in Azure
@@ -28,6 +32,9 @@ BeforeAll {
     # The harness's tool, with the real inner script and collectors.
     $script:Tool = New-RdaWrapperProcessTool -TestBase $script:TestBase
     $script:ToolRoot = Split-Path $script:Tool.Wrapper -Parent
+    # In this copy the time limit counts seconds, so a limit of 1 is over before
+    # the first batch of metrics is answered.
+    Set-Content -LiteralPath $script:Tool.Wrapper -Value (Get-Content -LiteralPath $script:Tool.Wrapper -Raw).Replace('.AddMinutes($TimeLimitMinutes)', '.AddSeconds($TimeLimitMinutes)') -Encoding utf8 -NoNewline
     Copy-Item -LiteralPath (Join-Path $script:RepoRoot 'ResourceInventory.ps1') -Destination $script:ToolRoot -Force
     Copy-Item -LiteralPath (Join-Path $script:RepoRoot 'Services') -Destination $script:ToolRoot -Recurse -Force
 
@@ -106,6 +113,7 @@ function Write-RdaMetricsProgressFile
 {
     param($Progress, [string]$Kind, [int]$Count, [System.Collections.IDictionary]$Data)
     if ($Kind -eq 'part' -and (Get-Content -LiteralPath $env:RDA_STANDIN_AZURE -Raw | ConvertFrom-Json).KillInWrite) { [System.IO.File]::WriteAllText((Join-Path $Progress.SubFolder ('write-{0}.tmp' -f [guid]::NewGuid().ToString('N'))), 'half a part'); Stop-Process -Id $PID -Force }
+    if ($Kind -eq 'part' -and (Get-Content -LiteralPath $env:RDA_STANDIN_AZURE -Raw | ConvertFrom-Json).NoRoom) { throw [System.IO.IOException]::new('No space left on device') }
     Write-RealPart @PSBoundParameters
 }
 '@
@@ -132,7 +140,7 @@ function New-CompletedReportRecord
     # step works them off in batches of 63, 63 and 4 requests.
     function script:Invoke-Run
     {
-        param([int]$KillAtRequest = 0, [int]$InterruptAtRequest = 0, [switch]$KillInUsage, [switch]$KillInWrite, [switch]$KillAfterZip, [string[]]$RefusedDisks = @(), [string[]]$Arguments = @(), [switch]$Twins)
+        param([int]$KillAtRequest = 0, [int]$InterruptAtRequest = 0, [switch]$KillInUsage, [switch]$KillInWrite, [switch]$KillAfterZip, [string[]]$RefusedDisks = @(), [string[]]$Arguments = @(), [switch]$Twins, [switch]$NoRoom, [int]$Streams = 1)
         [pscustomobject]@{
             Tenant        = $script:Tenant
             Subscriptions = @(if ($Twins) { [pscustomobject]@{ Id = $script:SubA; Name = 'Twin' }; [pscustomobject]@{ Id = $script:SubB; Name = 'Twin' } } else { [pscustomobject]@{ Id = $script:SubA; Name = 'Sub A' } })
@@ -142,12 +150,13 @@ function New-CompletedReportRecord
             KillInUsage   = [bool]$KillInUsage
             KillInWrite   = [bool]$KillInWrite
             KillAfterZip  = [bool]$KillAfterZip
+            NoRoom        = [bool]$NoRoom
             RefusedDisks  = $RefusedDisks
             MarketplaceRefusedIds = @()
         } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $script:Scenario -Encoding utf8
         $Calls = Join-Path $script:CaseHome 'metric-calls'
         Get-ChildItem -LiteralPath $Calls -File | Remove-Item -Force
-        $Run = Invoke-RdaWrapperProcess -Tool $script:Tool -CaseHome $script:CaseHome -Scenario $script:Scenario -Tenant $script:Tenant -Streams $(if ($Twins) { 2 } else { 1 }) -TimeoutSeconds 240 -ExtraArguments $Arguments -TakesInterrupt:($InterruptAtRequest -gt 0)
+        $Run = Invoke-RdaWrapperProcess -Tool $script:Tool -CaseHome $script:CaseHome -Scenario $script:Scenario -Tenant $script:Tenant -Streams $(if ($Twins) { 2 } else { $Streams }) -TimeoutSeconds 240 -ExtraArguments $Arguments -TakesInterrupt:($InterruptAtRequest -gt 0)
         $Run | Add-Member -NotePropertyName Calls -NotePropertyValue @(Get-ChildItem -LiteralPath $Calls -File | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json })
         # Why a check of this run failed: the end of what it printed.
         $Run | Add-Member -NotePropertyName Tail -NotePropertyValue ((@($Run.Text) | Select-Object -Last 25) -join "`n")
@@ -301,5 +310,89 @@ Describe 'A run stopped while it collected the metrics of a subscription' -Skip:
         ($Of[$script:SubA] -join "`n") | Should -BeExactly ($script:WholeRecords -join "`n")
         @($Of[$script:SubB] | Select-Object -Unique).Count | Should -Be 520
         script:Get-KeptFolder | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'A run whose time limit is over while it collects the metrics of a subscription' -Skip:$IsWindows {
+    BeforeAll {
+        # The arguments of the command the run printed under 'Run this command to go on:'.
+        function script:Get-PrintedArgument($Run)
+        {
+            $At = [array]::IndexOf([string[]]$Run.Text, 'Run this command to go on:')
+            if ($At -lt 0) { return }
+            @(($Run.Text[$At + 1].Trim() -replace '^\./Run-AllSubscriptions\.ps1 -TenantID \S+ ?', '') -split ' ' | Where-Object { $_ -and $_ -notin '-ParallelStreams', '1', '2' }) + '1'
+        }
+        function script:Get-RetryEntry
+        {
+            $File = Get-ChildItem -LiteralPath $script:Root -Force -File -Filter '.resume-state-*.json' | Select-Object -First 1
+            if ($null -eq $File) { return }
+            (Get-Content -LiteralPath $File.FullName -Raw | ConvertFrom-Json).FailedAttempts | Where-Object { $null -ne $_ }
+        }
+        $script:LimitText = "Time limit: 1 minute(s) (-TimeLimitMinutes) are over while '{0}' is collected: the metrics read so far are kept, the run that goes on asks for the rest, and no new subscription is started."
+        $script:NotCollectedText = 'Not Collected:           {0} ({1}) - the time limit of 1 minute(s) (-TimeLimitMinutes) was over before the run collected them; no failed run is counted for them'
+    }
+    BeforeEach { script:New-Case }
+
+    It '<Name>: ends after the batch it saved, counts no failed run, and the printed command comes to the end with the records of a run that was never stopped' -TestCases @(
+        @{ Name = 'one at a time'; Streams = 1 },
+        @{ Name = 'streams asked for, one subscription left'; Streams = 2 }
+    ) {
+        param($Name, $Streams)
+        $One = script:Invoke-Run -Streams $Streams -Arguments '-TimeLimitMinutes', '1'
+        $One.ExitCode | Should -Be 2 -Because $One.Tail
+        $One.Calls.Count | Should -Be 63 -Because $One.Tail
+        @($One.Text | Where-Object { $_ -eq ($script:LimitText -f 'Sub A') }).Count | Should -Be 1 -Because $One.Tail
+        $One.Text | Should -Contain ($script:NotCollectedText -f 1, 'Sub A') -Because $One.Tail
+        @($One.Text | Where-Object { $_ -match 'ERROR|Subscriptions Failed: +[1-9]|Pending Retries: +[1-9]' }) | Should -BeNullOrEmpty
+        script:Get-RetryEntry | Should -BeNullOrEmpty -Because 'nothing went wrong with the subscription'
+        @(Get-ChildItem -LiteralPath $script:Root -Recurse -File -Filter '*.zip') | Should -BeNullOrEmpty -Because 'a report with a part of the metrics is not a report'
+
+        $Two = script:Invoke-Run -Streams $Streams -Arguments (script:Get-PrintedArgument $One)
+        $Two.ExitCode | Should -Be 2 -Because $Two.Tail
+        $Two.Calls.Count | Should -Be 63 -Because $Two.Tail
+        $Three = script:Invoke-Run -Streams $Streams -Arguments (script:Get-PrintedArgument $Two)
+        $Three.ExitCode | Should -Be 0 -Because $Three.Tail
+        $Three.Calls.Count | Should -Be 4 -Because $Three.Tail
+        ($(script:Get-ReportRecord) -join "`n") | Should -BeExactly ($script:WholeRecords -join "`n")
+        @(@($One.Calls) + @($Two.Calls) + @($Three.Calls) | ForEach-Object { '{0} {1}' -f $_.Start, $_.End } | Select-Object -Unique).Count | Should -Be 1 -Because 'one subscription has one time window'
+        script:Get-KeptFolder | Should -BeNullOrEmpty
+    }
+
+    It 'two streams: each ends after the batch it saved, and the printed command comes to the end' {
+        $One = script:Invoke-Run -Twins -Arguments '-TimeLimitMinutes', '1'
+        $One.ExitCode | Should -Be 2 -Because $One.Tail
+        $One.Calls.Count | Should -Be 126 -Because $One.Tail
+        @($One.Text | Where-Object { $_.EndsWith($script:LimitText -f 'Twin') }).Count | Should -Be 2 -Because $One.Tail
+        $One.Text | Should -Contain ($script:NotCollectedText -f 2, 'Twin, Twin') -Because $One.Tail
+        @($One.Text | Where-Object { $_ -match 'ERROR|Subscriptions Failed: +[1-9]|Pending Retries: +[1-9]' }) | Should -BeNullOrEmpty
+        script:Get-RetryEntry | Should -BeNullOrEmpty
+        $Two = script:Invoke-Run -Twins -Arguments (script:Get-PrintedArgument $One)
+        $Two.ExitCode | Should -Be 2 -Because $Two.Tail
+        $Two.Calls.Count | Should -Be 126 -Because $Two.Tail
+        $Three = script:Invoke-Run -Twins -Arguments (script:Get-PrintedArgument $Two)
+        $Three.ExitCode | Should -Be 0 -Because $Three.Tail
+        $Three.Calls.Count | Should -Be 8 -Because $Three.Tail
+        script:Get-KeptFolder | Should -BeNullOrEmpty
+    }
+
+    It 'a subscription on the retry list keeps the count it had' {
+        $null = script:Invoke-Run -KillAtRequest 80
+        script:Remove-DeadLock
+        [int]@(script:Get-RetryEntry)[0].Attempts | Should -Be 1
+        $Next = script:Invoke-Run -Arguments '-TimeLimitMinutes', '1'
+        $Next.ExitCode | Should -Be 2 -Because $Next.Tail
+        $Next.Calls.Count | Should -Be 63 -Because $Next.Tail
+        @(script:Get-RetryEntry).Count | Should -Be 1
+        [int]@(script:Get-RetryEntry)[0].Attempts | Should -Be 1 -Because 'the time limit is no failure of the subscription'
+        $Last = script:Invoke-Run -Arguments (script:Get-PrintedArgument $Next)
+        $Last.ExitCode | Should -Be 0 -Because $Last.Tail
+        $Last.Calls.Count | Should -Be 4 -Because $Last.Tail
+    }
+
+    It 'a run that cannot save its answers collects the subscription to its end' {
+        $Run = script:Invoke-Run -NoRoom -Arguments '-TimeLimitMinutes', '1'
+        $Run.ExitCode | Should -Be 0 -Because $Run.Tail
+        $Run.Calls.Count | Should -Be 130
+        ($(script:Get-ReportRecord) -join "`n") | Should -BeExactly ($script:WholeRecords -join "`n")
     }
 }

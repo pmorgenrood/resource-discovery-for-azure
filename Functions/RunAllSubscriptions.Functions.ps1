@@ -150,6 +150,22 @@ function Get-TimeLimitLine
     return ('Time limit: {0} minute(s) (-TimeLimitMinutes) are over; no new subscription is started.' -f [string]$Minutes)
 }
 
+# Whether an error is the one Stop-RdaMetricsAtTimeLimit ends a subscription with.
+function Test-RdaTimeLimitStop
+{
+    param($ErrorRecord)
+    for ($At = $ErrorRecord.Exception; $null -ne $At; $At = $At.InnerException) { if ($At.Data['RdaTimeLimit'] -eq $true) { return $true } }
+    return $false
+}
+
+# The same for the subscription whose metrics the time limit ended between two
+# batches (Stop-RdaMetricsAtTimeLimit).
+function Get-TimeLimitSubscriptionLine
+{
+    param([int]$Minutes, [string]$Name)
+    return ("Time limit: {0} minute(s) (-TimeLimitMinutes) are over while '{1}' is collected: the metrics read so far are kept, the run that goes on asks for the rest, and no new subscription is started." -f [string]$Minutes, $Name)
+}
+
 # How many streams a host with this many logical CPUs and this much memory (GB,
 # 0 when unknown) runs: one per 2 CPUs, at most 6, and no more than the memory
 # holds. 2 GB is left to the operating system. A stream needs up to about

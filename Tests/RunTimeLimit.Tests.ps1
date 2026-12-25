@@ -1,8 +1,10 @@
 # The time limit of a whole run (Run-AllSubscriptions.ps1 -TimeLimitMinutes).
 #
 #   - Once it is over the run starts no new subscription, finishes the one it
-#     collects, builds the report of what it has, names the rest under Not
-#     Collected with the command that goes on, and ends with exit code 2.
+#     collects (one whose metrics are read can end earlier:
+#     MetricsProgress.Tests.ps1), builds the report of what it has, names the
+#     rest under Not Collected with the command that goes on, and ends with exit
+#     code 2.
 #   - Each run, and each parallel stream, starts at least one subscription, and no
 #     failed run is counted for one that was not started. So the printed command,
 #     run again and again, comes to the end: exit code 0 and one zip of them all.
@@ -124,7 +126,7 @@ Describe 'A run whose time limit is over' -Skip:$IsWindows {
         $One.Called | Should -Be @('sub-a') -Because $One.Why
         $One.Reports | Should -Be @('sub-a') -Because $One.Why
         @($One.Text | Where-Object { $_ -eq $script:LimitLine }).Count | Should -Be 1 -Because $One.Why
-        $One.Text | Should -Contain 'Not Collected:           2 (Name sub-b, Name sub-c) - the time limit of 1 minute(s) (-TimeLimitMinutes) was over before the run started them; no failed run is counted for them' -Because $One.Why
+        $One.Text | Should -Contain 'Not Collected:           2 (Name sub-b, Name sub-c) - the time limit of 1 minute(s) (-TimeLimitMinutes) was over before the run collected them; no failed run is counted for them' -Because $One.Why
         $One.Command | Should -Be ('./Run-AllSubscriptions.ps1 -TenantID {0} -Resume -TimeLimitMinutes 1' -f $script:Tenant)
         @($One.Text | Where-Object { $_.StartsWith($script:LimitReason) }).Count | Should -Be 1 -Because $One.Why
         $One.State.CompletedSubscriptionIds | Should -Be @('sub-a')
@@ -196,7 +198,7 @@ Describe 'A time limit with the other ways to run' -Skip:$IsWindows {
         $Three.Reports | Should -Be @('sub-a', 'sub-b', 'sub-c') -Because $Three.Why
     }
 
-    It '-SubscriptionID: the one subscription is always collected to its end' {
+    It '-SubscriptionID: the one subscription is started all the same' {
         $One = $script:Results['one subscription'][0]
         $One.ExitCode | Should -Be 0 -Because $One.Why
         $One.Reports | Should -Be @($script:SubOne) -Because $One.Why

@@ -211,7 +211,7 @@ function Get-RdaMetricsProgressTool
 # requests are still answered never sees half of one.
 function New-RdaMetricsProgress
 {
-    param([string]$Folder, [string]$SubscriptionId, [int]$LookbackDays, [int]$EverySeconds = 300)
+    param([string]$Folder, [string]$SubscriptionId, [int]$LookbackDays, [int]$EverySeconds = 300, [Nullable[datetime]]$TimeLimitEnd)
     if ([string]::IsNullOrEmpty($Folder) -or [string]::IsNullOrEmpty($SubscriptionId)) { return $null }
     Remove-RdaMetricsProgressLeftover -Folder $Folder
     $Hash = Get-RdaMetricsProgressHash $SubscriptionId.ToLowerInvariant()
@@ -225,6 +225,10 @@ function New-RdaMetricsProgress
         # Off once a file could not be written that the later ones need.
         Saving        = $true
         Warned        = $false
+        # The parts this start wrote, and when the time limit of the run is over
+        # (UTC, $null without one): Stop-RdaMetricsAtTimeLimit.
+        Parts         = 0
+        TimeLimitEnd  = $TimeLimitEnd
         # Key of a definition -> its place in the list; Same links the places
         # of definitions with one key (a resource listed twice).
         Index         = $null
@@ -527,8 +531,25 @@ function Save-RdaMetricsProgress
         }
         if ($Answers.Count -eq 0) { return }
         Write-RdaMetricsProgressFile -Progress $Progress -Kind 'part' -Count $Requests.Count -Data @{ Answers = $Answers }
+        $Progress.Parts++
     }
     catch { Write-RdaMetricsProgressWarning -Progress $Progress -Reason (Get-RdaMetricsProgressCause $_.Exception) -Detail (Get-RdaMetricsProgressErrorCode $_.Exception) }
+}
+
+# Ends the metrics step between two batches, with an error that
+# Test-RdaTimeLimitStop knows, once the time limit of the run is over. Only after
+# this start wrote a part: so every run comes further than the one before, and a
+# run that cannot save its answers goes on to the end of the subscription. Not
+# when Azure could not be reached: the network stop has its own end.
+function Stop-RdaMetricsAtTimeLimit
+{
+    param($Progress)
+    if ($null -eq $Progress -or $null -eq $Progress.TimeLimitEnd -or $Progress.Parts -eq 0) { return }
+    if ([datetime]::UtcNow -lt $Progress.TimeLimitEnd -or (Test-RdaNetworkDown)) { return }
+    Write-RdaProgress -Activity 'Metrics collection' -Completed
+    $Stop = [System.InvalidOperationException]::new('The time limit of the run is over; the metrics read so far are kept.')
+    $Stop.Data['RdaTimeLimit'] = $true
+    throw $Stop
 }
 
 # What a run that goes on says once: how many resources it has, and which time
