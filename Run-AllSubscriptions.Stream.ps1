@@ -93,6 +93,25 @@ param (
     [string]   $TimeLimitEnd = ''
 )
 
+# A Ctrl+C in a terminal reaches every process started from it, this worker
+# included. It would end the worker at once, and Stop-Job in the wrapper then
+# waits about a minute for a job whose process is gone, with the run lock still
+# held. So the worker leaves the Ctrl+C to the wrapper, which stops its jobs at
+# once. The handler is built from expressions, not from a script block: it runs
+# on a thread with no PowerShell runspace.
+# https://learn.microsoft.com/en-us/dotnet/api/system.console.cancelkeypress
+if ($Host.Name -eq 'ServerRemoteHost')
+{
+    try
+    {
+        $CancelSender = [System.Linq.Expressions.Expression]::Parameter([object], 'sender')
+        $CancelEvent = [System.Linq.Expressions.Expression]::Parameter([System.ConsoleCancelEventArgs], 'e')
+        $KeepRunning = [System.Linq.Expressions.Expression]::Assign([System.Linq.Expressions.Expression]::Property($CancelEvent, 'Cancel'), [System.Linq.Expressions.Expression]::Constant($true))
+        [Console]::add_CancelKeyPress([System.Linq.Expressions.Expression]::Lambda([System.ConsoleCancelEventHandler], $KeepRunning, [System.Linq.Expressions.ParameterExpression[]]@($CancelSender, $CancelEvent)).Compile())
+    }
+    catch { Write-Verbose ('A Ctrl+C ends this stream at once: {0}' -f $_.Exception.Message) }
+}
+
 # ---------------------------------------------------------------------------
 # Load shared helper functions. Dot-sourced (NOT invoked via &) so they load
 # into this script's scope. Fail loud if the file is missing rather than

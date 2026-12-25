@@ -14,6 +14,9 @@
 #   - The line is in the run's log once. In a masked run it passes the filter of
 #     the screen; when that fails or hangs, the line names no folder.
 #   - When the compiled part cannot be loaded, one line says so and the run goes on.
+#   - In a terminal Ctrl+C reaches the stream processes too: the run ends at once
+#     all the same, not after the minute PowerShell waits for a job whose process
+#     is gone.
 #   - With an Azure call that never answers (a dead line) the process ends all the
 #     same, within seconds of its last clean-up, with that exit code: the lock,
 #     the stream processes and their sign-in copies are gone, and the next run is
@@ -48,6 +51,7 @@ BeforeDiscovery {
         @{ Name = 'between two subscriptions, masked, and the filter hangs'; Hold = 'Processing subscriptions: Sub B*'; Extra = @('-Obfuscate'); Screen = 'hangs'; Code = 130; Line = $Collecting; Folder = 'the inventory folder'; Next = @('sub-b') }
         @{ Name = 'as the streams start, 3 times'; Hold = 'All streams launched*'; Streams = 2; Signals = 3; Code = 130; Line = $Collecting }
         @{ Name = 'while one of two streams still collects'; HoldSub = 'sub-b'; Streams = 2; Code = 130; Line = $Collecting; Next = @('sub-b') }
+        @{ Name = 'while one of two streams still collects, in a terminal'; HoldSub = 'sub-b'; Streams = 2; Group = $true; Code = 130; Line = $Collecting; Next = @('sub-b') }
         @{ Name = 'while the resume state is written'; HoldState = 'sub-b'; Code = 130; Line = $Collecting; Next = @('sub-b') }
         @{ Name = 'after the last subscription'; Hold = 'All subscriptions processed!*'; Code = 130; Line = $Collected; Next = @() }
         @{ Name = 'after the streams'; Hold = 'All subscriptions processed!*'; Streams = 2; Code = 130; Line = $Collected; Next = @() }
@@ -215,7 +219,7 @@ if ($env:RDA_STANDIN_HOLDEXIT)
                     if (-not $Proc.HasExited) { & kill -s INT -- $(if ($Case['Group']) { '-' + $Proc.Id } else { $Proc.Id }) 2>&1 | Out-Null }
                 }
             }
-            $Ended = $Proc.WaitForExit($(if ($Case['Group']) { 180000 } elseif ($Case['Stuck'] -and $Held) { 60000 } else { 120000 }))
+            $Ended = $Proc.WaitForExit($(if (($Case['Stuck'] -or $Case['Group']) -and $Held) { 40000 } else { 120000 }))
             # The process that was held: this one, or one of its streams.
             $HeldLeft = $Held -and $null -ne (Get-Process -Id ([int]$Held) -ErrorAction SilentlyContinue)
             if (-not $Ended) { $Proc.Kill($true) }
