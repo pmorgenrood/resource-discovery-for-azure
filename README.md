@@ -105,8 +105,8 @@ The script runs in either Azure Cloud Shell or a local PowerShell 7 install. Pic
 | Tenant size | Use | Why |
 |---|---|---|
 | Up to ~30 subscriptions | **Cloud Shell** | Fastest to start. No setup, pre-authenticated, all dependencies included. |
-| 30–100+ subscriptions | **Either**, with `-ParallelStreams 2 -Resume` on Cloud Shell | Cloud Shell still works, but session timeouts and the 3.5 GB RAM cap start to matter. `-Resume` lets a timed-out session pick up where it left off. |
-| 100+ subscriptions, or metric-heavy tenants | **Local PowerShell 7** | Cloud Shell caps at `-ParallelStreams 2` (only 3.5 GB RAM / 2 vCPU). A local 16 GB / 8-core machine runs at `-ParallelStreams 6`, about 3× faster. Microsoft also warns that long-running parallel work in Cloud Shell can trigger anti-abuse blocking. See [Choosing where to run](#choosing-where-to-run-for-large-tenants-cloud-shell-vs-local) below for the full details. |
+| 30–100+ subscriptions | **Either**, with `-Resume` on Cloud Shell | Cloud Shell still works, one subscription at a time, but session timeouts and the 3.5 GB RAM cap start to matter. `-Resume` lets a timed-out session pick up where it left off. |
+| 100+ subscriptions, or metric-heavy tenants | **Local PowerShell 7** | Cloud Shell runs one subscription at a time (only 3.5 GB RAM / 2 vCPU). A local 16 GB / 8-core machine runs 4 at a time. Microsoft also warns that long-running parallel work in Cloud Shell can trigger anti-abuse blocking. See [Choosing where to run](#choosing-where-to-run-for-large-tenants-cloud-shell-vs-local) below for the full details. |
 
 #### Option 1: Azure Cloud Shell
 
@@ -304,7 +304,7 @@ Direct runs check Reader access up front too (see [Subscription access check](#s
 
 ### Running Across All Subscriptions
 
-Use `Run-AllSubscriptions.ps1` to generate a separate inventory report for each subscription in a tenant, instead of the default single consolidated report. The wrapper prompts you to sign in once, then invokes `ResourceInventory.ps1` for each subscription. By default subscriptions are processed sequentially (one at a time); use `-ParallelStreams` to process several concurrently.
+Use `Run-AllSubscriptions.ps1` to generate a separate inventory report for each subscription in a tenant, instead of the default single consolidated report. The wrapper prompts you to sign in once, then invokes `ResourceInventory.ps1` for each subscription. How many subscriptions are processed at the same time depends on the machine's CPU and RAM (one at a time on a small one); use `-ParallelStreams` to set the number.
 
 ```powershell
 ./Run-AllSubscriptions.ps1 -TenantID "12345678-1234-1234-1234-123456789012"
@@ -485,7 +485,7 @@ When `-ParallelStreams` is not given, the wrapper sizes it from the host's CPU a
 | ParallelStreams | ConcurrencyLimit | Concurrent ARM calls (in flight at once) | Verdict |
 |---|---|---|---|
 | 1 | 6 | 6 | Sequential (`-ParallelStreams 1`). |
-| 6 | 6 | 36 | Recommended for metric-heavy estates on a 16 GB / 8-core local machine. |
+| 6 | 6 | 36 | Recommended for metric-heavy estates on a 32 GB / 12-core local machine. |
 | 8 | 6 | 48 | Watch for HTTP 429s in per-stream logs. |
 | 6 | 12 | 72 | Aggressive. Expect retry-backoff to eat the gain. |
 
@@ -503,7 +503,7 @@ Three things constrain how many parallel streams you can usefully run:
 
 - **Azure Resource Manager (ARM) request quota.** ARM is Azure's control-plane API that the script calls to read resource details and metrics. Each subscription is rate-limited to roughly 12,000 read requests per hour. The script's `-ConcurrencyLimit` and `-ParallelStreams` together control how many ARM requests are in flight at once. Stay under about 50 concurrent requests per tenant, or you'll start seeing HTTP 429 ("Too Many Requests") in the per-stream logs and the script will spend more time backing off than working.
 - **CPU cores.** The script is mostly waiting on network responses, not crunching numbers, so it doesn't need many cores. Roughly one core per stream is plenty. Running more streams than cores doesn't make the script faster, the CPU just spends time switching between tasks.
-- **RAM.** Each stream loads the Azure PowerShell modules and holds resource and metric data in memory before writing the output files. Plan for around 500-700 MB peak per stream. Running more streams than your RAM can hold makes the OS swap to disk and slows everything down.
+- **RAM.** Each stream loads the Azure PowerShell modules and holds resource and metric data in memory before writing the output files. Plan for 2.3 GB per stream, plus 2 GB for the operating system: a subscription with about 1,000 resources peaks at about 1.6 GB, and one with about 50,000 needs about 2.3 GB (it takes more while memory is free). Running more streams than your RAM can hold makes the OS swap to disk, which slows everything down, or end a stream.
 
 For small to medium tenants (up to a few dozen subscriptions), Cloud Shell is the easiest place to run. For large tenants the resource ceilings on Cloud Shell start to matter.
 
@@ -511,7 +511,7 @@ Verified Cloud Shell limits (measured 2026-05; Microsoft can change these silent
 
 | Resource | Cloud Shell | Notes |
 |---|---|---|
-| RAM | ~3.5 GB total, ~2.7 GB usable at idle | Each `pwsh` worker peaks at ~500–700 MB during the metrics phase |
+| RAM | ~3.5 GB total, ~2.7 GB usable at idle | Each stream needs up to about 2.3 GB |
 | CPU | 2 vCPUs (Intel Xeon Platinum @ 2.8 GHz) | Shared, so effective throughput is lower under load |
 | Storage | ~50 GB overlay filesystem | Ephemeral by default. See below. |
 | Idle timeout | 20 minutes | Sessions are terminated without warning when this elapses |
@@ -520,14 +520,17 @@ Verified Cloud Shell limits (measured 2026-05; Microsoft can change these silent
 
 References: [Cloud Shell features](https://learn.microsoft.com/en-us/azure/cloud-shell/features), [Cloud Shell FAQ](https://learn.microsoft.com/en-us/azure/cloud-shell/faq-troubleshooting).
 
-Recommended `-ParallelStreams` per environment:
+Recommended `-ParallelStreams` per environment (what the script picks when `-ParallelStreams` is not given):
 
 | Environment | Recommended | Why |
 |---|---|---|
-| Cloud Shell (ephemeral or with mounted storage) | **2** | Saturates both vCPUs without OOM-killing workers on the 3.5 GB RAM cap |
-| Local PowerShell 7, 8 GB RAM | **2** | RAM is the bottleneck |
-| Local PowerShell 7, 16 GB RAM, 8+ cores | **6** | Recommended for metric-heavy estates |
-| Local PowerShell 7, 32 GB RAM, 12+ cores | **8** | Watch HTTP 429s in per-stream logs. |
+| Cloud Shell (ephemeral or with mounted storage) | **1** | Two large subscriptions at the same time do not fit in 3.5 GB of RAM |
+| Local PowerShell 7, 8 GB RAM, 4+ cores | **2** | RAM is the bottleneck |
+| Local PowerShell 7, 16 GB RAM, 8 cores | **4** | One stream per 2 cores |
+| Local PowerShell 7, 16 GB RAM, 16 cores | **5** | RAM is the bottleneck |
+| Local PowerShell 7, 32 GB RAM, 12+ cores | **6** | The most the script picks. With more, watch HTTP 429s in per-stream logs. |
+
+A machine with many CPUs and little RAM gets only the streams its RAM holds: 8 CPUs with 8 GB get 2, and 16 CPUs with 16 GB get 5. A `-ParallelStreams` you type is used as it is, also when it is over these numbers.
 
 **Persistence in Cloud Shell:** Cloud Shell sessions are ephemeral by default. When your session ends, anything in your home directory is deleted, including the script's output and the resume-state file. The wrapper detects this at startup and warns you. To keep outputs across sessions (and to make `-Resume` work after a session times out), attach a storage account: in Cloud Shell, click Settings (the gear icon) > Reset User Settings > Mount storage account.
 
@@ -763,7 +766,7 @@ These are the parameters specific to `Run-AllSubscriptions.ps1`. The wrapper for
 | `ResumeFailedOnly` | Switch | Retry **only** the subscriptions in the retry list from a prior run: those that failed, and those whose metrics or consumption were left incomplete (see [Resuming an interrupted run](#resuming-an-interrupted-run)). Already-completed and never-attempted ones are skipped. Use this after a run finishes with a handful of failures (e.g. transient throttling) to re-run just those instead of walking the whole tenant again. A run without it (or with `-Resume`) continues an interrupted run (retry list **and** not-yet-attempted subs); `-ResumeFailedOnly` targets the retry list only. With no unfinished run it stops with exit code `1`. | False | `-ResumeFailedOnly` |
 | `IncludeDisabled` | Switch | Include subscriptions whose state is not `Enabled` (e.g. `Disabled`, `Warned`, `PastDue`). By default these are skipped because they return little or no data. | False | `-IncludeDisabled` |
 | `AllowPartialAccess` | Switch | Accepted so existing command lines keep working; it changes nothing. Skipping unreadable subscriptions (listed at the start and the end of the run) and collecting the rest is now the default (see [Subscription access check](#subscription-access-check-up-front)). | False | `-AllowPartialAccess` |
-| `ParallelStreams` | Integer | Number of subscriptions to process concurrently. `1` (default) is the existing sequential behavior. See [Parallel subscription processing](#parallel-subscription-processing) for sizing guidance. | 1 | `-ParallelStreams 6` |
+| `ParallelStreams` | Integer | Number of subscriptions to process concurrently. `1` is one at a time. When it is not given, the script picks 1 to 6 from the CPU count and RAM of the machine. See [Parallel subscription processing](#parallel-subscription-processing) for sizing guidance. | auto | `-ParallelStreams 6` |
 | `ConcurrencyLimit` | Integer | Forwarded to the inner script's metrics-collection throttle. Controls how many `Get-AzMetric` calls run in parallel within one subscription. | 6 | `-ConcurrencyLimit 12` |
 | `Obfuscate` | Switch | Forwarded. Replace resource IDs, names, subscriptions, resource groups, and tags with masked values. | False | `-Obfuscate` |
 | `SkipMetrics` | Switch | Forwarded. Skip Azure Monitor metrics collection. | False | `-SkipMetrics` |

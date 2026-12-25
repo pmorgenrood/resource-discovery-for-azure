@@ -118,12 +118,30 @@ function Exit-WrapperInterrupted
     Exit-Wrapper -Code 130
 }
 
+# How many streams a host with this many logical CPUs and this much memory (GB,
+# 0 when unknown) runs: one per 2 CPUs, at most 6, and no more than the memory
+# holds. 2 GB is left to the operating system. A stream needs up to about
+# 2.3 GB: that is what a subscription with 48,000 resources takes at its peak
+# when memory is short (it takes more while memory is free); one with 1,000
+# resources peaks at about 1.6 GB. The README's stream table shows these counts.
+function Get-RdaPlannedStreamCount
+{
+    param(
+        [Parameter(Mandatory = $true)][int]$VCpu,
+        [Parameter(Mandatory = $true)][double]$RamGB
+    )
+
+    $StreamGB = 2.3
+    $Streams = [math]::Min([int][math]::Floor($VCpu / 2), 6)
+    if ($RamGB -gt 0) { $Streams = [math]::Min($Streams, [int][math]::Floor(($RamGB - 2) / $StreamGB)) }
+    return [int][math]::Max($Streams, 1)
+}
+
 # Auto-tune parallelism to the current host. Detects logical CPU count and total
 # physical RAM, then recommends a ParallelStreams / ConcurrencyLimit pair using
 # the same guidance documented on Run-AllSubscriptions.ps1's parameters:
-#   - Each stream is a separate pwsh process (~1-1.5 GB resident once Az is
-#     loaded and its metrics runspaces are active), so RAM caps the stream
-#     count; ~2 GB is reserved for the OS.
+#   - Each stream is a separate pwsh process that needs up to about 2.3 GB, so
+#     RAM caps the stream count (Get-RdaPlannedStreamCount above).
 #   - One stream per ~2 vCPUs, so each stream still has a core for its own
 #     metrics threads. On a 2-vCPU box this yields 1 (sequential), which is
 #     faster there than two streams fighting over the cores.
@@ -165,18 +183,7 @@ function Get-RecommendedParallelism
         $RamGB = 0.0
     }
 
-    # One stream per ~2 vCPUs, capped at 6 (tenant Resource Graph ceiling).
-    $Streams = [int][math]::Floor($VCpu / 2)
-    if ($Streams -lt 1) { $Streams = 1 }
-    if ($Streams -gt 6) { $Streams = 6 }
-
-    # RAM cap when known: reserve ~2 GB for the OS, budget ~1.5 GB per stream.
-    if ($RamGB -gt 0)
-    {
-        $StreamsByRam = [int][math]::Floor(($RamGB - 2) / 1.5)
-        if ($StreamsByRam -lt 1) { $StreamsByRam = 1 }
-        if ($StreamsByRam -lt $Streams) { $Streams = $StreamsByRam }
-    }
+    $Streams = Get-RdaPlannedStreamCount -VCpu $VCpu -RamGB $RamGB
 
     # Metrics throttle: I/O bound, so 2x vCPU, bounded to [6,16].
     $Concurrency = $VCpu * 2

@@ -92,13 +92,15 @@ param (
     # those no earlier run completed) into N approximately equal chunks at the
     # start and assigns one chunk per stream.
     #
-    # Practical guidance:
-    #   1   = sequential (default, lowest memory, easiest to debug)
-    #   2   = Cloud Shell (3.5 GB RAM / 2 vCPU). Saturates both vCPUs without
-    #         OOM-killing workers.
-    #   3-4 = local laptop / VM with 16+ GB RAM and 4+ vCPUs.
-    #   5+  = only if you have validated memory headroom (each stream loads
-    #         its own Az module set, roughly 400 MB resident).
+    # Practical guidance (plan for 2.3 GB of memory per stream, plus 2 GB for
+    # the operating system):
+    #   1   = sequential (lowest memory, easiest to debug). Cloud Shell
+    #         (3.5 GB RAM / 2 vCPU): two large subscriptions at the same time
+    #         do not fit in its memory.
+    #   2   = local laptop / VM with 8 GB RAM and 4+ vCPUs.
+    #   3-4 = local laptop / VM with 16 GB RAM and 6 to 8 vCPUs.
+    #   5   = 16 GB RAM and 10+ vCPUs.
+    #   6   = 32 GB RAM and 12+ vCPUs.
     #
     # Tenant-scoped Azure Resource Graph rate limits (~15 req/sec/tenant) are
     # the hard ceiling - more than ~6 parallel streams in one tenant will
