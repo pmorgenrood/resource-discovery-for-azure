@@ -5667,9 +5667,11 @@ function Global:Get-RdaElapsedSeconds
 # sign-in is back by then, and one that needs a user and a password does not get
 # them by waiting. It ends as a lost network does, and the last line names the
 # proxy. When only the other host gets it, that host is silent, as above.
-# shortcut: each stream waits and checks on its own, so one outage logs once per
-# stream; upgrade to a shared pause file in the inventory folder if one report
-# per run is needed.
+# Each stream waits and checks on its own, and that costs no time: streams that lost
+# the network wait at the same time, each at most 600 s with at most 7 small checks.
+# One wait for all would save only checks, would end the share of a stream that
+# failed late with that of the first one, and one wrong or stuck check would hold for
+# all.
 function Global:Wait-RdaNetworkRecovery
 {
     param(

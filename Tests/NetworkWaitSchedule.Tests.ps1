@@ -94,6 +94,15 @@ Describe 'Wait-RdaNetworkRecovery on a clock the test sets' {
 
     Context 'the checks of the schedule' {
 
+        It 'waits at most 10 minutes with 7 checks, the numbers the guide gives for each parallel stream' {
+            $script:Takes = @(15)
+            Wait-RdaNetworkRecovery -Activity 'a test call' | Should -BeFalse
+            @($script:Starts) | Should -Be @(15, 45, 105, 225, 345, 465, 585)
+            $script:Fake | Should -Be 600
+            $Guide = (Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'docs/network-resilience.md') -Raw) -replace '\s+', ' '
+            $Guide.Contains('each waits at most 10 minutes and asks Azure at most 7 times in one wait, 15, 45, 105, 225, 345, 465 and 585 seconds after its failure.', [System.StringComparison]::Ordinal) | Should -BeTrue
+        }
+
         It 'starts each check within a second after its time although each failed check takes 0.6 s, and ends the wait on a check in the last window' {
             # Schedule 1 s: checks due at 1, 2, 3 and 4 s before the 5 s deadline. Only the last one finds Azure.
             $script:OkFrom = 4

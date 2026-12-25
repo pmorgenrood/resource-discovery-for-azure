@@ -398,7 +398,11 @@ process waits for the network on its own:
   `pausing this stream`. The other streams go on until they hit the loss themselves.
 - There is no shared pause across streams. One outage can show one wait, with
   its own health checks, in each stream that hit it, each starting from that
-  stream's own first failure.
+  stream's own first failure. This costs no extra time, since the streams wait at
+  the same time: each waits at most 10 minutes and asks Azure at most 7 times in
+  one wait, 15, 45, 105, 225, 345, 465 and 585 seconds after its failure. A stream
+  that failed later also waits longer, so it can still go on when Azure comes back
+  after the first stream has stopped.
 - When a stream's wait gives up, that stream starts no further subscription of
   its share. The other streams keep their own state: a stream whose own wait
   ended well, or that was not affected, goes on.
