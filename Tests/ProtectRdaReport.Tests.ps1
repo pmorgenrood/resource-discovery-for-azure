@@ -404,6 +404,7 @@ Describe 'The masked-field check, the real values and the exempt words' {
         {
             @{ Source = $Source; Case = 'the name of a VM'; Id = 'resourcegroups/rg-far-01/providers/microsoft.compute/virtualmachines/VirtualMachines'; Name = @() }
             @{ Source = $Source; Case = 'the name of a resource of another Microsoft.Security type'; Id = 'resourcegroups/rg-far-01/providers/microsoft.security/automations/VirtualMachines'; Name = @() }
+            @{ Source = $Source; Case = 'the name of a pricings resource of another provider'; Id = 'providers/Microsoft.Insights/pricings/VirtualMachines'; Name = @() }
             @{ Source = $Source; Case = 'followed by more parts in the id'; Id = 'providers/Microsoft.Security/pricings/VirtualMachines/securityOperators/operator-far-01'; Name = @('operator-far-01') }
         }
     ) {
