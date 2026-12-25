@@ -5218,12 +5218,35 @@ using System.Management.Automation;
 using System.Management.Automation.Host;
 using System.Management.Automation.Runspaces;
 using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace RdaStopNotice
 {
     public static class WatchV1
     {
+        private static int ends;
+
+        // Once the runspace of the session closes, the process has that many milliseconds to end by itself; then
+        // it is ended with the exit code the console host came to. Set up once in a process. False when
+        // that code cannot be read.
+        public static bool EndWithRunspace(Runspace runspace, PSHost host, int milliseconds)
+        {
+            PropertyInfo external = host.GetType().GetProperty("ExternalHost", BindingFlags.NonPublic | BindingFlags.Instance);
+            object console = external == null ? null : external.GetValue(host);
+            FieldInfo code = console == null ? null : console.GetType().GetField("ExitCode", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+            if (code == null) { return false; }
+            if (Interlocked.Exchange(ref ends, 1) == 1) { return true; }
+            runspace.StateChanged += (sender, e) =>
+            {
+                if (e.RunspaceStateInfo.State != RunspaceState.Closed) { return; }
+                Thread wait = new Thread(() => { Thread.Sleep(milliseconds); Environment.Exit(unchecked((int)Convert.ToInt64(code.GetValue(console), CultureInfo.InvariantCulture))); });
+                wait.IsBackground = true;
+                wait.Start();
+            };
+            return true;
+        }
+
         // False when the command that runs the script cannot be read.
         public static bool Start(Runspace runspace, PSHost host, PSVariable exitCode, Hashtable state)
         {
@@ -5413,7 +5436,9 @@ function Global:Test-RdaOwnsProcessExit
 # process is ended at once instead; call this only after every result is saved.
 # -OwnsProcess $false (a run started inside a PowerShell session): the process
 # is the operator's session, so it is not ended; the script ends and the
-# session goes back to its prompt.
+# session goes back to its prompt. When the operator leaves the session, or the
+# command that ran the script is done, the process gets 5 seconds to end by
+# itself and is then ended with the exit code it came to.
 # shortcut: a stream job ended this way shows as Failed in the wrapper about 60
 # s later (its summary file is still read); upgrade to closing the stuck
 # connections if that line confuses runs.
@@ -5437,8 +5462,14 @@ function Global:Exit-RdaProcess
     if ($Abandoned -gt 0)
     {
         # A session at a prompt goes back to it; a pwsh started with a command that
-        # does more after this script ends only when that command is done.
-        $Advice = if ((Get-RdaCommandLineKind -ProcessArguments ([Environment]::GetCommandLineArgs())) -eq 'Session') { 'this PowerShell session may not close on its own, so close its window once you are done with it.' }
+        # does more after this script ends only when that command is done. The second
+        # texts are for a process where this could not be set up.
+        $Session = (Get-RdaCommandLineKind -ProcessArguments ([Environment]::GetCommandLineArgs())) -eq 'Session'
+        $Watch = 'RdaStopNotice.WatchV1' -as [type]
+        $Closes = $Watch -and $Watch::EndWithRunspace([System.Management.Automation.Runspaces.Runspace]::DefaultRunspace, $Host, 5000)
+        $Advice = if ($Closes -and $Session) { 'this PowerShell session closes within about 5 seconds when you leave it.' }
+        elseif ($Closes) { 'this pwsh process ends within about 5 seconds once its command is done.' }
+        elseif ($Session) { 'this PowerShell session may not close on its own, so close its window once you are done with it.' }
         else { 'this pwsh process may not end on its own once its command is done; for unattended runs, start the tool with pwsh -File.' }
         Write-Host ('{0} were given up while still waiting; {1}' -f $Count, $Advice) -ForegroundColor DarkYellow
     }

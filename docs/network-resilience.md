@@ -541,7 +541,8 @@ when it was started with `pwsh -File` (without `-NoExit`), or with a
 
 A run started at a PowerShell prompt (for example in Cloud Shell) is not ended,
 because the process is your session. It goes back to the prompt, and the line
-says instead that the session (or process) may not end on its own. When you see that line,
+says instead that the session closes within about 5 seconds when you leave it
+(or that the process ends once its command is done). When you see that line,
 start the next run in a new PowerShell window: metric requests still stuck in the
 old session can hold its request slots. A later run in the same session whose
 slots are all held sends no metric request, marks the metrics incomplete, and

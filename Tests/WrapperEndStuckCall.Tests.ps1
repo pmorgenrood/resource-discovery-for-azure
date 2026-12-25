@@ -79,3 +79,44 @@ Describe 'The last exits of Run-AllSubscriptions.ps1 with a given-up call still 
         $Run.Text | Should -MatchExactly 'ending this process directly'
     }
 }
+
+# A run started at a prompt, or by a command that does more after it, does not end
+# the process: it is the person's. The stuck call must not keep it open once they
+# leave it.
+Describe 'A process that ran the tool with a given-up call still waiting, once it is left' {
+    BeforeAll {
+        $script:Inner = Join-Path $TestDrive 'inner.ps1'
+        Set-Content -LiteralPath $script:Inner -Encoding utf8 -Value @(
+            ('. ''{0}''' -f [string]((Join-Path $script:RepoRoot 'Functions/Common.Functions.ps1').Replace("'", "''")))
+            'Start-RdaStopNotice -ScriptPath $PSCommandPath -Line ''stopped'''
+            '(Get-RdaAbandonedCallQueue -Kind ThreadJob).Enqueue((Start-ThreadJob -ScriptBlock { [System.Threading.Thread]::Sleep(600000) }))'
+            'Exit-RdaProcess -Code 3 -OwnsProcess $false'
+        )
+    }
+
+    It 'ends with its own exit code: <Case>' -ForEach @(
+        @{ Case = 'a session that is left with exit 7'; Session = $true; Line = 'this PowerShell session closes within about 5 seconds when you leave it.' }
+        @{ Case = 'a command that goes on after the run and ends with exit 7'; Session = $false; Line = 'this pwsh process ends within about 5 seconds once its command is done.' }
+    ) {
+        # Twice in one process: the second run sets nothing up again.
+        $Steps = @("& '{0}'" -f $script:Inner.Replace("'", "''")) * 2 + '"run ended: $LASTEXITCODE"' + 'exit 7'
+        $Start = [System.Diagnostics.ProcessStartInfo]::new($script:PwshPath)
+        foreach ($Arg in @('-NoProfile', '-NonInteractive') + $(if (-not $Session) { '-Command', ($Steps -join '; ') })) { $Start.ArgumentList.Add($Arg) }
+        $Start.RedirectStandardInput = $true
+        $Start.RedirectStandardOutput = $true
+        $Start.RedirectStandardError = $true
+        $Start.UseShellExecute = $false
+        $Child = [System.Diagnostics.Process]::Start($Start)
+        $Out = $Child.StandardOutput.ReadToEndAsync()
+        $Err = $Child.StandardError.ReadToEndAsync()
+        if ($Session) { foreach ($Step in $Steps) { $Child.StandardInput.WriteLine($Step) } }
+        $Child.StandardInput.Close()
+        $Ended = $Child.WaitForExit(40000)
+        if (-not $Ended) { $Child.Kill($true); $Child.WaitForExit() }
+        $Text = $Out.GetAwaiter().GetResult() + $Err.GetAwaiter().GetResult()
+        $Text | Should -Match 'run ended: 3' -Because 'the run hands its exit code back and the process goes on'
+        $Ended | Should -BeTrue -Because ('the call given up holds the process open for 10 minutes. ' + $Text)
+        $Child.ExitCode | Should -Be 7 -Because $Text
+        $Text.Contains($Line) | Should -BeTrue -Because $Text
+    }
+}

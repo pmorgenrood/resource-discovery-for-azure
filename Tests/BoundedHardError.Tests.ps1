@@ -963,8 +963,7 @@ Add-Content -LiteralPath (Join-Path $CaseHome 'session-default-keys.txt') -Value
 
     # Exit-Wrapper ends the process only when the process is the wrapper's own. Here a calling script runs the wrapper with & while a call given up
     # earlier still waits, and the subscription list ends with a hard error: the wrapper hands exit code 1 back to its caller, which goes on, and the
-    # tool leaves the process to the caller and says so. That process then stays open while the given-up call waits, so the test ends it at its time
-    # limit.
+    # tool leaves the process to the caller and says so. That process ends once the caller is done, though the given-up call still waits.
     It 'run with & by a calling script, hands exit code 1 back to the caller and does not end the caller''s process when the subscription list ends with a hard error and a call given up earlier still waits' {
         Set-Probe -Token 'stuckonce' -List 'hard'
         $Run = Invoke-Caller -CaseHome (New-CaseHome) -How 'File' -Tool $script:FastTool -Bound 30
@@ -972,7 +971,9 @@ Add-Content -LiteralPath (Join-Path $CaseHome 'session-default-keys.txt') -Value
         $Run.Lines | Should -Contain 'CALLER EXIT 1' -Because ('the wrapper ended with exit code 1 and its caller went on. ' + $Run.Why)
         $Run.Lines | Should -Contain 'CALLER DEFAULTS *:ErrorAction' -Because 'the caller keeps its own table of defaults'
         $Run.Why | Should -Not -Match 'ending this process directly' -Because 'the process is the caller''s, not the tool''s'
-        $Run.Why | Should -Match 'were given up while still waiting; this (pwsh process|PowerShell session) may not' -Because 'the tool says that the process may stay open and leaves it to its caller'
+        $Run.Why | Should -Match 'were given up while still waiting; this pwsh process ends within about 5 seconds once its command is done' -Because 'the tool leaves the process to its caller'
+        $Run.Ended | Should -BeTrue -Because 'the given-up call does not keep the process open once the caller is done'
+        $Run.ExitCode | Should -Be 1 -Because 'the caller ends with the code the wrapper handed to it'
         $Run.Called | Should -HaveCount 0
     }
 
