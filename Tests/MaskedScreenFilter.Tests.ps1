@@ -41,7 +41,7 @@ BeforeAll {
     {
         param([hashtable]$Resources = @{ $script:VmId = $script:VmToken }, [hashtable]$Groups = @{ 'rg-payroll' = $script:GroupToken }, [string]$HomeFolder = '/home/ola', [switch]$NoNames)
         $Words = [string[]]@('prod', 'completed', 'the', 'for', 'subscription', 'azure', 'metrics', 'done', 'resources', 'collected', 'vm', 'network', 'could', 'not', 'be', 'reached')
-        $New = [RdaMaskedScreen.ScreenV1]::new($HomeFolder, [string[]]@('/opt/contoso/tool', '/home/ola/InventoryReports'), $Words, [string[]]@('management.azure.com'), [string[]]@('microsoft.sql/servers/databases', 'microsoft.compute/virtualmachines'))
+        $New = [RdaMaskedScreen.ScreenV1]::new($HomeFolder, [string[]]@('/opt/contoso/tool', '/home/ola/InventoryReports'), $Words, [string[]]@('management.azure.com', 'learn.microsoft.com'), [string[]]@('microsoft.sql/servers/databases', 'microsoft.compute/virtualmachines'))
         if ($NoNames) { return $New }
         $New.AddTenant($script:TenantId, $script:TenantToken)
         $New.AddSubscription($script:Retail, 'Contoso Retail (EU)', $script:RetailToken)
@@ -236,6 +236,8 @@ Describe 'Protect: what stays as it is' {
         @{ What = 'the tool''s own resource types'; Text = 'type in (''microsoft.compute/virtualmachines'',''microsoft.sql/servers/databases'')' }
         @{ What = 'an action'; Text = 'does not have authorization to perform action ''Microsoft.Network/virtualNetworks/subnets/join/action''' }
         @{ What = 'an address of Azure the tool calls'; Text = 'Azure (management.azure.com) could not be reached' }
+        @{ What = 'a help link'; Text = 'see https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-linux.' }
+        @{ What = 'a help link with the name of a module in it'; Text = '(https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_redirection)' }
         @{ What = 'a type name of .NET'; Text = 'System.Net.Http.HttpRequestException: System.Net' }
         @{ What = 'a file of the tool'; Text = 'at /opt/contoso/tool/Run-AllSubscriptions.ps1: line 12' }
         @{ What = 'a word in quotes of the tool'; Text = "the metrics namespace 'network'" }

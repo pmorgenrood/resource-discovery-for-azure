@@ -317,7 +317,8 @@ namespace RdaMaskedScreen
         private static readonly Regex BareId = Make("^" + Guid36 + "$");
         // Not 'Microsoft.Resources/subscriptions/read', which is an action.
         private static readonly Regex AzureId = Make(@"(?i)(?<!\bmicrosoft\.resources)/subscriptions/[^\s'""<>|,;?&#\\]+");
-        private static readonly Regex TypePath = Make(@"(?i)\bmicrosoft\.[\w.]{1,100}(?:/[^\s'""<>|,;()?&#\\/]+)+");
+        // Not in a help link of the tool (https://learn.microsoft.com/...), where no name stands.
+        private static readonly Regex TypePath = Make(@"(?i)\bmicrosoft\.(?<!\bhttps://learn\.(?:microsoft\.com/[^\s'""<>|]{0,300})?microsoft\.)[\w.]{1,100}(?:/[^\s'""<>|,;()?&#\\/]+)+");
         private static readonly Regex Verb = Make(@"(?i)/(?:read|write|delete|action)$");
         private static readonly Regex RequestId = Make(@"(?i)(?:request|correlation|trace|tracking|activity|operation)[ _-]?ids?['"":= ]*$");
         private static readonly Regex AzTenant = Make(@"(?i)\b[a-z]{1,40}-Az[a-z]+\b[^'""\r\n|;]{0,200}?\s-Tenant(?:Id)?\s+(?!['""]?[<$])('[^'\r\n]+'|""[^""\r\n]+""|[^\s'"",;)]+)");
