@@ -2706,8 +2706,13 @@ function ExecuteInventoryProcessing()
             $Global:SmaResources | Add-Member -MemberType NoteProperty -Name $ModName -Value NotSet
             $Global:SmaResources.$ModName = @($Result)
 
+            # Frees the memory that a collector which returned rows leaves behind. It stops the process
+            # while all memory is walked, so it is not made after a collector that returned none.
+            # The count is read, not the first row: that one can be $null, and an empty list has none to
+            # read (an error under a caller's Set-StrictMode -Version Latest).
+            $HadRows = $null -ne $Result -and @($Result).Count -gt 0
             $Result = $null
-            [System.GC]::Collect()
+            if ($HadRows) { [System.GC]::Collect() }
         }
 
         Write-RdaProgress -Activity 'Service Processing' -Completed
