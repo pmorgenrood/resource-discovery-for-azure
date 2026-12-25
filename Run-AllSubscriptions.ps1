@@ -836,7 +836,7 @@ if ($MissingAzSubModules.Count -gt 0)
     }
     catch
     {
-        Write-Host ("Az submodule install failed: {0}" -f $_.Exception.Message) -ForegroundColor Red
+        Write-Host ("Az submodule install failed: {0}" -f (Hide-RdaProxySignIn -Text $_.Exception.Message)) -ForegroundColor Red
         Write-Host "Install them manually then re-run:" -ForegroundColor Yellow
         Write-Host $AzModuleManualHint -ForegroundColor Yellow
         Write-Host ('  ' + (Get-RdaAzAccountsInstallCommand)) -ForegroundColor Yellow
@@ -928,7 +928,7 @@ if ($PreflightOnly)
         try { $TenantID = Resolve-TenantId -Value $TenantID }
         catch
         {
-            Write-Host ("ERROR: {0}" -f $_.Exception.Message) -ForegroundColor Red
+            Write-Host ("ERROR: {0}" -f (Hide-RdaProxySignIn -Text $_.Exception.Message)) -ForegroundColor Red
             if (Test-RdaNetworkDown)
             {
                 Write-Host (Get-RdaUpFrontNetworkStopLine) -ForegroundColor Red
@@ -994,7 +994,7 @@ if ($PreflightOnly)
                 Write-Host (Get-RdaUpFrontNetworkStopLine) -ForegroundColor Red
                 & $PreflightFailed 'Azure could not be reached for the sign-in'
             }
-            Write-Host (Get-RdaWrapperSignInErrorLine -Message $_.Exception.Message) -ForegroundColor Red
+            Write-Host (Get-RdaWrapperSignInErrorLine -Message (Hide-RdaProxySignIn -Text $_.Exception.Message)) -ForegroundColor Red
             & $PreflightFailed 'the sign-in'
         }
         Write-Host ('  Sign-in to tenant {0}: ok.' -f $TenantID) -ForegroundColor Green
@@ -1010,7 +1010,7 @@ if ($PreflightOnly)
             Write-Host (Get-RdaUpFrontNetworkStopLine) -ForegroundColor Red
             & $PreflightFailed 'Azure could not be reached for the subscription list'
         }
-        $PfProblems = @(@($PfWarnings) + @($PfErrors) | Where-Object { $_ } | ForEach-Object { [string]$_ })
+        $PfProblems = @(@($PfWarnings) + @($PfErrors) | Where-Object { $_ } | ForEach-Object { Hide-RdaProxySignIn -Text ([string]$_) })
         if ($PfAll.Count -eq 0)
         {
             Write-Host ("ERROR: Get-AzSubscription {1} for tenant {0}." -f $TenantID, $(if ($PfListFailed) { 'failed' } else { 'returned no subscriptions' })) -ForegroundColor Red
@@ -1237,7 +1237,7 @@ try
 }
 catch
 {
-    Write-Host ("ERROR: {0}" -f $_.Exception.Message) -ForegroundColor Red
+    Write-Host ("ERROR: {0}" -f (Hide-RdaProxySignIn -Text $_.Exception.Message)) -ForegroundColor Red
     if (Test-RdaNetworkDown) { Write-Host (Get-RdaUpFrontNetworkStopLine) -ForegroundColor Red }
     Exit-Wrapper -Code 1
 }
@@ -1397,7 +1397,7 @@ catch
     # The network wait gave up during the token check (Test-RdaNetworkDown): the
     # run stops as at an up-front check, with no sign-in made.
     if (Test-RdaNetworkDown) { Write-Host (Get-RdaUpFrontNetworkStopLine) -ForegroundColor Red }
-    else { Write-Host (Get-RdaWrapperSignInErrorLine -Message $_.Exception.Message) -ForegroundColor Red }
+    else { Write-Host (Get-RdaWrapperSignInErrorLine -Message (Hide-RdaProxySignIn -Text $_.Exception.Message)) -ForegroundColor Red }
     Exit-Wrapper -Code 1
 }
 
@@ -1423,7 +1423,7 @@ catch
     # The network wait gave up while the list was read: the run stops as at an
     # up-front check. Any other error stops the run with its cause.
     if (Test-RdaNetworkDown) { Write-Host (Get-RdaUpFrontNetworkStopLine) -ForegroundColor Red }
-    else { Write-Host ("ERROR: Get-AzSubscription failed for tenant {0}: {1}" -f $TenantID, $_.Exception.Message) -ForegroundColor Red }
+    else { Write-Host ("ERROR: Get-AzSubscription failed for tenant {0}: {1}" -f $TenantID, (Hide-RdaProxySignIn -Text $_.Exception.Message)) -ForegroundColor Red }
     Exit-Wrapper -Code 1
 }
 foreach ($ListError in $SubErrors)
@@ -1439,7 +1439,7 @@ if ($AllSubscriptions.Count -eq 0)
     if ($SubWarnings.Count -gt 0)
     {
         Write-Host "Underlying warnings:" -ForegroundColor Red
-        foreach ($w in $SubWarnings) { Write-Host ("  - {0}" -f $w) -ForegroundColor Red }
+        foreach ($w in $SubWarnings) { Write-Host ("  - {0}" -f (Hide-RdaProxySignIn -Text ([string]$w))) -ForegroundColor Red }
         Write-Host "This typically indicates the cached session cannot acquire a token (Conditional Access / MFA), or the signed-in identity has no access to any subscription in this tenant." -ForegroundColor Yellow
         Write-Host "Try re-running with -DeviceLogin, or sign out and sign back in to the requested tenant." -ForegroundColor Yellow
     }
@@ -1465,7 +1465,7 @@ if ($AllSubscriptions.Count -eq 0)
 # run here with exit 1, before it writes the resume state or collects anything.
 if ($OneSubscription)
 {
-    $OnePick = Select-OneSubscription -Subscriptions $AllSubscriptions -SubscriptionID $SubscriptionID -IncludeDisabled ([bool]$IncludeDisabled) -Tenant $TenantID -ListingProblems @(@($SubWarnings) + @($SubErrors) | Where-Object { $_ } | ForEach-Object { [string]$_ })
+    $OnePick = Select-OneSubscription -Subscriptions $AllSubscriptions -SubscriptionID $SubscriptionID -IncludeDisabled ([bool]$IncludeDisabled) -Tenant $TenantID -ListingProblems @(@($SubWarnings) + @($SubErrors) | Where-Object { $_ } | ForEach-Object { Hide-RdaProxySignIn -Text ([string]$_) })
     foreach ($Line in @($OnePick.Lines)) { Write-Host $Line.Text -ForegroundColor $Line.Colour }
     if ($OnePick.Stop)
     {
@@ -1918,7 +1918,7 @@ $ListingProblems = @(@($SubWarnings) + @($SubErrors) | Where-Object { $_ } | For
         # list, so it does not hold back a drop.
         if ($_ -isnot [System.Management.Automation.ErrorRecord] -and [string]$Text -match '(?i)breaking change') { return }
         # The first line, at most 300 characters: what to fix, not the whole record.
-        $Line = @(([string]$Text) -split "`r?`n" | Where-Object { $_.Trim() })[0]
+        $Line = @((Hide-RdaProxySignIn -Text ([string]$Text)) -split "`r?`n" | Where-Object { $_.Trim() })[0]
         if ($null -eq $Line) { $Line = '' }
         if ($Line.Length -gt 300) { $Line = $Line.Substring(0, 300) + '...' }
         $Line.Trim()
@@ -2821,7 +2821,7 @@ if ($ParallelStreams -le 1)
             # errors, OOM in long CloudShell runs, file-handle leaks) are
             # diagnosable instead of being summarised to a single line. See #16.
             $ErrRecord = $_
-            Write-Host "ERROR processing subscription $($Sub.Name): $ErrRecord" -ForegroundColor Red
+            Write-Host ("ERROR processing subscription {0}: {1}" -f $Sub.Name, (Hide-RdaProxySignIn -Text ([string]$ErrRecord))) -ForegroundColor Red
 
             $DiagLines = @()
             $DiagLines += "==== Failure for subscription: $($Sub.Name) ($($Sub.Id)) ===="
@@ -2890,7 +2890,7 @@ if ($ParallelStreams -le 1)
                 }
                 $DiagFile = Join-Path $InventoryRoot ("RunAllSubscriptions_failures_{0}_{1}.log" -f (Get-Date).ToString('yyyy-MM-dd_HH-mm-ss-fff', [cultureinfo]::InvariantCulture), [guid]::NewGuid().ToString().Substring(0, 4))
             }
-            try { $DiagLines | Out-File -LiteralPath $DiagFile -Append -Encoding utf8 }
+            try { $DiagLines | ForEach-Object { Hide-RdaProxySignIn -Text ([string]$_) } | Out-File -LiteralPath $DiagFile -Append -Encoding utf8 }
             catch { Write-Verbose ("DiagFile write failed at {0}: {1}" -f $DiagFile, $_.Exception.Message) }
 
             # A sign-in that ran out and cannot be renewed without a person: a
@@ -2902,7 +2902,7 @@ if ($ParallelStreams -le 1)
             # count is taken back: an entry it had keeps its count, with its own
             # error and the sign-in's reason, and a new one is taken off again.
             # Unset while the check runs, so a Ctrl+C in it is still a Ctrl+C (the finally).
-            $FailureReason = $ErrRecord.Exception.Message
+            $FailureReason = Hide-RdaProxySignIn -Text $ErrRecord.Exception.Message
             $SubscriptionHandled = $false
             $Loss = Get-RdaSignInLoss -Tenant $TenantID -State $SignInCheck
             $SubscriptionHandled = $true
@@ -3151,7 +3151,7 @@ else
                 # get a degraded error report when -ParallelStreams collapses to a
                 # single subscription. Mirrors the catch handler around line 615.
                 $ErrRecord = $_
-                Write-Host ("ERROR processing subscription {0}: {1}" -f $Sub.Name, $ErrRecord) -ForegroundColor Red
+                Write-Host ("ERROR processing subscription {0}: {1}" -f $Sub.Name, (Hide-RdaProxySignIn -Text ([string]$ErrRecord))) -ForegroundColor Red
                 $DiagLines = @()
                 $DiagLines += "==== Failure for subscription: $($Sub.Name) ($($Sub.Id)) ===="
                 $DiagLines += "Timestamp: $(Get-Date -Format 'o')"
@@ -3164,13 +3164,13 @@ else
                 {
                     $DiagFile = Join-Path $InventoryRoot ("RunAllSubscriptions_failures_{0}_{1}.log" -f (Get-Date).ToString('yyyy-MM-dd_HH-mm-ss-fff', [cultureinfo]::InvariantCulture), [guid]::NewGuid().ToString().Substring(0, 4))
                 }
-                try { $DiagLines | Out-File -LiteralPath $DiagFile -Append -Encoding utf8 }
+                try { $DiagLines | ForEach-Object { Hide-RdaProxySignIn -Text ([string]$_) } | Out-File -LiteralPath $DiagFile -Append -Encoding utf8 }
                 catch { Write-Verbose ("DiagFile write failed at {0}: {1}" -f $DiagFile, $_.Exception.Message) }
                 # As in the sequential branch: a sign-in that ran out is said once,
                 # adds its reason to the sub's own error, names the sub under
                 # Sign-In Ran Out and takes its write-ahead count back; a Ctrl+C
                 # during the check is still a Ctrl+C.
-                $FailureReason = $ErrRecord.Exception.Message
+                $FailureReason = Hide-RdaProxySignIn -Text $ErrRecord.Exception.Message
                 $SubscriptionHandled = $false
                 $Loss = Get-RdaSignInLoss -Tenant $TenantID -State $SignInCheck
                 $SubscriptionHandled = $true
@@ -3381,7 +3381,7 @@ else
                 }
                 catch
                 {
-                    Write-Host ("ERROR: could not snapshot Az context for stream workers: {0}" -f $_.Exception.Message) -ForegroundColor Red
+                    Write-Host ("ERROR: could not snapshot Az context for stream workers: {0}" -f (Hide-RdaProxySignIn -Text $_.Exception.Message)) -ForegroundColor Red
                     Write-Host "Re-run with -ParallelStreams 1 to use the sequential code path." -ForegroundColor Yellow
                     Exit-Wrapper -Code 1
                 }
@@ -4142,7 +4142,7 @@ else
             # deleted on the way out, since the streams write what they collect
             # into those same files.
             if ($StreamsStarted) { $FoldedStreamFiles = @(); $FoldedRecordIds = @() }
-            Write-Host ("ERROR: The run stopped: {0}" -f $OrchestrationError.Exception.Message) -ForegroundColor Red
+            Write-Host ("ERROR: The run stopped: {0}" -f (Hide-RdaProxySignIn -Text $OrchestrationError.Exception.Message)) -ForegroundColor Red
             Exit-Wrapper -Code 1
         }
     }
@@ -5850,6 +5850,7 @@ if ($WrapperTranscriptStarted)
 {
     try { Stop-Transcript | Out-Null }
     catch { Write-Verbose ("Stop-Transcript on normal completion failed: {0}" -f $_.Exception.Message) }
+    $null = Hide-RdaProxySignInInFile -Path $WrapperTranscriptFile
 }
 
 # Everything is saved by now. Each exit below goes through Exit-RdaProcess

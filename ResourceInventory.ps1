@@ -3882,6 +3882,9 @@ finally
 {
     try { Stop-Transcript }
     catch { }
+    # PowerShell itself writes the text of an error into the transcript, with the
+    # user and password of a proxy when its address is in it.
+    $null = Hide-RdaProxySignInInFile -Path $Global:PowerShellTranscriptFile
 }
 
 FinalizeOutputs

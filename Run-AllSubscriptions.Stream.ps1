@@ -227,7 +227,7 @@ try
 }
 catch
 {
-    $Reason = $_.Exception.Message
+    $Reason = Hide-RdaProxySignIn -Text $_.Exception.Message
     if ($ImportStep -eq 'autosave')
     {
         Write-Stream ("FATAL: {0} Its subscriptions are reported as failed and stay on the retry list; the end of the run says how to collect them." -f $Reason) 'Red'
@@ -662,7 +662,7 @@ for ($i = 0; $i -lt $PairCount; $i++)
         }
         $DiagLines += ""
 
-        try { $DiagLines | Out-File -LiteralPath $StreamFailuresPath -Append -Encoding utf8 }
+        try { $DiagLines | ForEach-Object { Hide-RdaProxySignIn -Text ([string]$_) } | Out-File -LiteralPath $StreamFailuresPath -Append -Encoding utf8 }
         catch { Write-Stream ("could not write to stream failures log {0}: {1}" -f $StreamFailuresPath, $_.Exception.Message) 'Yellow' }
 
         # Stopped because Azure could not be reached for the whole network wait:
@@ -676,7 +676,7 @@ for ($i = 0; $i -lt $PairCount; $i++)
         # parent reads and why (SignIn), as the rest of the slice is, and its
         # write-ahead count is taken back: an entry it had keeps its count, with
         # its own error and the sign-in's reason, and a new one is taken off.
-        $FailureReason = $ErrRecord.Exception.Message
+        $FailureReason = Hide-RdaProxySignIn -Text $ErrRecord.Exception.Message
         $Loss = Get-RdaSignInLoss -Tenant $TenantID -State $SignInCheck
         if ($null -ne $Loss)
         {

@@ -87,6 +87,8 @@ function Exit-Wrapper
     {
         try { Stop-Transcript | Out-Null }
         catch { Write-Verbose ("Stop-Transcript on Exit-Wrapper failed: {0}" -f $_.Exception.Message) }
+        # PowerShell itself writes the text of an error into the transcript.
+        if (Get-Command -Name 'Hide-RdaProxySignInInFile' -ErrorAction SilentlyContinue) { $null = Hide-RdaProxySignInInFile -Path $WrapperTranscriptFile }
     }
     # Not a plain exit: a given-up Azure call can keep this process open (see
     # Exit-RdaProcess, in Common.Functions.ps1, which a test may not load).
@@ -6175,7 +6177,8 @@ function Write-RunLockNotRemoved
 function Write-Stream
 {
     param([string]$Message, [string]$Color = 'Gray')
-    Write-Host ("{0} {1}" -f $Tag, $Message) -ForegroundColor $Color
+    # The text of an error can hold the address of a proxy with its user and password.
+    Write-Host ("{0} {1}" -f $Tag, (Hide-RdaProxySignIn -Text $Message)) -ForegroundColor $Color
 }
 
 function Read-StreamState
