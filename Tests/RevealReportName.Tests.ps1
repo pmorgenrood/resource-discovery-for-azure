@@ -215,3 +215,104 @@ Describe 'Reveal finds a report written with -ReportName by the dictionary of it
         Test-Path -LiteralPath $Out | Should -BeFalse
     }
 }
+
+Describe 'Reveal with the dictionary of another run' {
+    BeforeAll {
+        # The dictionary of another run: the same form, no token of this report.
+        function Set-OtherToken
+        {
+            param([string]$Path)
+            $Text = Get-Content -LiteralPath $Path -Raw
+            foreach ($Token in $script:TokSub, $script:TokRg, $script:TokName, $script:TokFree) { $Text = $Text.Replace($Token, ($Token -replace '.{4}$', '4321')) }
+            Set-Content -LiteralPath $Path -Value $Text -Encoding utf8 -NoNewline
+        }
+    }
+
+    It 'all subscriptions: names the report, does not count it, reveals the others, ends with exit 4, and -Resume with the right dictionary completes it' {
+        $Root = Join-Path $TestDrive 'other_run'
+        Write-ReportFolder -Folder (Join-Path $Root 'sub-a') -Word 'alpha' -ZipName 'ResourcesReport_20261121125000.zip'
+        Write-ReportFolder -Folder (Join-Path $Root 'sub-b') -Word 'beta' -ZipName 'ResourcesReport_20261122125000.zip'
+        $DictB = Join-Path $Root 'sub-b/ObfuscationDictionary_ResourcesReport_20261122125000.json'
+        Set-OtherToken $DictB
+        $Out = Join-Path $TestDrive 'other_run.zip'
+        $Staging = Join-Path $TestDrive 'other_run_staging'
+        $R = Invoke-RevealChild @('-InventoryRoot', $Root, '-All', '-StagingDirectory', $Staging, '-OutputZip', $Out)
+        $R.ExitCode | Should -Be 4 -Because $R.Output
+        $R.Output | Should -Match 'Revealed successfully            : 1\r?\n'
+        $R.Output | Should -Match ([regex]::Escape('FAIL: sub-b - This dictionary does not belong to this report: none of its tokens stands in ResourcesReport_20261122125000.zip. Use the ObfuscationDictionary_*.json of the run that wrote this report.'))
+        @((Get-OuterZipContent -Path $Out).Keys) | Should -Be @('ResourcesReport_20261121125000.zip')
+
+        Write-RevealDictionary -Path $DictB -Word 'beta'
+        $Again = Invoke-RevealChild @('-InventoryRoot', $Root, '-All', '-Resume', '-StagingDirectory', $Staging, '-OutputZip', $Out)
+        $Again.ExitCode | Should -Be 0 -Because $Again.Output
+        $Again.Output | Should -Match 'already revealed-resume\): 1\r?\n'
+        $Got = Get-OuterZipContent -Path $Out
+        @($Got.Keys).Count | Should -Be 2
+        $Got['ResourcesReport_20261122125000.zip']['Inventory_Test.json'] | Should -Match 'rg-beta'
+    }
+
+    It 'one report: stops with an error that names the report, and writes no zip' {
+        $Folder = Join-Path $TestDrive 'other_run_single'
+        Write-ReportFolder -Folder $Folder -Word 'real'
+        $Dict = Join-Path $Folder 'ObfuscationDictionary_ResourcesReport_Test.json'
+        Set-OtherToken $Dict
+        $Out = Join-Path $TestDrive 'other_run_single.zip'
+        $R = Invoke-RevealChild @('-InputZip', (Join-Path $Folder 'ResourcesReport_Test.zip'), '-DictionaryPath', $Dict, '-All', '-OutputZip', $Out)
+        $R.ExitCode | Should -Be 1 -Because $R.Output
+        ($R.Output -replace '\s+\|?\s*', ' ') | Should -Match 'This dictionary does not belong to this report: none of its tokens stands in ResourcesReport_Test\.zip'
+        Test-Path -LiteralPath $Out | Should -BeFalse
+        @(Get-ChildItem -LiteralPath $TestDrive -Filter 'other_run_single*.partial.zip').Count | Should -Be 0
+    }
+
+    It 'the right dictionary with -Fields that give nothing back in this report is no other run''s: a copy, exit 0' {
+        $Root = Join-Path $TestDrive 'right_no_field'
+        Write-ReportFolder -Folder (Join-Path $Root 'sub-a') -Word 'real'
+        $Out = Join-Path $TestDrive 'right_no_field.zip'
+        $R = Invoke-RevealChild @('-InventoryRoot', $Root, '-Fields', 'FreeText', '-OutputZip', $Out)
+        $R.ExitCode | Should -Be 0 -Because $R.Output
+        $R.Output | Should -Match 'Revealed successfully            : 1\r?\n'
+        (Get-OuterZipContent -Path $Out)['ResourcesReport_Test.zip']['Inventory_Test.json'] | Should -Match ([regex]::Escape($script:TokRg))
+    }
+
+    It 'one report: a whole revealed copy with a name in the form of a token is copied again with its dictionary, and the dictionary of another run is still named' {
+        $Folder = Join-Path $TestDrive 'token_like_name'
+        Write-ReportFolder -Folder $Folder -Word 'real'
+        $Zip = Join-Path $Folder 'ResourcesReport_Test.zip'
+        $Dict = Join-Path $Folder 'ObfuscationDictionary_ResourcesReport_Test.json'
+        $LikeToken = 'prod_99999999-8888-7777-6666-555555555555'
+        Set-Content -LiteralPath $Dict -Value ((Get-Content -LiteralPath $Dict -Raw).Replace('vm-real', $LikeToken)) -Encoding utf8 -NoNewline
+        $First = Join-Path $TestDrive 'token_like_name_1.zip'
+        $R = Invoke-RevealChild @('-InputZip', $Zip, '-DictionaryPath', $Dict, '-All', '-OutputZip', $First)
+        $R.ExitCode | Should -Be 0 -Because $R.Output
+        (Get-ZipContent -Path $First)['Inventory_Test.json'] | Should -Match $LikeToken
+        $Second = Join-Path $TestDrive 'token_like_name_2.zip'
+        $R = Invoke-RevealChild @('-InputZip', $First, '-DictionaryPath', $Dict, '-All', '-OutputZip', $Second)
+        $R.ExitCode | Should -Be 0 -Because $R.Output
+        (Get-ZipContent -Path $Second)['Inventory_Test.json'] | Should -Be (Get-ZipContent -Path $First)['Inventory_Test.json']
+
+        # A masked report that shows that name in clear, with a dictionary of another run that holds the name too.
+        Write-RevealZip -Path $Zip -Marker $LikeToken
+        Set-OtherToken $Dict
+        $Wrong = Join-Path $TestDrive 'token_like_name_3.zip'
+        $R = Invoke-RevealChild @('-InputZip', $Zip, '-DictionaryPath', $Dict, '-All', '-OutputZip', $Wrong)
+        $R.ExitCode | Should -Be 1 -Because $R.Output
+        ($R.Output -replace '\s+\|?\s*', ' ') | Should -Match 'This dictionary does not belong to this report'
+        Test-Path -LiteralPath $Wrong | Should -BeFalse
+    }
+
+    It 'a report that holds no token is copied with any dictionary beside it, exit 0' {
+        $Root = Join-Path $TestDrive 'no_token'
+        $Folder = Join-Path $Root 'sub-a'
+        Write-ReportFolder -Folder $Folder -Word 'real'
+        $Stage = Join-Path $TestDrive 'no_token_stage'
+        New-Item -ItemType Directory -Path $Stage -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $Stage 'Inventory_Test.json') -Value '{"VirtualMachines":[]}' -Encoding utf8
+        $Zip = Join-Path $Folder 'ResourcesReport_Test.zip'
+        Remove-Item -LiteralPath $Zip -Force
+        [System.IO.Compression.ZipFile]::CreateFromDirectory($Stage, $Zip)
+        $Out = Join-Path $TestDrive 'no_token.zip'
+        $R = Invoke-RevealChild @('-InventoryRoot', $Root, '-All', '-OutputZip', $Out)
+        $R.ExitCode | Should -Be 0 -Because $R.Output
+        @((Get-OuterZipContent -Path $Out).Keys) | Should -Be @('ResourcesReport_Test.zip')
+    }
+}

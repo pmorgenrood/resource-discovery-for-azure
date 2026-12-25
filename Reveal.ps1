@@ -34,6 +34,9 @@
     (ObfuscationDictionary_<zip name>.json), so a report written with -ReportName
     is found too; a *_revealed.zip never is. A folder that holds several reports
     (runs into one -OutputDirectory) has each revealed with its own dictionary.
+    A dictionary that holds none of a report's tokens belongs to another run: that
+    report is named as failed and not revealed (exit 4, as for any report that failed
+    beside others; with -InputZip, an error and no zip).
 
     HANDLE WITH CARE. The output contains the real values you chose to reveal.
     Share it only with the person who asked for the report. Dictionaries and any

@@ -186,6 +186,32 @@ function Convert-RevealString
 }
 
 
+# $false when the files under $Folder hold tokens and none of them is in a map of the
+# dictionary: it is the dictionary of another run. A file with no token at all, or a token
+# of any map, also one -Fields did not pick, gives $true. A real name of the dictionary in the
+# form of a token, as a revealed copy holds it, is not counted as a token.
+function Test-RevealDictionaryMatch
+{
+    param([string]$Folder, [hashtable[]]$Maps, [string]$TokenPattern)
+    $Known = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $RealNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($Map in $Maps)
+    {
+        foreach ($Key in $Map.Keys) { foreach ($Token in [regex]::Matches($Key, $TokenPattern)) { [void]$Known.Add($Token.Value) } }
+        foreach ($Value in $Map.Values) { foreach ($Token in [regex]::Matches([string]$Value, $TokenPattern)) { [void]$RealNames.Add($Token.Value) } }
+    }
+    $HasToken = $false
+    foreach ($File in (Get-ChildItem -LiteralPath $Folder -Recurse -File))
+    {
+        foreach ($Token in [regex]::Matches([System.IO.File]::ReadAllText($File.FullName), $TokenPattern))
+        {
+            if ($Known.Contains($Token.Value)) { return $true }
+            if (-not $RealNames.Contains($Token.Value)) { $HasToken = $true }
+        }
+    }
+    return (-not $HasToken)
+}
+
 # =============================================================================
 # Invoke-RdaReveal
 #
@@ -560,6 +586,13 @@ function Invoke-RdaReveal
                 $TotalHits += $script:FileHits
                 Write-Host ("  {0}: revealed {1} token occurrence(s)" -f $file.Name, $script:FileHits)
             }
+        }
+
+        # With the dictionary of another run every token stays, and a copy would pass for a
+        # revealed report. One token found is proof enough, so this is read only when none was.
+        if ($TotalHits -eq 0 -and -not (Test-RevealDictionaryMatch -Folder $TmpRoot -Maps @($RgMap, $SubMap, $SubNameMap, $TagMap, $IdMap, $NameMap, $FreeTextMap) -TokenPattern $TokenPattern))
+        {
+            throw ("This dictionary does not belong to this report: none of its tokens stands in {0}. Use the ObfuscationDictionary_*.json of the run that wrote this report. No revealed copy was written." -f [System.IO.Path]::GetFileName($InputZip))
         }
 
         # Atomic output: compress to a sibling *.partial.zip, then swap it into
