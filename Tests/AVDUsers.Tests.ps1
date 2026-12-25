@@ -97,9 +97,10 @@ BeforeAll {
     # answers in turn, the last one again for every later call.
     function Use-TestRoute([System.Collections.Specialized.OrderedDictionary]$Routes)
     {
-        # NetworkWaits: the network waits the collector asked for; NetworkAnswer: what each one answers ($true: Azure
+        # NetworkWaits: the network waits the collector asked for; WaitHosts: the address each one was given;
+        # NetworkAnswer: what each one answers ($true: Azure
         # answers again; $false: the wait gave up, which marks the network down, as Wait-RdaNetworkRecovery does).
-        $global:AvdUsersTest = @{ Routes = $Routes; Calls = [System.Collections.Generic.List[object]]::new(); Sleeps = [System.Collections.Generic.List[double]]::new(); NetworkWaits = [System.Collections.Generic.List[string]]::new(); NetworkAnswer = $true }
+        $global:AvdUsersTest = @{ Routes = $Routes; Calls = [System.Collections.Generic.List[object]]::new(); Sleeps = [System.Collections.Generic.List[double]]::new(); NetworkWaits = [System.Collections.Generic.List[string]]::new(); WaitHosts = [System.Collections.Generic.List[string]]::new(); NetworkAnswer = $true }
         $Global:RdaNetworkDown = $false
         # The collector's log line differs in a direct ResourceInventory.ps1 run; these tests are a wrapper run's
         # collector unless a test says otherwise, whatever an earlier test file left in the session.
@@ -152,6 +153,7 @@ BeforeAll {
         # The network wait, recorded instead of waited.
         Mock Wait-RdaNetworkRecovery {
             $global:AvdUsersTest.NetworkWaits.Add([string]$Activity)
+            $global:AvdUsersTest.WaitHosts.Add([string]$HostUri)
             if (-not $global:AvdUsersTest.NetworkAnswer) { $Global:RdaNetworkDown = $true }
             [bool]$global:AvdUsersTest.NetworkAnswer
         }
@@ -757,7 +759,7 @@ Describe 'AVDUsers collector' {
         @{ Case = 'a failure on every call: the pool is named incomplete'; Failures = 20; Calls = 9; Sleeps = @(1, 2, 4); WantRows = 0; Incomplete = @('AVD user counts: 1 of 1 host pool(s) not read after their retries (QueryFailed).') }
     ) {
         # No exception type in the chain says "network": only the text does (Test-RdaNetworkFailure reads it).
-        # On a call to Azure Resource Manager, the host the wait's health check asks.
+        # On a call to Azure Resource Manager, the one host its wait asks.
         $Net = { throw [System.Exception]::new('No such host is known. (management.azure.com:443)') }
         $Routes = Get-TestDefaultRoute
         $Settings = 'hostpools/pool-a/providers/microsoft.insights/diagnosticSettings'
@@ -1009,12 +1011,12 @@ Describe 'AVDUsers collector' {
         $CollectorIncomplete.Count | Should -Be 0
     }
 
-    It 'does not wait again for a Logs query that fails for the network right after Azure answered the health check: <Case>' -ForEach @(
+    It 'does not wait again for a Logs query that fails for the network right after the network wait: <Case>' -ForEach @(
         @{ Case = 'two failures, then the answer: the pool is read'; Failures = 2; Calls = 3; Sleeps = @(1); WantRows = 4; Incomplete = @() }
         @{ Case = 'a failure on every query: the pool is named incomplete'; Failures = 20; Calls = 5; Sleeps = @(1, 2, 4); WantRows = 0; Incomplete = @('AVD user counts: 1 of 1 host pool(s) not read after their retries (QueryFailed).') }
     ) {
-        # The wait's health check asks Azure Resource Manager, and here it answers ($true): only the host of the
-        # Logs query cannot be reached. A second wait would end the same way, so the failure is one of the tries.
+        # The wait ends with the call to be made again ($true), and only the host of the Logs query cannot be
+        # reached. A second wait would end the same way, so the failure is one of the tries.
         $Net = { throw [System.Net.Http.HttpRequestException]::new('No such host is known. (api.loganalytics.io:443)', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound)) }
         $Routes = Get-TestDefaultRoute
         $Routes['/v1/workspaces/.+/query$'] = New-TestSequence @(@(1..$Failures | ForEach-Object { $Net }) + @($Routes['/v1/workspaces/.+/query$']))
@@ -1028,8 +1030,23 @@ Describe 'AVDUsers collector' {
         $Rows.Count | Should -Be $WantRows
         $CollectorIncomplete.Count | Should -Be @($Incomplete).Count
         if (@($Incomplete).Count -gt 0) { @($CollectorIncomplete) | Should -Be $Incomplete }
-        @($global:AvdUsersLog | Where-Object { $_ -ceq '[network] an AVD user count Logs query got no answer again right after Azure Resource Manager answered the health check. The health check does not ask the host of the Logs query, so this query does not wait for the network again; it uses its retries.' }).Count | Should -Be 1 -Because 'the run log says once why this query does not wait again'
-        $global:AvdUsersLog | Should -Contain '[network] an AVD user count Logs query got no answer again right after Azure Resource Manager answered the health check. The health check does not ask the host of the Logs query, so this query does not wait for the network again; it uses its retries.'
+        @($global:AvdUsersLog | Where-Object { $_ -ceq '[network] an AVD user count Logs query got no answer again right after the network wait, so this query does not wait for the network again; it uses its retries.' }).Count | Should -Be 1 -Because 'the run log says once why this query does not wait again'
+        $global:AvdUsersLog | Should -Contain '[network] an AVD user count Logs query got no answer again right after the network wait, so this query does not wait for the network again; it uses its retries.'
+    }
+
+    It 'gives the network wait the address of a lost Logs query, and none for a call to Azure Resource Manager' {
+        $Net = { throw [System.Net.Http.HttpRequestException]::new('No such host is known.', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound)) }
+        $Routes = Get-TestDefaultRoute
+        $Settings = 'hostpools/pool-a/providers/microsoft.insights/diagnosticSettings'
+        $Routes[$Settings] = New-TestSequence @($Net, $Routes[$Settings])
+        $Routes['/v1/workspaces/.+/query$'] = New-TestSequence @($Net, $Routes['/v1/workspaces/.+/query$'])
+        Use-TestRoute $Routes
+        $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
+        $Rows = @(Invoke-TestCollector (Get-TestResource))
+
+        @($global:AvdUsersTest.WaitHosts) | Should -Be @('', "https://api.loganalytics.io/v1/workspaces/$($script:CustOne)/query")
+        $Rows.Count | Should -Be 4
+        $CollectorIncomplete.Count | Should -Be 0
     }
 
     It 'waits for the network again for a Logs query that fails for the network after an answer of a passing kind: a 503 between two losses' {
@@ -1045,7 +1062,7 @@ Describe 'AVDUsers collector' {
         @($global:AvdUsersTest.Calls | Where-Object { $_.Method -eq 'POST' }).Count | Should -Be 4
         @($global:AvdUsersTest.Sleeps) | Should -Be @(1) -Because 'the 503 is one of the tries, with its wait'
         $Rows.Count | Should -Be 4
-        @($global:AvdUsersLog | Where-Object { $_.Contains('does not ask the host of the Logs query', [System.StringComparison]::Ordinal) }).Count | Should -Be 0
+        @($global:AvdUsersLog | Where-Object { $_.Contains('so this query does not wait for the network again', [System.StringComparison]::Ordinal) }).Count | Should -Be 0
         $CollectorIncomplete.Count | Should -Be 0
     }
 
@@ -1221,7 +1238,7 @@ Describe 'AVDUsers collector' {
         @($global:AvdUsersTest.Sleeps) | Should -Be @(1, 2, 4, 1, 2, 4)
         $Rows.Count | Should -Be 0
         @($CollectorIncomplete) | Should -Be @('AVD user counts: 2 of 2 host pool(s) not read after their retries (QueryFailed).')
-        @($global:AvdUsersLog | Where-Object { $_.Contains('The health check does not ask the host of the Logs query', [System.StringComparison]::Ordinal) }).Count | Should -Be 2 -Because 'each query says it for itself'
+        @($global:AvdUsersLog | Where-Object { $_.Contains('so this query does not wait for the network again', [System.StringComparison]::Ordinal) }).Count | Should -Be 2 -Because 'each query says it for itself'
     }
 
     It 'reads the pool of a second workspace group after the first group lost its host: the next Logs query waits for the network again' {
@@ -1264,7 +1281,7 @@ Describe 'AVDUsers collector' {
         $CollectorIncomplete = [System.Collections.Generic.List[string]]::new()
         $Rows = @(Invoke-TestCollector (@(Get-TestResource) + @(Get-TestPoolB)))
 
-        @($global:AvdUsersLog | Where-Object { $_.Contains('does not ask the host of the Logs query', [System.StringComparison]::Ordinal) }).Count | Should -Be 0
+        @($global:AvdUsersLog | Where-Object { $_.Contains('so this query does not wait for the network again', [System.StringComparison]::Ordinal) }).Count | Should -Be 0
         @($global:AvdUsersTest.NetworkWaits).Count | Should -Be 2 -Because 'one wait for the time limit of the first query, one for the loss of the second'
         @($Rows | Where-Object { $_.ID -eq $script:PoolA }).Count | Should -BeGreaterThan 0
         @($Rows | Where-Object { $_.ID -eq $script:PoolB }).Count | Should -Be 1

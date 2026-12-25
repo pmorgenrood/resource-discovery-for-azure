@@ -58,12 +58,12 @@ if ($Task -eq 'Processing')
                     # call again, counting no attempt, at most 5 waits in this run. When the wait gives
                     # up it marks the network down, so the subscription is collected again. A call that
                     # only ran out of its time limit (Test-RdaBoundedTimeout) waits so once in this run:
-                    # a slow answer does not prove the network was down, and the health check asks
-                    # Azure Resource Manager, not the Fabric host.
+                    # a slow answer does not prove the network was down. For a call to the Fabric
+                    # host the wait asks that host too (-HostUri).
                     if ((Get-Command -Name 'Test-RdaNetworkFailure' -ErrorAction SilentlyContinue) -and (Test-RdaNetworkFailure -Exception $_.Exception))
                     {
                         $OwnTimeout = [bool](Get-Command -Name 'Test-RdaBoundedTimeout' -ErrorAction SilentlyContinue) -and (Test-RdaBoundedTimeout -Exception $_.Exception)
-                        if ($FabricState.NetworkWaits -lt 5 -and -not ($OwnTimeout -and $FabricState.TimeoutWaits -ge 1) -and (Wait-RdaNetworkRecovery -Activity 'a Fabric capacity call' -Exception $_.Exception))
+                        if ($FabricState.NetworkWaits -lt 5 -and -not ($OwnTimeout -and $FabricState.TimeoutWaits -ge 1) -and (Wait-RdaNetworkRecovery -Activity 'a Fabric capacity call' -Exception $_.Exception -HostUri $(if ($IsFabric) { [string]$Request.Uri } else { '' })))
                         {
                             $FabricState.NetworkWaits++
                             if ($OwnTimeout) { $FabricState.TimeoutWaits++ }

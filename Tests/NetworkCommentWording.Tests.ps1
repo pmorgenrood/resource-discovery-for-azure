@@ -34,7 +34,7 @@ BeforeAll {
         'BoundedContextSwitch', 'BoundedHardError', 'CommandLaunchedRun', 'CommonFunctionsLoad', 'DirectRunNetworkStop',
         'MetricsNetworkRecovery', 'MetricsStuckRequests', 'NetworkAdviceDirectRun', 'NetworkCommentWording', 'NetworkFailureReading',
         'NetworkHelperContracts', 'NetworkOlderRuntime', 'NetworkResilience', 'NetworkStopPartialReport', 'NetworkStrictMode',
-        'NetworkTlsFailure', 'NetworkWaitInputs', 'NetworkWaitSchedule', 'PreCollectionNetwork', 'RetryAfterBudget',
+        'NetworkTlsFailure', 'NetworkWaitInputs', 'NetworkWaitOtherHost', 'NetworkWaitSchedule', 'PreCollectionNetwork', 'RetryAfterBudget',
         'VmSizeStatuslessRetry', 'VmSizeSubscriptionKey', 'VmSizesReportLabels', 'WrapperEndStuckCall', 'WrapperProcessHarness',
         'WrapperRunStartReset', 'WriteAheadScope'
     ) | ForEach-Object { 'Tests/' + $_ + '.Tests.ps1' }

@@ -1823,7 +1823,17 @@ function Add-MetricRecord
                     {
                         $FirstFailure = $null
                         $null = $NetworkHeldFailures.TryPeek([ref]$FirstFailure)
-                        if (Wait-RdaNetworkRecovery -Activity 'Azure Monitor batch metric requests' -Exception $FirstFailure)
+                        # The wait asks the batch endpoint of one of their regions too, one that
+                        # answered earlier in this run. A region that never answered may be blocked
+                        # here for good: it gets the short wait and is turned off ($MetricBatchOffRegions).
+                        # One batch endpoint that stayed silent for a whole wait is enough: no other
+                        # region's is waited for after it.
+                        $BatchHostUri = ''
+                        $SilentHosts = Get-Variable -Name 'RdaSilentHosts' -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+                        $BatchHostSilent = $null -ne $SilentHosts -and @($MetricBatchRegionAnswered.Keys | Where-Object { $SilentHosts.ContainsKey(([uri]($MetricsBatchEndpointFormat -f $_)).Authority) }).Count -gt 0
+                        $AnsweredUnit = @($NetworkUnits | Where-Object { $MetricBatchRegionAnswered.ContainsKey([string]$_.Region) } | Sort-Object -Property Region | Select-Object -First 1)
+                        if (-not $BatchHostSilent -and $AnsweredUnit.Count -gt 0) { $BatchHostUri = $MetricsBatchEndpointFormat -f $AnsweredUnit[0].Region }
+                        if (Wait-RdaNetworkRecovery -Activity 'Azure Monitor batch metric requests' -Exception $FirstFailure -HostUri $BatchHostUri)
                         {
                             $PassUnits = @(@($PassUnits) + $NetworkUnits)
                         }

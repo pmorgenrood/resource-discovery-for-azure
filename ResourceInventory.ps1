@@ -1249,7 +1249,7 @@ Function RunInventorySetup()
             {
                 $Id = [guid]::Empty
                 if ([guid]::TryParse($Tenant, [ref]$Id)) { return $Tenant }
-                try { return [string](Invoke-RdaBoundedAzCall -CommandName 'Get-AzAccessToken' -Parameters @{ TenantId = $Tenant; WarningAction = 'SilentlyContinue' } -Activity 'a token for the tenant').TenantId }
+                try { return [string](Invoke-RdaBoundedAzCall -CommandName 'Get-AzAccessToken' -Parameters @{ TenantId = $Tenant; WarningAction = 'SilentlyContinue' } -Activity 'a token for the tenant' -HostUri (Get-RdaSignInUri)).TenantId }
                 catch { return $null }
             }
 
@@ -2283,7 +2283,7 @@ function ExecuteInventoryProcessing()
             if ($null -eq $Ctx -or $null -eq $Ctx.Account) { return 'Refused' }
             try
             {
-                $Tok = Invoke-RdaBoundedAzCall -CommandName 'Get-AzAccessToken' -Parameters @{ WarningAction = 'SilentlyContinue' } -Activity 'a token check'
+                $Tok = Invoke-RdaBoundedAzCall -CommandName 'Get-AzAccessToken' -Parameters @{ WarningAction = 'SilentlyContinue' } -Activity 'a token check' -HostUri (Get-RdaSignInUri)
                 if ($null -ne $Tok -and -not [string]::IsNullOrWhiteSpace($Tok.Token)) { return 'Ok' }
                 return 'Refused'
             }

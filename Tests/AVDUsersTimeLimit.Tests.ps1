@@ -131,13 +131,14 @@ $Rows = @(& (Join-Path $Root 'Services/Compute/AVDUsers.ps1') -Sub @([pscustomob
         $Guide.Contains('For the AVD user count calls that once is for the whole AVD user count step of the subscription, which waits for the network at most 5 times in all. These failures do **not** start the network wait.', [System.StringComparison]::Ordinal) | Should -BeTrue
         $Guide.Contains('When the cap in the table is reached, the next network failure of that call uses the call''s own retries. A Logs query of the AVD user counts shared by the pools of several subscriptions (a direct run) waits only while each of those subscriptions has a wait left, and each wait counts for each of them.', [System.StringComparison]::Ordinal) | Should -BeTrue
         $Readme.Contains('A Logs query shared by the pools of several subscriptions (a direct run) waits only while each of those subscriptions has a wait left.', [System.StringComparison]::Ordinal) | Should -BeTrue
-        # The wait asks Azure Resource Manager, so a Logs query (another host) that fails again right after a wait
-        # that ended with an answer does not wait again; what a run of the collector does is in Tests/AVDUsers.Tests.ps1.
-        $Readme.Contains('The wait asks Azure Resource Manager whether Azure answers: a Logs query that fails for the network again right after a wait that ended with an answer is not waited for again (the wait cannot see the host of the Logs query) and uses its tries.', [System.StringComparison]::Ordinal) | Should -BeTrue
+        # For a Logs query the wait asks its host too. A query that fails again right after a wait that let it be sent
+        # again does not wait again; what a run of the collector does is in Tests/AVDUsers.Tests.ps1, and what the
+        # wait does is in Tests/NetworkWaitOtherHost.Tests.ps1.
+        $Readme.Contains('The wait asks Azure Resource Manager whether Azure answers, and for a Logs query the host of that query too: a host that stays silent for a whole wait while Azure Resource Manager answers does not stop the run and is not waited for again. A Logs query that fails for the network again right after a wait that let it be sent again is not waited for again and uses its tries.', [System.StringComparison]::Ordinal) | Should -BeTrue
         # That holds for the one query: the next Logs query waits again while each of its subscriptions has a wait left, and
         # a time limit alone is no such failure.
         $Readme.Contains('That holds for that one query: the next Logs query waits again while each of its subscriptions has a wait left, and a query that only ran out of its time limit is not read as such a failure.', [System.StringComparison]::Ordinal) | Should -BeTrue
-        $Guide.Contains('When such a query fails for the network again right after a wait that ended with Azure answering, that query does not wait again: it uses its own retries, and the run log says so. The next Logs query waits again while each of its subscriptions has a wait left, and a query that only ran out of its time limit is not read as such a failure.', [System.StringComparison]::Ordinal) | Should -BeTrue
+        $Guide.Contains('When a Logs query of the AVD user counts fails for the network again right after a wait that let it be sent again, that query does not wait again: it uses its own retries, and the run log says so. The next Logs query waits again while each of its subscriptions has a wait left, and a query that only ran out of its time limit is not read as such a failure.', [System.StringComparison]::Ordinal) | Should -BeTrue
         # What the collector counts for each subscription, and the caps, is run in Tests/AVDUsers.Tests.ps1.
     }
 }

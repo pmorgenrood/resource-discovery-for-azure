@@ -153,6 +153,15 @@ After a network failure, the run pauses and checks whether Azure can be reached:
   signed-in cloud (`https://management.azure.com/` for the public cloud), with no
   sign-in, no token and no redirects, and a time limit of 15 seconds. It reads no
   data and changes nothing.
+- Some calls go to another host than Azure Resource Manager: the Logs query of the
+  AVD user counts, a Microsoft Fabric API call, a sign-in token check, and a batch
+  metric request of a region whose batch endpoint answered earlier in the run.
+  After such a call fails, each check asks Azure Resource Manager first and then
+  the root page of that host, and the wait ends when both answer. That request
+  has no token either, follows no redirect and takes the same proxy as the run's
+  calls, and an answer of any HTTP status but `407` (also `401`, `403` or `404`)
+  means the host was reached. Both requests share the check's 15 seconds; the second one always
+  gets at least 1 second, so the last check can end up to 1 second after the budget.
 - A check counts as "Azure answered" only when the answer carries Azure Resource
   Manager's request id header, or Azure Resource Manager's error body. A proxy,
   gateway or sign-in page that answers without them does not count. Nor does a
@@ -177,6 +186,40 @@ characters of its subscription id, in brackets. In a parallel stream the first l
 the call only ran out of this tool's time limit, the first line says so instead,
 for example `[network] a Resource Graph query did not answer within 120 s (this tool's time limit for the call); checking whether Azure answers, pausing this run. No subscription attempt is counted.`
 
+### When only the other host stays silent
+
+When Azure Resource Manager answers and the host of the failed call does not, the
+check says so and the wait goes on:
+
+```text
+[network] health check 1: Azure Resource Manager answered (HTTP 400), but api.loganalytics.io did not: DNS failed
+```
+
+When that host stays silent and Azure Resource Manager answered any check of the
+wait, the network is not marked as down and the run does not stop, also when Azure
+Resource Manager missed the last check. The same call is made once more, and then ends as
+its own retries end it (see [Limits](#limits)). The run (a stream, with parallel
+streams) keeps the host in mind: a later wait for a call to it asks Azure Resource
+Manager only. So a host that stays silent costs a run, or a stream, one whole
+wait, and all such hosts together cost it at most 20 minutes: after that, every
+wait asks Azure Resource Manager only. A host name with no address, such as a wrong
+address in the settings, is given up after three checks in a row that find none
+(at 105 seconds). The log says:
+
+```text
+[network] api.loganalytics.io did not answer for 09:45, while Azure Resource Manager did; repeating the same call once more and going on. This run does not wait for api.loganalytics.io again.
+```
+
+When Azure Resource Manager missed the last check, the line says that in place of
+`while Azure Resource Manager did`. If all of Azure is lost by then, the next call to
+Azure Resource Manager waits as described above, and that wait stops the run.
+
+Each process counts its own 20 minutes: the run itself, and each parallel stream. The
+streams wait at the same time, so silent hosts add at most about 40 minutes to a run
+with parallel streams and at most about 20 minutes to one without. A stream never
+starts a second time in a run, and the metric requests that run side by side wait in
+the process that started them.
+
 ## When Azure answers again
 
 - The run sends the same call again: the same Resource Graph page, the same usage
@@ -190,7 +233,7 @@ for example `[network] a Resource Graph query did not answer within 120 s (this 
 
 ## When the wait gives up
 
-When no health check finds Azure within the 10-minute budget, the run marks the
+When no health check finds Azure Resource Manager within the 10-minute budget, the run marks the
 network as down for the rest of the process and stops safely. The last wait line
 says so, with the time measured since the wait began (here the last check failed
 at once):
@@ -225,7 +268,8 @@ run stops the same way. A direct run names `the same ResourceInventory.ps1 comma
 A sign-in token check can also get no answer within its time limit while the
 wait finds Azure Resource Manager answering, for example when a proxy or
 firewall lets Azure Resource Manager through but not the Microsoft Entra sign-in
-address. The run then starts no sign-in, since a sign-in asks that same address
+address. The wait then goes on for that address too, up to its 10 minutes. When
+it stays silent, the run starts no sign-in, since a sign-in asks that same address
 and has no time limit, and stops with exit 1:
 
 ```text
@@ -496,9 +540,11 @@ pwsh -NoProfile -File ./Run-AllSubscriptions.ps1 -TenantID "12345678-1234-1234-1
 - The health check proves only that Azure Resource Manager answers over HTTPS.
   It says nothing about access. A call that still fails after Azure answers uses
   its own retries.
-- The health check asks Azure Resource Manager only, not the host whose call
-  failed. Three kinds of call go to other hosts. When only that host cannot be
-  reached, the wait ends at its first check, and then:
+- Three kinds of call made while data is collected go to other hosts than Azure
+  Resource Manager. When only that host stays silent for a whole wait (see
+  [When only the other host stays silent](#when-only-the-other-host-stays-silent)),
+  each later wait for it ends at the first check that Azure Resource Manager
+  answers, and then:
   - the Logs query of the AVD user counts (`api.loganalytics.io`) waits once for
     that query, then uses its own retries (next point);
   - a Microsoft Fabric API call (`api.fabric.microsoft.com`) is made again after
@@ -511,10 +557,17 @@ pwsh -NoProfile -File ./Run-AllSubscriptions.ps1 -TenantID "12345678-1234-1234-1
     batch metric request of a region whose batch requests have had no answer in
     this run is the one exception: it is not retried, and the rest of the run
     collects the metrics of that region one resource at a time (see
-    [Time limits on Azure calls](#time-limits-on-azure-calls)).
-- The Logs query of the AVD user counts goes to another host than Azure Resource
-  Manager, a host the health check does not ask. When such a query fails for the
-  network again right after a wait that ended with Azure answering, that query
+    [Time limits on Azure calls](#time-limits-on-azure-calls)). A wait for such a
+    region asks Azure Resource Manager only. Lost requests of several regions
+    share one wait, which asks the endpoint of one of them, and once one batch
+    endpoint stayed silent for a whole wait no other one is waited for.
+- The check asks the root page of the other host, not the failed call. A host that
+  answers there and still loses the call ends the wait.
+- The sign-in of a service principal or managed identity, and a token that a call
+  renews by itself, also ask another host. The wait after such a failure asks
+  Azure Resource Manager only.
+- When a Logs query of the AVD user counts fails for the network again right
+  after a wait that let it be sent again, that query
   does not wait again: it uses its own retries, and the run log says so. The
   next Logs query waits again while each of its subscriptions has a wait left, and a
   query that only ran out of its time limit is not read as such a failure.

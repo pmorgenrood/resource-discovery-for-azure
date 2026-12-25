@@ -2613,7 +2613,10 @@ function Get-AzPsTokenProbe
     try
     {
         $Token = if ($NoNetworkWait) { Invoke-RdaBoundedCommand -CommandName 'Get-AzAccessToken' -Parameters $Parameters -TimeoutSeconds (Get-RdaCallTimeoutSeconds -Kind Graph) -Warnings $Warnings }
-        else { Invoke-RdaBoundedAzCall -CommandName 'Get-AzAccessToken' -Parameters $Parameters -Warnings $Warnings -Activity 'a token check' }
+        else
+        {
+            Invoke-RdaBoundedAzCall -CommandName 'Get-AzAccessToken' -Parameters $Parameters -Warnings $Warnings -Activity 'a token check' -HostUri (Get-RdaSignInUri)
+        }
     }
     catch
     {
@@ -2669,6 +2672,17 @@ function Get-RdaSignInAddress
     $Uri = $null
     if (-not [string]::IsNullOrWhiteSpace($Authority) -and [System.Uri]::TryCreate($Authority, [System.UriKind]::Absolute, [ref]$Uri)) { return $Uri.Host }
     return 'login.microsoftonline.com in the public cloud'
+}
+
+# The root address of that host, for the network wait of a token check (-HostUri of
+# Invoke-RdaBoundedAzCall): a token is asked of the sign-in address, not of Azure
+# Resource Manager. Empty when the context names no host: Get-RdaSignInAddress then
+# gives a sentence.
+function Get-RdaSignInUri
+{
+    $SignInHost = Get-RdaSignInAddress
+    if ([System.Uri]::CheckHostName($SignInHost) -eq [System.UriHostNameType]::Unknown) { return '' }
+    return ('https://{0}/' -f $SignInHost)
 }
 
 # The stop line for a silent token check that got no answer (Get-AzPsTokenProbe
@@ -4367,8 +4381,8 @@ function Global:Invoke-RdaBoundedCommand
 # names the call) and makes the same call again, at most 5 times for one call; a
 # call that only ran out of its time limit is repeated once. There is no cap for
 # a whole run. The check that Azure answers asks the Azure Resource Manager root
-# of the signed-in cloud, not the host the failed call asked, so a call to another
-# host can wait and fail while the root answers.
+# of the signed-in cloud, and with -HostUri the host of that address too. A call to
+# another host that passes no -HostUri can wait and fail while the root answers.
 # Returns what the cmdlet returns and throws what it throws (as with
 # -ErrorAction Stop). A caller keeps every call in the body of a try that has a
 # catch of every error, in the same script block as the call. With no try
@@ -4425,7 +4439,10 @@ function Global:Invoke-RdaBoundedAzCall
         [switch]$ChangesProcessContext,
         [System.Collections.Generic.List[object]]$Warnings,
         [System.Collections.Generic.List[object]]$Errors,
-        [double]$TimeoutSeconds = (Get-RdaCallTimeoutSeconds -Kind Graph)
+        [double]$TimeoutSeconds = (Get-RdaCallTimeoutSeconds -Kind Graph),
+        # An address on the host the call asks, when that is not Azure Resource Manager
+        # (Wait-RdaNetworkRecovery -HostUri).
+        [string]$HostUri
     )
     $NetworkWaits = 0
     $TimeoutWaits = 0
@@ -4449,7 +4466,7 @@ function Global:Invoke-RdaBoundedAzCall
         if ($null -eq $Failure -and $null -eq $Listed) { return $Output }
         $Cause = if ($null -ne $Listed) { $Listed } else { $Failure }
         $OwnTimeout = Test-RdaBoundedTimeout -Exception $Cause
-        if ($NetworkWaits -lt 5 -and -not ($OwnTimeout -and $TimeoutWaits -ge 1) -and (Test-RdaNetworkFailure -Exception $Cause) -and (Wait-RdaNetworkRecovery -Activity $Activity -Exception $Cause))
+        if ($NetworkWaits -lt 5 -and -not ($OwnTimeout -and $TimeoutWaits -ge 1) -and (Test-RdaNetworkFailure -Exception $Cause) -and (Wait-RdaNetworkRecovery -Activity $Activity -Exception $Cause -HostUri $HostUri))
         {
             $NetworkWaits++
             if ($OwnTimeout) { $TimeoutWaits++ }
@@ -4754,6 +4771,11 @@ function Global:Get-RdaCommandLineKind
 function Global:Reset-RdaNetworkState
 {
     $Global:RdaNetworkDown = $false
+    # The hosts that stayed silent for a whole wait while Azure Resource Manager
+    # answered (Wait-RdaNetworkRecovery -HostUri).
+    $Global:RdaSilentHosts = @{}
+    # The seconds this process has waited for such hosts, all of them together.
+    $Global:RdaOtherHostWaitSeconds = 0.0
     $Global:RdaVmSizeSkuCache = @{}
     $Global:RdaStreamProcess = $false
     # A direct ResourceInventory.ps1 run sets it again after this reset.
@@ -4950,12 +4972,17 @@ function Global:Test-RdaNetworkFailure
 # .NET only (no OS tool).
 # Returns Ok, Status and, on failure, which step failed (the rule for Ok is in
 # the body). With no -Uri it asks the Resource Manager of the signed-in cloud,
-# and management.azure.com when there is none.
+# and management.azure.com when there is none. With -AnyAnswer, for a host that is
+# not Azure Resource Manager, an answer of any HTTP status but 407 is Ok: with
+# certificate checks on it comes from that host, so the host is reached. A 407 is a
+# proxy's. A failed check says in NameNotFound whether the name lookup answered that
+# the host has no address (a lookup that got no answer is not that).
 function Global:Test-RdaAzureEndpoint
 {
     param(
         [string]$Uri,
         [ValidateRange(0.001, 86400)][double]$TimeoutSeconds = (Get-RdaCallTimeoutSeconds -Kind Probe),
+        [switch]$AnyAnswer,
         # For tests only: talk to a local listener even where HTTP_PROXY is set. A run
         # never passes it.
         [switch]$NoProxy
@@ -4979,6 +5006,12 @@ function Global:Test-RdaAzureEndpoint
     {
         $Response = $Client.GetAsync($Uri).GetAwaiter().GetResult()
         $Status = [int]$Response.StatusCode
+        if ($AnyAnswer)
+        {
+            $Response.Dispose()
+            if ($Status -eq 407) { return [pscustomobject]@{ Ok = $false; Status = $Status; Failure = 'HTTP 407 (from a proxy, not from the host)' } }
+            return [pscustomobject]@{ Ok = $true; Status = $Status; Failure = $null }
+        }
         $FromArm = $Response.Headers.Contains('x-ms-request-id') -or $Response.Headers.Contains('x-ms-routing-request-id')
         # Without those headers (a cloud or proxy that does not send or keep them),
         # the body is read: Azure Resource Manager answers a failed request with its
@@ -5009,7 +5042,9 @@ function Global:Test-RdaAzureEndpoint
     catch
     {
         $Step = 'HTTPS failed'
-        foreach ($Ex in (Get-RdaExceptionChain -Exception $_.Exception))
+        $Chain = Get-RdaExceptionChain -Exception $_.Exception
+        $NoAddress = @($Chain | Where-Object { $_ -is [System.Net.Sockets.SocketException] -and [string]$_.SocketErrorCode -in 'HostNotFound', 'NoData' }).Count -gt 0
+        foreach ($Ex in $Chain)
         {
             if ($Ex -is [System.Threading.Tasks.TaskCanceledException] -or $Ex -is [System.TimeoutException]) { $Step = ('no answer within {0} s' -f $TimeoutSeconds.ToString([cultureinfo]::InvariantCulture)); break }
             if ($null -ne $Ex.PSObject.Properties['HttpRequestError'])
@@ -5021,7 +5056,7 @@ function Global:Test-RdaAzureEndpoint
             }
             if ($Ex -is [System.Net.Sockets.SocketException] -and [string]$Ex.SocketErrorCode -in 'HostNotFound', 'TryAgain', 'NoData') { $Step = 'DNS failed'; break }
         }
-        return [pscustomobject]@{ Ok = $false; Status = $null; Failure = $Step }
+        return [pscustomobject]@{ Ok = $false; Status = $null; Failure = $Step; NameNotFound = $NoAddress }
     }
     finally
     {
@@ -5065,6 +5100,22 @@ function Global:Get-RdaElapsedSeconds
 # takes longer than 615 s, by up to that lookup. A stop request (Ctrl+C) ends the
 # wait with no further check: at once during a pause, and when the running check
 # returns during a check.
+# With -HostUri a check asks two hosts: Azure Resource Manager and, once that
+# answers, the host of that address, which the failed call asked. Both must answer
+# before the call is made again. When a check of the wait found Azure Resource
+# Manager and none found that host, the network is not down, also when Azure Resource
+# Manager missed the last check: the host is kept in
+# $Global:RdaSilentHosts, the wait returns true and the call is made again, so it ends
+# as it does when its host fails and Azure answers. A later wait for a call to a host
+# on that list asks Azure Resource Manager only. So a host that stays silent costs a
+# process one whole wait, and never stops the run as a lost network does. Two bounds
+# end such a wait earlier, in the same way:
+# - All waits of a process in which such a host was silent share 1,200 s (20 minutes).
+#   A wait asks the host no later than what is left of that, and once less is left than
+#   the time of the first check, every wait asks Azure Resource Manager only.
+# - A host name with no address (a wrong address in the settings) is given up after
+#   three checks in a row that find none while Azure Resource Manager answers: at
+#   105 s. A name that is back within that time costs nothing more.
 # shortcut: each stream waits and checks on its own, so one outage logs once per
 # stream; upgrade to a shared pause file in the inventory folder if one report
 # per run is needed.
@@ -5077,12 +5128,45 @@ function Global:Wait-RdaNetworkRecovery
         # The failure that started the wait. When it is this tool's own time limit
         # (Test-RdaBoundedTimeout), the first line says so: a call that did not answer
         # in time does not prove Azure could not be reached.
-        [object]$Exception
+        [object]$Exception,
+        # An address on the host the failed call asked, when that is not Azure Resource
+        # Manager. Only its root page is asked for, with no token.
+        [string]$HostUri
     )
     if (Test-RdaNetworkDown) { return $false }
     # A schedule with no wait, or a wait under 1 s, would let the loop run without end.
     $ScheduleSeconds = @($ScheduleSeconds | Where-Object { $_ -ge 1 })
     if ($ScheduleSeconds.Count -eq 0) { $ScheduleSeconds = @(15, 30, 60, 120) }
+    $OtherUri = $null
+    $OtherRoot = $null
+    $OtherLeft = 1200 - [double](Get-Variable -Name 'RdaOtherHostWaitSeconds' -Scope Global -ValueOnly -ErrorAction SilentlyContinue)
+    if ($OtherLeft -ge $ScheduleSeconds[0] -and -not [string]::IsNullOrWhiteSpace($HostUri) -and [System.Uri]::TryCreate($HostUri, [System.UriKind]::Absolute, [ref]$OtherUri) -and $OtherUri.Scheme -in 'https', 'http')
+    {
+        $SilentHosts = Get-Variable -Name 'RdaSilentHosts' -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+        if ($null -eq $SilentHosts -or -not $SilentHosts.ContainsKey($OtherUri.Authority)) { $OtherRoot = $OtherUri.GetLeftPart([System.UriPartial]::Authority) + '/' }
+    }
+    # One check of at most $Seconds: Azure Resource Manager and then, with what is left of
+    # the time (1 s at least), the other host. HostOnly marks an answer from Azure
+    # Resource Manager alone.
+    $AskHosts = {
+        param([double]$Seconds)
+        $AskedAt = Get-RdaElapsedSeconds -Clock $Clock
+        $Arm = Test-RdaAzureEndpoint -TimeoutSeconds $Seconds
+        if (-not $Arm.Ok -or $null -eq $OtherRoot) { return $Arm }
+        $Other = Test-RdaAzureEndpoint -Uri $OtherRoot -AnyAnswer -TimeoutSeconds ([math]::Max($Seconds - ((Get-RdaElapsedSeconds -Clock $Clock) - $AskedAt), 1))
+        if ($Other.Ok) { return $Arm }
+        $NoAddress = $null -ne $Other.PSObject.Properties['NameNotFound'] -and [bool]$Other.NameNotFound
+        [pscustomobject]@{ Ok = $false; Status = $Arm.Status; Failure = ('Azure Resource Manager answered (HTTP {0}), but {1} did not: {2}' -f $Arm.Status, $OtherUri.Host, $Other.Failure); HostOnly = $true; NoAddress = $NoAddress }
+    }
+    # Adds the time of a wait in which the other host was silent to the process's sum: at
+    # most the longest a wait takes by itself, so not the time a machine slept.
+    $HostHeld = $false
+    $AddHostWait = {
+        if (-not $HostHeld) { return }
+        $Before = [double](Get-Variable -Name 'RdaOtherHostWaitSeconds' -Scope Global -ValueOnly -ErrorAction SilentlyContinue)
+        $Global:RdaOtherHostWaitSeconds = $Before + [math]::Min((Get-RdaElapsedSeconds -Clock $Clock), $BudgetSeconds + [double](Get-RdaCallTimeoutSeconds -Kind Probe))
+    }
+    $NoAddressChecks = 0
     $Planned = 0
     $Clock = [System.Diagnostics.Stopwatch]::StartNew()
     # In a parallel run only this stream pauses and the others go on; a
@@ -5133,14 +5217,20 @@ function Global:Wait-RdaNetworkRecovery
         $Left = $BudgetSeconds - [math]::Max((Get-RdaElapsedSeconds -Clock $Clock), $Planned)
         # Under 0.001 s is no time for a check: the check takes no smaller limit.
         if ($Left -lt 0.001) { break }
-        $Probe = Test-RdaAzureEndpoint -TimeoutSeconds ([math]::Min([double](Get-RdaCallTimeoutSeconds -Kind Probe), [double]$Left))
+        $Probe = & $AskHosts ([math]::Min([double](Get-RdaCallTimeoutSeconds -Kind Probe), [double]$Left))
         $Asked = $true
         if ($Probe.Ok)
         {
+            & $AddHostWait
             Write-Log -Message ('[network] Azure answered again (HTTP {0}) after {1}; repeating the same call' -f $Probe.Status, (& $Taken)) -Severity 'Info'
             return $true
         }
         Write-Log -Message ('[network] health check {0}: {1}' -f $Check, $Probe.Failure) -Severity 'Warning'
+        if ($null -eq $Probe.PSObject.Properties['HostOnly']) { $NoAddressChecks = 0; continue }
+        $HostHeld = $true
+        $NoAddressChecks = if ($Probe.NoAddress) { $NoAddressChecks + 1 } else { 0 }
+        # The wait is over for this host: no such name, or its next check is past the time left.
+        if ($NoAddressChecks -ge 3 -or $At + $ScheduleSeconds[[math]::Min($Check + 1, $ScheduleSeconds.Count) - 1] -gt $OtherLeft) { break }
     }
     if (-not $Asked)
     {
@@ -5160,18 +5250,31 @@ function Global:Wait-RdaNetworkRecovery
         for ($Try = 1; $true; $Try++)
         {
             $Began = Get-RdaElapsedSeconds -Clock $Clock
-            $Probe = Test-RdaAzureEndpoint -TimeoutSeconds ([math]::Floor(($Limit - $Used) * 10) / 10)
+            $Probe = & $AskHosts ([math]::Floor(($Limit - $Used) * 10) / 10)
             if ($Probe.Ok)
             {
+                & $AddHostWait
                 Write-Log -Message ('[network] Azure answered again (HTTP {0}) after {1}; repeating the same call' -f $Probe.Status, (& $Taken)) -Severity 'Info'
                 return $true
             }
             Write-Log -Message ('[network] health check {0}, try {1}: {2}' -f $Check, $Try, $Probe.Failure) -Severity 'Warning'
+            if ($null -ne $Probe.PSObject.Properties['HostOnly']) { $HostHeld = $true }
             $Used += (Get-RdaElapsedSeconds -Clock $Clock) - $Began
             if ($Limit - $Used - 3 -lt 1) { break }
             Start-Sleep -Seconds 3
             $Used += 3
         }
+    }
+    if ($HostHeld)
+    {
+        # Azure Resource Manager answered in this wait, so a failure of the other host alone
+        # does not stop the run. When Azure is lost too, the next call to it waits and says so.
+        if ($null -eq (Get-Variable -Name 'RdaSilentHosts' -Scope Global -ValueOnly -ErrorAction SilentlyContinue)) { $Global:RdaSilentHosts = @{} }
+        $Global:RdaSilentHosts[$OtherUri.Authority] = $true
+        & $AddHostWait
+        $Azure = if ($null -ne $Probe.PSObject.Properties['HostOnly']) { ', while Azure Resource Manager did' } else { '. Azure Resource Manager answered during this wait, but not its last check' }
+        Write-Log -Message ('[network] {0} did not answer for {1}{2}; repeating the same call once more and going on. {3} does not wait for {0} again.' -f $OtherUri.Host, (& $Taken), $Azure, ($Paused.Substring(0, 1).ToUpperInvariant() + $Paused.Substring(1))) -Severity 'Warning'
+        return $true
     }
     $Global:RdaNetworkDown = $true
     # A wrapper or stream run names no switch: the command to go on depends on

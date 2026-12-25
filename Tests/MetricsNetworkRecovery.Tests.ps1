@@ -17,7 +17,10 @@
 #   - one wait for the network runs on the main thread, and the same request
 #     is sent again and answered, so every record is complete;
 #   - when the wait gives up, no further request is sent, the metrics are
-#     recorded as failed and the subscription is marked incomplete.
+#     recorded as failed and the subscription is marked incomplete;
+#   - the wait for lost batch requests is given the batch endpoint of a region
+#     that answered earlier in the run, and none for a region that never did or
+#     once a batch endpoint stayed silent for a whole wait.
 #
 # The requests run inside ForEach-Object -Parallel and Start-ThreadJob
 # runspaces, which Pester mocks do not reach: Get-AzMetric is a stand-in module
@@ -229,6 +232,35 @@ Describe 'A metric request the network did not carry' {
         $Run.Records | Should -HaveCount 4
         @($Run.Records | Where-Object { $_.MetricError }) | Should -HaveCount 0
         $Run.FailedSubs | Should -HaveCount 0
+    }
+
+    It 'gives the wait the batch endpoint of a region that answered earlier in the run, and no other: <Case>' -ForEach @(
+        @{ Case = 'the region answered earlier'; Answered = 'westeurope'; Silent = $false; Given = $true }
+        @{ Case = 'the region never answered'; Answered = ''; Silent = $false; Given = $false }
+        @{ Case = 'another region answered earlier'; Answered = 'eastus'; Silent = $false; Given = $false }
+        @{ Case = 'the region answered earlier, and its endpoint then stayed silent for a whole wait'; Answered = 'westeurope'; Silent = $true; Given = $false }
+    ) {
+        $Global:RdaMetricsBatchOffRegions = [pscustomobject]@{
+            Run      = (Get-Variable -Name 'RdaAbandonedBaseline' -Scope Global -ValueOnly -ErrorAction SilentlyContinue)
+            Regions  = [System.Collections.Concurrent.ConcurrentDictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            Answered = [System.Collections.Concurrent.ConcurrentDictionary[string, int]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        }
+        if ($Answered) { $null = $Global:RdaMetricsBatchOffRegions.Answered.TryAdd($Answered, 1) }
+        $Global:RdaSilentHosts = @{}
+        if ($Silent) { $Global:RdaSilentHosts[('127.0.0.1:{0}' -f [string]($Global:RdaTestListenerPort))] = $true }
+        Mock Wait-RdaNetworkRecovery { Remove-Item -LiteralPath $env:RDA_TEST_NET_DOWN -ErrorAction SilentlyContinue; Start-RdaTestListener; $true }
+        try
+        {
+            $Run = Invoke-MetricsRun -RunName ('batch-host-' + [guid]::NewGuid().ToString('N')) -Batch
+        }
+        finally
+        {
+            Remove-Variable -Name RdaMetricsBatchOffRegions, RdaSilentHosts -Scope Global -ErrorAction SilentlyContinue
+        }
+        $Want = if ($Given) { $script:Endpoint -f 'westeurope' } else { '' }
+        Should -Invoke Wait-RdaNetworkRecovery -Times 1 -Exactly
+        Should -Invoke Wait-RdaNetworkRecovery -Times 1 -Exactly -ParameterFilter { [string]$HostUri -ceq $Want }
+        @($Run.Records | Where-Object { $_.MetricError }) | Should -HaveCount 0
     }
 
     It 'sends nothing more once the wait gives up, and marks the metrics incomplete (<Path>)' -ForEach @(

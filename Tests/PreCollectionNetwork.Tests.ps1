@@ -286,7 +286,10 @@ Describe 'A Fabric call that fails for network loss' {
         $Row = @(& (Join-Path (Split-Path $PSScriptRoot -Parent) 'Services/Analytics/FabricCapacities.ps1') -Sub @([pscustomobject]@{ id = $script:SubId; Name = 's' }) -Resources @($script:Capacity) -Task 'Processing' -ResourceIdDictionary $null)[0]
         $Row.AirflowStatus | Should -Be 'NoAirflowJobs'
         @($Global:RdaTestFabricCalls | Where-Object { $_ -cmatch '/v1/capacities$' }) | Should -HaveCount 2
-        Should -Invoke Test-RdaAzureEndpoint -Times 1 -Exactly
+        # One check: it asks Azure Resource Manager and then the Fabric host.
+        Should -Invoke Test-RdaAzureEndpoint -Times 2 -Exactly
+        Should -Invoke Test-RdaAzureEndpoint -Times 1 -Exactly -ParameterFilter { -not $AnyAnswer }
+        Should -Invoke Test-RdaAzureEndpoint -Times 1 -Exactly -ParameterFilter { $AnyAnswer -and [string]$Uri -ceq 'https://api.fabric.microsoft.com/' }
         $Global:RdaNetworkDown | Should -BeFalse
     }
 

@@ -20,8 +20,9 @@ param($Sub, $Resources, $Task, $ResourceIdDictionary)
 # seconds. No part of a partial answer is used. In a run (Functions/Common.Functions.ps1 loaded) each call has the
 # time limit of a Resource Graph page, and a failure of the network waits for Azure and makes the same call again
 # without using one of those tries (at most 5 waits for each subscription); once that wait gives up, no further
-# call is made. The wait asks Azure Resource Manager: a Logs query that fails for the network again right after
-# a wait that ended with an answer is not waited for again, and uses its tries. That holds for that one query (the
+# call is made. For a Logs query the wait asks the host of the query too, at most one whole wait in a run while
+# that host stays silent. A Logs query that fails for the network again right after a wait that ended with the
+# call sent again is not waited for again, and uses its tries. That holds for that one query (the
 # next Logs query waits again while each of its subscriptions has a wait left), and a query that only ran out of
 # its time limit is not read as such a failure.
 # A pool still not read after that is named in $CollectorIncomplete, a list ResourceInventory.ps1 gives each
@@ -117,8 +118,8 @@ if ($Task -eq 'Processing')
             if ((Get-Command -Name 'Test-RdaNetworkDown' -ErrorAction SilentlyContinue) -and (Test-RdaNetworkDown)) { return [pscustomobject]@{ Status = 'QueryFailed'; Body = $null; Transient = $true } }
             # $true while the call being made is the one sent again right after a network wait.
             $JustWaited = $false
-            # $true once this call, a Logs query, failed for the network again right after a wait that ended with
-            # Azure answering (see the wait below). It holds for this call only: the next call starts without it.
+            # $true once this call, a Logs query, failed for the network again right after a wait that let it be
+            # sent again (see the wait below). It holds for this call only: the next call starts without it.
             $LogsHostUnseen = $false
             for ($Attempt = 1; ; $Attempt++)
             {
@@ -195,21 +196,21 @@ if ($Task -eq 'Processing')
                     if ($NetworkFailed)
                     {
                         $OwnTimeout = [bool](Get-Command -Name 'Test-RdaBoundedTimeout' -ErrorAction SilentlyContinue) -and (Test-RdaBoundedTimeout -Exception $_.Exception)
-                        # The wait's health check asks Azure Resource Manager, not the host of the Logs query (the
-                        # one call sent to a Uri). A Logs query that fails for the network again right after a wait
-                        # that ended with Azure answering does not wait for the network again, and the failure is
-                        # one of its tries. A query that only ran out of its own time limit is not read as such a
-                        # failure.
+                        # A Logs query is the one call sent to a Uri; its wait asks that host too (-HostUri). A
+                        # Logs query that fails for the network again right after a wait does not wait for the
+                        # network again, and the failure is one of its tries: its host answered the wait's check,
+                        # or stayed silent for the whole wait. A query that only ran out of its own time limit is
+                        # not read as such a failure.
                         # The next Logs query waits for the network again while each of its subscriptions has a wait left.
                         $LogsQuery = $Request.ContainsKey('Uri')
                         if ($LogsQuery -and $JustWaited -and -not $OwnTimeout -and -not $LogsHostUnseen)
                         {
                             $LogsHostUnseen = $true
-                            if (Get-Command -Name Write-Log -ErrorAction SilentlyContinue) { Write-Log -Message '[network] an AVD user count Logs query got no answer again right after Azure Resource Manager answered the health check. The health check does not ask the host of the Logs query, so this query does not wait for the network again; it uses its retries.' -Severity 'Warning' }
+                            if (Get-Command -Name Write-Log -ErrorAction SilentlyContinue) { Write-Log -Message '[network] an AVD user count Logs query got no answer again right after the network wait, so this query does not wait for the network again; it uses its retries.' -Severity 'Warning' }
                         }
                         $Counts = @(Get-AvdUsersWaitCount $Subscription)
                         $WaitsUsed = @($Counts | Where-Object { $_.NetworkWaits -ge 5 -or ($OwnTimeout -and $_.TimeoutWaits -ge 1) }).Count -gt 0
-                        if (-not $LogsHostUnseen -and -not $WaitsUsed -and (Wait-RdaNetworkRecovery -Activity 'an AVD user count call' -Exception $_.Exception))
+                        if (-not $LogsHostUnseen -and -not $WaitsUsed -and (Wait-RdaNetworkRecovery -Activity 'an AVD user count call' -Exception $_.Exception -HostUri $(if ($LogsQuery) { [string]$Request.Uri } else { '' })))
                         {
                             foreach ($Count in $Counts)
                             {

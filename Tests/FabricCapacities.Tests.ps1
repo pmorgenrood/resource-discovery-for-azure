@@ -381,6 +381,30 @@ Describe 'FabricCapacities collector' {
         Should -Invoke Start-Sleep -Times 1 -Exactly -ParameterFilter { $Seconds -ge $Low -and $Seconds -le 20 }
     }
 
+    It 'gives the network wait the address of a lost Fabric call, and none for a call to Azure Resource Manager' {
+        $global:FabricCapacitiesTest.Lost = [System.Collections.Generic.List[string]]::new()
+        $global:FabricCapacitiesTest.WaitHosts = [System.Collections.Generic.List[string]]::new()
+        Mock Wait-RdaNetworkRecovery { $global:FabricCapacitiesTest.WaitHosts.Add([string]$HostUri); $true }
+        # The first call to the capacity list and to the activity log finds no host.
+        Mock Invoke-AzRestMethod {
+            $Target = if ($Uri) { [string]$Uri } else { [string]$Path }
+            $State = $global:FabricCapacitiesTest
+            foreach ($Once in '/v1/capacities$', 'eventtypes/management/values')
+            {
+                if ($Target -match $Once -and -not $State.Lost.Contains($Once))
+                {
+                    $State.Lost.Add($Once)
+                    throw [System.Net.Http.HttpRequestException]::new('No such host is known.', [System.Net.Sockets.SocketException]::new([int][System.Net.Sockets.SocketError]::HostNotFound))
+                }
+            }
+            foreach ($Key in $State.Routes.Keys) { if ($Target -match $Key) { return $State.Routes[$Key] } }
+            return Get-TestResponse 404
+        }
+        $Row = @(Invoke-Collector @(Get-TestCapacityRow))[0]
+        $Row.AirflowStatus | Should -Be 'Collected'
+        @($global:FabricCapacitiesTest.WaitHosts | Sort-Object) | Should -Be @('', 'https://api.fabric.microsoft.com/v1/capacities')
+    }
+
     It 'gives ApiUnavailable when the beta compute call is gone for every job' {
         $Routes = Get-TestDefaultRoute
         foreach ($Job in @($script:JobA, $script:JobB, $script:JobC)) { $Routes["apacheAirflowJobs/$Job/environment/compute\?beta=true$"] = Get-TestResponse 404 }
