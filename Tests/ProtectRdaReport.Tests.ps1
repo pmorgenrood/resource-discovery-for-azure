@@ -1040,6 +1040,42 @@ Describe 'ConvertFrom-RdaRunSummaryText detail lists' {
         # The splat with its own -InvocationParameters (PowerShell 7.0 refuses a parameter both splatted and named).
         function script:Get-RsArgs($Invocation) { $A = @{} + $script:RsArgs; $A['InvocationParameters'] = $Invocation; $A }
         $script:Guid = '12345678-1234-1234-1234-123456789012'
+        # The three times of a run summary as an earlier version wrote them: in the culture of the computer.
+        function script:Get-EarlierTimes([string[]]$Lines, [cultureinfo]$Culture)
+        {
+            foreach ($Line in $Lines)
+            {
+                $Found = [regex]::Match($Line, '^(Generated \(UTC\) : |Run started     : |Run finished    : )(\d{4}-\d{2}-\d{2})([T ])(\d{2}:\d{2}:\d{2})(Z?)$')
+                if (-not $Found.Success) { $Line; continue }
+                $At = [datetime]::ParseExact(($Found.Groups[2].Value + ' ' + $Found.Groups[4].Value), 'yyyy-MM-dd HH:mm:ss', [cultureinfo]::InvariantCulture)
+                $Found.Groups[1].Value + $At.ToString(('yyyy-MM-dd{0}HH:mm:ss{1}' -f $Found.Groups[3].Value, $Found.Groups[5].Value), $Culture)
+            }
+        }
+    }
+
+    It 'gives the times of a run summary back as they were, on a computer set to <Reader>' -ForEach @(
+        @{ Reader = 'en-US' }, @{ Reader = 'fi-FI' }, @{ Reader = 'th-TH' }, @{ Reader = 'ar-SA' }, @{ Reader = 'fa-IR' }
+    ) {
+        $Written = script:Get-RoundTrip @(Get-RunSummaryLogContent @script:RsArgs)
+        @($Written | Where-Object { $_ -like 'Run started*' }) | Should -Be 'Run started     : 2026-11-13 08:00:00'
+        $Saved = [cultureinfo]::CurrentCulture
+        foreach ($Writer in '', 'fi-FI', 'th-TH', 'ar-SA', 'fa-IR')
+        {
+            $Lines = @(script:Get-EarlierTimes $Written ([cultureinfo]::GetCultureInfo($Writer)))
+            try
+            {
+                [cultureinfo]::CurrentCulture = $Reader
+                $Back = (ConvertFrom-RdaRunSummaryText -Lines $Lines).Arguments
+                $Again = @(Get-RunSummaryLogContent @Back)
+            }
+            finally { [cultureinfo]::CurrentCulture = $Saved }
+            $Back.StartTime | Should -Be $script:RsArgs.StartTime -Because "the log was written on a computer set to '$Writer'"
+            $Back.EndTime | Should -Be $script:RsArgs.EndTime -Because "the log was written on a computer set to '$Writer'"
+            @($Again | Where-Object { $_ -like 'Run started*' }) | Should -Be 'Run started     : 2026-11-13 08:00:00'
+        }
+        # A computer with a wrong clock: no calendar gives a year of this century, and the log is still read.
+        $Wrong = @($Written -replace '^(Run (?:started |finished)    : )2026', '${1}1999')
+        { ConvertFrom-RdaRunSummaryText -Lines $Wrong } | Should -Not -Throw
     }
 
     It 'reads messages and reasons that run over lines, and still counts each list' {
@@ -1174,17 +1210,17 @@ Describe 'ConvertFrom-RdaRunSummaryText detail lists' {
         $Swapped = @($Timed); $Swapped[$Started], $Swapped[$Started + 1] = $Swapped[$Started + 1], $Swapped[$Started]
         { ConvertFrom-RdaRunSummaryText -Lines $Swapped } | Should -Throw '*head of the run summary*'
         { ConvertFrom-RdaRunSummaryText -Lines @($Timed | ForEach-Object { if ($_ -like 'Parameters:') { '' }; $_ }) } | Should -Throw '*head of the run summary*'
-        # A host whose culture writes the time with '.' (fi-FI, da-DK), and a 7.4 run's -ProgressAction.
+        # A log of an earlier version from a host whose culture writes the time with '.' (fi-FI, da-DK), and a 7.4 run's -ProgressAction.
         $Saved = [cultureinfo]::CurrentCulture
         $Sp = script:Get-RsArgs ([ordered]@{ ProgressAction = 'SilentlyContinue' })
-        try { [cultureinfo]::CurrentCulture = 'fi-FI'; $Finnish = script:Get-RoundTrip @(Get-RunSummaryLogContent @Sp) }
-        finally { [cultureinfo]::CurrentCulture = $Saved }
+        $Finnish = @(script:Get-EarlierTimes (script:Get-RoundTrip @(Get-RunSummaryLogContent @Sp)) ([cultureinfo]'fi-FI'))
         @($Finnish | Where-Object { $_ -like 'Run started*' })[0] | Should -Match '\d{2}\.\d{2}\.\d{2}$'
         (ConvertFrom-RdaRunSummaryText -Lines $Finnish).Arguments.StartTime | Should -Be ([datetime]'2026-11-13 08:00:00')
         # A host whose calendar is not Gregorian (fa-IR), over a month end of that calendar.
         $Persian = @{} + $script:RsArgs; $Persian.HostRamGB = 15.6; $Persian.StartTime = [datetime]'2026-09-22 20:00:00'; $Persian.EndTime = [datetime]'2026-09-23 04:30:00'
         try { [cultureinfo]::CurrentCulture = 'fa-IR'; $FaLines = script:Get-RoundTrip @(Get-RunSummaryLogContent @Persian) }
         finally { [cultureinfo]::CurrentCulture = $Saved }
+        $FaLines = @(script:Get-EarlierTimes $FaLines ([cultureinfo]'fa-IR'))
         # The date as this runtime's fa-IR writes it (.NET 5+: the Persian calendar, 1405-06-31; .NET Core 3.1: Gregorian).
         $FaDate = $Persian.StartTime.ToString('yyyy-MM-dd', [cultureinfo]'fa-IR')
         @($FaLines | Where-Object { $_ -like 'Run started*' })[0] | Should -Match ('^Run started     : ' + [regex]::Escape($FaDate))
@@ -1194,7 +1230,7 @@ Describe 'ConvertFrom-RdaRunSummaryText detail lists' {
         # fa-IR writes the RAM figure with its own decimal mark (U+066B).
         @($FaLines | Where-Object { $_ -like '  Host RAM*' })[0] | Should -Match ('15[{0}/]6$' -f [char]0x066B) -Because 'ICU writes U+066B, Windows NLS writes /'
         $FaBack.HostRamGB | Should -Be 15.6
-        # Inside one Persian month its dates are Gregorian dates too: a mask on the fa-IR host reads them as written.
+        # A Gregorian date on a Persian host is a date of the Persian calendar too: it is read as written.
         $InMonth = @{} + $script:RsArgs; $InMonth.StartTime = [datetime]'2026-09-06 08:00:00'; $InMonth.EndTime = [datetime]'2026-09-06 09:00:00'
         try
         {

@@ -36,7 +36,7 @@ if ($Task -eq 'Processing')
             # A missing value, or one that does not convert to a date, is 'Unknown'
             # rather than an exception that fails the whole collector.
             # A valid value is written in UTC on every host; one with no zone is taken as UTC.
-            $Timecreated = try { if ($null -ne $Timecreated) { [datetime]::Parse($Timecreated, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal').ToString("yyyy-MM-dd HH:mm") } else { 'Unknown' } } catch { 'Unknown' }
+            $Timecreated = try { if ($null -ne $Timecreated) { [datetime]::Parse($Timecreated, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal').ToString("yyyy-MM-dd HH:mm", [cultureinfo]::InvariantCulture) } else { 'Unknown' } } catch { 'Unknown' }
 
             if ($null -ne $Rbs)
             {
@@ -54,7 +54,7 @@ if ($Task -eq 'Processing')
                         'AutomationAccountCreatedTime'  = $Timecreated;
                         'Location'                      = $0.LOCATION;
                         'RunbookName'                   = if ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0) { Protect-FreeTextValue $1.Name } else { $1.Name };
-                        'LastModifiedTime'              = try { if ($null -ne $Data.lastModifiedTime) { ([datetime]::Parse($Data.lastModifiedTime, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal')).ToString("yyyy-MM-dd HH:mm") } else { 'Unknown' } } catch { 'Unknown' } ;
+                        'LastModifiedTime'              = try { if ($null -ne $Data.lastModifiedTime) { ([datetime]::Parse($Data.lastModifiedTime, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal')).ToString("yyyy-MM-dd HH:mm", [cultureinfo]::InvariantCulture) } else { 'Unknown' } } catch { 'Unknown' } ;
                         'RunbookState'                  = $Data.state;
                         'RunbookType'                   = $Data.runbookType;
                         'RunbookDescription'            = if ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0) { Protect-FreeTextValue $Data.description } else { $Data.description };

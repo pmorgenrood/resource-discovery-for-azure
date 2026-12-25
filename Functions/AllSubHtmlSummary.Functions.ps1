@@ -702,7 +702,7 @@ function New-RdaAllSubHtmlSummary
     $EmptyCount = @($SubReports | Where-Object { $_.Total -eq 0 }).Count
 
     # --- Render --------------------------------------------------------------
-    $Generated = Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'
+    $Generated = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss zzz', [cultureinfo]::InvariantCulture)
     $TenantSafe = if ($IsObfuscated -or [string]::IsNullOrWhiteSpace([string]$TenantId)) { '' } else { ConvertTo-HtmlSafe ([string]$TenantId) }
     $VersionSafe = if ([string]::IsNullOrWhiteSpace([string]$Version)) { '' } else { ConvertTo-HtmlSafe ([string]$Version) }
     $PlatSafe = if ([string]::IsNullOrWhiteSpace([string]$PlatOS)) { '' } else { ConvertTo-HtmlSafe ([string]$PlatOS) }

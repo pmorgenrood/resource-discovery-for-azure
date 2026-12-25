@@ -523,7 +523,7 @@ foreach ($svc in $ServiceSummary)
     [void]$ServiceSectionsHtml.Append((New-ServiceTable -ServiceName $svc.Service -Records $Records -ObfuscationStatus $ObfuscationStatus))
 }
 
-$Generated = Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'
+$Generated = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss zzz', [cultureinfo]::InvariantCulture)
 $TitleSafe = ConvertTo-HtmlSafe $Title
 $SubSafe = ConvertTo-HtmlSafe $SubscriptionName
 $TenantSafe = if ([string]::IsNullOrWhiteSpace($TenantId)) { '' } else { (ConvertTo-HtmlSafe $TenantId) }

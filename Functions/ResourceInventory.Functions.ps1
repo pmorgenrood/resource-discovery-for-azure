@@ -1070,7 +1070,7 @@ function Write-RdaShareableDiagnosticsLog
             $DiagLines.Add('sensitive. Human-readable troubleshooting log - NOT report data, do not')
             $DiagLines.Add('ingest into tables.')
         }
-        $DiagLines.Add(('Generated (UTC) : {0}' -f (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')))
+        $DiagLines.Add(('Generated (UTC) : {0}' -f (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [cultureinfo]::InvariantCulture)))
         $DiagLines.Add(('Tool version    : {0}' -f [string]$Version))
         $DiagLines.Add('')
         $DiagLines.Add('Phase timings:')

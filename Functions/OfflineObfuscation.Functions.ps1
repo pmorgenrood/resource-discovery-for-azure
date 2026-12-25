@@ -1489,16 +1489,12 @@ function ConvertFrom-RdaRunSummaryText
     # The head, as the writer writes it, in its order: Generated, Tool version (Version.json's
     # numbers; an empty one, Version.json unread, is refused), Run started and Run finished
     # when the run had them, Total duration when it had both (and from them), then one blank.
-    # A time's separators are the host culture's (':' or '.', as fi-FI and da-DK write them).
+    # A time's separators are ':', or the host culture's in a log of an earlier version ('.', as fi-FI and da-DK write them).
     $ParamAt = [array]::IndexOf([string[]]$Lines, 'Parameters:')
     if ($ParamAt -lt 3) { throw 'the run summary is cut off: a section the run writes is missing' }
     $Head = @($Lines[2..($ParamAt - 1)])
-    # One separator through the time; the date in the host culture's calendar (Gregorian, or
-    # Persian, Hijri or Thai on a host whose default calendar is one of those). This host's
-    # culture first: a mask on the host that collected reads the times as written.
-    # shortcut: a log written on another host in another calendar whose dates are also dates
-    # here is read in this host's calendar (the times are display only; nothing reads the
-    # run summary); upgrade by recording the writer's culture in the log.
+    # One separator through the time; the date in the Gregorian calendar. A log of an earlier
+    # version has the date in the calendar of the host that wrote it (Persian, Hijri or Thai).
     $Time = '(\d{4}-\d{2}-\d{2} \d{2}([:.])\d{2}\2\d{2})'
     # This host's culture as it is (a user's calendar choice kept), then the others by name.
     $Calendars = [System.Collections.Generic.List[cultureinfo]]::new()
@@ -1530,18 +1526,26 @@ function ConvertFrom-RdaRunSummaryText
         }
         # Each time read in the first calendar it is a date of in which the two give the duration
         # (the writer takes it from the full times, printed cut to the second: within a second).
+        # The year tells the calendar: read in the right one it is from 2000 to 2059. 2026 read as a Thai
+        # year is 1483, and a Hijri year (1448) read as a Persian one is 43 years late (2069). A calendar
+        # that gives another year is taken only when none gives a year of that range.
         $Read = $false
-        foreach ($Culture in $Calendars)
+        foreach ($AnyYear in $false, $true)
         {
-            $S = if ($null -ne $StartText) { & $ReadTime $StartText $Culture } else { $null }
-            $E = if ($null -ne $EndText) { & $ReadTime $EndText $Culture } else { $null }
-            if (($null -ne $StartText -and $null -eq $S) -or ($null -ne $EndText -and $null -eq $E)) { continue }
-            $Both = $null -ne $S -and $null -ne $E -and $E -ge $S
-            if ($Both -and ($null -eq $Said -or [math]::Abs($Said - ($E - $S).TotalSeconds) -gt 1)) { continue }
-            if (-not $Both -and $Head[$Hi] -like 'Total duration*') { continue }
-            $A.StartTime = $S; $A.EndTime = $E; $Read = $true
-            if ($Both) { $Hi++ }
-            break
+            foreach ($Culture in $Calendars)
+            {
+                $S = if ($null -ne $StartText) { & $ReadTime $StartText $Culture } else { $null }
+                $E = if ($null -ne $EndText) { & $ReadTime $EndText $Culture } else { $null }
+                if (($null -ne $StartText -and $null -eq $S) -or ($null -ne $EndText -and $null -eq $E)) { continue }
+                if (-not $AnyYear -and @(@($S, $E) | Where-Object { $null -ne $_ -and ($_.Year -lt 2000 -or $_.Year -gt 2059) }).Count -gt 0) { continue }
+                $Both = $null -ne $S -and $null -ne $E -and $E -ge $S
+                if ($Both -and ($null -eq $Said -or [math]::Abs($Said - ($E - $S).TotalSeconds) -gt 1)) { continue }
+                if (-not $Both -and $Head[$Hi] -like 'Total duration*') { continue }
+                $A.StartTime = $S; $A.EndTime = $E; $Read = $true
+                if ($Both) { $Hi++ }
+                break
+            }
+            if ($Read) { break }
         }
         if (-not $Read) { $HeadOk = $false }
         if ($Hi -ne $Head.Count - 1 -or $Head[$Hi] -ne '') { $HeadOk = $false }

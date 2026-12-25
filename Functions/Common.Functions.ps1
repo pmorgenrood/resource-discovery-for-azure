@@ -133,11 +133,11 @@ function Write-RdaProgress
         {
             if ($Completed)
             {
-                $Line = '[{0:dd-MM-yyyy} {0:HH:mm:ss}] {1}: complete ({2} item(s))' -f (Get-Date), $Activity, $Total
+                $Line = '[{0}] {1}: complete ({2} item(s))' -f (Get-Date).ToString('dd-MM-yyyy HH:mm:ss', [cultureinfo]::InvariantCulture), $Activity, $Total
             }
             else
             {
-                $Line = '[{0:dd-MM-yyyy} {0:HH:mm:ss}] {1}: {2}' -f (Get-Date), $Activity, $Status
+                $Line = '[{0}] {1}: {2}' -f (Get-Date).ToString('dd-MM-yyyy HH:mm:ss', [cultureinfo]::InvariantCulture), $Activity, $Status
             }
             Add-Content -LiteralPath $HeartbeatLogFile -Value $Line -ErrorAction Stop
         }
@@ -386,7 +386,8 @@ function Global:Hide-RdaProxySignInInFile
 # =============================================================================
 Function Global:Write-Log([string]$Message, [string]$Severity, [switch]$NoConsole, [switch]$ToDebugLog)
 {
-    $DateTime = "[{0:dd-MM-yyyy} {0:HH:mm:ss}]" -f (Get-Date)
+    # The Gregorian date with ':' in the time, whatever the calendar of the computer.
+    $DateTime = '[{0}]' -f (Get-Date).ToString('dd-MM-yyyy HH:mm:ss', [cultureinfo]::InvariantCulture)
 
     # Tag each line with the current subscription (first 8 chars of its GUID)
     # when one is in scope. Read via Get-Variable so it resolves the script-scope

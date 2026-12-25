@@ -769,7 +769,7 @@ function Protect-RdaUsageRow
 function Get-RdaObfuscationDictionary
 {
     $Dictionary = @{
-        GeneratedAt = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
+        GeneratedAt = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss', [cultureinfo]::InvariantCulture)
         ResourceIdMap = @{}
         ResourceNameMap = @{}
         SubscriptionMap = @{}

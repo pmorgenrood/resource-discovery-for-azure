@@ -18,6 +18,11 @@
 # (a job that has not produced output) and writes 'Unknown' only for a time that
 # is present and does not convert.
 #
+# The calendar and the time mark come from the language of the computer when a
+# date is written with no culture: Thai gives the year 2567 for 2024, Finnish a
+# dot for the colon. Each date column is the same text on every computer. The
+# last test reads every script and names a date written with no culture.
+#
 # Records are built the way Resource Graph answers reach the collectors: JSON
 # text, lowercased (Invoke-AzGraphQuerySafe -Lowercase), then ConvertFrom-Json.
 # No live Azure is needed. All ids use the Azure documentation placeholder
@@ -39,7 +44,9 @@ BeforeAll {
         @{ Collector = 'Analytics/MachineLearning'; Type = 'microsoft.machinelearningservices/workspaces'; Props = @('creationTime'); Expect = @{ CreatedTime = '2024-03-15 21:41' } }
         @{ Collector = 'Analytics/Streamanalytics'; Type = 'microsoft.streamanalytics/streamingjobs'; Props = @('createdDate', 'lastOutputEventTime', 'outputStartTime'); Expect = @{ CreatedDate = '2024-03-15 21:41:27'; LastOutputEventTime = '2024-03-15 21:41:27:1234'; OutputStartTime = '2024-03-15 21:41:27:1234' } }
         @{ Collector = 'Analytics/WrkSpace'; Type = 'microsoft.operationalinsights/workspaces'; Props = @('createdDate'); Expect = @{ CreatedTime = '2024-03-15 21:41' } }
+        @{ Collector = 'Compute/VirtualMachines'; Type = 'microsoft.compute/virtualmachines'; Props = @('timeCreated'); Expect = @{ CreatedTime = '2024-03-15 21:41' } }
         @{ Collector = 'Containers/REGISTRIES'; Type = 'microsoft.containerregistry/registries'; Props = @('creationDate'); Expect = @{ CreatedTime = '2024-03-15 21:41' } }
+        @{ Collector = 'Containers/VMSS'; Type = 'microsoft.compute/virtualmachinescalesets'; Props = @('timeCreated'); Expect = @{ CreatedTime = '2024-03-15 21:41' } }
         @{ Collector = 'Data/Purview'; Type = 'microsoft.purview/accounts'; Props = @('createdAt'); Expect = @{ CreatedTime = '2024-03-15 21:41' } }
         @{ Collector = 'Infrastructure/AutomationAcc'; Type = 'microsoft.automation/automationaccounts'; Props = @('creationTime'); Expect = @{ AutomationAccountCreatedTime = '2024-03-15 21:41'; LastModifiedTime = '2024-03-15 21:41' } }
         @{ Collector = 'Integration/AppInsights'; Type = 'microsoft.insights/components'; Props = @('CreationDate'); Expect = @{ CreatedTime = '2024-03-15 21:41' } }
@@ -58,6 +65,10 @@ BeforeAll {
     $CasesJson = (ConvertTo-Json -InputObject @($Cases) -Depth 5 -Compress).Replace("'", "''")
     $FormsJson = (ConvertTo-Json -InputObject $script:Forms -Compress).Replace("'", "''")
     Set-Content -LiteralPath $script:ChildScript -Encoding utf8 -Value @"
+param([string]`$Culture)
+if (`$Culture) { [cultureinfo]::CurrentCulture = `$Culture }
+# The VM size lookup asks Azure; it asks nothing once the network is marked down.
+`$Global:RdaNetworkDown = `$true
 `$Root = '$($script:Root.Replace("'", "''"))'
 `$Guid = '$($script:DocGuid)'
 `$Cases = '$CasesJson' | ConvertFrom-Json
@@ -223,5 +234,48 @@ Describe 'Collector dates are written in UTC' {
         $Expected = @(Get-ExpectedLines)
         $East[1..($East.Count - 1)] | Should -Be $Expected
         $West[1..($West.Count - 1)] | Should -Be $Expected
+    }
+}
+
+Describe 'Collector dates are the same in every language of the computer' {
+    It 'writes the same text on a computer set to <_>' -ForEach @('en-US', 'th-TH', 'ar-SA', 'fa-IR', 'fi-FI') {
+        $Lines = @(& $script:Pwsh -NoProfile -NonInteractive -File $script:ChildScript -Culture $_)
+        $Lines[1..($Lines.Count - 1)] | Should -Be @(Get-ExpectedLines)
+    }
+
+    It 'covers every collector that writes a date' {
+        $Wanted = @(Get-ChildItem -LiteralPath (Join-Path $script:Root 'Services') -Filter '*.ps1' -Recurse -File | Where-Object { [System.IO.File]::ReadAllText($_.FullName) -match '\[datetime\]::Parse\(' } | ForEach-Object { '{0}/{1}' -f $_.Directory.Name, $_.BaseName } | Sort-Object)
+        @($script:DateCases | ForEach-Object { $_.Collector } | Sort-Object -Unique) | Should -Be $Wanted
+    }
+
+    # A text of a form with a year, month, day, hour or minute; 'o' and 's' are the same in every language.
+    It 'finds no date written with no culture in any script' {
+        $Places = [System.Collections.Generic.List[string]]::new()
+        $Files = @(Get-ChildItem -LiteralPath $script:Root -Filter '*.ps1' -File) + @(foreach ($Dir in 'Services', 'Extension', 'Functions') { Get-ChildItem -LiteralPath (Join-Path $script:Root $Dir) -Filter '*.ps1' -Recurse -File })
+        $Files.Count | Should -BeGreaterThan 60
+        foreach ($File in $Files)
+        {
+            $Ast = [System.Management.Automation.Language.Parser]::ParseFile($File.FullName, [ref]$null, [ref]$null)
+            $Found = $Ast.FindAll({
+                    param($A)
+                    if ($A -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and [string]$A.Member.Value -eq 'ToString')
+                    {
+                        return ($null -ne $A.Arguments -and $A.Arguments.Count -eq 1 -and $A.Arguments[0] -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $A.Arguments[0].Value -cmatch 'yy|MM|dd|HH|(?<!h.{0,3})mm' -and $A.Arguments[0].Value -cne 'hh\:mm\:ss')
+                    }
+                    if ($A -is [System.Management.Automation.Language.CommandAst] -and $A.GetCommandName() -eq 'Get-Date')
+                    {
+                        return ($A.Extent.Text -match '\s-(Format|UFormat|F|DisplayHint)\b' -and $A.Extent.Text -cnotmatch "-Format 'o'")
+                    }
+                    if ($A -is [System.Management.Automation.Language.StringConstantExpressionAst])
+                    {
+                        # [string]::Format can name the culture first.
+                        $Named = $A.Parent -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $null -ne $A.Parent.Arguments -and $A.Parent.Arguments[0].Extent.Text -eq '[cultureinfo]::InvariantCulture'
+                        return (-not $Named -and $A.Value -cmatch '\{\d+(,-?\d+)?:[^{}]*(yy|MM|dd|HH)')
+                    }
+                    return $false
+                }, $true)
+            foreach ($A in $Found) { $Places.Add(('{0}:{1} {2}' -f $File.Name, $A.Extent.StartLineNumber, $A.Extent.Text)) }
+        }
+        $Places | Should -BeNullOrEmpty
     }
 }

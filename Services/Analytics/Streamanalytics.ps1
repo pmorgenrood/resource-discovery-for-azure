@@ -20,9 +20,9 @@ if ($Task -eq 'Processing')
             # $null when the source value is missing. A value that is present but does
             # not convert to a date is 'Unknown' rather than an exception.
             # A valid value is written in UTC on every host; one with no zone is taken as UTC.
-            $CreateDate = if ([string]::IsNullOrEmpty($Data.createdDate)) { $null } else { try { [datetime]::Parse($Data.createdDate, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal').ToString("yyyy-MM-dd HH:mm:ss") } catch { 'Unknown' } }
-            $LastOutput = if ([string]::IsNullOrEmpty($Data.lastOutputEventTime)) { $null } else { try { [datetime]::Parse($Data.lastOutputEventTime, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal').ToString("yyyy-MM-dd HH:mm:ss:ffff") } catch { 'Unknown' } }
-            $OutputStart = if ([string]::IsNullOrEmpty($Data.outputStartTime)) { $null } else { try { [datetime]::Parse($Data.outputStartTime, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal').ToString("yyyy-MM-dd HH:mm:ss:ffff") } catch { 'Unknown' } }
+            $CreateDate = if ([string]::IsNullOrEmpty($Data.createdDate)) { $null } else { try { [datetime]::Parse($Data.createdDate, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal').ToString("yyyy-MM-dd HH:mm:ss", [cultureinfo]::InvariantCulture) } catch { 'Unknown' } }
+            $LastOutput = if ([string]::IsNullOrEmpty($Data.lastOutputEventTime)) { $null } else { try { [datetime]::Parse($Data.lastOutputEventTime, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal').ToString("yyyy-MM-dd HH:mm:ss:ffff", [cultureinfo]::InvariantCulture) } catch { 'Unknown' } }
+            $OutputStart = if ([string]::IsNullOrEmpty($Data.outputStartTime)) { $null } else { try { [datetime]::Parse($Data.outputStartTime, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal').ToString("yyyy-MM-dd HH:mm:ss:ffff", [cultureinfo]::InvariantCulture) } catch { 'Unknown' } }
 
             $Obj = @{
                 'ID'                               = $1.id;
