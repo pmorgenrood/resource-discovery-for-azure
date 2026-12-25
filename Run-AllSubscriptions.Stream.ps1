@@ -237,6 +237,7 @@ if ($SubscriptionIds.Count -eq 0)
             MetricsFailedSubs     = @()
             CollectorFailures     = @()
             ProxySignIn           = $false
+            Masked                = if ($Obfuscate) { Get-RdaMaskTotal } else { $null }
         }
         Write-RdaTextFile -Path $StreamSummaryPath -Text ($Summary | ConvertTo-Json -Depth 5)
     }
@@ -344,6 +345,7 @@ catch
             MetricsFailedSubs     = @()
             CollectorFailures     = @()
             ProxySignIn           = $false
+            Masked                = if ($Obfuscate) { Get-RdaMaskTotal } else { $null }
         }
         Write-RdaTextFile -Path $StreamSummaryPath -Text ($Summary | ConvertTo-Json -Depth 5)
     }
