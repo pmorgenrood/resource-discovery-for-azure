@@ -191,8 +191,10 @@ Describe 'The estimate query, its resource types and its stand-in resources' {
             " | extend k = iff(type in~ ('microsoft.sql/servers/databases','microsoft.web/sites'), tolower(tostring(kind)), '')" +
             " | extend o = iff(type =~ 'microsoft.compute/disks' and isnotempty(managedBy), '1', '0')" +
             " | extend m = iff(type =~ 'microsoft.sql/servers/databases' and name =~ 'master', '1', '0')" +
-            ' | summarize c = count() by subscriptionId, location, type, k, o, m' +
-            " | summarize Rows = make_list(strcat(tostring(c), '|', location, '|', type, '|', o, '|', m, '|', k)) by subscriptionId")
+            " | extend h = iff(tostring(sku.name) startswith 'HS_' or tostring(properties.currentSku.name) startswith 'HS_' or tostring(properties.currentServiceObjectiveName) startswith 'HS_', 'HS_', '')" +
+            " | extend s = iff(type =~ 'microsoft.sql/servers/databases', strcat('|', tolower(tostring(sku.tier)), ';', tolower(tostring(properties.currentSku.tier)), ';', h), '')" +
+            ' | summarize c = count() by subscriptionId, location, type, k, o, m, s' +
+            " | summarize Rows = make_list(strcat(tostring(c), '|', location, '|', type, '|', o, '|', m, '|', k, s)) by subscriptionId")
     }
 
     It 'counts the resource types of the type lists of Extension/Metrics.ps1, and no other' {
@@ -311,6 +313,8 @@ Describe 'The estimate query, its resource types and its stand-in resources' {
         @{ Name = 'no subscription'; Data = [pscustomobject]@{ Rows = @('1|westeurope|microsoft.compute/disks|1|0|') } }
         @{ Name = 'too few parts'; Data = [pscustomobject]@{ subscriptionId = 'sub-a'; Rows = @('1|westeurope|microsoft.compute/disks') } }
         @{ Name = 'a count that is no number'; Data = [pscustomobject]@{ subscriptionId = 'sub-a'; Rows = @('many|westeurope|microsoft.compute/disks|1|0|') } }
+        @{ Name = 'a part too many'; Data = [pscustomobject]@{ subscriptionId = 'sub-a'; Rows = @('1|westeurope|microsoft.sql/servers/databases|0|0|v12.0,user|standard;standard;|x') } }
+        @{ Name = 'an SKU with a part too few'; Data = [pscustomobject]@{ subscriptionId = 'sub-a'; Rows = @('1|westeurope|microsoft.sql/servers/databases|0|0|v12.0,user|standard') } }
         @{ Name = 'a count of zero'; Data = [pscustomobject]@{ subscriptionId = 'sub-a'; Rows = @('0|westeurope|microsoft.compute/disks|1|0|') } }
         @{ Name = 'a type with no provider'; Data = [pscustomobject]@{ subscriptionId = 'sub-a'; Rows = @('1|westeurope|disks|1|0|') } }
     ) {

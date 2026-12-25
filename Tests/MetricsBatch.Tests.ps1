@@ -1656,7 +1656,8 @@ Describe 'The request estimate counts what the metrics step sends' {
 
     BeforeAll {
         # The rows Resource Graph gives for the estimate's query (Get-RdaMetricsEstimateQuery) over
-        # these resources: per subscription, 'count|region|type|owner|master|kind' for each group.
+        # these resources: per subscription, 'count|region|type|owner|master|kind' for each group, with the
+        # SKU of a database after it.
         function ConvertTo-EstimateData
         {
             param([object[]]$Resources)
@@ -1669,9 +1670,11 @@ Describe 'The request estimate counts what the metrics step sends' {
                 $Kind = if ($Type -in 'microsoft.sql/servers/databases', 'microsoft.web/sites') { ([string]$Resource.kind).ToLowerInvariant() } else { '' }
                 $Owner = if ($Type -eq 'microsoft.compute/disks' -and -not [string]::IsNullOrEmpty([string]$Resource.ManagedBy)) { '1' } else { '0' }
                 $Master = if ($Type -eq 'microsoft.sql/servers/databases' -and [string]$Resource.Name -eq 'master') { '1' } else { '0' }
+                $Names = @([string]$Resource.sku.name, [string]$Resource.properties.currentSku.name, [string]$Resource.properties.currentServiceObjectiveName)
+                $Sku = if ($Type -eq 'microsoft.sql/servers/databases') { '|{0};{1};{2}' -f ([string]$Resource.sku.tier).ToLowerInvariant(), ([string]$Resource.properties.currentSku.tier).ToLowerInvariant(), $(if (@($Names -like 'HS_*').Count -gt 0) { 'HS_' } else { '' }) } else { '' }
                 $SubId = [string]$Resource.subscriptionId
                 if (-not $Rows.Contains($SubId)) { $Rows[$SubId] = [ordered]@{} }
-                $Key = '{0}|{1}|{2}|{3}|{4}' -f ([string]$Resource.Location).ToLowerInvariant(), $Type, $Owner, $Master, $Kind
+                $Key = '{0}|{1}|{2}|{3}|{4}{5}' -f ([string]$Resource.Location).ToLowerInvariant(), $Type, $Owner, $Master, $Kind, $Sku
                 $Rows[$SubId][$Key] = 1 + [int]$Rows[$SubId][$Key]
             }
             return @(foreach ($SubId in $Rows.Keys) { [pscustomobject]@{ subscriptionId = $SubId; Rows = @(foreach ($Key in $Rows[$SubId].Keys) { '{0}|{1}' -f $Rows[$SubId][$Key], $Key }) } })
@@ -1782,6 +1785,27 @@ Describe 'The request estimate counts what the metrics step sends' {
         $Counted.Requests | Should -Be 2
         ($Batch.Batch + $Batch.PerResource) | Should -Be 2
         $Counted.BatchRequests | Should -Be 1
+    }
+
+    It 'counts a database whose SKU decides what it is asked for as the run does: <Name>' -ForEach @(
+        @{ Name = 'Hyperscale by its SKU tier'; Sku = @{ name = 'x'; tier = 'Hyperscale' }; Properties = $null }
+        @{ Name = 'Hyperscale by the tier of its current SKU'; Sku = $null; Properties = @{ currentSku = [pscustomobject]@{ tier = 'Hyperscale' } } }
+        @{ Name = 'Hyperscale by its SKU name'; Sku = @{ name = 'HS_Gen5' }; Properties = $null }
+        @{ Name = 'a data warehouse by its SKU tier'; Sku = @{ name = 'DW100c'; tier = 'DataWarehouse' }; Properties = $null }
+    ) {
+        # Beside a database of another tier with the same kind, in one region.
+        $Db = New-TestResource -Type 'microsoft.sql/servers/databases' -Provider 'Microsoft.Sql/servers/sql-test/databases' -Name 'db-one' -Kind 'v12.0,user,vcore'
+        if ($Sku) { $Db | Add-Member -NotePropertyName sku -NotePropertyValue ([pscustomobject]$Sku) }
+        if ($Properties) { $Db | Add-Member -NotePropertyName properties -NotePropertyValue ([pscustomobject]$Properties) }
+        $Plain = New-TestResource -Type 'microsoft.sql/servers/databases' -Provider 'Microsoft.Sql/servers/sql-test/databases' -Name 'db-two' -Kind 'v12.0,user,vcore'
+        $Plain | Add-Member -NotePropertyName sku -NotePropertyValue ([pscustomobject]@{ name = 'GP_Gen5'; tier = 'GeneralPurpose' })
+        $Resources = @($Db, $Plain)
+
+        $Counted = @((Get-EstimateFor -Resources $Resources).Subscriptions)[0]
+        $PlainSent = Get-SentRequests -Run (Invoke-MetricsRun -Resources $Resources -RunName ('estimate-sku-plain-' + ($Name -replace '\W', '')))
+        $BatchSent = Get-SentRequests -Run (Invoke-MetricsRun -Resources $Resources -RunName ('estimate-sku-batch-' + ($Name -replace '\W', '')) -Batch)
+        $Counted.Requests | Should -Be $PlainSent.PerResource
+        $Counted.BatchRequests | Should -Be ($BatchSent.Batch + $BatchSent.PerResource)
     }
 
     It 'counts with the batch size of the batch plan itself' {

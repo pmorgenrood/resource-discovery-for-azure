@@ -3649,9 +3649,12 @@ function Get-RdaMetricsResourceTypes
 }
 
 # The estimate's Resource Graph query: one row per subscription, whose Rows are
-# 'count|region|type|owner|master|kind' for each group of like resources. The
+# 'count|region|type|owner|master|kind' for each group of like resources, and for a
+# database '|tier;current tier;HS_' after it (HS_ when a name of its SKU or service
+# objective starts so). The
 # query decides nothing: it counts by the fields the type lists read (a disk's
-# owner, a database named master, the kind of a database or a web app), and
+# owner, a database named master, the kind of a database or a web app, the SKU of a
+# database), and
 # Metrics.ps1 decides what each gets. One row per subscription, because Resource
 # Graph returns only the first page of a summarize (1000 rows).
 function Get-RdaMetricsEstimateQuery
@@ -3661,8 +3664,10 @@ function Get-RdaMetricsEstimateQuery
     " | extend k = iff(type in~ ('microsoft.sql/servers/databases','microsoft.web/sites'), tolower(tostring(kind)), '')" +
     " | extend o = iff(type =~ 'microsoft.compute/disks' and isnotempty(managedBy), '1', '0')" +
     " | extend m = iff(type =~ 'microsoft.sql/servers/databases' and name =~ 'master', '1', '0')" +
-    ' | summarize c = count() by subscriptionId, location, type, k, o, m' +
-    " | summarize Rows = make_list(strcat(tostring(c), '|', location, '|', type, '|', o, '|', m, '|', k)) by subscriptionId"
+    " | extend h = iff(tostring(sku.name) startswith 'HS_' or tostring(properties.currentSku.name) startswith 'HS_' or tostring(properties.currentServiceObjectiveName) startswith 'HS_', 'HS_', '')" +
+    " | extend s = iff(type =~ 'microsoft.sql/servers/databases', strcat('|', tolower(tostring(sku.tier)), ';', tolower(tostring(properties.currentSku.tier)), ';', h), '')" +
+    ' | summarize c = count() by subscriptionId, location, type, k, o, m, s' +
+    " | summarize Rows = make_list(strcat(tostring(c), '|', location, '|', type, '|', o, '|', m, '|', k, s)) by subscriptionId"
 }
 
 # The stand-in resources for the rows of the estimate's query ($Data: objects
@@ -3680,8 +3685,9 @@ function ConvertTo-RdaMetricsEstimateResource
         if ([string]::IsNullOrEmpty($SubId) -or $null -eq $Row.PSObject.Properties['Rows']) { throw [System.IO.InvalidDataException]::new('the answer of Resource Graph is not as the query asks for it') }
         foreach ($Entry in @($Row.Rows))
         {
-            $Parts = @(([string]$Entry) -split '\|', 6)
-            if ($Parts.Count -ne 6 -or $Parts[0] -notmatch '^[1-9]\d{0,17}$' -or $Parts[2] -notmatch '^[^/|]+(/[^/|]+)+$') { throw [System.IO.InvalidDataException]::new('the answer of Resource Graph is not as the query asks for it') }
+            $Parts = @(([string]$Entry) -split '\|', 7)
+            $SkuParts = @($(if ($Parts.Count -eq 7) { $Parts[6] -split ';' } else { '', '', '' }))
+            if ($Parts.Count -lt 6 -or $SkuParts.Count -ne 3 -or $Parts[0] -notmatch '^[1-9]\d{0,17}$' -or $Parts[2] -notmatch '^[^/|]+(/[^/|]+)+$') { throw [System.IO.InvalidDataException]::new('the answer of Resource Graph is not as the query asks for it') }
             $Name = if ($Parts[4] -eq '1') { 'master' } else { 'estimate{0}' -f $StandIns.Count }
             # An ARM id of the type: the provider, then each type part with a name.
             $TypeParts = @($Parts[2] -split '/')
@@ -3696,8 +3702,8 @@ function ConvertTo-RdaMetricsEstimateResource
                     resourceGroup  = 'estimate'
                     subscriptionId = $SubId
                     managedBy      = $(if ($Parts[3] -eq '1') { 'estimate' } else { '' })
-                    sku            = $null
-                    properties     = [pscustomobject]@{ serverFarmId = $null }
+                    sku            = [pscustomobject]@{ tier = $SkuParts[0]; name = $SkuParts[2] }
+                    properties     = [pscustomobject]@{ serverFarmId = $null; currentSku = [pscustomobject]@{ tier = $SkuParts[1] } }
                     EstimateWeight = [long]$Parts[0]
                 })
         }
