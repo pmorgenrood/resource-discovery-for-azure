@@ -2917,6 +2917,12 @@ function ExecuteInventoryProcessing()
             }
         }
 
+        # The window is by the time Azure recorded the usage, so its first and last day can
+        # be in it in part. On the screen in a direct run only: under -RunAllSubs this script
+        # runs once for each subscription.
+        $PartDays = 'The usage is read by the time Azure recorded it, so the first day ({0}) and the last day ({1}) in the file can hold only part of that day.' -f $ReportedStartTime.ToString('yyyy-MM-dd', $InvariantCulture), $ReportedEndTime.AddDays(-1).ToString('yyyy-MM-dd', $InvariantCulture)
+        Write-Log -Message $PartDays -Severity 'Info' -NoConsole:$RunAllSubs.IsPresent -ToDebugLog:$RunAllSubs.IsPresent
+
         # Whether the usage cmdlet takes the context of each page (-DefaultProfile, below).
         $UsageCommand = Get-Command -Name 'Get-UsageAggregates' -ErrorAction SilentlyContinue | Select-Object -First 1
         $UsageTakesProfile = $null -ne $UsageCommand -and $null -ne $UsageCommand.Parameters -and $UsageCommand.Parameters.ContainsKey('DefaultProfile')

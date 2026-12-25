@@ -21,7 +21,8 @@ Per subscription, the collector:
   collects the same days for the same moment. The window is by
   [the time Azure recorded the usage](https://learn.microsoft.com/en-us/powershell/module/az.billing/get-usageaggregates),
   not the time of use, so the first and the last day in the file can hold only
-  part of that day's usage.
+  part of that day's usage. The log names both days (a `Run-AllSubscriptions.ps1` run
+  writes that line to each subscription's debug log).
 - Requests **`Daily`** aggregation granularity with **`ShowDetails = $true`**
   (so per-resource instance data is included).
 - Pages through the results using the API's **`ContinuationToken`** until there

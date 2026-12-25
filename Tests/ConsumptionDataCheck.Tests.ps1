@@ -639,6 +639,26 @@ Describe 'Consumption phase (GetResorceConsumption in ResourceInventory.ps1)' {
         $Global:ConsumptionFailedSubs[0].RecordsCollected | Should -Be 3
     }
 
+    It 'says once in the log that the first and the last day can hold part of a day (<Case>)' -ForEach @(
+        @{ Case = 'a direct run, on the screen too'; Wrapped = $false; Culture = 'en-US' }
+        @{ Case = 'a run for Run-AllSubscriptions.ps1, in its debug log only'; Wrapped = $true; Culture = 'en-US' }
+        @{ Case = 'a host with another calendar'; Wrapped = $false; Culture = 'th-TH' }
+    ) {
+        $script:Wrapped = $Wrapped
+        $SavedRunAllSubs = Get-Variable -Name RunAllSubs -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+        $script:ConsumptionWindow = Get-ConsumptionWindow -Now ([datetime]'2026-10-27T10:00:00')
+        [System.Threading.Thread]::CurrentThread.CurrentCulture = $Culture
+        try
+        {
+            $script:RunAllSubs = [switch]$Wrapped
+            GetResorceConsumption
+        }
+        finally { $script:RunAllSubs = $SavedRunAllSubs }
+        $script:Text = 'The usage is read by the time Azure recorded it, so the first day (2026-09-26) and the last day (2026-10-25) in the file can hold only part of that day.'
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Info' -and $Message -ceq $script:Text }
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Message -ceq $script:Text -and [bool]$NoConsole -eq $script:Wrapped -and [bool]$ToDebugLog -eq $script:Wrapped }
+    }
+
     It 'collects a subscription whose last page is the page limit' {
         $script:ConsumptionWindow = Get-ConsumptionWindow -Now ([datetime]'2026-10-27T10:00:00')
         $script:Calls = 0

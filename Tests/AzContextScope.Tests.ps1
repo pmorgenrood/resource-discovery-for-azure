@@ -119,8 +119,7 @@ Describe 'Consumption step context switch' {
         Mock -CommandName Set-AzContext -MockWith { $script:CurrentSubscription = $Subscription }
         Mock -CommandName Get-AzContext -MockWith { [pscustomobject]@{ Subscription = [pscustomobject]@{ Id = $script:CurrentSubscription } } }
         Mock -CommandName Get-UsageAggregates -MockWith { [pscustomobject]@{ UsageAggregations = @() } }
-        # The step reads Marketplace usage for each subscription. This file sets
-        # no consumption window, so the stand-in takes the times untyped.
+        # The step reads Marketplace usage for each subscription.
         function Get-MarketplaceConsumptionRows
         {
             param($SubscriptionId, $SubscriptionName, $Start, $End, $Outcome)
@@ -131,6 +130,7 @@ Describe 'Consumption step context switch' {
 
     BeforeEach {
         $script:CurrentSubscription = $null
+        $script:ConsumptionWindow = Get-ConsumptionWindow -Now ([datetime]'2026-10-27T10:00:00')
         $Global:Subscriptions = @(
             [pscustomobject]@{ Id = $script:OtherSubId; Name = 'sub-a' }
             [pscustomobject]@{ Id = $script:DocsGuid; Name = 'sub-b' }
