@@ -274,7 +274,7 @@ $ToolDataPattern = '^(MainSummary_' + $TimePart + $NextNamePart + '\.html|\.writ
 $TenantPart = '([0-9a-f]{12}|(?i:' + $GuidPart + '|[a-z0-9-]+(\.[a-z0-9-]+)+))'
 $AsidePart = '(\.earlier-version' + $NextNamePart + ')?'
 $ResumePattern = '^(' + (@(
-        '\.resume-state-' + $TenantPart + '(-stream-[0-9]+|-stream-summary-(' + $GuidPart + ')?)?\.json(\.tmp|\.unreadable-[0-9]{8}-[0-9]{6}' + $NextNamePart + ')?' + $AsidePart
+        '\.resume-state-' + $TenantPart + '(-stream-[0-9]+|-stream-summary-(' + $GuidPart + ')?)?\.json(\.tmp|\.unreadable-([0-9]{8}-[0-9]{6}' + $NextNamePart + '|[0-9]{17}))?' + $AsidePart
         # Another run's per-stream state file, which a run that continues moves aside
         # (Move-OtherRunStreamStateFiles: <name>.other-run-<UTC yyyyMMdd-HHmmss>, or its next free name).
         '\.resume-state-' + $TenantPart + '(-stream-[0-9]+|-stream-summary-(' + $GuidPart + ')?)\.json\.other-run-[0-9]{8}-[0-9]{6}' + $NextNamePart
@@ -284,11 +284,16 @@ $ResumePattern = '^(' + (@(
 # The consolidated zip, also under the name it has while it is built (Run-AllSubscriptions.ps1 rda-build-<guid>.partial).
 # Exact: AllSubscriptions_ResourcesReport_<time>.zip, or the next free name -2 to -100 (Move-RunOutputFile).
 $SummaryZipPattern = '^(AllSubscriptions_ResourcesReport_' + $TimePart + $NextNamePart + '\.zip|rda-build-[0-9a-f]{32}\.partial)\z'
-# The folder a run stages its RunSummary.log in: .rda-bundle-<run key, 8 hex>-<4 hex> (Run-AllSubscriptions.ps1).
-$BundleFolderPattern = '^\.rda-bundle-[0-9a-f]{8}-[0-9a-f]{4}\z'
+# The folder a run stages its RunSummary.log in: .rda-bundle-<run key, 8 hex>-<4 hex> (Run-AllSubscriptions.ps1), or
+# .rda-bundle-<8 hex> of an older version.
+$BundleFolderPattern = '^\.rda-bundle-[0-9a-f]{8}(-[0-9a-f]{4})?\z'
 # The folder that keeps metric answers while they are collected (Functions/MetricsProgress.Functions.ps1).
 $MetricsProgressPattern = '^\.metrics-progress-[0-9a-f]{12}-' + $GuidPart + '\z'
 $MetricsProgressAction = 'folder not listed (metric answers kept for a run that goes on: hashes and numbers, no names)'
+# Names like those of the tool's own logs, resume files and report folders, in any version's form: used only to count
+# what was left out, never to open a file.
+$LogLikePattern = '^(RunAllSubscriptions_(transcript|failures|diagnostics)_[0-9]{4}-|(DebugLog|ErrorLog|Diagnostics|Transcript_Log)_.*[0-9]{12}|\.(resume-state|run-lock)-)'
+$ReportFolderLikePattern = '[0-9]{12}([0-9]{2})?([0-9]{3}[0-9a-f]{0,4})?\z'
 $MaxDepth = 3
 $MaxSummaryBytes = 50MB
 $ShowHashAbove = 200MB
@@ -391,18 +396,20 @@ function Get-RdaPromptOffset
     return -1
 }
 
-# Whether a stream's text holds something that looks like a token or key ($TokenTextPattern), line by line.
+# The number of the first line of a stream's text that looks like a token or key ($TokenTextPattern), or 0 (none).
 function Test-RdaTokenText
 {
     param([System.IO.Stream]$Stream)
     $Reader = [System.IO.StreamReader]::new($Stream, [System.Text.Encoding]::UTF8, $true, 65536, $true)
     try
     {
+        [long]$Number = 0
         while ($null -ne ($Line = $Reader.ReadLine()))
         {
-            if ([regex]::IsMatch($Line, $TokenTextPattern, $IgnoreCase)) { return $true }
+            $Number++
+            if ([regex]::IsMatch($Line, $TokenTextPattern, $IgnoreCase)) { return $Number }
         }
-        return $false
+        return 0L
     }
     finally { $Reader.Dispose() }
 }
@@ -724,6 +731,12 @@ foreach ($Item in $Found)
 # Logs with a name the tool writes, in a folder that is neither the inventory folder nor their report folder (a
 # direct run's -OutputDirectory inside it, a backup): they stay where they are, and the end of the run says so.
 $LogsLeftOut = @($Found | Where-Object { $null -ne $_.Info -and $_.Depth -gt 0 -and $null -eq $_.Target -and $_.Info.Name -match $RootLogPattern -and -not (Test-RdaSignInName $_.Info.Name -ReportNamed) }).Count
+# Other files named like a log or a resume file, and folders named like a report folder, that were not opened: a
+# strong word in the name (a report name with "secret" in it) or a form of another version.
+$NotTaken = @($Found | Where-Object {
+        if ($null -eq $_.Info) { $_.Depth -eq 0 -and $_.Action -eq 'folder not read (may hold a sign-in)' -and $_.Rel.TrimEnd('/') -match $ReportFolderLikePattern }
+        else { $null -eq $_.Target -and $_.Action -match '^(not read|listed, not opened)' -and $_.Info.Name -match $LogLikePattern -and $_.Info.Name -notmatch $DataPattern -and -not ($_.Depth -gt 0 -and $_.Info.Name -match $RootLogPattern -and -not (Test-RdaSignInName $_.Info.Name -ReportNamed)) }
+    }).Count
 $Transcripts = @($Found | Where-Object { $null -ne $_.Info -and $_.Depth -eq 0 -and $_.Info.Name -like 'RunAllSubscriptions_transcript_*' }).Count
 if ($Transcripts -gt 1 -and $null -eq $SinceUtc) { Write-Host ("  {0} runs' transcripts found; all runs are collected. To keep to one run, add -SinceTime '<its start time>'." -f $Transcripts) }
 
@@ -750,6 +763,8 @@ $GetUniqueEntry = {
 $Counts = [ordered]@{ Logs = 0; Resume = 0; RunSummary = 0; Listed = 0; NotRead = 0; Failed = 0; Withheld = 0 }
 $SummaryUnread = 0
 $SummaryNotCopied = 0
+# Each withheld file by name, with the line to look at: one false hit keeps a whole log out.
+$WithheldNames = [System.Collections.Generic.List[string]]::new()
 $Rows = [System.Collections.Generic.List[object]]::new()
 $ZipStream = $null; $Zip = $null; $Created = $false; $Done = $false
 $RealPart = $PartPath; $RealZip = $ZipPath
@@ -807,7 +822,7 @@ try
                     $Cut = Get-RdaPromptOffset $Source
                     $null = $Source.Seek(0, [System.IO.SeekOrigin]::Begin)
                 }
-                $Held = $false
+                $Held = 0
                 if ($Same -and $Copy)
                 {
                     # The file is read once, into memory (a log only up to the first typed command when it has one): the
@@ -837,7 +852,8 @@ try
             {
                 if ($Held)
                 {
-                    $Row.Action = 'not copied (its text looks like a token or key)'; $Counts.Withheld++
+                    $Row.Action = 'not copied (its text looks like a token or key, first in line {0})' -f $Held; $Counts.Withheld++
+                    $WithheldNames.Add(('{0}, line {1}' -f $Item.Rel, $Held))
                     if ($IsSummaryFile) { $SummaryNotCopied++ }
                     $Rows.Add([pscustomobject]$Row)
                     continue
@@ -891,7 +907,11 @@ try
                         {
                             $From = $SummaryEntry.Open()
                             try { $SummaryHeld = Test-RdaTokenText $From } finally { $From.Dispose() }
-                            if ($SummaryHeld) { $Row.Action = 'listed, not copied; its RunSummary.log not copied (its text looks like a token or key)'; $Counts.Withheld++; $SummaryNotCopied++ }
+                            if ($SummaryHeld)
+                            {
+                                $Row.Action = 'listed, not copied; its RunSummary.log not copied (its text looks like a token or key, first in line {0})' -f $SummaryHeld; $Counts.Withheld++; $SummaryNotCopied++
+                                $WithheldNames.Add(('RunSummary.log in {0}, line {1}' -f $Item.Rel, $SummaryHeld))
+                            }
                             else
                             {
                                 $Entry = & $GetUniqueEntry $Item.Target
@@ -961,7 +981,8 @@ try
         'hashes and numbers, no names), environment variables (this script reads none; a transcript can hold what was'
         'printed after a stop, see below), any file or folder whose name says it can hold'
         'a sign-in or a key (listed by name, a file also by size and time; never opened), and any log, resume file or RunSummary.log whose text'
-        'looks like a token or key. Links were not followed; named pipes, sockets and devices found when the folder was read were not opened.'
+        'looks like a token or key (known forms only; manifest.csv names the first such line, so a file kept out by'
+        'mistake can be looked at and sent by hand). Links were not followed; named pipes, sockets and devices found when the folder was read were not opened.'
         'A file whose name is not one the tool writes is listed by name, size and time, not opened.'
         'A wrapper transcript can go on recording the PowerShell session after a Ctrl+C, so commands typed'
         'later are in it too: a log is copied only up to the first command typed at the prompt (a line that'
@@ -1012,6 +1033,7 @@ Write-Host ''
 Write-Host ("Support bundle written: {0}" -f $RealZip) -ForegroundColor Green
 Write-Host ("  Logs copied:            {0}" -f $Counts.Logs)
 if ($LogsLeftOut -gt 0) { Write-Host ("  Logs left out:          {0} (in a folder that is neither the inventory folder nor their own report folder, such as the -OutputDirectory of a direct run; to copy them, run this script again with that folder as -InventoryRoot; manifest.csv names them)" -f $LogsLeftOut) -ForegroundColor Yellow }
+if ($NotTaken -gt 0) { Write-Host ("  Not taken by name:      {0} (files or folders named like a log, a resume file or a report folder of this tool, but with a word such as secret or cookie in the name, or in a form this script does not know; manifest.csv names them; look at them, and send by hand those that hold no key)" -f $NotTaken) -ForegroundColor Yellow }
 Write-Host ("  Resume files copied:    {0}" -f $Counts.Resume)
 if ($Counts.RunSummary -gt 0) { Write-Host ("  RunSummary.log copied:  {0}" -f $Counts.RunSummary) }
 elseif ($SummaryNotCopied -gt 0) { Write-Host ("  RunSummary.log:         {0} found, none copied (see manifest.csv)" -f $SummaryNotCopied) -ForegroundColor Yellow }
@@ -1020,7 +1042,12 @@ else { Write-Host '  RunSummary.log:         none found (normal for a run stoppe
 Write-Host ("  Listed only, not copied: {0} (report data, zips, kept metric answers, deeper folders and other files: see manifest.csv)" -f $Counts.Listed)
 Write-Host ("  Not read:               {0} (links, named pipes, sockets and devices, files and folders replaced after the folder was read, and files or folders whose name says they can hold a sign-in)" -f $Counts.NotRead)
 if ($Counts.Failed -gt 0) { Write-Host ("  Could not be read:      {0} (files or folders; see manifest.csv)" -f $Counts.Failed) -ForegroundColor Yellow }
-if ($Counts.Withheld -gt 0) { Write-Host ("  Withheld:               {0} (its text looks like a token or key; see manifest.csv)" -f $Counts.Withheld) -ForegroundColor Yellow }
+if ($Counts.Withheld -gt 0)
+{
+    Write-Host ("  Withheld:               {0} (its text looks like a token or key; see manifest.csv)" -f $Counts.Withheld) -ForegroundColor Yellow
+    foreach ($WithheldName in ($WithheldNames | Select-Object -First 10)) { Write-Host ("    {0}" -f $WithheldName) -ForegroundColor Yellow }
+    Write-Host '    Look at that line: if it holds no key, send that file by hand. A file can hold more such lines.' -ForegroundColor Yellow
+}
 Write-Host 'PRIVATE: the logs are not masked, even for an -Obfuscate run. Send the zip over a private channel only.' -ForegroundColor Yellow
 Write-Output $RealZip
 exit 0

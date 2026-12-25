@@ -756,7 +756,7 @@ Describe 'New-RdaSupportBundle.ps1' {
             $Names = Get-ZipEntryNames $Result.Path
             foreach ($N in ('logs/' + (Get-LogName 'jwt')), ('logs/' + (Get-LogName 'key' 'ErrorLog')), 'resume/.resume-state-0000000000aa.json', 'logs/RunAllSubscriptions_failures_2026-12-02_22-00-01-000_5a5a.log') { $Names | Should -Not -Contain $N }
             $Manifest = @((Get-ZipEntryText $Result.Path 'manifest.csv') | ConvertFrom-Csv)
-            ($Manifest | Where-Object { $_.Path -ceq (Get-LogName 'jwt') }).Action | Should -Be 'not copied (its text looks like a token or key)'
+            ($Manifest | Where-Object { $_.Path -ceq (Get-LogName 'jwt') }).Action | Should -Be 'not copied (its text looks like a token or key, first in line 2)'
             $Names | Should -Contain 'logs/RunAllSubscriptions_transcript_2026-12-02_22-00-00.txt'
         }
 
@@ -1435,12 +1435,51 @@ Describe 'New-RdaSupportBundle.ps1' {
             $Second.Logs | Should -Be 3
         }
 
+        It 'names each withheld log with the line to look at, in yellow, and says what to do' {
+            $Root = New-StoppedRunRoot $script:TestRoot
+            # One false hit: a word that ends in "key" after env:.
+            New-TestFile (Join-Path $Root (Get-LogName 'falsehit')) ("run line`nrun line two`ntag env:monkey`n")
+            $Records = @(& $script:ScriptPath -InventoryRoot $Root -OutputPath (New-OutputFolder) 6>&1)
+            $global:LASTEXITCODE | Should -Be 0
+            $Said = @($Records | Where-Object { $_ -is [System.Management.Automation.InformationRecord] -and [string]$_.MessageData.ForegroundColor -eq 'Yellow' } | ForEach-Object { [string]$_.MessageData.Message })
+            $Said | Should -Contain ('    {0}, line 3' -f (Get-LogName 'falsehit'))
+            $Said | Should -Contain '    Look at that line: if it holds no key, send that file by hand. A file can hold more such lines.'
+            ($Said -join "`n") | Should -Not -Match 'monkey'
+        }
+
+        It 'counts, in yellow, a log, a resume file and a report folder it did not take because of their names' {
+            $Root = New-StoppedRunRoot $script:TestRoot
+            New-TestFile (Join-Path $Root 'ContosoSecretLab202612022200000001a2b/DebugLog_ContosoSecretLab_202612022200000001a2b.log') 'FAKE-NOT-TAKEN'
+            New-TestFile (Join-Path $Root 'DebugLog_ContosoKeyVault_202612022200000001a2b.log') 'FAKE-NOT-TAKEN'
+            New-TestFile (Join-Path $Root 'DebugLog_ResourcesReport_202612022200.log') 'FAKE-NOT-TAKEN'
+            New-TestFile (Join-Path $Root '.resume-state-0000000000ee.json.other-form') 'FAKE-NOT-TAKEN'
+            # Not like a log of the tool: not counted.
+            New-TestFile (Join-Path $Root 'secret-notes/a.txt') 'FAKE-NOT-TAKEN'
+            $Records = @(& $script:ScriptPath -InventoryRoot $Root -OutputPath (New-OutputFolder) 6>&1)
+            $global:LASTEXITCODE | Should -Be 0
+            Get-AllZipText ([string]$Records[-1]) | Should -Not -Match 'FAKE-NOT-TAKEN'
+            $Said = @($Records | Where-Object { $_ -is [System.Management.Automation.InformationRecord] -and [string]$_.MessageData.Message -match 'Not taken by name' })
+            $Said.Count | Should -Be 1
+            [string]$Said[0].MessageData.ForegroundColor | Should -Be 'Yellow'
+            [string]$Said[0].MessageData.Message | Should -Match 'Not taken by name: +4 '
+            [string]$Said[0].MessageData.Message | Should -Not -Match 'contoso'
+        }
+
+        It 'copies the RunSummary.log and the unread resume state of an older version, by their exact names' {
+            $Root = New-StoppedRunRoot $script:TestRoot
+            New-TestFile (Join-Path $Root '.rda-bundle-0123abcd/RunSummary.log') 'OLDER SUMMARY'
+            New-TestFile (Join-Path $Root '.resume-state-0000000000ff.json.unreadable-20261202220000123') 'OLDER STATE'
+            $Result = Invoke-Bundle -InventoryRoot $Root -OutputPath (New-OutputFolder)
+            Get-ZipEntryText $Result.Path 'run-summary/.rda-bundle-0123abcd.RunSummary.log' | Should -BeExactly 'OLDER SUMMARY'
+            Get-ZipEntryText $Result.Path 'resume/.resume-state-0000000000ff.json.unreadable-20261202220000123' | Should -BeExactly 'OLDER STATE'
+        }
+
         It 'says nothing of logs left out when every log of the tool was taken' {
             $Root = New-StoppedRunRoot $script:TestRoot
             New-TestFile (Join-Path $Root 'not-a-report/Diagnostics_notes.log') 'not a log of the tool'
             $Printed = & $script:ScriptPath -InventoryRoot $Root -OutputPath (New-OutputFolder) 6>&1 | Out-String
             $Printed | Should -Match 'Logs copied: +8'
-            $Printed | Should -Not -Match 'left out'
+            $Printed | Should -Not -Match 'left out|Not taken by name'
         }
 
         It 'copies every log under the name the tool''s own code gives it (a renamed log fails here)' {
