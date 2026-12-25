@@ -22,7 +22,8 @@
 # already on the retry list keeps its entry and its count, with its own error and
 # the sign-in's reason (Get-RdaSignInLostReason), and one that was not on it is
 # not put there. The run exits 2 and says why, and keeps the resume state. After
-# the operator fixes the sign-in, -Resume collects the rest.
+# the operator fixes the sign-in, -Resume collects the rest, and the one the
+# sign-in ran out on after all others.
 #
 # The check costs a failed subscription little: one try with its time limit and
 # no network wait, none after a check that got no answer, and none while the
@@ -381,6 +382,50 @@ Describe 'The retry list after the sign-in ran out while a subscription was coll
     }
 }
 
+Describe 'The subscriptions the next run collects last' {
+
+    BeforeAll {
+        $script:LastDir = Join-Path $TestDrive ('last-' + [guid]::NewGuid().ToString().Substring(0, 8))
+        New-Item -ItemType Directory -Path $script:LastDir | Out-Null
+    }
+    BeforeEach {
+        Remove-Variable -Name RdaCollectLastForState -Scope Script -ErrorAction SilentlyContinue
+        $script:LastFile = Join-Path $script:LastDir ('{0}.json' -f [guid]::NewGuid().ToString('N'))
+    }
+    AfterAll { Remove-Variable -Name RdaCollectLastForState -Scope Script -ErrorAction SilentlyContinue }
+
+    It 'keeps the list in every later save, puts the latest one last and drops a completed one' {
+        Save-CompletedSubscriptionIds -Path $script:LastFile -Tenant 't' -SignInStopped @('sub-a', $null)
+        Save-CompletedSubscriptionIds -Path $script:LastFile -Tenant 't' -SignInStopped @('sub-b')
+        Save-CompletedSubscriptionIds -Path $script:LastFile -Tenant 't' -Ids @('sub-c')
+        @(Get-CollectLastSubscriptionIds -Path $script:LastFile -Tenant 't') | Should -Be @('sub-a', 'sub-b')
+        @(Get-CollectLastSubscriptionIds -Path $script:LastFile -Tenant 'other') | Should -BeNullOrEmpty
+        Save-CompletedSubscriptionIds -Path $script:LastFile -Tenant 't' -SignInStopped @('sub-a')
+        @(Get-CollectLastSubscriptionIds -Path $script:LastFile -Tenant 't') | Should -Be @('sub-b', 'sub-a')
+        Save-CompletedSubscriptionIds -Path $script:LastFile -Tenant 't' -Ids @('sub-b', 'sub-c')
+        @(Get-CollectLastSubscriptionIds -Path $script:LastFile -Tenant 't') | Should -Be @('sub-a')
+        # The next run reads the list from the file and keeps it as well.
+        Remove-Variable -Name RdaCollectLastForState -Scope Script
+        Save-CompletedSubscriptionIds -Path $script:LastFile -Tenant 't' -Ids @('sub-b', 'sub-c')
+        @(Get-CollectLastSubscriptionIds -Path $script:LastFile -Tenant 't') | Should -Be @('sub-a')
+    }
+
+    It 'writes no list into the file when the sign-in did not run out' {
+        Save-CompletedSubscriptionIds -Path $script:LastFile -Tenant 't' -Ids @('sub-a')
+        (Get-Content -LiteralPath $script:LastFile -Raw | ConvertFrom-Json).PSObject.Properties.Name | Should -Not -Contain 'CollectLastSubscriptionIds'
+    }
+
+    It 'orders <Case>' -ForEach @(
+        @{ Case = 'the listed ones at the end, in the order of the list'; Subs = 'a', 'b', 'c', 'd'; Last = 'c', 'a'; Want = 'b', 'd', 'c', 'a' }
+        @{ Case = 'without one the run does not collect'; Subs = 'a', 'b'; Last = 'x', 'a'; Want = 'b', 'a' }
+        @{ Case = 'as they are with an empty list'; Subs = 'a', 'b'; Last = @(); Want = 'a', 'b' }
+        @{ Case = 'one that is alone'; Subs = @('a'); Last = @('a'); Want = @('a') }
+    ) {
+        $Order = @(Get-CollectOrder -Subscriptions @($Subs | ForEach-Object { [pscustomobject]@{ Id = $_ } }) -LastIds $Last)
+        @($Order | ForEach-Object { $_.Id }) | Should -Be $Want
+    }
+}
+
 Describe 'Run-AllSubscriptions.ps1 when the sign-in runs out part-way' -Skip:$IsWindows {
 
     BeforeAll {
@@ -451,9 +496,9 @@ function Get-AzAccessToken
 
         function script:New-Scenario
         {
-            param([string]$CaseHome, [object[]]$Subs, [string[]]$LostIds = @(), [string]$LostText = '', [switch]$HoldCheck, [switch]$CheckNoAnswer)
+            param([string]$CaseHome, [object[]]$Subs, [string[]]$LostIds = @(), [string]$LostText = '', [switch]$HoldCheck, [switch]$CheckNoAnswer, [string[]]$IncompleteIds = @())
             $File = Join-Path $CaseHome ('scenario-{0}.json' -f [guid]::NewGuid().ToString('N').Substring(0, 6))
-            $Body = [pscustomobject]@{ Tenant = $script:Tenant; Subscriptions = @($Subs); SignInLostIds = @($LostIds); LostText = $LostText; HoldCheck = [bool]$HoldCheck; CheckNoAnswer = [bool]$CheckNoAnswer }
+            $Body = [pscustomobject]@{ Tenant = $script:Tenant; Subscriptions = @($Subs); SignInLostIds = @($LostIds); LostText = $LostText; HoldCheck = [bool]$HoldCheck; CheckNoAnswer = [bool]$CheckNoAnswer; CollectorIncompleteIds = @($IncompleteIds) }
             Set-Content -LiteralPath $File -Value ([string]($Body | ConvertTo-Json -Depth 4)) -Encoding utf8
             return $File
         }
@@ -461,8 +506,8 @@ function Get-AzAccessToken
         # One run in $CaseHome over $Subs; returns the run and the ids it collected or tried.
         function script:Invoke-Step
         {
-            param([string]$CaseHome, [object[]]$Subs, [string[]]$LostIds = @(), [string]$LostText = '', [int]$Streams = 1, [string[]]$ExtraArguments = @(), [switch]$CheckNoAnswer)
-            $File = New-Scenario -CaseHome $CaseHome -Subs $Subs -LostIds $LostIds -LostText $LostText -CheckNoAnswer:$CheckNoAnswer
+            param([string]$CaseHome, [object[]]$Subs, [string[]]$LostIds = @(), [string]$LostText = '', [int]$Streams = 1, [string[]]$ExtraArguments = @(), [switch]$CheckNoAnswer, [string[]]$IncompleteIds = @())
+            $File = New-Scenario -CaseHome $CaseHome -Subs $Subs -LostIds $LostIds -LostText $LostText -CheckNoAnswer:$CheckNoAnswer -IncompleteIds $IncompleteIds
             $CalledFile = Join-Path $CaseHome 'called.txt'
             $CalledBefore = @(if (Test-Path -LiteralPath $CalledFile) { Get-Content -LiteralPath $CalledFile }).Count
             $Run = Invoke-RdaWrapperProcess -Tool $script:Tool -CaseHome $CaseHome -Scenario $File -Tenant $script:Tenant -Streams $Streams -TimeoutSeconds 240 -ExtraArguments $ExtraArguments
@@ -485,6 +530,16 @@ function Get-AzAccessToken
         {
             @(Get-ChildItem -LiteralPath (Join-Path $CaseHome 'InventoryReports') -Force -File -Filter '*.json' | Where-Object { $_.Name -like '*resume*' } | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw }) -join "`n"
         }
+
+        # The ids of one list of the resume state file: of FailedAttempts the ids of its entries.
+        function script:Get-ResumeStateIds([string]$CaseHome, [string]$Key)
+        {
+            $State = Get-ResumeStateText -CaseHome $CaseHome | ConvertFrom-Json
+            if ($null -ne $State.PSObject.Properties[$Key]) { @($State.$Key | Where-Object { $_ } | ForEach-Object { if ($_ -is [string]) { $_ } else { [string]$_.Id } }) }
+        }
+
+        # The operator signs in again: a token check and every collection work.
+        function script:Restore-SignIn([string]$CaseHome) { Remove-Item -LiteralPath (Join-Path $CaseHome 'signin-lost') -Force }
 
         # The process id of each token check the stand-in got with CheckNoAnswer.
         function script:Get-TokenCheckProcessIds([string]$CaseHome)
@@ -536,7 +591,7 @@ function Get-AzAccessToken
         $State = Get-ResumeStateText -CaseHome $CaseHome
         $State | Should -Match ([regex]::Escape($Ids[0])) -Because 'the state is kept and holds the completed subscription'
         $State | Should -Not -Match ([regex]::Escape('Resource Graph query failed')) -Because 'the sign-in stopped the one that met it, not the subscription itself'
-        $State | Should -Not -Match ([regex]::Escape($Ids[1])) -Because 'no failed run is counted for the one whose collection met the lost sign-in'
+        Get-ResumeStateIds -CaseHome $CaseHome -Key 'FailedAttempts' | Should -BeNullOrEmpty -Because 'no failed run is counted for the one whose collection met the lost sign-in'
         $State | Should -Not -Match ([regex]::Escape($Ids[2])) -Because 'nothing is counted for a subscription the run did not start'
 
         # The operator signs in again; the same command with -Resume carries on.
@@ -588,11 +643,121 @@ function Get-AzAccessToken
         # lost sign-in is on no list: a run with -Resume collects it.
         $State = Get-ResumeStateText -CaseHome $CaseHome
         $State | Should -Match ([regex]::Escape($Ids[0])) -Because ('the state is kept while a subscription is not collected:' + "`n" + $Run.Why)
-        $State | Should -Not -Match ([regex]::Escape($Ids[1])) -Because 'no failed run is counted for the one whose collection met the lost sign-in'
+        Get-ResumeStateIds -CaseHome $CaseHome -Key 'FailedAttempts' | Should -BeNullOrEmpty -Because 'no failed run is counted for the one whose collection met the lost sign-in'
         Remove-Item -LiteralPath (Join-Path $CaseHome 'signin-lost') -Force
         $Next = Invoke-Step -CaseHome $CaseHome -Subs $Subs -ExtraArguments @('-Resume')
         $Next.Called | Should -Be @($Ids[1]) -Because ("the run with -Resume collects only the one the sign-in stopped:`n" + $Next.Why)
         $Next.ExitCode | Should -Be 0 -Because $Next.Why
+    }
+
+    # A subscription that takes longer than the sign-in lasts stops every run it is in. Collected
+    # in the order of the listing each time, it would keep those behind it from being collected.
+    It 'collects the subscription the sign-in ran out on after all others in the next run, and only it in the run after that' {
+        $CaseHome = New-CaseHome
+        $Subs = New-Subs 4
+        $Ids = @($Subs | ForEach-Object { $_.Id })
+
+        $First = Invoke-Step -CaseHome $CaseHome -Subs $Subs -LostIds @($Ids[0])
+        $First.Called | Should -Be @($Ids[0]) -Because $First.Why
+        Restore-SignIn -CaseHome $CaseHome
+        $Second = Invoke-Step -CaseHome $CaseHome -Subs $Subs -LostIds @($Ids[0]) -ExtraArguments @('-Resume')
+        $Second.Called | Should -Be @($Ids[1], $Ids[2], $Ids[3], $Ids[0]) -Because ("every other subscription gets its turn first:`n" + $Second.Why)
+        $Second.ExitCode | Should -Be 2 -Because $Second.Why
+        @(Get-ResumeStateIds -CaseHome $CaseHome -Key 'CompletedSubscriptionIds' | Sort-Object) | Should -Be @($Ids[1..3] | Sort-Object)
+        Restore-SignIn -CaseHome $CaseHome
+        $Third = Invoke-Step -CaseHome $CaseHome -Subs $Subs -ExtraArguments @('-Resume')
+        $Third.Called | Should -Be @($Ids[0]) -Because ("the others are collected once, by the run before:`n" + $Third.Why)
+        $Third.ExitCode | Should -Be 0 -Because $Third.Why
+    }
+
+    It 'names the subscription a stream was collecting for the end of the next run, and none it did not start' {
+        $CaseHome = New-CaseHome
+        $Subs = New-Subs 4
+        $Ids = @($Subs | ForEach-Object { $_.Id })
+
+        # Stream 0 has Sub 1 and Sub 3. Stream 1 can meet the lost sign-in too.
+        $First = Invoke-Step -CaseHome $CaseHome -Subs $Subs -LostIds @($Ids[0]) -Streams 2
+        $First.ExitCode | Should -Be 2 -Because $First.Why
+        Get-ResumeStateIds -CaseHome $CaseHome -Key 'CollectLastSubscriptionIds' | Should -Contain $Ids[0] -Because $First.Why
+        Get-ResumeStateIds -CaseHome $CaseHome -Key 'CollectLastSubscriptionIds' | Should -Not -Contain $Ids[2] -Because $First.Why
+        Restore-SignIn -CaseHome $CaseHome
+        $Second = Invoke-Step -CaseHome $CaseHome -Subs $Subs -Streams 2 -ExtraArguments @('-Resume')
+        @(@($First.Called) + @($Second.Called) | Sort-Object -Unique) | Should -Be @($Ids | Sort-Object) -Because 'none is left out'
+        @($Second.Called | Group-Object | Where-Object { $_.Count -gt 1 }) | Should -BeNullOrEmpty -Because 'none is collected twice'
+        $Second.ExitCode | Should -Be 0 -Because $Second.Why
+    }
+
+    It 'with two streams collects the subscription the sign-in ran out on last in its stream' {
+        $CaseHome = New-CaseHome
+        $Subs = New-Subs 4
+        $Ids = @($Subs | ForEach-Object { $_.Id })
+
+        $null = Invoke-Step -CaseHome $CaseHome -Subs $Subs -LostIds @($Ids[0])
+        Restore-SignIn -CaseHome $CaseHome
+        # Sub 2, Sub 3, Sub 4, Sub 1: stream 0 has Sub 2 and Sub 4, stream 1 has Sub 3 and Sub 1.
+        $Second = Invoke-Step -CaseHome $CaseHome -Subs $Subs -Streams 2 -ExtraArguments @('-Resume')
+        $Second.Called | Should -HaveCount 4 -Because $Second.Why
+        $Second.Called.IndexOf($Ids[0]) | Should -BeGreaterThan $Second.Called.IndexOf($Ids[2]) -Because $Second.Why
+        $Second.ExitCode | Should -Be 0 -Because $Second.Why
+    }
+
+    It 'with -ResumeFailedOnly too collects the subscription the sign-in ran out on after all others' {
+        $CaseHome = New-CaseHome
+        $Subs = New-Subs 3
+        $Ids = @($Subs | ForEach-Object { $_.Id })
+
+        $null = Invoke-Step -CaseHome $CaseHome -Subs $Subs -IncompleteIds $Ids
+        $First = Invoke-Step -CaseHome $CaseHome -Subs $Subs -LostIds @($Ids[0]) -ExtraArguments @('-ResumeFailedOnly')
+        $First.Called | Should -Be @($Ids[0]) -Because $First.Why
+        Restore-SignIn -CaseHome $CaseHome
+        $Second = Invoke-Step -CaseHome $CaseHome -Subs $Subs -ExtraArguments @('-ResumeFailedOnly')
+        $Second.Called | Should -Be @($Ids[1], $Ids[2], $Ids[0]) -Because $Second.Why
+        $Second.ExitCode | Should -Be 0 -Because $Second.Why
+    }
+
+    # A sign-in that runs out while the metrics or the consumption of a subscription are read
+    # leaves its report without them: the next subscription is the first one that fails.
+    It 'collects last the subscription before it too when that one was left without some of its data<Where>' -ForEach @(
+        @{ Where = ''; Streams = 1; Count = 3; Long = 0; Met = 1; Other = 2 }
+        @{ Where = ' in a stream'; Streams = 2; Count = 6; Long = 0; Met = 2; Other = 4 }
+    ) {
+        $CaseHome = New-CaseHome
+        $Subs = New-Subs $Count
+        $Ids = @($Subs | ForEach-Object { $_.Id })
+
+        $First = Invoke-Step -CaseHome $CaseHome -Subs $Subs -IncompleteIds @($Ids[$Long]) -LostIds @($Ids[$Met]) -Streams $Streams
+        $First.Called | Should -Contain $Ids[$Met] -Because $First.Why
+        $Last = @(Get-ResumeStateIds -CaseHome $CaseHome -Key 'CollectLastSubscriptionIds')
+        $Last[-1] | Should -Be $Ids[$Long] -Because $First.Why
+        $Last | Should -Contain $Ids[$Met]
+        $Last | Should -Not -Contain $Ids[$Other]
+        Restore-SignIn -CaseHome $CaseHome
+        $Second = Invoke-Step -CaseHome $CaseHome -Subs $Subs -Streams 1 -ExtraArguments @('-Resume')
+        $Second.Called[-1] | Should -Be $Ids[$Long] -Because $Second.Why
+        $Second.Called.IndexOf($Ids[$Other]) | Should -BeLessThan $Second.Called.IndexOf($Ids[$Met]) -Because $Second.Why
+        $Second.ExitCode | Should -Be 0 -Because $Second.Why
+    }
+
+    It 'collects in the order of the listing <Case>' -ForEach @(
+        @{ Case = 'when the resume state file has no list of those to collect last'; Extra = '-Resume'; DropList = $true }
+        @{ Case = 'in a new run'; Extra = '-Fresh'; DropList = $false }
+    ) {
+        $CaseHome = New-CaseHome
+        $Subs = New-Subs 3
+        $Ids = @($Subs | ForEach-Object { $_.Id })
+
+        $null = Invoke-Step -CaseHome $CaseHome -Subs $Subs -LostIds @($Ids[0])
+        Restore-SignIn -CaseHome $CaseHome
+        if ($DropList)
+        {
+            $StateFile = @(Get-ChildItem -LiteralPath (Join-Path $CaseHome 'InventoryReports') -Force -File -Filter '.resume-state-*.json')[0].FullName
+            $State = Get-Content -LiteralPath $StateFile -Raw | ConvertFrom-Json
+            $State.PSObject.Properties.Remove('CollectLastSubscriptionIds')
+            Set-Content -LiteralPath $StateFile -Value ($State | ConvertTo-Json -Depth 6) -Encoding utf8
+        }
+        $Second = Invoke-Step -CaseHome $CaseHome -Subs $Subs -LostIds @($Ids[1]) -ExtraArguments @($Extra)
+        $Second.Called | Should -Be @($Ids[0], $Ids[1]) -Because $Second.Why
+        Get-ResumeStateIds -CaseHome $CaseHome -Key 'CollectLastSubscriptionIds' | Should -Be @($Ids[1]) -Because 'the list is this run''s own'
     }
 
     It 'stops each parallel stream whose sign-in ran out after the subscription that met it, and exits 2' {
@@ -614,7 +779,8 @@ function Get-AzAccessToken
         # No failed run is counted for any of them, and the state is kept.
         $State = Get-ResumeStateText -CaseHome $CaseHome
         $State | Should -Not -BeNullOrEmpty -Because ("the state is kept while a subscription is not collected:`n" + $Run.Why)
-        foreach ($Id in $Ids) { $State | Should -Not -Match ([regex]::Escape($Id)) -Because ('no failed run is counted for {0}' -f $Id) }
+        Get-ResumeStateIds -CaseHome $CaseHome -Key 'FailedAttempts' | Should -BeNullOrEmpty -Because 'no failed run is counted for any of them'
+        Get-ResumeStateIds -CaseHome $CaseHome -Key 'CompletedSubscriptionIds' | Should -BeNullOrEmpty -Because 'none was collected'
     }
 
     It 'says at the end what fixes the sign-in when each stream''s last subscription met it, for the cause the streams name' {

@@ -436,6 +436,8 @@ $SignInCheck = New-RdaSignInCheckState
 $StreamTimeLimitEnd = if ($TimeLimitEnd) { [datetime]::Parse($TimeLimitEnd, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind) } else { $null }
 $OneStarted = $false
 $TimeLimitSaid = $false
+# The subscription collected just before, when some of its data is missing, as in a sequential run.
+$IncompleteBefore = $null
 for ($i = 0; $i -lt $PairCount; $i++)
 {
     $SubId = $SubscriptionIds[$i]
@@ -576,6 +578,7 @@ for ($i = 0; $i -lt $PairCount; $i++)
         # its report, is incomplete, with the same rule as the sequential run
         # (Get-NetworkStopIncompleteReason).
         $IncompleteReason = Get-NetworkStopIncompleteReason -IncompleteReason $IncompleteReason -ReportWritten ($null -ne $NewReport)
+        $IncompleteBefore = if ($null -ne $IncompleteReason) { $SubId } else { $null }
 
         if ($null -eq $NewReport -and (Test-RdaNetworkDown))
         {
@@ -688,12 +691,15 @@ for ($i = 0; $i -lt $PairCount; $i++)
         }
         elseif ($null -ne $Loss)
         {
-            $NotAttemptedSubs += [pscustomobject]@{ Id = $SubId; Name = $SubName; Reason = (Get-RdaSignInLostReason); SignIn = [string]$Loss.Kind }
+            # SignInStopped: the next run collects this one last, and after it the one before it when that one lacks data.
+            $NotAttemptedSubs += [pscustomobject]@{ Id = $SubId; Name = $SubName; Reason = (Get-RdaSignInLostReason); SignIn = [string]$Loss.Kind; SignInStopped = $true }
+            foreach ($Row in @($IncompleteSubs | Where-Object { $null -ne $IncompleteBefore -and $null -ne $_ -and $_.Id -eq $IncompleteBefore })) { $Row | Add-Member -NotePropertyName SignInStopped -NotePropertyValue $true -Force }
         }
         else
         {
             $FailedSubs += [pscustomobject]@{ Id = $SubId; Name = $SubName; Reason = $FailureReason }
         }
+        $IncompleteBefore = $null
         # Persist the failure to the per-stream state file. The parent
         # wrapper will fold these entries into the unified FailedAttempts
         # list when it merges per-stream state at run end. Persisting on

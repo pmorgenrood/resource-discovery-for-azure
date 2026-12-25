@@ -1128,6 +1128,41 @@ function Get-NotReadableSubscriptionIds
     }
 }
 
+# Read the CollectLastSubscriptionIds list out of the same resume-state file, the
+# same way: the subscriptions the sign-in ran out on (Get-RdaSignInLoss), which the
+# run that continues this one collects after all others, the one it ran out on last
+# at the end. A subscription that takes longer than the sign-in lasts would else
+# stop each run at the same place, and those behind it would never be collected.
+# Empty for a file without the key: the run keeps the order of the listing.
+function Get-CollectLastSubscriptionIds
+{
+    param([string]$Path, [string]$Tenant)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return @() }
+    try
+    {
+        $State = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+        if ($State.TenantID -ne $Tenant -or $null -eq $State.CollectLastSubscriptionIds) { return @() }
+        return @($State.CollectLastSubscriptionIds | Where-Object { $_ } | ForEach-Object { [string]$_ })
+    }
+    catch
+    {
+        return @()
+    }
+}
+
+# The subscriptions of a run in the order it collects them: those of $LastIds at the
+# end, in the order of that list, all others before them in the order they have. An id
+# the run does not collect is passed over; none is added, dropped or named twice.
+function Get-CollectOrder
+{
+    param([object[]]$Subscriptions = @(), [string[]]$LastIds = @())
+
+    $Listed = @($Subscriptions | Where-Object { $null -ne $_ })
+    $Listed | Where-Object { $LastIds -notcontains [string]$_.Id }
+    foreach ($Id in @($LastIds | Where-Object { $_ })) { $Listed | Where-Object { [string]$_.Id -eq $Id } }
+}
+
 # True when the resume-state file for this tenant has no CompletedReports key at
 # all: it was written by a version that did not record report zips, so a -Resume
 # run has no report to carry for any subscription it lists as completed. A key
@@ -1187,7 +1222,7 @@ function Remove-ResumeStateTempPath
 # state until this file holds it.
 function Save-CompletedSubscriptionIds
 {
-    param([string]$Path, [string]$Tenant, [string[]]$Ids, $FailedAttempts = @(), $Reports = @(), $NotReadable = @(), [string]$RunId, [switch]$PassThru, [switch]$KeepStoredRun)
+    param([string]$Path, [string]$Tenant, [string[]]$Ids, $FailedAttempts = @(), $Reports = @(), $NotReadable = @(), [string[]]$SignInStopped = @(), [string]$RunId, [switch]$PassThru, [switch]$KeepStoredRun)
 
     # One report record per completed id (the last one given wins), none for an
     # id that is not completed. See New-CompletedReportRecord for the shape.
@@ -1200,6 +1235,18 @@ function Save-CompletedSubscriptionIds
     if ($PSBoundParameters.ContainsKey('NotReadable')) { $script:RdaNotReadableForState = @{ Path = $Path; Ids = @($NotReadable) } }
     elseif ($null -ne $Given -and $Given.Path -eq $Path) { $NotReadable = @($Given.Ids) }
     else { $NotReadable = Get-NotReadableSubscriptionIds -Path $Path -Tenant $Tenant }
+    # The subscriptions the next run collects last (Get-CollectLastSubscriptionIds):
+    # -SignInStopped names those the sign-in ran out on, which go to the end of the
+    # list; every other save keeps the list, without the completed ones.
+    $LastGiven = Get-Variable -Name RdaCollectLastForState -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+    $CollectLast = if ($null -ne $LastGiven -and $LastGiven.Path -eq $Path) { @($LastGiven.Ids) } else { @(Get-CollectLastSubscriptionIds -Path $Path -Tenant $Tenant) }
+    $StoppedNow = @($SignInStopped | Where-Object { $_ })
+    if ($StoppedNow.Count -gt 0)
+    {
+        $CollectLast = @(@($CollectLast | Where-Object { $StoppedNow -notcontains $_ }) + $StoppedNow)
+        $script:RdaCollectLastForState = @{ Path = $Path; Ids = $CollectLast }
+    }
+    $CollectLast = @($CollectLast | Where-Object { @($Ids) -notcontains $_ })
     # While a run that starts over for the age of the unfinished run has not begun
     # to collect, the file stays as that run left it ($EarlierRunHeld): the lists
     # stay in memory, and Start-RunCollection writes them.
@@ -1233,6 +1280,7 @@ function Save-CompletedSubscriptionIds
         NotReadableSubscriptionIds = @(@($NotReadable) | Where-Object { $_ } | ForEach-Object { [string]$_ } | Sort-Object -Unique)
         LastUpdated               = (Get-Date).ToString('o')
     }
+    if ($CollectLast.Count -gt 0) { $State | Add-Member -NotePropertyName 'CollectLastSubscriptionIds' -NotePropertyValue $CollectLast }
     if (-not [string]::IsNullOrEmpty($RunId)) { $State | Add-Member -NotePropertyName 'RunId' -NotePropertyValue $RunId }
     # The start time, settings and cost window: this run's record, or, without
     # one, the ones the file holds, kept as stored, so a save never turns the
@@ -1721,8 +1769,10 @@ function Write-StartOfRunId
     }
     elseif ($Record.NewRun)
     {
-        # A new run: nothing completed. The file keeps every other key it holds
-        # (a version that keeps more lists keeps them).
+        # A new run: nothing completed, and it collects in the order of the listing.
+        # The file keeps every other key it holds (a version that keeps more lists
+        # keeps them).
+        $State.PSObject.Properties.Remove('CollectLastSubscriptionIds')
         $State | Add-Member -NotePropertyName 'CompletedSubscriptionIds' -NotePropertyValue @() -Force
         $State | Add-Member -NotePropertyName 'CompletedReports' -NotePropertyValue @() -Force
     }
@@ -6473,6 +6523,9 @@ function Resolve-StreamSummary
             {
                 $Network = $Row.PSObject.Properties['Network']
                 $Checked | Add-Member -NotePropertyName Network -NotePropertyValue ($null -ne $Network -and $Network.Value -is [bool] -and $Network.Value)
+                # One the stream was collecting when its sign-in ran out: the next run collects it last.
+                $Stopped = $Row.PSObject.Properties['SignInStopped']
+                $Checked | Add-Member -NotePropertyName SignInStopped -NotePropertyValue ($null -ne $Stopped -and $Stopped.Value -is [bool] -and $Stopped.Value)
             }
             if ($Name -eq 'NotAttempted')
             {

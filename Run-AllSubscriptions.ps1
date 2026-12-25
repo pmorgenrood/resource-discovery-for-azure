@@ -2581,6 +2581,14 @@ if ($EarlierRunHeld -and @($Subscriptions).Count -eq 0)
     Exit-Wrapper -Code 0
 }
 
+# A run that continues one whose sign-in ran out collects the subscriptions it ran out
+# on after all others, with one stream and with several (Get-CollectLastSubscriptionIds).
+if (-not $RunRecord.NewRun)
+{
+    $CollectLastIds = @(Get-CollectLastSubscriptionIds -Path $ResumeStateFile -Tenant $ResumeScope)
+    if ($CollectLastIds.Count -gt 0) { $Subscriptions = @(Get-CollectOrder -Subscriptions $Subscriptions -LastIds $CollectLastIds) }
+}
+
 Set-RdaStopNotice -Folder $InventoryRoot -Line (Get-WrapperStoppedLine -Stage Collecting -InventoryRoot $InventoryRoot -MaxAgeDays $ResumeMaxAgeDays)
 if ($ParallelStreams -le 1)
 {
@@ -2594,6 +2602,9 @@ if ($ParallelStreams -le 1)
     $SubIndex = 0
     # Whether this run has started a subscription (see the time limit below).
     $OneStarted = $false
+    # The subscription collected just before, when some of its data is missing: a sign-in
+    # that ran out while its metrics or consumption were collected shows only at the next one.
+    $IncompleteBefore = $null
     foreach ($Sub in $Subscriptions)
     {
         $SubIndex++
@@ -2751,6 +2762,7 @@ if ($ParallelStreams -le 1)
             # A run whose network wait gave up while it was collected, and that still wrote its
             # report, is incomplete, as a stream names it.
             $IncompleteReason = Get-NetworkStopIncompleteReason -IncompleteReason $IncompleteReason -ReportWritten ($null -ne $NewReport)
+            $IncompleteBefore = if ($null -ne $IncompleteReason) { [string]$Sub.Id } else { $null }
             if ($null -ne $NewReport -and (Test-RdaNetworkDown)) { $NetworkStopKept += [pscustomobject]@{ Id = [string]$Sub.Id; Name = [string]$Sub.Name } }
             if ($null -eq $NewReport -and (Test-RdaNetworkDown))
             {
@@ -2918,7 +2930,10 @@ if ($ParallelStreams -le 1)
                 -Id $Sub.Id -Name $Sub.Name `
                 -Reason $FailureReason
             if ($null -ne $Loss) { $FailedAttempts = Restore-FailedAttemptCount -Existing $FailedAttempts -Before $FailedBeforeWriteAhead -Id $Sub.Id -DropNew }
-            Save-CompletedSubscriptionIds -Path $ResumeStateFile -Tenant $ResumeScope -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports
+            # The next run collects this one last, and after it the one before it when that one lacks data.
+            $SignInStopped = @(if ($null -ne $Loss) { [string]$Sub.Id; $IncompleteBefore })
+            $IncompleteBefore = $null
+            Save-CompletedSubscriptionIds -Path $ResumeStateFile -Tenant $ResumeScope -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports -SignInStopped $SignInStopped
         }
         finally
         {
@@ -3179,7 +3194,7 @@ else
                     -Id $Sub.Id -Name $Sub.Name `
                     -Reason $FailureReason
                 if ($null -ne $Loss) { $FailedAttempts = Restore-FailedAttemptCount -Existing $FailedAttempts -Before $FailedBeforeWriteAhead -Id $Sub.Id -DropNew }
-                Save-CompletedSubscriptionIds -Path $ResumeStateFile -Tenant $ResumeScope -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports
+                Save-CompletedSubscriptionIds -Path $ResumeStateFile -Tenant $ResumeScope -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports -SignInStopped @(if ($null -ne $Loss) { [string]$Sub.Id })
             }
             finally
             {
@@ -3490,6 +3505,10 @@ else
             # The same subs as given in the summaries (Id, Name, Reason), for the
             # retry list when a stream's own state file cannot be read.
             $StreamFailedEntries = @()
+            # The subs a stream was collecting when its sign-in ran out, then those it
+            # collected just before with data missing: the next run collects them last.
+            $StreamSignInStopped = @()
+            $StreamSignInIncomplete = @()
             $StreamNoReportIds = @()
             $StreamIncompleteIds = @()
             # The subs of a stream that did not start, for the retry list below.
@@ -3593,6 +3612,7 @@ else
                     # itself failed, so it is named as failed.
                     foreach ($n in @($Read.NotAttempted))
                     {
+                        if ($n.SignInStopped -eq $true) { $StreamSignInStopped += [string]$n.Id }
                         $StreamNotAttemptedIds += [string]$n.Id
                         if ($n.Network -eq $true)
                         {
@@ -3628,6 +3648,7 @@ else
                     # retry list when the stream's own state file cannot be read.
                     $StreamIncompleteIds += @($Read.Incomplete | ForEach-Object { $_.Id })
                     $StreamFailedEntries += @($Read.Incomplete)
+                    $StreamSignInIncomplete += @($Read.Incomplete | Where-Object { $null -ne $_ -and $_.SignInStopped -eq $true } | ForEach-Object { [string]$_.Id })
                     # Kept reports the network stop left incomplete (Network), as in a sequential run.
                     $NetworkStopKept += @($Read.Incomplete | Where-Object { $null -ne $_ -and $null -ne $_.PSObject.Properties['Network'] -and $_.Network -eq $true } | ForEach-Object { [pscustomobject]@{ Id = [string]$_.Id; Name = [string]$_.Name } })
                     # Each stream skips (on -Resume) the subs its own state file lists
@@ -3705,6 +3726,10 @@ else
                     }
                 }
             }
+
+            # Saved before the merge below, which can stop the run; every later save keeps the list.
+            $StreamSignInStopped = @($StreamSignInStopped + $StreamSignInIncomplete)
+            if ($StreamSignInStopped.Count -gt 0) { Save-CompletedSubscriptionIds -Path $ResumeStateFile -Tenant $ResumeScope -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports -SignInStopped $StreamSignInStopped }
 
             # When parallel streams have completed (clean or otherwise), merge each
             # stream's resume-state file into the unified resume-state file so a
