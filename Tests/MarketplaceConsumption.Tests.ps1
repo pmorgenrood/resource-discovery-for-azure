@@ -264,6 +264,25 @@ Describe 'Marketplace records without a meter id' {
         Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Info' -and $Message -ceq 'Marketplace records found: 1...' }
     }
 
+    It 'counts <Expected> estimate(s) when isEstimated is <Case>' -ForEach @(
+        @{ Case = 'not there'; Json = ''; Expected = 0 }
+        @{ Case = 'false'; Json = ',"isEstimated":false'; Expected = 0 }
+        @{ Case = 'the text "false"'; Json = ',"isEstimated":"false"'; Expected = 0 }
+        @{ Case = 'null'; Json = ',"isEstimated":null'; Expected = 0 }
+        @{ Case = 'true'; Json = ',"isEstimated":true'; Expected = 1 }
+        @{ Case = 'the text "true"'; Json = ',"isEstimated":"true"'; Expected = 1 }
+    ) {
+        Mock Write-Log { }
+        $Record = '{"properties":{"offerName":"o","planName":"p","meterId":"claude-consumption-units","unitOfMeasure":"per 1 ccu","consumedQuantity":1,"usageStart":"2026-11-21T00:00:00.0000000Z","usageEnd":"2026-11-21T23:59:59.0000000Z","instanceId":"/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-ai/providers/Microsoft.SaaS/resources/saas-1"@}}'
+        $script:Content = '{"value":[' + $Record.Replace('@', '') + ',' + $Record.Replace('@', $Json) + ']}'
+        Mock Invoke-AzRestMethod { [pscustomobject]@{ StatusCode = 200; Content = $script:Content } }
+        $Outcome = @{}
+        $null = Get-MarketplaceConsumptionRows -SubscriptionId '00000000-0000-0000-0000-000000000001' -SubscriptionName 'Test' -Start '2026-11-01' -End '2026-12-01' -Outcome $Outcome
+
+        $Outcome['RecordsRead'] | Should -Be 2
+        $Outcome['Estimated'] | Should -Be $Expected
+    }
+
     It 'says what became of the records: <Expected>' -ForEach @(
         @{ With = @{ Read = 3; Written = 3 }; Expected = 'Marketplace usage of Alpha: 3 record(s) read, 3 written.' }
         @{ With = @{ Read = 16; Written = 12; PlanCharges = 4 }; Expected = 'Marketplace usage of Alpha: 16 record(s) read, 12 written, 4 not written: 4 monthly plan charge(s), 0 with no matching usage row.' }
@@ -271,6 +290,10 @@ Describe 'Marketplace records without a meter id' {
         @{ With = @{ Read = 4; Written = 1; PlanCharges = 1; Unmatched = @{ LastDay = 0; NoRow = 2; OtherRow = 0 } }; Expected = 'Marketplace usage of Alpha: 4 record(s) read, 1 written, 3 not written: 1 monthly plan charge(s), 2 with no matching usage row. 2 of an earlier day with no usage row left for it, so that usage is not in the file.' }
         @{ With = @{ Read = 6; Written = 0; PlanCharges = 0; Unmatched = @{ LastDay = 1; NoRow = 2; OtherRow = 3 } }; Expected = 'Marketplace usage of Alpha: 6 record(s) read, 0 written, 6 not written: 0 monthly plan charge(s), 6 with no matching usage row. 1 of the last day: this is normal, as the usage rows can hold only part of that day, and a usage row Azure sent for such a record stays in the file as it came. 2 of an earlier day with no usage row left for it, so that usage is not in the file. 3 of an earlier day for which Azure sent usage rows of the same resource, but none that can be matched: those rows stay in the file as they came.' }
         @{ With = @{ Read = 1; Written = 0; PlanCharges = 0; Unmatched = @{ LastDay = 0; NoRow = 0; OtherRow = 0 } }; Expected = 'Marketplace usage of Alpha: 1 record(s) read, 0 written, 1 not written: 0 monthly plan charge(s), 1 with no matching usage row.' }
+        @{ With = @{ Read = 3; Written = 3; Estimated = 2 }; Expected = 'Marketplace usage of Alpha: 3 record(s) read, 3 written. Azure marks 2 of these records as an estimate, which can still change.' }
+        @{ With = @{ Read = 16; Written = 12; PlanCharges = 4; Estimated = 16 }; Expected = 'Marketplace usage of Alpha: 16 record(s) read, 12 written, 4 not written: 4 monthly plan charge(s), 0 with no matching usage row. Azure marks 16 of these records as an estimate, which can still change.' }
+        @{ With = @{ Read = 4; Written = 1; PlanCharges = 1; Estimated = 1; Unmatched = @{ LastDay = 0; NoRow = 2; OtherRow = 0 } }; Expected = 'Marketplace usage of Alpha: 4 record(s) read, 1 written, 3 not written: 1 monthly plan charge(s), 2 with no matching usage row. 2 of an earlier day with no usage row left for it, so that usage is not in the file. Azure marks 1 of these records as an estimate, which can still change.' }
+        @{ With = @{ Read = 4; Written = 1; PlanCharges = 1; Stopped = $true; Estimated = 1 }; Expected = 'Marketplace usage of Alpha: 4 record(s) read, 1 written before the usage pull stopped. Azure marks 1 of these records as an estimate, which can still change.' }
         @{ With = @{ Read = 4; Written = 1; PlanCharges = 1; Stopped = $true }; Expected = 'Marketplace usage of Alpha: 4 record(s) read, 1 written before the usage pull stopped.' }
     ) {
         Get-MarketplaceUsageSummary -Name 'Alpha' @With | Should -BeExactly $Expected

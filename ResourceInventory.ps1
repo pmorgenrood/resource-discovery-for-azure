@@ -3414,7 +3414,7 @@ function ExecuteInventoryProcessing()
                 {
                     # The window ends at the start of the day after its last day.
                     $MarketplaceUnmatched = Get-MarketplaceUnmatchedCount -Matcher $MarketplaceMatcher -Waiting $MarketplaceRead['Waiting'] -Rows $MarketplaceRows -Written $MarketplaceLastRows -LastDay $ReportedEndTime.AddDays(-1).ToString('yyyy-MM-dd', $InvariantCulture)
-                    Write-Log -Message (Get-MarketplaceUsageSummary -Name $sub.Name -Read $MarketplaceRead['RecordsRead'] -Written $MarketplaceWritten -PlanCharges $MarketplaceRead['PlanCharges'] -Unmatched $MarketplaceUnmatched) -Severity 'Info'
+                    Write-Log -Message (Get-MarketplaceUsageSummary -Name $sub.Name -Read $MarketplaceRead['RecordsRead'] -Written $MarketplaceWritten -PlanCharges $MarketplaceRead['PlanCharges'] -Unmatched $MarketplaceUnmatched -Estimated $MarketplaceRead['Estimated']) -Severity 'Info'
                 }
             }
             catch
@@ -3453,7 +3453,7 @@ function ExecuteInventoryProcessing()
                 Write-Log -Message ("Consumption query failed for {0}: {1}" -f $sub.Name, $ConsumptionFailureMessage) -Severity 'Warning'
                 if ($MarketplaceRead['RecordsRead'] -gt 0)
                 {
-                    Write-Log -Message (Get-MarketplaceUsageSummary -Name $sub.Name -Read $MarketplaceRead['RecordsRead'] -Written $MarketplaceWritten -Stopped) -Severity 'Info'
+                    Write-Log -Message (Get-MarketplaceUsageSummary -Name $sub.Name -Read $MarketplaceRead['RecordsRead'] -Written $MarketplaceWritten -Stopped -Estimated $MarketplaceRead['Estimated']) -Severity 'Info'
                 }
             }
             # The Marketplace usage of a failed read is missing from the file, so the

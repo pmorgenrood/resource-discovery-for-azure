@@ -102,6 +102,10 @@ A record of the last day with no matching usage row is normal. For a record of a
 day, the line says whether no usage row is left for it (Azure sent none, or other records
 took each one: that usage is not in the file) or rows are left that can't be matched to
 it (they stay as they came). A record that names no day or no resource is only counted.
+When Azure marks records as an estimate (`isEstimated`), the line ends with how many: their
+amounts can still change
+([Marketplaces list](https://learn.microsoft.com/en-us/rest/api/consumption/marketplaces/list)),
+so a later run can give other ones. The rows in the file have no such mark.
 
 A pull can stop before its last page: a usage page that still fails after its
 retries, a page that can't be written to the file, the page limit, a next-page marker

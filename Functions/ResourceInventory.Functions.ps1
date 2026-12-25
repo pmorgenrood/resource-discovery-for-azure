@@ -1644,7 +1644,8 @@ function Test-MarketplaceOfferUnsupported
 # Each row also carries RawResourceId and UsageDay (Get-ConsumptionUsageDay),
 # which are not written to the file. After a good read $Outcome also has
 # RecordsRead, the number of records kept; PlanCharges, how many of them are
-# monthly plan charges (isRecurringCharge, no meter id), which have no usage; and
+# monthly plan charges (isRecurringCharge, no meter id), which have no usage;
+# Estimated, how many Azure marks as an estimate (isEstimated: it can change); and
 # Waiting, the rows of the other records without a meter id, which are not
 # returned: they are written for their usage rows (New-MarketplaceMatcher).
 # https://learn.microsoft.com/en-us/rest/api/consumption/marketplaces/list
@@ -1751,6 +1752,7 @@ function Get-MarketplaceConsumptionRows
 
     $Outcome['RecordsRead'] = $Kept.Count
     $Outcome['PlanCharges'] = $PlanCharges
+    $Outcome['Estimated'] = @($Kept | Where-Object { $_.properties.isEstimated -eq $true }).Count
     $Outcome['Waiting'] = $Waiting
     Write-Log -Message ("Marketplace records found: {0}..." -f $Kept.Count) -Severity 'Info'
     return , $Rows
@@ -2115,23 +2117,24 @@ function Get-MarketplaceUnmatchedCount
 # The line on what became of the $Read Marketplace records of $Name: how many were
 # written and why the others were not, with $Unmatched (Get-MarketplaceUnmatchedCount)
 # for those with no matching usage row. With -Stopped, how many were written when the
-# usage pull stopped.
+# usage pull stopped. Ends with how many are an estimate ($Estimated), when some are.
 function Get-MarketplaceUsageSummary
 {
-    param([string] $Name, [int] $Read, [int] $Written, [int] $PlanCharges, [hashtable] $Unmatched = @{}, [switch] $Stopped)
+    param([string] $Name, [int] $Read, [int] $Written, [int] $PlanCharges, [hashtable] $Unmatched = @{}, [switch] $Stopped, [int] $Estimated)
 
     $Text = 'Marketplace usage of {0}: {1} record(s) read, {2} written' -f $Name, $Read, $Written
-    if ($Stopped.IsPresent) { return ($Text + ' before the usage pull stopped.') }
+    $Estimate = if ($Estimated -gt 0) { ' Azure marks {0} of these records as an estimate, which can still change.' -f $Estimated } else { '' }
+    if ($Stopped.IsPresent) { return ($Text + ' before the usage pull stopped.' + $Estimate) }
     $NotWritten = $Read - $Written
-    if ($NotWritten -le 0) { return ($Text + '.') }
+    if ($NotWritten -le 0) { return ($Text + '.' + $Estimate) }
     $NoMatch = $NotWritten - $PlanCharges
     $Text += ', {0} not written: {1} monthly plan charge(s), {2} with no matching usage row.' -f $NotWritten, $PlanCharges, $NoMatch
-    if ($NoMatch -le 0) { return $Text }
-    if ($Unmatched.LastDay -eq $NoMatch) { return ($Text + ' This is normal on the last day, when the usage rows can hold only part of the day: a usage row Azure sent for such a record stays in the file as it came.') }
+    if ($NoMatch -le 0) { return ($Text + $Estimate) }
+    if ($Unmatched.LastDay -eq $NoMatch) { return ($Text + ' This is normal on the last day, when the usage rows can hold only part of the day: a usage row Azure sent for such a record stays in the file as it came.' + $Estimate) }
     if ($Unmatched.LastDay -gt 0) { $Text += ' {0} of the last day: this is normal, as the usage rows can hold only part of that day, and a usage row Azure sent for such a record stays in the file as it came.' -f $Unmatched.LastDay }
     if ($Unmatched.NoRow -gt 0) { $Text += ' {0} of an earlier day with no usage row left for it, so that usage is not in the file.' -f $Unmatched.NoRow }
     if ($Unmatched.OtherRow -gt 0) { $Text += ' {0} of an earlier day for which Azure sent usage rows of the same resource, but none that can be matched: those rows stay in the file as they came.' -f $Unmatched.OtherRow }
-    return $Text
+    return ($Text + $Estimate)
 }
 
 # How many of the consumption rows $Rows have a negative Quantity, by the test for a row

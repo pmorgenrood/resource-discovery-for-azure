@@ -612,6 +612,26 @@ Describe 'Marketplace usage read: consumption complete or not' {
         $Lines[1] | Should -BeExactly '"{""Microsoft.Resources"":{""ResourceUri"":"""",""Location"":"""",""additionalInfo"":{}}}","SaaS","claude-consumption-units","Claude in Microsoft Foundry (Anthropic hosted) - claude-ccu-anthropic-hosted-plan - claude-consumption-units","","Claude in Microsoft Foundry (Anthropic hosted)","12.5","per 1 ccu","11/21/2026 12:00:00 AM","11/21/2026 11:59:59 PM","","","","","","{""model"":""claude-sonnet-5"",""usage_type"":""input-tokens""}",""'
     }
 
+    It 'says in the log how many Marketplace records are an estimate, and writes the file as without the mark (<Case>)' -ForEach @(
+        @{ Case = 'a whole pull'; Refused = $false; Written = ' written.' }
+        @{ Case = 'a pull that stops'; Refused = $true; Written = ' written before the usage pull stopped.' }
+    ) {
+        $script:Page = New-Page -Records @(New-RecordJson)
+        Mock Invoke-AzRestMethod { $script:Page }
+        if ($Refused) { Mock Get-UsageAggregates { throw (New-TestStatusHttpException -Message 'stand-in: usage refused' -Status Forbidden) } }
+        GetResorceConsumption
+        $Plain = [string](Get-Content -LiteralPath $Global:ConsumptionFileCsv -Raw -ErrorAction SilentlyContinue)
+        Remove-Item -LiteralPath $Global:ConsumptionFileCsv -ErrorAction SilentlyContinue
+        $script:Page.Content = $script:Page.Content.Replace('"properties":{', '"properties":{"isEstimated":true,')
+
+        GetResorceConsumption
+
+        [string](Get-Content -LiteralPath $Global:ConsumptionFileCsv -Raw -ErrorAction SilentlyContinue) | Should -BeExactly $Plain
+        $script:Like = 'Marketplace usage of Alpha: 1 record(s) read, *{0} Azure marks 1 of these records as an estimate, which can still change.' -f $Written
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Info' -and $Message -like $script:Like }
+        Should -Invoke Write-Log -Times 2 -Exactly -ParameterFilter { $Message -like 'Marketplace usage of Alpha: *' }
+    }
+
     It 'leaves out a bare usage row of the day a Marketplace row covers, and keeps one of a day it does not' {
         Mock Invoke-AzRestMethod { Get-StandInAnswer -Path $Path -Records @(New-RecordJson $script:AccountId) }
         Mock Get-UsageAggregates { [pscustomobject]@{ UsageAggregations = @((New-BareUsageRow ([datetime]'2026-11-20')), (New-BareUsageRow ([datetime]'2026-11-21'))); ContinuationToken = $null } }
