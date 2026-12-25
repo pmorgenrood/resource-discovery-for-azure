@@ -1181,6 +1181,23 @@ function Get-RdaOwnerOnlyFileFunction
     return [scriptblock]::Create(@($Found | ForEach-Object { $_.Extent.Text }) -join "`n")
 }
 
+# The token of each of these subscriptions ({ Id }), by subscription id, for the
+# summaries a masked run puts into its zip. Empty in a run without -Obfuscate.
+function Get-RdaSubscriptionTokenMap
+{
+    param([AllowNull()][object[]]$Subscriptions = @())
+    $Map = @{}
+    $Screen = Get-RdaMaskedScreen
+    if ($null -eq $Screen) { return $Map }
+    foreach ($Sub in $Subscriptions)
+    {
+        $Id = if ($null -ne $Sub) { [string]$Sub.Id } else { '' }
+        $Token = if ($Id -ne '') { $Screen.TokenOf($Id) } else { $null }
+        if (-not [string]::IsNullOrEmpty($Token)) { $Map[$Id] = $Token }
+    }
+    return $Map
+}
+
 # Opens this run's names file and says what the person must know: when it cannot
 # be made (the run goes on, and nothing leads back from its tokens), and when
 # other users of the machine may read it. Nothing in a run without -Obfuscate.

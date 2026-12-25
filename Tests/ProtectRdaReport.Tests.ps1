@@ -1113,6 +1113,31 @@ Describe 'ConvertFrom-RdaRunSummaryText detail lists' {
         @($S.Arguments.CollectorFailures).Count | Should -Be 2
     }
 
+    It 'keeps each reason a run words itself for a subscription without a report, and of any other text only its kind' {
+        $Sub = { param($N, $State = 'Enabled') [pscustomobject]@{ Id = ('{0}2345678-1234-1234-1234-123456789012' -f $N); Name = ('Sub {0} (a: b)' -f $N); State = $State } }
+        foreach ($Mode in @{}, @{ FreshOnly = $true }, @{ ResumeFailedOnly = $true })
+        {
+            $Visible = @(1..7 | ForEach-Object { & $Sub $_ $(if ($_ -eq 5) { 'Warned' } else { 'Enabled' }) })
+            $Limited = @([pscustomobject]@{ Id = $Visible[0].Id; Name = 'x'; Attempts = 4; Reason = 'raw' })
+            $Coverage = Get-RunReportCoverage @Mode -Visible $Visible -RunIds @($Visible | Where-Object State -EQ 'Enabled' | ForEach-Object Id) -RetryLimited $Limited -MissingReports @($Visible[1]) -MissingReportCount 2 `
+                -NotReadableIds @($Visible[2].Id) -CompletedEarlierIds @($Visible[3].Id) -FailedAttempts @([pscustomobject]@{ Id = $Visible[5].Id; Attempts = 1; Reason = 'Forbidden for Contoso (state: x)' })
+            $Lines = script:Get-RoundTrip @(Get-RunSummaryLogContent @script:RsArgs -CoverageLines @(Get-RunReportCoverageLines -Coverage $Coverage))
+            $Read = (ConvertFrom-RdaRunSummaryText -Lines $Lines).Coverage
+            $Read.InRun | Should -Be $Coverage.InRun
+            $Read.UnnamedMissing | Should -Be 1
+            foreach ($Want in $Coverage.WithoutReport)
+            {
+                $Got = @($Read.WithoutReport | Where-Object Name -EQ $Want.Name)
+                $Got.Count | Should -Be 1 -Because $Want.Name
+                $Got[0].Kind | Should -BeExactly $Want.Kind
+                $Got[0].Reason | Should -BeExactly $(if ($Want.Kind -eq 'collection failed') { 'collection failed' } else { $Want.Reason })
+                if ($Want.Kind -ne 'skipped by the role check') { $Got[0].Id | Should -BeExactly $Want.Id }
+            }
+        }
+        Test-RdaCoverageReason -Reason 'not enabled or excluded (state: Contoso Retail)' | Should -BeFalse
+        Test-RdaCoverageReason -Reason "not enabled or excluded (state: Warned)`n" | Should -BeFalse
+    }
+
     It 'refuses a run summary cut before or inside a detail list a count above 0 adds' {
         $Cases = @(
             @{ CollectorFailures = @([pscustomobject]@{ Id = $script:Guid; Module = 'VMSS'; Message = "a`nb" }, [pscustomobject]@{ Id = $script:Guid; Module = 'AKS'; Message = 'x' }) }
@@ -2379,8 +2404,8 @@ Describe 'Protect-RdaReport.ps1 takes a consolidated zip, an unzipped one, and a
         if ($script:Work) { Remove-Item -LiteralPath $script:Work -Recurse -Force -ErrorAction SilentlyContinue }
     }
 
-    It 'masks a consolidated zip into the wrapper''s layout, under a name a run gives, with an obfuscated run summary' {
-        $Out = Join-Path $script:Work 'out-bundle'
+    It 'masks a consolidated zip into the wrapper''s layout, under a name a run gives, with an obfuscated run summary (<Folder>)' -ForEach @(@{ Folder = 'out-bundle' }, @{ Folder = 'out [1]' }) {
+        $Out = Join-Path $script:Work $Folder
         $R = script:Invoke-Protect -Path $script:Outer -Out $Out
         $R.ExitCode | Should -Be 0
         $Zips = @(Get-ChildItem -LiteralPath $Out -Filter '*.zip' -File)
@@ -2450,6 +2475,48 @@ Describe 'Protect-RdaReport.ps1 takes a consolidated zip, an unzipped one, and a
         $Read = [System.IO.Compression.ZipFile]::OpenRead($Zip)
         try { $Read.Entries[0].FullName | Should -BeLike 'HTML*/*' } finally { $Read.Dispose() }
         (script:Read-Zip $Zip)['MainSummary.html'] | Should -Match '1 collector failure'
+    }
+
+    It 'names by token the subscriptions a plain run summary names, keeps the reason in brackets, and writes a local file that says which they are' {
+        $Stamp = (Split-Path -Leaf $script:PlainRun.ZipPath) -replace '^ResourcesReport_(.+)\.zip$', '$1'
+        $Copy = Join-Path $script:Work 'named'
+        Copy-Item -LiteralPath $script:Bundle -Destination $Copy -Recurse
+        $InZip = [pscustomobject]@{ Name = 'Demo Subscription'; Id = '12345678-1234-1234-1234-123456789012' }
+        $Out1 = [pscustomobject]@{ Name = 'Contoso Finance'; Id = '22345678-1234-1234-1234-123456789012'; Kind = 'not enabled or excluded'; Reason = 'not enabled or excluded (state: Warned)' }
+        $Out2 = [pscustomobject]@{ Name = 'Fabrikam Dev'; Id = '32345678-1234-1234-1234-123456789012'; Kind = 'skipped by the role check'; Reason = 'skipped by the up-front role check (not readable)' }
+        $Gone = [pscustomobject]@{ Name = 'Tailspin Toys'; Id = '42345678-1234-1234-1234-123456789012' }
+        $CoverageLines = @(Get-RunReportCoverageLines -Coverage ([pscustomobject]@{ InRun = 2; Visible = 3; ReportsInZip = 1; UnnamedMissing = 0; WithoutReport = @($Out1, $Out2) }))
+        $MainFile = Join-Path $Copy 'MainSummary.html'
+        New-RdaAllSubHtmlSummary -RunOutputDirectory (Join-Path $script:Work 'run') -HtmlFile $MainFile -ReportFolders @("ResourcesReport$Stamp") -MetricsOffSubs @($InZip) -CoverageLines $CoverageLines *> $null
+        (Get-Content -LiteralPath $MainFile -Raw) -replace 'href="ResourcesReport', 'href="HTML' | Set-Content -LiteralPath $MainFile -NoNewline
+        Get-RunSummaryLogContent -InvocationParameters ([ordered]@{}) -Version '3.2.3' -StartTime ([datetime]'2026-11-13 08:00:00') -EndTime ([datetime]'2026-11-13 09:00:00') -Visible 3 -Eligible 2 -Processed 1 -CoverageLines $CoverageLines `
+            -MetricsOffSubs @($InZip) -RetryNotListed @($Gone) -WorkLeft -CommandSettings (Get-RetryCommandSettings -Settings (Get-RunDataSettings -Obfuscate $false -SkipMetrics $false -SkipConsumption $false -IncludeDisabled $false -IncludeNetworkResources $false) -DeviceLogin $false -SubscriptionID '') |
+            Set-Content -LiteralPath (Join-Path $Copy 'RunSummary.log')
+        $Out = Join-Path $script:Work 'out-named'
+        $Run = script:Invoke-Protect -Path $Copy -Out $Out
+        $Run.ExitCode | Should -Be 0 -Because ($Run.Text -join ' | ')
+        $Zip = @(Get-ChildItem -LiteralPath $Out -Filter 'AllSubscriptions_*.zip')[0]
+        $Files = script:Read-Zip $Zip.FullName
+        $Log = @(([string]$Files['RunSummary.log']) -split "`n" | ForEach-Object { $_.TrimEnd("`r") })
+        $Names = @(Get-ChildItem -LiteralPath $Out -Filter 'PrivateNames_*.csv' -File)
+        $Names.Count | Should -Be 1
+        $Names[0].BaseName | Should -BeExactly ('PrivateNames_' + $Zip.BaseName)
+        ($Run.Text -join "`n") | Should -Match ('Real names of the tokens in RunSummary\.log \(keep local, do not share\): .*' + [regex]::Escape($Names[0].Name))
+        if (-not $IsWindows) { $Names[0].UnixMode | Should -BeExactly '-rw-------' }
+        $Rows = @(Import-Csv -LiteralPath $Names[0].FullName)
+        $Token = @{}; foreach ($Row in $Rows) { $Token[$Row.Name] = $Row.Token }
+        $Rows.Count | Should -Be 4
+        $Log | Should -Contain ('    - {0}: not enabled or excluded (state: Warned)' -f $Token['Contoso Finance'])
+        $Log | Should -Contain ('    - {0}: skipped by the up-front role check (not readable)' -f $Token['Fabrikam Dev'])
+        $Token['Fabrikam Dev'] | Should -Match '^nonprod_'
+        $Log[[array]::IndexOf($Log, 'Metrics turned off subscriptions (their reports have no metrics; the others keep theirs):') + 1] | Should -BeExactly ('  - ' + $Token['Demo Subscription'])
+        $Log[[array]::IndexOf($Log, 'Not Listed (by token):') + 1] | Should -BeExactly ('  - ' + $Token['Tailspin Toys'])
+        # The subscription whose report is in the zip has the token of that report.
+        $Dictionary = @(Get-ChildItem -LiteralPath $Out -Recurse -Filter 'ObfuscationDictionary_*.json')
+        (Get-Content -LiteralPath $Dictionary[0].FullName -Raw).Contains($Token['Demo Subscription']) | Should -BeTrue
+        $Files['MainSummary.html'] | Should -Match $Token['Contoso Finance']
+        @($Files.Keys | Where-Object { $_ -match 'PrivateNames' }) | Should -BeNullOrEmpty
+        foreach ($Key in $Files.Keys) { [string]$Files[$Key] | Should -Not -Match 'Contoso Finance|Fabrikam Dev|Tailspin Toys|[1234]2345678-1234-1234' -Because $Key }
     }
 
     It 'counts a collector its page names as partly collected as such in the main summary, never as a failure' {

@@ -27,6 +27,7 @@ The same layout a `-Obfuscate` run leaves in its inventory folder:
 | `<OutputDirectory>/AllSubscriptions_ResourcesReport_<timestamp>.zip` (the name of `-Path` when it is the name a run gives one, else a new one with the time of the mask) | Yes: this is the masked report |
 | `<OutputDirectory>/<ReportName><stamp>/<ReportName>_<stamp>.zip` | Yes (it is also inside the consolidated zip) |
 | `<OutputDirectory>/<ReportName><stamp>/ObfuscationDictionary_<ReportName>_<stamp>.json` | No: it maps the tokens back to the real values |
+| `<OutputDirectory>/PrivateNames_<name of the consolidated zip>.csv`, when the run summary names a subscription | No: the real name and id of each token in `RunSummary.log` and `MainSummary.html` |
 
 `<ReportName>` is the report name of the run, `ResourcesReport` in a consolidated zip (the wrapper
 gives no other). A report made with `-ReportName` keeps that name as written, as a `-Obfuscate` run
@@ -47,6 +48,10 @@ The collector fields that a `-Obfuscate` run writes from Azure's data (a cross-r
 resource, a free-text field, a field written as `obfuscated`) are listed in
 `Get-RdaOfflineFieldRule` (`Functions/OfflineObfuscation.Functions.ps1`), each from its plain value.
 A test reads every collector and fails when a collector masks a field that list does not name.
+
+The masked `RunSummary.log` and `MainSummary.html` name a subscription that has no metrics, no report in
+the zip, or is not listed or not confirmed, by its token, with the reason the run gave. A subscription with a
+report in the zip has the token of that report.
 
 To map the masked report back: `./Reveal.ps1 -InventoryRoot <OutputDirectory>`.
 

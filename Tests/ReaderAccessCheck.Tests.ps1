@@ -2742,7 +2742,9 @@ exit 1
         $R2.ExitCode | Should -Be 0
         $R2.Text | Should -Contain 'Resume state cleared (clean run).'
         Test-Path -LiteralPath $script:CaseState | Should -BeFalse
-        @(script:Get-WrapperZipEntries | Where-Object { $_.Text.Contains('skipped by the up-front role check') -or $_.Name -like '*.resume-state*' } | ForEach-Object { '{0} {1}' -f $_.Zip, $_.Name }) | Should -BeNullOrEmpty
+        # The summaries say why Sub X had no report, by its token and with the fixed
+        # reason: what the check found is in no zip, and RunSummary.log has no name or id.
+        @(script:Get-WrapperZipEntries | Where-Object { $_.Text.Contains('skipped by the up-front role check:') -or ($_.Name -eq 'RunSummary.log' -and ($_.Text.Contains($script:SubX.Id) -or $_.Text.Contains($script:SubX.Name))) -or $_.Name -like '*.resume-state*' } | ForEach-Object { '{0} {1}' -f $_.Zip, $_.Name }) | Should -BeNullOrEmpty
     }
 
     # Each run that collects counts one failed run for a subscription the check

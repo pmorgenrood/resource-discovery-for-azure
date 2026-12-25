@@ -141,6 +141,26 @@ Describe 'What a -Obfuscate run of the wrapper prints and logs' -Skip:$IsWindows
         $Plain.Names.Count | Should -Be 0
     }
 
+    It 'names a subscription without a report by its token, with the reason, in RunSummary.log and MainSummary.html of the zip' {
+        $Run = script:Invoke-Case -Case 'summary' -NetDownIds $script:Payroll -Arguments @('-Obfuscate')
+        $Token = @(Import-Csv -LiteralPath $Run.Names[0].FullName | Where-Object { $_.Id -eq $script:Payroll -and $_.Kind -eq 'Subscription' })[0].Token
+        $ZipFile = @(Get-ChildItem -LiteralPath $Run.Root -Filter 'AllSubscriptions_ResourcesReport_*.zip' -File)
+        $ZipFile.Count | Should -Be 1 -Because $Run.Why
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $Zip = [System.IO.Compression.ZipFile]::OpenRead($ZipFile[0].FullName)
+        try
+        {
+            foreach ($Name in 'RunSummary.log', 'MainSummary.html')
+            {
+                $Reader = [System.IO.StreamReader]::new($Zip.GetEntry($Name).Open())
+                $Text = try { $Reader.ReadToEnd() } finally { $Reader.Dispose() }
+                $Text | Should -Match ([regex]::Escape($Token) + ': \S') -Because $Name
+                $Text | Should -Not -Match 'fabrikam|Contoso|22222222' -Because $Name
+            }
+        }
+        finally { $Zip.Dispose() }
+    }
+
     It 'takes a token of an earlier masked run as -SubscriptionID and collects that subscription only, under the same token' {
         $First = script:Invoke-Case -Case 'typed' -Arguments @('-Obfuscate')
         $Token = @(Import-Csv -LiteralPath $First.Names[0].FullName | Where-Object Id -EQ $script:Payroll)[0].Token

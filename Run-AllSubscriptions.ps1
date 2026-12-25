@@ -4831,7 +4831,7 @@ if ($null -ne $OuterZipFile)
         -InZipIds $InZipIds -ReportsInZip $SubZips.Count -MissingReports $MissingReports -MissingReportCount $MissingReportCount `
         -NotReadableIds $RoleSkippedIds -RetryLimited @(Get-RetryLimitedAttempts -FailedAttempts $FailedAttempts) -FailedAttempts $FailedAttempts `
         -CompletedEarlierIds @(if ($ResumeFailedOnly) { Get-ZipOwedSubscriptionIds -CompletedIds $CompletedIds -InZipIds $InZipIds }) -FreshOnly:$ContinueUnsafe -ResumeFailedOnly:$ResumeFailedOnly
-    $CoverageLines = @(Get-RunReportCoverageLines -Coverage $ReportCoverage -Obfuscated:$Obfuscate)
+    $CoverageLines = @(Get-RunReportCoverageLines -Coverage $ReportCoverage -Obfuscated:$Obfuscate -Tokens (Get-RdaSubscriptionTokenMap -Subscriptions $AllSubscriptions))
 }
 $MainSummaryBuilt = $false
 if ($null -ne $OuterZipFile)
@@ -5597,8 +5597,8 @@ if ($null -ne $OuterZipFile -and (Test-Path -LiteralPath $OuterZipFile))
         catch { Write-Verbose ("Bundle finalize: could not read Version.json: {0}" -f $_.Exception.Message) }
 
         # 1. RunSummary.log - run-level parameters + tally + health. Obfuscated
-        #    runs emit counts only (the wrapper holds no per-sub obfuscation
-        #    dictionary); default runs include per-sub detail.
+        #    runs emit counts, and tokens for the subscriptions no report shows;
+        #    default runs include per-sub detail.
         $ConsumptionRecordTotal = if ($null -ne $Global:ConsumptionRecordCount) { [int]$Global:ConsumptionRecordCount } else { 0 }
         # The commands in the log go without the time limit: a reader of the log
         # continues the run with the settings of its data only.
@@ -5630,7 +5630,8 @@ if ($null -ne $OuterZipFile -and (Test-Path -LiteralPath $OuterZipFile))
             -NotListedOnly:((@($RetryNotListed).Count -gt 0) -and (@($RetryNotListed).Count -eq $RetryOwedCount) -and ($FailedSubscriptions.Count -eq 0) -and ($NotAttemptedSubscriptions.Count -eq 0) -and ($TimeLimitSubscriptions.Count -eq 0) -and ($SignInStopSubscriptions.Count -eq 0) -and ($NoOutcome.Count -eq 0) -and ($NotCollected.Count -eq 0) -and ($ZipOwedIds.Count -eq 0) -and ($MissingReportCount -eq 0)) `
             -ExitCodeLines $ExitCodeLines `
             -FreshOnly:$ContinueUnsafe `
-            -Obfuscated:$Obfuscate
+            -Obfuscated:$Obfuscate `
+            -Tokens (Get-RdaSubscriptionTokenMap -Subscriptions (@($AllSubscriptions) + @($MetricsOffSubs) + @($RetryNotListed) + @($UnconfirmedSubs)))
         $RunSummaryLines | Out-File -LiteralPath (Join-Path $BundleStage 'RunSummary.log') -Encoding utf8
 
         # 2. Unified MainSummary.html at the bundle root (renamed from the

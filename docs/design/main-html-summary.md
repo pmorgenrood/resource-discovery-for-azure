@@ -117,7 +117,7 @@ everything" question is answered on the same page:
 
 | Source collection | Meaning | Main summary rendering |
 |---|---|---|
-| the run's subscriptions against the consolidated zip (`Get-RunReportCoverage`) | subscriptions in the run (and visible to the tenant), reports in the zip, and each subscription without a report in the zip with its reason: report missing, skipped by the up-front role check, retry limit reached, earlier report not carried, not enabled or excluded, collection failed, not collected | one line with the numbers; red banner + list (a not-readable subscription by name only, as no zip holds its id; under `-Obfuscate`, a count per reason); the same lines in `RunSummary.log` |
+| the run's subscriptions against the consolidated zip (`Get-RunReportCoverage`) | subscriptions in the run (and visible to the tenant), reports in the zip, and each subscription without a report in the zip with its reason: report missing, skipped by the up-front role check, retry limit reached, earlier report not carried, not enabled or excluded, collection failed, not collected | one line with the numbers; red banner + list (a not-readable subscription by name only, as no zip holds its id; under `-Obfuscate`, each by its token); the same lines in `RunSummary.log` |
 | `$FailedSubscriptions` | subs whose run failed | red banner + list |
 | report with 0 resources | subs whose report lists no resource (none of the types a collector covers, or none at all; read access was checked before collection) | amber banner (count) |
 | `$Global:ConsumptionFailedSubs` | consumption phase auth issues | amber note (per-sub) |
@@ -283,7 +283,7 @@ obfuscated).
   health reporting already captured the real failure).
 - **Zero subscriptions / empty index.** Render a valid page that states no
   subscriptions were processed rather than producing a broken/empty file.
-- **Obfuscated run.** See §6 — counts only; no token→real resolution.
+- **Obfuscated run.** See §6 — counts and tokens only; no token→real resolution.
 - **Very large tenant.** Tier 1 stays O(subs) with no file parsing; Tier 2 is
   O(subs) file opens with a progress bar. The main page itself is small
   (one row per sub + optional charts), not one row per resource.

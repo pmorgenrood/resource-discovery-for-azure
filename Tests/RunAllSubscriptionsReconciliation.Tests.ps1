@@ -1238,6 +1238,38 @@ Describe 'Get-RunSummaryLogContent run-level shareable log' {
         $Text | Should -Match 'Metrics auth-skipped subs\s+:\s+1'
     }
 
+    It 'obfuscated run names by token the subscriptions with metrics off, not listed, not confirmed and without a report, with the reason of the last' {
+        $A = '11111111-1111-1111-1111-111111111111'; $B = '22222222-2222-2222-2222-222222222222'; $C = '33333333-3333-3333-3333-333333333333'
+        $Tokens = @{ $A = 'prod_aaaa0000-0000-4000-8000-000000000001'; $B = 'prod_bbbb0000-0000-4000-8000-000000000002' }
+        $Visible = @(@{ Id = $A; Name = 'Contoso-Prod-Sub'; State = 'Warned' }, @{ Id = $B; Name = 'Fabrikam-Locked'; State = 'Enabled' }, @{ Id = $C; Name = 'Tailspin'; State = 'Enabled' } | ForEach-Object { [pscustomobject]$_ })
+        $Coverage = Get-RunReportCoverage -Visible $Visible -RunIds @($B, $C) -FailedAttempts @([pscustomobject]@{ Id = $B; Name = 'Fabrikam-Locked'; Attempts = 1; Reason = 'refused for Fabrikam-Locked' })
+        $CoverageLines = @(Get-RunReportCoverageLines -Coverage $Coverage -Obfuscated -Tokens $Tokens)
+        $CoverageLines[1..4] | Should -Be @(
+            '3 subscription(s) without a report in this zip:'
+            '  - prod_bbbb0000-0000-4000-8000-000000000002: collection failed (its reason is in the logs of the run, on the machine that ran it)'
+            '  - prod_aaaa0000-0000-4000-8000-000000000001: not enabled or excluded (state: Warned)'
+            '  - 1 not collected'
+        )
+        $Lines = @(Get-RunSummaryLogContent -Obfuscated -Tokens $Tokens -Visible 3 -Eligible 2 -Processed 2 -CoverageLines $CoverageLines `
+                -MetricsOffSubs @($Visible[1], $Visible[0]) -RetryNotListed @($Visible[0]) -UnconfirmedSubs @($Visible[2], $Visible[1]))
+        $Lines[2] | Should -BeExactly '(counts and tokens only) so this log is safe to share.'
+        $Lines[-9..-1] | Should -Be @(
+            'Metrics turned off subscriptions (their reports have no metrics; the others keep theirs):'
+            '  - prod_aaaa0000-0000-4000-8000-000000000001'
+            '  - prod_bbbb0000-0000-4000-8000-000000000002'
+            ''
+            'Not Listed (by token):'
+            '  - prod_aaaa0000-0000-4000-8000-000000000001'
+            ''
+            'Not confirmed (by token):'
+            '  - prod_bbbb0000-0000-4000-8000-000000000002'
+        ) -Because ($Lines -join "`n")
+        ($Lines -join "`n") | Should -Not -Match 'Contoso|Fabrikam|Tailspin|1111-1111|2222-2222|3333-3333'
+        # Without tokens the log says what it says for a caller that has none: counts.
+        @(Get-RunReportCoverageLines -Coverage $Coverage -Obfuscated)[2..4] | Should -Be @('  - 1 collection failed', '  - 1 not collected', '  - 1 not enabled or excluded')
+        @(Get-RunSummaryLogContent -Obfuscated -MetricsOffSubs @($Visible[1]))[2] | Should -BeExactly '(counts only) so this log is safe to share.'
+    }
+
     It 'non-obfuscated run includes per-subscription detail' {
         $Lines = Get-RunSummaryLogContent `
             -Visible 5 -Excluded 1 -Eligible 4 -Processed 3 -Skipped 0 `

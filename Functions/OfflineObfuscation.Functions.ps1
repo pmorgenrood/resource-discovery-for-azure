@@ -1412,10 +1412,14 @@ function Get-RdaExitCodeLineSet
 # arguments that function takes, so Get-RunSummaryLogContent -Obfuscated writes the
 # log a -Obfuscate run writes, but for the guide's commands: they are the plain
 # run's own, which continue it (see the guide below). Counts become lists of that
-# many entries (an obfuscated log prints counts only); the per-subscription detail
-# is not read.
-# The coverage lines' reasons are read back to their kinds (Get-RunReportCoverage),
-# which an obfuscated log counts. A line the log does not have is an error.
+# many entries. The coverage lines' reasons are read back to their kinds
+# (Get-RunReportCoverage), which CoverageLines counts. A line the log does not have
+# is an error.
+# Coverage and Lists hold the subscriptions themselves, with their real names and
+# ids, for Protect-RdaRunSummary, which writes them by token: those without a
+# report (as Get-RunReportCoverage gives them) and those of the last three detail
+# lists (metrics turned off, Not Listed, Not confirmed). A list whose lines are
+# not all '<name> (<id>)' is left out, and only its count is written.
 function ConvertFrom-RdaRunSummaryText
 {
     param([string[]]$Lines)
@@ -1435,6 +1439,7 @@ function ConvertFrom-RdaRunSummaryText
     $A = @{ InvocationParameters = $Params }
     $Coverage = [System.Collections.Generic.List[string]]::new()
     $Without = [System.Collections.Generic.List[string]]::new()
+    $WithoutSubs = [System.Collections.Generic.List[object]]::new()
     $Unnamed = $null
     $Counts = @{}
     if (@($Lines).Count -lt 2 -or [string]$Lines[0] -ne 'Resource Discovery for Azure - run summary' -or [string]$Lines[1] -ne 'Non-obfuscated run: contains real subscription names/ids.') { throw 'the run summary does not start as a plain run writes it' }
@@ -1491,6 +1496,8 @@ function ConvertFrom-RdaRunSummaryText
     $DetailOrder = @($DetailKeys[0], $DetailKeys[1], 'Report missing (detail; not in this zip, the next run collects them):') + @($DetailKeys[2..($DetailKeys.Count - 1)])
     $HeadRank = -1
     $DetailListed = @{}
+    $Lists = [ordered]@{}
+    foreach ($Key in $DetailKeys[-3..-1]) { $Lists[$Key] = [System.Collections.Generic.List[object]]::new() }
     # The head, as the writer writes it, in its order: Generated, Tool version (Version.json's
     # numbers; an empty one, Version.json unread, is refused), Run started and Run finished
     # when the run had them, Total duration when it had both (and from them), then one blank.
@@ -1568,7 +1575,11 @@ function ConvertFrom-RdaRunSummaryText
             $AsHead = if ($EarlierHeads.ContainsKey($Line)) { $EarlierHeads[$Line] } else { $Line }
             $LineRank = [array]::IndexOf([string[]]$DetailOrder, $AsHead)
             if ($LineRank -gt $HeadRank -and $DetailOrder[$LineRank] -ceq $AsHead) { $Head = $AsHead; $HeadRank = $LineRank; $DetailListed[$Head] = 0 }
-            elseif ($null -ne $Head -and $Line.StartsWith('  - ')) { $DetailListed[$Head]++ }
+            elseif ($null -ne $Head -and $Line.StartsWith('  - '))
+            {
+                $DetailListed[$Head]++
+                if ($Lists.Contains($Head) -and $Line -match '^  - (.*) \(([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\)\z') { $Lists[$Head].Add([pscustomobject]@{ Name = $Matches[1]; Id = $Matches[2] }) }
+            }
             continue
         }
         if ($Section -eq 'header' -and $Line -cnotin $Order) { continue }
@@ -1643,10 +1654,20 @@ function ConvertFrom-RdaRunSummaryText
                 # name can hold the same words; a failed collection's reason any text).
                 $Kind = $null
                 $KindsSeen = 0
+                $WithoutSub = $null
                 foreach ($M in [regex]::Matches($Line, ('\({0}\): ' -f $Guid)))
                 {
                     $Rest = $Line.Substring($M.Index + $M.Length)
-                    foreach ($Start in $Kinds.Keys) { if ($Rest.StartsWith($Start)) { if ($null -eq $Kind) { $Kind = $Kinds[$Start] }; $KindsSeen++; break } }
+                    foreach ($Start in $Kinds.Keys)
+                    {
+                        if (-not $Rest.StartsWith($Start)) { continue }
+                        if ($null -eq $Kind)
+                        {
+                            $Kind = $Kinds[$Start]
+                            $WithoutSub = [pscustomobject]@{ Name = $Line.Substring(6, [math]::Max(0, $M.Index - 7)); Id = $M.Value.Substring(1, 36); Kind = $Kind; Reason = $Rest }
+                        }
+                        $KindsSeen++; break
+                    }
                 }
                 # A name and a reason that both read as '(<id>): <kind>' cannot be told apart: refused.
                 if ($KindsSeen -gt 1) { throw 'a coverage line of the run summary can be read more than one way' }
@@ -1654,9 +1675,14 @@ function ConvertFrom-RdaRunSummaryText
                 {
                     $At = -1
                     foreach ($Start in $Kinds.Keys) { $I = $Line.LastIndexOf(': ' + $Start, [StringComparison]::Ordinal); if ($I -gt $At) { $At = $I; $Kind = $Kinds[$Start] } }
+                    # A subscription the role check left out is named without its id: a key of its own stands for it.
+                    if ($null -ne $Kind) { $WithoutSub = [pscustomobject]@{ Name = $Line.Substring(6, $At - 6); Id = ('no id {0}' -f $Without.Count); Kind = $Kind; Reason = $Line.Substring($At + 2) } }
                 }
                 if ($null -eq $Kind) { throw 'a coverage line of the run summary is not understood' }
                 $Without.Add($Kind)
+                # Only a reason the run itself words is kept; any other is given as its kind.
+                if (-not (Test-RdaCoverageReason -Reason $WithoutSub.Reason)) { $WithoutSub.Reason = $Kind }
+                $WithoutSubs.Add($WithoutSub)
                 $InEntry = $true
             }
             'Health:'
@@ -1692,6 +1718,13 @@ function ConvertFrom-RdaRunSummaryText
         $Listed = $Without.Count + $(if ($null -ne $Unnamed) { [int]($Unnamed -replace '^  - (\d+) .*$', '$1') } else { 0 })
         if ($Stated -ne $Listed) { throw 'the run summary is cut off: the coverage list holds fewer subscriptions than it states' }
     }
+    $CoverageRead = $null
+    if ($Coverage.Count -gt 0 -and $Coverage[0] -match '^(\d+) subscription\(s\) in this run \((\d+) visible to the tenant\), (\d+) report')
+    {
+        $CoverageRead = [pscustomobject]@{ InRun = [int]$Matches[1]; Visible = [int]$Matches[2]; ReportsInZip = [int]$Matches[3]; WithoutReport = $WithoutSubs.ToArray(); UnnamedMissing = 0 }
+        if ($null -ne $Unnamed) { $CoverageRead.UnnamedMissing = [int]($Unnamed -replace '^  - (\d+) .*$', '$1') }
+    }
+    foreach ($Key in @($Lists.Keys)) { if ($Lists[$Key].Count -ne [int]$Counts[$Detail[$Key]] -or $Lists[$Key].Count -ne [int]$DetailListed[$Key]) { $Lists[$Key].Clear() } }
     # The 'Which flag to use' guide (written when work is left): its commands carry the run's switches and,
     # for a -SubscriptionID run, a placeholder. They are read from the first command and the whole guide is
     # written again from them and must read the same, so the guide is only ever the writer's own text.
@@ -1830,7 +1863,81 @@ function ConvertFrom-RdaRunSummaryText
     if ($GuideAt -ge 0) { $GuideEnd = $GuideAt + 1; while ($GuideEnd -lt @($Lines).Count -and $Lines[$GuideEnd] -ne '') { $GuideEnd++ }; $GuideLines = @($Lines[($GuideAt + 1)..($GuideEnd - 1)] | ForEach-Object { ([string]$_) -creplace ' -UseMetricsBatch(?=[ )]|$)', ' -UseBatchMetrics' }) }
     if (($GuideLines -join "`n") -cne ((& $Section $Again $GuideHead) -join "`n")) { throw 'a section of the run summary is not as the run writes it' }
     if (($ExitLines -join "`n") -cne ((& $Section $Again $ExitHead) -join "`n" -replace '(?m)^  ', '')) { throw 'a section of the run summary is not as the run writes it' }
-    return [pscustomobject]@{ Arguments = $A; Failed = [int]$Counts['Failed']; CoverageLines = $A.CoverageLines }
+    return [pscustomobject]@{
+        Arguments     = $A
+        Failed        = [int]$Counts['Failed']
+        CoverageLines = $A.CoverageLines
+        Coverage      = $CoverageRead
+        Lists         = [pscustomobject]@{ MetricsOff = $Lists[0].ToArray(); NotListed = $Lists[1].ToArray(); NotConfirmed = $Lists[2].ToArray() }
+    }
+}
+
+# Whether this is a reason Get-RunReportCoverage words itself: fixed text, a count
+# and Azure's state of a subscription (one word). A failed collection's reason is
+# raw error text and is not one.
+function Test-RdaCoverageReason
+{
+    param([string]$Reason)
+    $Next = '(?:the next run collects it|a new run with -Fresh collects it)'
+    $Limit = '(?:start a new run with -Fresh|run the same command without -Fresh or -ResumeFailedOnly, with -Resume and -RetryLimitReached \(it keeps what the unfinished run completed\), or start a new run with -Fresh)'
+    foreach ($Form in @(
+            'retry limit reached \(failed \d+ runs in a row; to try it again, ' + $Limit + '\)'
+            'report missing \(collected, but its report zip was not written or is gone; ' + $Next + '\)'
+            'skipped by the up-front role check \(not readable\)'
+            'completed earlier in the run; -ResumeFailedOnly does not carry its report, (?:and a run that continues this one is not safe, so a new run with -Fresh collects it again|so a run that continues this one puts it into a new consolidated zip)'
+            'not enabled or excluded \(state: [A-Za-z]*\)'
+            'not collected by this run \(for example an interrupted run; (?:' + $Next + '|the same command without -ResumeFailedOnly, with -Resume, collects it; while it still has no read role it is named and not collected)\)'
+        ))
+    {
+        if ($Reason -cmatch ('^' + $Form + '\z')) { return $true }
+    }
+    return $false
+}
+
+# The masked RunSummary.log of a plain run (ConvertFrom-RdaRunSummaryText), with the
+# subscriptions it names by token: Lines, the log; CoverageLines, for the main
+# summary; NamesPath, the file that leads each of those tokens back to its name.
+# A subscription with a report in the zip has the token of that report's own
+# dictionary, under -ReportRoot; any other gets a new one. NamesPath has the
+# columns of a masked run's own names file, holds real names and stays on this
+# machine; it is $null when the log names no subscription.
+function Protect-RdaRunSummary
+{
+    param(
+        [Parameter(Mandatory = $true)][object]$Summary,
+        [Parameter(Mandatory = $true)][string]$ReportRoot,
+        [Parameter(Mandatory = $true)][string]$NamesPath
+    )
+    $Arguments = @{}
+    foreach ($Key in $Summary.Arguments.Keys) { $Arguments[$Key] = $Summary.Arguments[$Key] }
+    $Subs = @(@(if ($null -ne $Summary.Coverage) { $Summary.Coverage.WithoutReport }) + @($Summary.Lists.MetricsOff) + @($Summary.Lists.NotListed) + @($Summary.Lists.NotConfirmed) | Where-Object { $null -ne $_ })
+    if ($Subs.Count -eq 0) { return [pscustomobject]@{ Lines = @(Get-RunSummaryLogContent @Arguments -Obfuscated); CoverageLines = @($Summary.CoverageLines); NamesPath = $null } }
+
+    # The tokens the masked reports hold: each dictionary's subscription tokens with
+    # the real resource id behind them.
+    $Known = @{}
+    foreach ($File in @(Get-ChildItem -LiteralPath $ReportRoot -Filter 'ObfuscationDictionary_*.json' -File -Recurse))
+    {
+        $Map = (Get-Content -LiteralPath $File.FullName -Raw | ConvertFrom-Json).SubscriptionMap
+        foreach ($Entry in @($Map.PSObject.Properties)) { if ([string]$Entry.Value -match '(?i)/subscriptions/([^/]+)') { $Known[$Matches[1]] = $Entry.Name } }
+    }
+    $Tokens = @{}
+    $Rows = [System.Collections.Generic.List[object]]::new()
+    foreach ($Sub in $Subs)
+    {
+        if ($Tokens.ContainsKey($Sub.Id)) { continue }
+        $Tokens[$Sub.Id] = if ($Known.ContainsKey($Sub.Id)) { $Known[$Sub.Id] } else { (Get-ObfuscationPrefix $Sub.Name) + [guid]::NewGuid().ToString() }
+        $Rows.Add([pscustomobject]@{ Token = $Tokens[$Sub.Id]; Kind = 'Subscription'; Name = $Sub.Name; Id = $(if ($Sub.Id -like 'no id *') { '' } else { $Sub.Id }) })
+    }
+    $null = New-RdaPrivateNameFile -Path $NamesPath
+    Add-Content -LiteralPath $NamesPath -Value @($Rows | ConvertTo-Csv -NoTypeInformation) -Encoding utf8
+
+    $CoverageLines = @(if ($null -ne $Summary.Coverage) { Get-RunReportCoverageLines -Coverage $Summary.Coverage -Obfuscated -Tokens $Tokens })
+    $Arguments.CoverageLines = $CoverageLines
+    if (@($Summary.Lists.MetricsOff).Count -gt 0) { $Arguments.MetricsOffSubs = @($Summary.Lists.MetricsOff) }
+    if (@($Summary.Lists.NotListed).Count -gt 0) { $Arguments.RetryNotListed = @($Summary.Lists.NotListed) }
+    if (@($Summary.Lists.NotConfirmed).Count -gt 0) { $Arguments.UnconfirmedSubs = @($Summary.Lists.NotConfirmed) }
+    return [pscustomobject]@{ Lines = @(Get-RunSummaryLogContent @Arguments -Obfuscated -Tokens $Tokens); CoverageLines = $CoverageLines; NamesPath = $NamesPath }
 }
 
 # The shape a run writes, read from the run's own code, so a plain report holding

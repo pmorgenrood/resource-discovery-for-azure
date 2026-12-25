@@ -7025,7 +7025,7 @@ function Get-AzContextAutosaveCheck
 # it without -RetryLimitReached. Kind is a fixed
 # word for each reason; Reason is the text, which for a failed collection
 # ends with the reason the retry list records (raw error text, so a summary of
-# an obfuscated run shows Kind counts only).
+# an obfuscated run does not show it).
 function Get-RunReportCoverage
 {
     param(
@@ -7108,11 +7108,13 @@ function Get-RunReportCoverage
 
 # The lines MainSummary.html and RunSummary.log give for Get-RunReportCoverage:
 # the two numbers, then each subscription without a report in this zip with its
-# reason. Under -Obfuscated, the number of subscriptions for each kind of
-# reason only, as the summaries give counts only there.
+# reason. Under -Obfuscated, each subscription that has a token in -Tokens
+# (subscription id -> token) by that token, with its reason, but for a failed
+# collection's, which is raw error text; the number of any others for each kind
+# of reason.
 function Get-RunReportCoverageLines
 {
-    param($Coverage, [switch]$Obfuscated)
+    param($Coverage, [switch]$Obfuscated, [System.Collections.IDictionary]$Tokens = @{})
     if ($null -eq $Coverage) { return @() }
     $Without = @(@($Coverage.WithoutReport) | Where-Object { $null -ne $_ })
     $Lines = [System.Collections.Generic.List[string]]::new()
@@ -7122,7 +7124,14 @@ function Get-RunReportCoverageLines
     $Lines.Add(('{0} subscription(s) without a report in this zip:' -f ($Without.Count + $Unnamed)))
     if ($Obfuscated)
     {
-        foreach ($Group in @($Without | Group-Object -Property Kind | Sort-Object -Property Name)) { $Lines.Add(('  - {0} {1}' -f $Group.Count, $Group.Name)) }
+        $Token = { param($Sub) if ($null -ne $Tokens -and -not [string]::IsNullOrEmpty([string]$Sub.Id)) { [string]$Tokens[[string]$Sub.Id] } else { '' } }
+        # In the order of the tokens, so the order of the names is not shown.
+        foreach ($Sub in @($Without | Where-Object { (& $Token $_) -ne '' } | Sort-Object -Property Kind, { & $Token $_ }))
+        {
+            $Reason = if ($Sub.Kind -eq 'collection failed') { 'collection failed (its reason is in the logs of the run, on the machine that ran it)' } else { [string]$Sub.Reason }
+            $Lines.Add(('  - {0}: {1}' -f (& $Token $Sub), $Reason))
+        }
+        foreach ($Group in @($Without | Where-Object { (& $Token $_) -eq '' } | Group-Object -Property Kind | Sort-Object -Property Name)) { $Lines.Add(('  - {0} {1}' -f $Group.Count, $Group.Name)) }
     }
     else
     {
@@ -7172,11 +7181,11 @@ function Write-UnreadableStreamSummary
 # caller writes the returned lines to RunSummary.log and adds that file to the
 # outer zip.
 #
-# Safety posture: the wrapper does NOT hold the per-subscription obfuscation
-# dictionaries (those live in the child ResourceInventory.ps1 scope - in a
-# separate process for parallel runs), so it CANNOT tokenize a real identifier.
-# Therefore an obfuscated run emits COUNTS ONLY - never subscription names, ids,
-# or raw failure messages - so the shipped log is safe to share. A
+# Safety posture: an obfuscated run emits counts, and the subscriptions whose
+# metrics were turned off, that were not listed or are not confirmed by the
+# tokens the caller gives (-Tokens, the tokens of the run's reports) - never
+# subscription names, ids, or raw failure messages - so the shipped log is safe
+# to share. Without -Tokens it emits counts only. A
 # non-obfuscated run emits the per-subscription detail (names / ids / messages),
 # consistent with the rest of that (non-obfuscated) bundle. The TenantID and
 # SubscriptionID parameters are always dropped from the recorded parameter list
@@ -7255,8 +7264,10 @@ function Get-RunSummaryLogContent
         # A run that continues this one is not safe (Get-ContinueUnsafe): the
         # guide names only a new run with -Fresh.
         [switch]$FreshOnly,
-        # When set, emit counts only (no names / ids / raw messages).
-        [switch]$Obfuscated
+        # When set, emit counts and tokens only (no names / ids / raw messages).
+        [switch]$Obfuscated,
+        # Subscription id -> the token that stands for it in the masked reports.
+        [System.Collections.IDictionary]$Tokens = @{}
     )
 
     # Parameters that identify the TARGET rather than describe the run - never
@@ -7302,7 +7313,7 @@ function Get-RunSummaryLogContent
     if ($Obfuscated)
     {
         $Lines.Add('Obfuscated run: subscription names/ids and raw error text are omitted')
-        $Lines.Add('(counts only) so this log is safe to share.')
+        $Lines.Add($(if ($null -ne $Tokens -and $Tokens.Count -gt 0) { '(counts and tokens only) so this log is safe to share.' } else { '(counts only) so this log is safe to share.' }))
     }
     else
     {
@@ -7515,9 +7526,21 @@ function Get-RunSummaryLogContent
         foreach ($ExitLine in $ExitText) { $Lines.Add(('  {0}' -f $ExitLine)) }
     }
 
-    # Per-subscription detail is emitted ONLY for a non-obfuscated bundle, where
-    # real names already appear throughout the report. An obfuscated bundle stops
-    # at the counts above.
+    # Names, ids and messages are emitted ONLY for a non-obfuscated bundle, where
+    # real names already appear throughout the report. An obfuscated bundle names
+    # by token the subscriptions the reader of the reports cannot tell from the
+    # counts above: those with metrics turned off, not listed and not confirmed.
+    if ($Obfuscated -and $null -ne $Tokens -and $Tokens.Count -gt 0)
+    {
+        foreach ($List in @{ Head = 'Metrics turned off subscriptions (their reports have no metrics; the others keep theirs):'; Subs = $MetricsOff }, @{ Head = 'Not Listed (by token):'; Subs = $NotListed }, @{ Head = 'Not confirmed (by token):'; Subs = $Unconfirmed })
+        {
+            $Shown = @($List.Subs | ForEach-Object { [string]$Tokens[[string]$_.Id] } | Where-Object { $_ -ne '' } | Sort-Object)
+            if ($Shown.Count -eq 0) { continue }
+            $Lines.Add('')
+            $Lines.Add($List.Head)
+            foreach ($Token in $Shown) { $Lines.Add(('  - {0}' -f $Token)) }
+        }
+    }
     if (-not $Obfuscated)
     {
         if ($Failed.Count -gt 0)

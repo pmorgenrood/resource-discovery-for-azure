@@ -51,7 +51,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Off
 
-foreach ($F in 'Functions/Common.Functions.ps1', 'Functions/ResourceInventory.Functions.ps1', 'Functions/InventoryJson.Functions.ps1', 'Functions/AllSubHtmlSummary.Functions.ps1', 'Functions/RunAllSubscriptions.Functions.ps1', 'Functions/OfflineObfuscation.Functions.ps1')
+foreach ($F in 'Functions/Common.Functions.ps1', 'Functions/ResourceInventory.Functions.ps1', 'Functions/InventoryJson.Functions.ps1', 'Functions/MaskedScreen.Functions.ps1', 'Functions/AllSubHtmlSummary.Functions.ps1', 'Functions/RunAllSubscriptions.Functions.ps1', 'Functions/OfflineObfuscation.Functions.ps1')
 {
     $FPath = Join-Path $PSScriptRoot $F
     if (-not (Test-Path -LiteralPath $FPath -PathType Leaf)) { Write-Host ("ERROR: required file not found: {0}" -f $FPath) -ForegroundColor Red; exit 2 }
@@ -825,11 +825,11 @@ try
             try { $Summary = ConvertFrom-RdaRunSummaryText -Lines (Get-Content -LiteralPath $PlainRunSummary) }
             catch { Stop-RdaOfflineMask 'RunSummary.log is cut off or not as a run writes it. Nothing was written.' }
             if ($Summary.Arguments.Version) { $Version = $Summary.Arguments.Version }
-            $Coverage = @($Summary.CoverageLines)
+            # The log and the main summary name a subscription by its token; the names file says which it is.
+            $MaskedSummary = Protect-RdaRunSummary -Summary $Summary -ReportRoot $WorkOut -NamesPath (Join-Path $WorkOut ('PrivateNames_{0}.csv' -f [System.IO.Path]::GetFileNameWithoutExtension($OuterName)))
+            $Coverage = @($MaskedSummary.CoverageLines)
             $Failed = @(1..$Summary.Failed | Where-Object { $Summary.Failed -gt 0 } | ForEach-Object { 'failed' })
-            $RsArgs = $Summary.Arguments
-            $RunSummaryLines = Get-RunSummaryLogContent @RsArgs -Obfuscated
-            $RunSummaryLines | Out-File -FilePath (Join-Path $Stage 'RunSummary.log') -Encoding utf8
+            $MaskedSummary.Lines | Out-File -LiteralPath (Join-Path $Stage 'RunSummary.log') -Encoding utf8
         }
         if (Test-Path -LiteralPath (Join-Path $InStage 'MainSummary.html'))
         {
@@ -925,6 +925,7 @@ try
     Write-Host ''
     Write-Host ("Masked report (safe to share): {0}" -f $Share) -ForegroundColor Green
     Write-Host ("Obfuscation dictionaries (keep local, do not share): {0}{1}<report folder>{1}ObfuscationDictionary_*.json" -f $OutputDirectory, [IO.Path]::DirectorySeparatorChar) -ForegroundColor Yellow
+    if ($null -ne $OuterName -and $HasRunSummary -and $null -ne $MaskedSummary.NamesPath) { Write-Host ("Real names of the tokens in RunSummary.log (keep local, do not share): {0}" -f (Join-Path $OutputDirectory (Split-Path -Path $MaskedSummary.NamesPath -Leaf))) -ForegroundColor Yellow }
     Write-Host ("To map it back: ./Reveal.ps1 -InventoryRoot '{0}'" -f $OutputDirectory) -ForegroundColor Cyan
     $ExitCode = 0
 }
