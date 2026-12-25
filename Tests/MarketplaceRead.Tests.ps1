@@ -782,9 +782,9 @@ Describe 'Marketplace usage read: records without a meter id' {
     }
 
     It 'says of a record with no matching usage row what is true of its day: <Case>' -ForEach @(
-        @{ Case = 'no usage row was sent, on a day in the window'; Day = '2026-11-21'; Bare = @(); File = 'Virtual Machines 1'; Words = ' 1 of an earlier day for which Azure sent no usage row, so that usage is not in the file.' }
-        @{ Case = 'no usage row was sent, on the last day but one'; Day = '2026-11-29'; Bare = @(); File = 'Virtual Machines 1'; Words = ' 1 of an earlier day for which Azure sent no usage row, so that usage is not in the file.' }
-        @{ Case = 'a usage row of another day of the resource'; Day = '2026-11-21'; Bare = @('2026-11-20'); File = 'bare 5, Virtual Machines 1'; Words = ' 1 of an earlier day for which Azure sent no usage row, so that usage is not in the file.' }
+        @{ Case = 'no usage row was sent, on a day in the window'; Day = '2026-11-21'; Bare = @(); File = 'Virtual Machines 1'; Words = ' 1 of an earlier day with no usage row left for it, so that usage is not in the file.' }
+        @{ Case = 'no usage row was sent, on the last day but one'; Day = '2026-11-29'; Bare = @(); File = 'Virtual Machines 1'; Words = ' 1 of an earlier day with no usage row left for it, so that usage is not in the file.' }
+        @{ Case = 'a usage row of another day of the resource'; Day = '2026-11-21'; Bare = @('2026-11-20'); File = 'bare 5, Virtual Machines 1'; Words = ' 1 of an earlier day with no usage row left for it, so that usage is not in the file.' }
         @{ Case = 'a usage row of another quantity, on a day in the window'; Day = '2026-11-21'; Bare = @('2026-11-21'); File = 'bare 5, Virtual Machines 1'; Words = ' 1 of an earlier day for which Azure sent usage rows of the same resource, but none that can be matched: those rows stay in the file as they came.' }
         @{ Case = 'no usage row yet, on the last day'; Day = '2026-11-30'; Bare = @(); File = 'Virtual Machines 1'; Words = ' This is normal on the last day, when the usage rows can hold only part of the day: a usage row Azure sent for such a record stays in the file as it came.' }
         @{ Case = 'a part of the last day'; Day = '2026-11-30'; Bare = @('2026-11-30'); File = 'bare 5, Virtual Machines 1'; Words = ' This is normal on the last day, when the usage rows can hold only part of the day: a usage row Azure sent for such a record stays in the file as it came.' }
@@ -797,6 +797,31 @@ Describe 'Marketplace usage read: records without a meter id' {
         (Get-FailedEntries).Count | Should -Be 0
         Get-FileRows | Should -BeExactly $File
         Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Info' -and $Message -ceq ('Marketplace usage of Alpha: 1 record(s) read, 0 written, 1 not written: 0 monthly plan charge(s), 1 with no matching usage row.' + $Words) }
+    }
+
+    It 'says that no usage row is left for the second of two records alike when Azure sent one' {
+        $script:Records = @((New-NoMeterRecordJson '12.5'), (New-NoMeterRecordJson '12.5'))
+        $script:Pages = @(, @(New-UsageRow 12.5))
+
+        GetResorceConsumption
+
+        Get-FileRows | Should -BeExactly 'SaaS 12.5'
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Info' -and $Message -ceq 'Marketplace usage of Alpha: 2 record(s) read, 1 written, 1 not written: 0 monthly plan charge(s), 1 with no matching usage row. 1 of an earlier day with no usage row left for it, so that usage is not in the file.' }
+    }
+
+    It 'gives only the count for a record that names <Case>' -ForEach @(
+        @{ Case = 'no day'; Old = '"usageStart":"2026-11-21T00:00:00.0000000Z"'; New = '"usageStart":null' }
+        @{ Case = 'no resource'; Old = '"instanceId":'; New = '"otherId":' }
+    ) {
+        $Record = New-NoMeterRecordJson '12.5' -Start '2026-11-21T00:00:00.0000000Z' -End '2026-11-21T23:59:59.0000000Z'
+        $Record.Contains($Old) | Should -BeTrue -Because $Record
+        $script:Records = @($Record.Replace($Old, $New))
+        $script:Pages = @(, @(New-UsageRow 1 'Virtual Machines'))
+
+        GetResorceConsumption
+
+        Get-FileRows | Should -BeExactly 'Virtual Machines 1'
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Info' -and $Message -ceq 'Marketplace usage of Alpha: 1 record(s) read, 0 written, 1 not written: 0 monthly plan charge(s), 1 with no matching usage row.' }
     }
 
     It 'says that the usage rows stay when two records differ only in their plan, and that a record of the last day is normal' {

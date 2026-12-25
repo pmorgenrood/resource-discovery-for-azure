@@ -92,8 +92,9 @@ Marketplace usage of <subscription>: 16 record(s) read, 12 written, 4 not writte
 ```
 
 A record of the last day with no matching usage row is normal. For a record of an earlier
-day, the line says whether Azure sent no usage row for it (that usage is not in the
-file) or sent rows that can't be matched to it (they stay as they came).
+day, the line says whether no usage row is left for it (Azure sent none, or other records
+took each one: that usage is not in the file) or rows are left that can't be matched to
+it (they stay as they came). A record that names no day or no resource is only counted.
 
 A pull can stop before its last page: a usage page that still fails after its
 retries, a page that can't be written to the file, the page limit, a next-page marker

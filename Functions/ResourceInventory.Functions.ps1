@@ -1905,7 +1905,7 @@ function Get-MarketplaceRowsToWrite
 # not in $Written (Get-MarketplaceRowsToWrite, in the order of $Rows).
 #   LastDay   of $LastDay (yyyy-MM-dd), the last day of the window
 #   NoRow     of an earlier day, with no bare usage row of their resource and day left:
-#             Azure sent none for them
+#             Azure sent none, or other records took each one
 #   OtherRow  of an earlier day, with a bare row of their resource and day that stays
 # One that names no resource or no day is in none of the three.
 function Get-MarketplaceUnmatchedCount
@@ -1948,7 +1948,7 @@ function Get-MarketplaceUsageSummary
     if ($NoMatch -le 0) { return $Text }
     if ($Unmatched.LastDay -eq $NoMatch) { return ($Text + ' This is normal on the last day, when the usage rows can hold only part of the day: a usage row Azure sent for such a record stays in the file as it came.') }
     if ($Unmatched.LastDay -gt 0) { $Text += ' {0} of the last day: this is normal, as the usage rows can hold only part of that day, and a usage row Azure sent for such a record stays in the file as it came.' -f $Unmatched.LastDay }
-    if ($Unmatched.NoRow -gt 0) { $Text += ' {0} of an earlier day for which Azure sent no usage row, so that usage is not in the file.' -f $Unmatched.NoRow }
+    if ($Unmatched.NoRow -gt 0) { $Text += ' {0} of an earlier day with no usage row left for it, so that usage is not in the file.' -f $Unmatched.NoRow }
     if ($Unmatched.OtherRow -gt 0) { $Text += ' {0} of an earlier day for which Azure sent usage rows of the same resource, but none that can be matched: those rows stay in the file as they came.' -f $Unmatched.OtherRow }
     return $Text
 }
