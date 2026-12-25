@@ -32,8 +32,11 @@ BeforeAll {
     $script:Window = Get-ConsumptionWindow -Now ([datetime]'2026-10-26T10:00:00')
     $script:RightLines = @(
         '  The identity needs Microsoft.Consumption/marketplaces/read on each subscription above. The built-in Reader role includes it: add that role to the identity at the subscription (Azure portal: Access control (IAM), Add role assignment).'
-        '  The run goes on. Without that right, the Marketplace rows of these subscriptions (for example Claude in Microsoft Foundry) are missing from the report, their consumption is marked incomplete, and the run ends with exit code 3 if nothing else fails.'
+        '  The run goes on. While Azure refuses this usage, the Marketplace rows of these subscriptions (for example Claude in Microsoft Foundry) are missing from the report, their consumption is marked incomplete, and the run ends with exit code 3 if nothing else fails.'
     )
+    $script:MixedRightLine = $script:RightLines[0].Replace('each subscription above.', 'each subscription above that shows AuthorizationFailed or no code.')
+    $script:OtherCodeLine = '  A code other than AuthorizationFailed names another reason, which the Reader role may not settle: see https://learn.microsoft.com/en-us/azure/cost-management-billing/costs/cost-management-error-codes'
+    $script:NotCheckedLine = '  {0} other subscription(s) were not checked: Azure gave no clear answer, or the time for this check ran out. The consumption phase reads each one.'
 }
 
 AfterAll {
@@ -95,6 +98,8 @@ Describe 'Write-MarketplaceRightReport, one subscription at a time' {
     It 'prints nothing and asks once when the answer is <Case>' -ForEach @(
         @{ Case = 'the list, empty'; Answer = { script:New-Answer 200 '{"value":[]}' } }
         @{ Case = 'no content (204)'; Answer = { script:New-Answer 204 } }
+        @{ Case = 'a sign-in that is not taken (401)'; Answer = { script:New-Answer 401 '{"error":{"code":"InvalidAuthenticationToken"}}' } }
+        @{ Case = 'an internal error (500)'; Answer = { script:New-Answer 500 '{"error":{"code":"InternalServerError"}}' } }
         @{ Case = 'throttling (429)'; Answer = { script:New-Answer 429 '{"error":{"code":"TooManyRequests"}}' } }
         @{ Case = 'a failed request (503)'; Answer = { script:New-Answer 503 '{"error":{"code":"ServiceUnavailable"}}' } }
         @{ Case = 'not found (404)'; Answer = { script:New-Answer 404 '{"error":{"code":"NotFound"}}' } }
@@ -113,6 +118,65 @@ Describe 'Write-MarketplaceRightReport, one subscription at a time' {
         $script:Asked.Count | Should -Be 1
         $Global:RdaNetworkDown | Should -BeFalse -Because 'only the calls the run needs may mark the network down'
         Should -Invoke Start-Sleep -Times 0 -Exactly
+    }
+
+    It 'sends only a refusal for want of the right to the Reader role: <Case>' -ForEach @(
+        @{ Case = 'another code'; Codes = @('AccountCostDisabled'); Shown = @('AccountCostDisabled'); Role = 'none' }
+        @{ Case = 'another code beside a missing right'; Codes = @('AuthorizationFailed', 'IndirectCostDisabled'); Shown = @('AuthorizationFailed', 'IndirectCostDisabled'); Role = 'mixed' }
+        @{ Case = 'a missing right named in the details'; Codes = @('Forbidden","details":[{"code":"AuthorizationFailed"}],"x":"'); Shown = @('AuthorizationFailed'); Role = 'all' }
+    ) {
+        $Letters = @('A', 'B')[0..($Codes.Count - 1)]
+        $script:Contents = @{}
+        for ($At = 0; $At -lt $Codes.Count; $At++)
+        {
+            # The stand-in runs the answer where its own $Id is the subscription asked for.
+            $script:Contents['id-' + $Letters[$At]] = '{"error":{"code":"' + $Codes[$At] + '"}}'
+            $script:Answers['id-' + $Letters[$At]] = { script:New-Answer 403 $script:Contents[$Id] }
+        }
+
+        Write-MarketplaceRightReport -Subscriptions @($Letters | ForEach-Object { script:New-Sub $_ }) -Window $script:Window -ThrottleLimit 1
+
+        $Named = @(for ($At = 0; $At -lt $Shown.Count; $At++) { '  - Sub {0} (id-{0}): {1}' -f $Letters[$At], $Shown[$At] })
+        $Advice = switch ($Role)
+        {
+            'none' { $script:OtherCodeLine }
+            'mixed' { $script:MixedRightLine; $script:OtherCodeLine }
+            'all' { $script:RightLines[0] }
+        }
+        $script:Printed | Should -BeExactly @(@('WARNING: Azure refused the Marketplace usage of {0} of {0} subscription(s) to this identity (HTTP 403):' -f $Shown.Count) + $Named + @($Advice) + $script:RightLines[1] | ForEach-Object { 'Yellow|' + $_ })
+    }
+
+    It 'says how many subscriptions it could not check when it names a refused one' {
+        # The third call waits past the time for this check, so the last two are not asked.
+        $script:Answers = @{
+            'id-A' = $script:Refusal
+            'id-B' = { script:New-Answer 500 }
+            'id-C' = { while ([datetime]::UtcNow -lt $script:PastCheck) { $null = 1 }; script:New-Answer 200 '{"value":[]}' }
+            'id-D' = $script:Refusal
+            'id-E' = $script:Refusal
+        }
+        $script:PastCheck = [datetime]::UtcNow.AddSeconds(3)
+
+        Write-MarketplaceRightReport -Subscriptions @('A', 'B', 'C', 'D', 'E' | ForEach-Object { script:New-Sub $_ }) -Window $script:Window -ThrottleLimit 1 -BudgetSeconds 2
+
+        $script:Asked.Count | Should -Be 3
+        $script:Printed | Should -BeExactly @(@(
+                'WARNING: Azure refused the Marketplace usage of 1 of 5 subscription(s) to this identity (HTTP 403):'
+                '  - Sub A (id-A): AuthorizationFailed'
+            ) + ($script:NotCheckedLine -f 3) + $script:RightLines | ForEach-Object { 'Yellow|' + $_ })
+    }
+
+    It 'counts a subscription as checked when Azure answers <Case>' -ForEach @(
+        @{ Case = 'with no content (204)'; Answer = { script:New-Answer 204 } }
+        @{ Case = 'that its offer has no such list (HTTP 403)'; Answer = { script:New-Answer 403 '{"error":{"code":"SubscriptionTypeNotSupported"}}' } }
+        @{ Case = 'that its offer has no such list (HTTP 400)'; Answer = { script:New-Answer 400 '{"error":{"code":"DisallowedOperation"}}' } }
+    ) {
+        $script:Answers = @{ 'id-A' = $script:Refusal; 'id-B' = $Answer }
+
+        Write-MarketplaceRightReport -Subscriptions @((script:New-Sub 'A'), (script:New-Sub 'B')) -Window $script:Window -ThrottleLimit 1
+
+        $script:Printed[0] | Should -BeExactly 'Yellow|WARNING: Azure refused the Marketplace usage of 1 of 2 subscription(s) to this identity (HTTP 403):'
+        @($script:Printed | Where-Object { $_ -like '*not checked*' }) | Should -BeNullOrEmpty
     }
 
     It 'asks no subscription whose turn comes after the time for this check has run out' {
@@ -203,7 +267,7 @@ namespace RdaRightStandIn
         @(Get-ChildItem -LiteralPath $env:RDA_TEST_CALL_DIR | ForEach-Object { (Get-Content -LiteralPath $_.FullName -Raw).Trim() } | Sort-Object) | Should -Be @($Subs.Id | Sort-Object)
     }
 
-    It 'gives up a call that does not answer, says nothing of it, and names the refused one' {
+    It 'gives up a call that does not answer, counts it as not checked, and names the refused one' {
         $Subs = @('hang-1', 'refused-2', 'hang-3' | ForEach-Object { [pscustomobject]@{ Id = $_; Name = 'Sub ' + $_ } })
         $Timer = [System.Diagnostics.Stopwatch]::StartNew()
 
@@ -212,6 +276,7 @@ namespace RdaRightStandIn
         $Timer.Elapsed.TotalSeconds | Should -BeLessThan 30
         $script:Printed[0] | Should -BeExactly 'WARNING: Azure refused the Marketplace usage of 1 of 3 subscription(s) to this identity (HTTP 403):'
         @($script:Printed | Where-Object { $_ -like '*hang-*' }) | Should -BeNullOrEmpty
+        $script:Printed | Should -Contain ($script:NotCheckedLine -f 2)
     }
 }
 

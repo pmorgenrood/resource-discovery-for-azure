@@ -2486,7 +2486,9 @@ function Get-MarketplaceUnsupportedOfferCode
 # Asks once whether the identity may read the Marketplace usage of the subscription
 # $Item (Id, Name): the list the consumption phase reads, in the same window, at
 # most one record of it. Refused is $true only for an HTTP 403 whose error codes
-# name no offer the API does not serve; Code is the first error code of that answer.
+# name no offer the API does not serve; Code is then AuthorizationFailed when the
+# answer holds it, else its first error code. Checked is $true when the answer says
+# whether Azure serves the list: a list, a refusal, or an offer without the API.
 # Any other answer, or none within $TimeoutSeconds, says nothing about the right: it
 # is not asked again, no network wait starts, and the network is not marked down. A
 # subscription whose turn comes at $Deadline (UTC) or later is not asked. The Azure
@@ -2501,14 +2503,16 @@ function Get-MarketplaceReadRefusal
         [datetime]$Deadline = [datetime]::MaxValue
     )
     $Id = [string]$Item.Id
-    $Result = [pscustomobject]@{ Id = $Id; Name = $(if ([string]::IsNullOrWhiteSpace([string]$Item.Name)) { $Id } else { [string]$Item.Name }); Refused = $false; Code = '' }
+    $Result = [pscustomobject]@{ Id = $Id; Name = $(if ([string]::IsNullOrWhiteSpace([string]$Item.Name)) { $Id } else { [string]$Item.Name }); Checked = $false; Refused = $false; Code = '' }
     if ([datetime]::UtcNow -ge $Deadline) { return $Result }
     $Filter = [uri]::EscapeDataString([string]::Format([cultureinfo]::InvariantCulture, "properties/usageStart ge '{0:yyyy-MM-ddTHH:mm:ssZ}' and properties/usageEnd le '{1:yyyy-MM-ddTHH:mm:ssZ}'", $Window.Start, $Window.End))
     $Path = "/subscriptions/{0}/providers/Microsoft.Consumption/marketplaces?api-version=2024-08-01&`$filter={1}&`$top=1" -f $Id, $Filter
     try
     {
         $Response = Invoke-RdaBoundedCommand -CommandName 'Invoke-AzRestMethod' -Parameters @{ Method = 'GET'; Path = $Path } -TimeoutSeconds $TimeoutSeconds
-        if ([int]$Response.StatusCode -ne 403) { return $Result }
+        $Status = [int]$Response.StatusCode
+        if ($Status -ge 200 -and $Status -lt 300) { $Result.Checked = $true; return $Result }
+        if ($Status -notin 400, 403) { return $Result }
         $Content = [string]$Response.Content
     }
     catch
@@ -2525,18 +2529,23 @@ function Get-MarketplaceReadRefusal
     }
     catch
     {
-        Write-Verbose 'The HTTP 403 answer of the Marketplace usage API holds no error code.'
+        Write-Verbose ('The HTTP {0} answer of the Marketplace usage API holds no error code.' -f $Status)
     }
-    foreach ($Code in $Codes) { if ($Code -in (Get-MarketplaceUnsupportedOfferCode)) { return $Result } }
+    foreach ($Code in $Codes) { if ($Code -in (Get-MarketplaceUnsupportedOfferCode)) { $Result.Checked = $true; return $Result } }
+    if ($Status -ne 403) { return $Result }
+    $Result.Checked = $true
     $Result.Refused = $true
-    if ($Codes.Count -gt 0) { $Result.Code = $Codes[0] }
+    if ($Codes -contains 'AuthorizationFailed') { $Result.Code = 'AuthorizationFailed' }
+    elseif ($Codes.Count -gt 0) { $Result.Code = $Codes[0] }
     return $Result
 }
 
 # After the consumption data check has passed: asks for each subscription, at most
 # $ThrottleLimit at a time, whether the identity may read its Marketplace usage
 # (Get-MarketplaceReadRefusal), and prints one warning that names each one Azure
-# refused. Prints nothing when it refused none. The run goes on either way: this
+# refused and says how many could not be checked. The Reader role is the way out only
+# for a refusal with no code or with AuthorizationFailed; another code names another
+# reason. Prints nothing when it refused none. The run goes on either way: this
 # only says at the start what the consumption phase would say at its read. One call
 # per subscription, each given up after $TimeoutSeconds; no call starts later than
 # $BudgetSeconds after the first, so the start waits at most the two together.
@@ -2551,13 +2560,16 @@ function Write-MarketplaceRightReport
     )
     $Items = @($Subscriptions | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.Id) } | ForEach-Object { [pscustomobject]@{ Id = [string]$_.Id; Name = [string]$_.Name } })
     if ($Items.Count -eq 0) { return }
+    $Checked = [System.Collections.Generic.List[string]]::new()
     $Refused = [System.Collections.Generic.List[object]]::new()
     try
     {
         $Arguments = @{ Window = $Window; TimeoutSeconds = $TimeoutSeconds; Deadline = [datetime]::UtcNow.AddSeconds($BudgetSeconds) }
         Invoke-SubscriptionCheckInOrder -Items $Items -Command 'Get-MarketplaceReadRefusal' -Arguments $Arguments -ThrottleLimit $ThrottleLimit -OnResult {
             param($Answer)
-            if ($null -ne $Answer -and $null -ne $Answer.PSObject.Properties['Refused'] -and $Answer.Refused) { $Refused.Add($Answer) }
+            if ($null -eq $Answer -or $null -eq $Answer.PSObject.Properties['Checked'] -or -not $Answer.Checked) { return }
+            $Checked.Add([string]$Answer.Id)
+            if ($Answer.Refused) { $Refused.Add($Answer) }
         }
     }
     catch
@@ -2571,8 +2583,15 @@ function Write-MarketplaceRightReport
     {
         Write-Host ('  - {0} ({1}){2}' -f $Sub.Name, $Sub.Id, $(if ($Sub.Code) { ': {0}' -f $Sub.Code })) -ForegroundColor Yellow
     }
-    Write-Host '  The identity needs Microsoft.Consumption/marketplaces/read on each subscription above. The built-in Reader role includes it: add that role to the identity at the subscription (Azure portal: Access control (IAM), Add role assignment).' -ForegroundColor Yellow
-    Write-Host '  The run goes on. Without that right, the Marketplace rows of these subscriptions (for example Claude in Microsoft Foundry) are missing from the report, their consumption is marked incomplete, and the run ends with exit code 3 if nothing else fails.' -ForegroundColor Yellow
+    $NotChecked = $Items.Count - $Checked.Count
+    if ($NotChecked -gt 0) { Write-Host ('  {0} other subscription(s) were not checked: Azure gave no clear answer, or the time for this check ran out. The consumption phase reads each one.' -f $NotChecked) -ForegroundColor Yellow }
+    $OtherCode = @($Refused | Where-Object { $_.Code -and $_.Code -ne 'AuthorizationFailed' })
+    if ($OtherCode.Count -lt $Refused.Count)
+    {
+        Write-Host ('  The identity needs Microsoft.Consumption/marketplaces/read on each subscription above{0}. The built-in Reader role includes it: add that role to the identity at the subscription (Azure portal: Access control (IAM), Add role assignment).' -f $(if ($OtherCode.Count -gt 0) { ' that shows AuthorizationFailed or no code' })) -ForegroundColor Yellow
+    }
+    if ($OtherCode.Count -gt 0) { Write-Host '  A code other than AuthorizationFailed names another reason, which the Reader role may not settle: see https://learn.microsoft.com/en-us/azure/cost-management-billing/costs/cost-management-error-codes' -ForegroundColor Yellow }
+    Write-Host '  The run goes on. While Azure refuses this usage, the Marketplace rows of these subscriptions (for example Claude in Microsoft Foundry) are missing from the report, their consumption is marked incomplete, and the run ends with exit code 3 if nothing else fails.' -ForegroundColor Yellow
 }
 
 # The consumption failure entries of a run whose billing download failed or
