@@ -154,6 +154,42 @@ Describe 'A link field holds the whole id, plain and masked' {
         $Both.Masked | Should -BeNullOrEmpty
     }
 
+    It 'VMSS AKS: the container cluster of the scale set''s own subscription, when <Case>' -ForEach @(
+        @{ Case = 'a cluster of another subscription has a node group of the same name'; Own = $true }
+        @{ Case = 'only a cluster of another subscription has it: empty in both'; Own = $false }
+    ) {
+        $Far = New-Record -Type 'microsoft.containerservice/managedclusters' -Id '/subscriptions/22222222-2222-2222-2222-222222222222/resourcegroups/rg-a/providers/microsoft.containerservice/managedclusters/aks-far' -Properties @{ nodeResourceGroup = 'mc_a' }
+        $Far.subscriptionId = '22222222-2222-2222-2222-222222222222'
+        $Near = New-Record -Type 'microsoft.containerservice/managedclusters' -Id $script:Cluster -Properties @{ nodeResourceGroup = 'mc_a' }
+        $Records = @((New-ScaleSet 'mc_a' 'none'), $Far) + @(if ($Own) { $Near })
+        $Both = Get-BothForms -Collector 'Services/Containers/VMSS.ps1' -Field 'AKS' -Records $Records -Known @($script:Cluster, $Far.id)
+        if ($Own)
+        {
+            $Both.Plain | Should -BeExactly $script:Cluster
+            $Both.Masked | Should -BeExactly $Both.Dictionary[$script:Cluster]
+        }
+        else
+        {
+            $Both.Plain | Should -BeNullOrEmpty
+            $Both.Masked | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'VMSS AKS: a Service Fabric cluster with <Case> is of no scale set; empty in both' -ForEach @(
+        @{ Case = 'no endpoint'; Cluster = @{ clusterState = 'deploying' } }
+        @{ Case = 'an empty endpoint'; Cluster = @{ clusterEndpoint = '' } }
+    ) {
+        $Sfc = New-Record -Type 'microsoft.servicefabric/clusters' -Id $script:Fabric -Properties $Cluster
+        $NoProfile = New-ScaleSet 'rg-a' 'none'
+        $NoProfile.properties = @{ virtualMachineProfile = $null }
+        foreach ($Set in $NoProfile, (New-ScaleSet 'rg-a' $null), (New-ScaleSet 'rg-a' ''))
+        {
+            $Both = Get-BothForms -Collector 'Services/Containers/VMSS.ps1' -Field 'AKS' -Records @($Set, $Sfc) -Known $script:Fabric
+            $Both.Plain | Should -BeNullOrEmpty
+            $Both.Masked | Should -BeNullOrEmpty
+        }
+    }
+
     It 'VMSS AKS: one id, the first, when two clusters share the endpoint' {
         $Two = @('sf-a', 'sf-b' | ForEach-Object { New-Record -Type 'microsoft.servicefabric/clusters' -Id "$($script:Base)/microsoft.servicefabric/clusters/$_" -Properties @{ clusterEndpoint = 'https://sf.example.test' } })
         $Both = Get-BothForms -Collector 'Services/Containers/VMSS.ps1' -Field 'AKS' -Records (@(New-ScaleSet 'rg-a' 'https://sf.example.test') + $Two) -Known $script:Fabric

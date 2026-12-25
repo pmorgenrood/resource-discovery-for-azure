@@ -64,8 +64,9 @@ if ($Task -eq 'Processing')
 
             if ([string]::IsNullOrEmpty($Scaling)) { $AutoSc = $false }else { $AutoSc = $true }
 
-            $RelatedAKSId = ($AKS | Where-Object { $_.properties.nodeResourceGroup -eq $1.resourceGroup }).id
-            if ([string]::IsNullOrEmpty($RelatedAKSId)) { $RelatedId = ($SFC | Where-Object { $_.Properties.clusterEndpoint -in $1.properties.virtualMachineProfile.extensionProfile.extensions.properties.settings.clusterEndpoint }).id }else { $RelatedId = $RelatedAKSId }
+            # A group name is unique in its subscription only, so the cluster must be in the scale set's own.
+            $RelatedAKSId = ($AKS | Where-Object { $_.subscriptionId -eq $1.subscriptionId -and $_.properties.nodeResourceGroup -eq $1.resourceGroup }).id
+            if ([string]::IsNullOrEmpty($RelatedAKSId)) { $RelatedId = ($SFC | Where-Object { -not [string]::IsNullOrEmpty($_.Properties.clusterEndpoint) -and $_.Properties.clusterEndpoint -in $1.properties.virtualMachineProfile.extensionProfile.extensions.properties.settings.clusterEndpoint }).id }else { $RelatedId = $RelatedAKSId }
             # The cluster's whole id, the first when several match; its masked id under -Obfuscate.
             $RelatedId = @($RelatedId)[0]
             $Related = if ([string]::IsNullOrEmpty($RelatedId)) { $RelatedId } elseif ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0) { if ($ResourceIdDictionary.ContainsKey($RelatedId)) { $ResourceIdDictionary[$RelatedId] } else { 'obfuscated' } } else { $RelatedId }
