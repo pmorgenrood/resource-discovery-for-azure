@@ -469,6 +469,39 @@ Function Global:Write-Log([string]$Message, [string]$Severity, [switch]$NoConsol
     }
 }
 
+# Writes $Text, each string as a line of its own, to the file $Path in UTF-8 with no byte
+# mark: the same bytes as 'Set-Content -Encoding utf8'. The file is whole on the disk when
+# this returns, else it throws the reason. Set-Content, also with -ErrorAction Stop, says
+# nothing when the disk is full and the text is short (to about 5000 characters): the
+# error comes when the file is closed, where it is lost, and an empty or cut file is left.
+# Call it inside a try, write a temporary file beside the real one, and move that over it
+# after this returned: with no try, a caller whose $ErrorActionPreference is
+# SilentlyContinue goes on after the error. $Path is taken as it is, with no wildcards, and
+# a relative one starts at the PowerShell location.
+function Write-RdaTextFile
+{
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string[]]$Text
+    )
+    try
+    {
+        $FullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+        # No buffer of its own (1), so only the writer holds text back, until its Flush.
+        $File = [System.IO.FileStream]::new($FullPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read, 1)
+        try
+        {
+            $Writer = [System.IO.StreamWriter]::new($File, [System.Text.UTF8Encoding]::new($false))
+            foreach ($Line in $Text) { $Writer.WriteLine($Line) }
+            $Writer.Flush()
+            $File.Flush($true)
+        }
+        finally { $File.Dispose() }
+    }
+    # The reason itself ("No space left on device"), without the name of the call round it.
+    catch { throw $_.Exception.GetBaseException() }
+}
+
 # ---- Role check -------------------------------------------------------------
 # Resource Graph returns 0 rows rather than an error for a subscription the
 # signed-in identity cannot read, and a list of the subscription's resource
