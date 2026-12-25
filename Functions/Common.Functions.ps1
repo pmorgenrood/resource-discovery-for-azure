@@ -5116,9 +5116,10 @@ function Global:Test-RdaNetworkFailure
 # the body). With no -Uri it asks the Resource Manager of the signed-in cloud,
 # and management.azure.com when there is none. With -AnyAnswer, for a host that is
 # not Azure Resource Manager, an answer of any HTTP status but 407 is Ok: with
-# certificate checks on it comes from that host, so the host is reached. A 407 is a
-# proxy's. A failed check says in NameNotFound whether the name lookup answered that
-# the host has no address (a lookup that got no answer is not that).
+# certificate checks on it comes from that host or from a proxy that the machine
+# trusts, so the host counts as reached. A 407 is a proxy's. A failed check says in
+# NameNotFound whether the name lookup answered that the host has no address (a
+# lookup that got no answer is not that).
 function Global:Test-RdaAzureEndpoint
 {
     param(
@@ -5415,7 +5416,7 @@ function Global:Wait-RdaNetworkRecovery
         $Global:RdaSilentHosts[$OtherUri.Authority] = $true
         & $AddHostWait
         $Azure = if ($null -ne $Probe.PSObject.Properties['HostOnly']) { ', while Azure Resource Manager did' } else { '. Azure Resource Manager answered during this wait, but not its last check' }
-        Write-Log -Message ('[network] {0} did not answer for {1}{2}; repeating the same call once more and going on. {3} does not wait for {0} again.' -f $OtherUri.Host, (& $Taken), $Azure, ($Paused.Substring(0, 1).ToUpperInvariant() + $Paused.Substring(1))) -Severity 'Warning'
+        Write-Log -Message ('[network] {0} did not answer for {1}{2}; repeating the same call and going on. {3} does not wait for {0} again.' -f $OtherUri.Host, (& $Taken), $Azure, ($Paused.Substring(0, 1).ToUpperInvariant() + $Paused.Substring(1))) -Severity 'Warning'
         return $true
     }
     $Global:RdaNetworkDown = $true

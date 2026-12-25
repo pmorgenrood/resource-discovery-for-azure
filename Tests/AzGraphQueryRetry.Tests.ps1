@@ -481,6 +481,16 @@ Describe 'Invoke-AzGraphQuerySafe retry behavior' {
             Should -Invoke -CommandName Start-Sleep -Exactly -Times 0
         }
 
+        It 'does not grow a page past the first size when doubling does not meet it' {
+            # Only the first 62 rows are large: 62 doubles to 992, and twice that is more than 1000.
+            $script:Fits = { param($At) if ($At -lt 62) { 62 } else { 5000 } }
+            $script:PageBytes = 0
+
+            $Result = Invoke-SizedGraph -Total 3500
+            @($script:Asked) | Should -Be @('0/1000', '0/500', '0/250', '0/125', '0/62', '62/124', '186/248', '434/496', '930/992', '1922/1000', '2922/1000')
+            @($Result.data.n) | Should -Be @(0..3499) -Because 'every row is read once, in order'
+        }
+
         It 'stops asking for more rows after 3 refused larger pages' {
             $script:Fits = { 250 }
             $script:PageBytes = 0

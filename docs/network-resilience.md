@@ -201,7 +201,7 @@ check says so and the wait goes on:
 
 When that host stays silent and Azure Resource Manager answered any check of the
 wait, the network is not marked as down and the run does not stop, also when Azure
-Resource Manager missed the last check. The same call is made once more, and then ends as
+Resource Manager missed the last check. The same call is made again, and then ends as
 its own retries end it (see [Limits](#limits)). The run (a stream, with parallel
 streams) keeps the host in mind: a later wait for a call to it asks Azure Resource
 Manager only. So a host that stays silent costs a run, or a stream, one whole
@@ -211,7 +211,7 @@ address in the settings, is given up after three checks in a row that find none
 (at 105 seconds). The log says:
 
 ```text
-[network] api.loganalytics.io did not answer for 09:45, while Azure Resource Manager did; repeating the same call once more and going on. This run does not wait for api.loganalytics.io again.
+[network] api.loganalytics.io did not answer for 09:45, while Azure Resource Manager did; repeating the same call and going on. This run does not wait for api.loganalytics.io again.
 ```
 
 When Azure Resource Manager missed the last check, the line says that in place of
@@ -570,9 +570,8 @@ pwsh -NoProfile -File ./Run-AllSubscriptions.ps1 -TenantID "12345678-1234-1234-1
     endpoint stayed silent for a whole wait no other one is waited for.
 - The check asks the root page of the other host, not the failed call. A host that
   answers there and still loses the call ends the wait.
-- The sign-in of a service principal or managed identity, and a token that a call
-  renews by itself, also ask another host. The wait after such a failure asks
-  Azure Resource Manager only.
+- A token that a call renews by itself also asks another host, the sign-in
+  address. The wait after such a failure asks Azure Resource Manager only.
 - When a Logs query of the AVD user counts fails for the network again right
   after a wait that let it be sent again, that query
   does not wait again: it uses its own retries, and the run log says so. The

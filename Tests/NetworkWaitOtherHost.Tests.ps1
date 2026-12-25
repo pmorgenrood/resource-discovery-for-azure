@@ -39,7 +39,7 @@ BeforeAll {
     if (-not $script:HadContext) { function global:Get-AzContext { } }
     $script:LogsUri = 'https://logs.example.test/v1/workspaces/w/query?timespan=P1D'
     $script:FabricUri = 'https://fabric.example.test/v1/capacities'
-    $script:SilentLine = 'Warning: [network] logs.example.test did not answer for {0}, while Azure Resource Manager did; repeating the same call once more and going on. This run does not wait for logs.example.test again.'
+    $script:SilentLine = 'Warning: [network] logs.example.test did not answer for {0}, while Azure Resource Manager did; repeating the same call and going on. This run does not wait for logs.example.test again.'
     $script:HostCheckLine = 'Warning: [network] health check {0}: Azure Resource Manager answered (HTTP 400), but logs.example.test did not: DNS failed'
 }
 
@@ -225,7 +225,7 @@ Describe 'Wait-RdaNetworkRecovery -HostUri, on a clock the test sets' {
         $script:ArmUp = [scriptblock]::Create(('param($At) $At -ge {0} -and $At -lt {1}' -f [string]$From, [string]$To))
         Wait-RdaNetworkRecovery -Activity 'a test call' -HostUri $script:LogsUri | Should -BeTrue
         Test-RdaNetworkDown | Should -BeFalse
-        $script:Lines[-1] | Should -BeExactly 'Warning: [network] logs.example.test did not answer for 09:45. Azure Resource Manager answered during this wait, but not its last check; repeating the same call once more and going on. This run does not wait for logs.example.test again.'
+        $script:Lines[-1] | Should -BeExactly 'Warning: [network] logs.example.test did not answer for 09:45. Azure Resource Manager answered during this wait, but not its last check; repeating the same call and going on. This run does not wait for logs.example.test again.'
         @($script:Lines | Where-Object { $_ -like 'Error:*' }) | Should -HaveCount 0
         # When Azure is lost too, the next call to it waits, and that wait marks the network as down.
         $script:ArmUp = { $false }
