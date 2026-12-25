@@ -1003,7 +1003,7 @@ if ($PreflightOnly)
         $PfWarnings = [System.Collections.Generic.List[object]]::new()
         $PfErrors = [System.Collections.Generic.List[object]]::new()
         $PfListFailed = $false
-        $PfAll = try { @(Invoke-RdaBoundedAzCall -CommandName 'Get-AzSubscription' -Parameters @{ TenantId = $TenantID } -Warnings $PfWarnings -Errors $PfErrors -Activity 'the subscription list' | Where-Object { $null -ne $_ }) }
+        $PfAll = try { @(Invoke-RdaBoundedAzCall -CommandName 'Get-AzSubscription' -Parameters @{ TenantId = $TenantID } -Warnings $PfWarnings -Errors $PfErrors -Activity 'the subscription list' -HostUri (Get-RdaSignInUri) | Where-Object { $null -ne $_ }) }
         catch { $PfListFailed = $true; $PfErrors.Add($_); @() }
         if (Test-RdaNetworkDown)
         {
@@ -1415,9 +1415,10 @@ catch
 # the tool's own even when a call given up earlier still waits (in a caller's
 # process the script ends and the process stays the caller's); the errors the
 # call went on past are written with Write-Error.
+# The list can need a new token, so the wait asks the sign-in address too (-HostUri).
 $SubWarnings = [System.Collections.Generic.List[object]]::new()
 $SubErrors = [System.Collections.Generic.List[object]]::new()
-$AllSubscriptions = try { Invoke-RdaBoundedAzCall -CommandName 'Get-AzSubscription' -Parameters @{ TenantId = $TenantID } -Warnings $SubWarnings -Errors $SubErrors -Activity 'the subscription list' }
+$AllSubscriptions = try { Invoke-RdaBoundedAzCall -CommandName 'Get-AzSubscription' -Parameters @{ TenantId = $TenantID } -Warnings $SubWarnings -Errors $SubErrors -Activity 'the subscription list' -HostUri (Get-RdaSignInUri) }
 catch
 {
     # The network wait gave up while the list was read: the run stops as at an
