@@ -301,7 +301,7 @@ Describe 'A subscription on the not-readable record that a later check can read'
 Describe 'Two -Resume runs in a row after a not-readable subscription was skipped' -Skip:$IsWindows {
     BeforeAll {
         # The sub the interrupted run was collecting counts that run as a failed
-        # run (write-ahead count, #68). When the first -Resume finds it taken off
+        # run (write-ahead count). When the first -Resume finds it taken off
         # the retry list (disabled: out of scope; or no read role, faa02a18), it
         # prints $TakenOff, ends with exit 0 and clears the state; the second
         # -Resume has nothing left to take off and ends with exit 0 too.
@@ -410,7 +410,7 @@ Describe 'Two -Resume runs in a row after a not-readable subscription was skippe
 
     It 'when the interrupted run''s sub cannot be read afterwards, the first -Resume takes it off the retry list as having no read role (exit 0)' {
         # Run 1: every subscription is readable; Sub A completes, the session ends
-        # in Sub X, whose failed-run count was saved before its collection (#68).
+        # in Sub X, whose failed-run count was saved before its collection.
         # Sub X cannot be read afterwards: a retry entry the role check finds with
         # no read role is taken off the retry list with a line naming it, as one
         # with no read role is never put on it (faa02a18).

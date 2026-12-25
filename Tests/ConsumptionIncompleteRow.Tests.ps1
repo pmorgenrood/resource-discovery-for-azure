@@ -116,7 +116,7 @@ function global:Start-Sleep { param($Seconds, $Milliseconds) }
 function global:Import-Module
 {
     # No Az module is loaded for real: the stand-ins above take their place
-    # (with #66 the run loads each module it does not find in the session).
+    # (the run loads each module it does not find in the session).
     if (@($args | Where-Object { [string]$_ -like 'Az.*' }).Count -gt 0) { return }
     Microsoft.PowerShell.Core\Import-Module @args
 }

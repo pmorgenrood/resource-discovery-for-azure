@@ -127,7 +127,7 @@ Describe 'The parallel wrapper waits for every stream job to finish' {
         script:Get-NoSummaryLines $Run | Should -BeLike '`[stream-0`] WARNING: no summary file at *'
         # The job line names the stream, as the [stream-N] lines around it do.
         @($Run.Text | Where-Object { $_ -like '`[stream-*`] job ended in state *' }) | Should -Be @('[stream-0] job ended in state Failed')
-        # A stream with no summary is named as not confirmed, not as failed (#66).
+        # A stream with no summary is named as not confirmed, not as failed.
         @($Run.Text | Where-Object { $_ -like 'Stream Summary Missing:*stream-0 (2 subscription(s) not confirmed;*' }) | Should -HaveCount 1
         # Then each of its subscriptions by name and id, and none of the other stream's.
         $Why = [string[]]$Run.Text -join "`n"

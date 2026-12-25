@@ -120,7 +120,7 @@ Describe 'The startup fold of the per-stream resume state files' {
         $null = script:New-StreamFile -Dir $script:Dir -N 1 -Text '{ "Completed": [ "sub-a" ] }'
         $R = & { Set-StrictMode -Version Latest; & $script:FoldBlock $script:Dir 't' $script:State $true $false }
         @($R.CompletedIds) | Should -Be @('sub-a')
-        # Its record is saved (read back), so the fold removes it (#68): no file
+        # Its record is saved (read back), so the fold removes it: no file
         # is left for the clean-run clean-up.
         @($R.Folded) | Should -BeNullOrEmpty
         Test-Path -LiteralPath (Join-Path $script:Dir '.resume-state-e3b98a4da31a-stream-1.json') | Should -BeFalse

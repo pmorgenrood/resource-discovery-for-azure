@@ -149,7 +149,7 @@ if ((Get-RdaStandInScenario).ResumeRemoveFail -or (Get-RdaStandInScenario).Resum
         [CmdletBinding()] param([Parameter(Position = 0)]$Path, $LiteralPath, [switch]$Force, [switch]$Recurse)
         # The wrapper names the file by -LiteralPath (or by -Path).
         $Target = if ($PSBoundParameters.ContainsKey('LiteralPath')) { [string]$LiteralPath } else { [string]$Path }
-        # The clean-run removal is #38's Remove-ResumeStateFiles (the
+        # The clean-run removal is Remove-ResumeStateFiles (the
         # functions file), or the wrapper itself.
         $Caller = @(Get-PSCallStack)[1]
         if ($Target -like '*.resume-state-*' -and $Target -notlike '*-stream-*' -and ($Caller.ScriptName -like '*Run-AllSubscriptions.ps1' -or $Caller.FunctionName -eq 'Remove-ResumeStateFiles'))
@@ -1068,7 +1068,7 @@ function Get-UsageAggregates
 
     It 'two streams with -Resume: an unreadable stream summary names only the subscriptions the stream ran this time as not confirmed' {
         # Stream-0's resume file says Sub A is done. The start folds it into
-        # the resume state (#38), so the wrapper skips Sub A before it slices:
+        # the resume state, so the wrapper skips Sub A before it slices:
         # stream-0 runs Sub B and stream-1 runs Sub C.
         $Run = Invoke-CarryOverRun -Subs @($script:SubA, $script:SubB, $script:SubC) -Streams 2 -CorruptStreamSummary -Resume -Stream0Completed @($script:SubA.Id)
         $Run.Console | Should -Match 'Skipping \(already completed\): Sub A' -Because $Run.Console
@@ -1085,8 +1085,8 @@ function Get-UsageAggregates
     }
 
     It 'two streams with -Resume: a stream that cannot start names as failed only the subscriptions it would have run, not those its resume file lists as done' {
-        # Stream-0's resume file says Sub A is done; the start folds it in
-        # (#38), so the wrapper skips Sub A and stream-0 holds Sub B, stream-1
+        # Stream-0's resume file says Sub A is done; the start folds it in,
+        # so the wrapper skips Sub A and stream-0 holds Sub B, stream-1
         # Sub C. Stream-0's context import fails, so it runs nothing.
         $Run = Invoke-CarryOverRun -Subs @($script:SubA, $script:SubB, $script:SubC) -Streams 2 -Resume -Stream0Completed @($script:SubA.Id) -ImportFailStream '0'
         $Run.Console | Should -Match '\[stream-0\] FATAL: could not import Az context' -Because $Run.Console
@@ -1544,8 +1544,8 @@ function Get-UsageAggregates
     }
 
     It 'two streams with -Resume: a summary that names another stream is not confirmed, after the wrapper skipped what a stream state file lists as done' {
-        # Stream-0's resume file says Sub A is done. The start folds it in
-        # (#38), so the wrapper skips Sub A and no stream is left with
+        # Stream-0's resume file says Sub A is done. The start folds it in,
+        # so the wrapper skips Sub A and no stream is left with
         # nothing to run; stream-0 runs Sub B and its summary names stream 1.
         $Wrong = '{"RunId":"{RunId}","StreamId":"1","Status":"ok","ResourceCounts":[],"Failed":[]}'
         $Run = Invoke-CarryOverRun -Subs @($script:SubA, $script:SubB, $script:SubC) -Streams 2 -Resume -Stream0Completed @($script:SubA.Id) -StreamSummaryJson $Wrong
@@ -1606,7 +1606,7 @@ function Get-UsageAggregates
     It 'sequential: a resume state file whose removal fails with a non-terminating error (a locked file) is not called cleared, the warning says a later -Resume skips what it lists, and the next two runs clear it and then read none' {
         $Run = Invoke-CarryOverRun -Subs @($script:SubA) -ResumeRemoveSoftFail
         $Run.Console | Should -Match ('WARNING: Could not remove the resume state file .+: ' + [regex]::Escape('stand-in: the file is locked by another process')) -Because $Run.Console
-        # #38's warning (Remove-ResumeStateFiles): the next run reads it again.
+        # The warning of Remove-ResumeStateFiles: the next run reads it again.
         $Run.Console | Should -Match 'The next run reads it again and retries the removal\.' -Because $Run.Console
         $Run.Console | Should -Not -Match 'Resume state cleared \(clean run\)' -Because 'the file is still there'
         $Run.StateKept | Should -BeTrue -Because 'the removal failed'
@@ -1684,7 +1684,7 @@ function Get-UsageAggregates
 
     It 'two streams: a subscription whose stream cannot save its failed-run count first is not collected, is named, counts nothing, and the next -Resume collects it' {
         # Stream 0 cannot write its state file, so it cannot save Sub A's
-        # write-ahead count (#68): it does not collect Sub A, names it, and the
+        # write-ahead count: it does not collect Sub A, names it, and the
         # parent counts nothing for it.
         $Run = Invoke-CarryOverRun -Subs @($script:SubA, $script:SubB) -Streams 2 -FailSub $script:SubA.Id -StreamStateBlocked
         $Run.Console | Should -Match '\[stream-0\] ERROR: could not save this stream''s state before collecting Sub A, so it is not collected this run' -Because $Run.Console
@@ -1711,7 +1711,7 @@ function Get-UsageAggregates
 
     It 'two streams: a retried subscription whose stream cannot save its failed-run count first keeps its entry as it was, and the next -ResumeFailedOnly retries it' {
         # An earlier run left Sub A and Sub B failed. Stream 0 cannot save Sub
-        # A's write-ahead count (#68), so it does not collect it: its entry
+        # A's write-ahead count, so it does not collect it: its entry
         # stays as it was. Sub B works.
         $Run = Invoke-CarryOverRun -Subs @($script:SubA, $script:SubB) -Streams 2 -ResumeFailedOnly -SeedState ([pscustomobject]@{ Completed = @(); Failed = @($script:SubA.Id, $script:SubB.Id) }) -StreamStateBlocked
         $Run.Console | Should -Match 'ResumeFailedOnly: filtered to 2 previously-failed subscription' -Because $Run.Console
@@ -1746,7 +1746,7 @@ function Get-UsageAggregates
     # exit 2, and the next run reads it back.
     It 'two streams: a clean run whose stream cannot write its state and whose resume state cannot be written keeps the stream resume state files, names them and ends with exit 2; the next plain run reads them back and clears them, and the run after skips nothing' {
         # Stream 0 cannot write its state file, so it does not collect Sub A
-        # (its write-ahead count cannot be saved, #68); the resume state cannot
+        # (its write-ahead count cannot be saved); the resume state cannot
         # be written at the end of the run.
         $Run = Invoke-CarryOverRun -Subs @($script:SubA, $script:SubB) -Streams 2 -StreamStateBlocked -UnifiedStateBlocked
         $Run.Console | Should -Match '\[stream-0\] ERROR: could not save this stream''s state before collecting Sub A, so it is not collected this run' -Because $Run.Console
@@ -1792,7 +1792,7 @@ function Get-UsageAggregates
         $StreamFiles = @(Get-ChildItem -LiteralPath $Run.Root -Filter ('.resume-state-{0}-stream-*.json' -f $script:TenantKey) -File -Force | Where-Object { $_.Name -notlike '*-stream-summary-*' })
         $Own = @(Get-ChildItem -LiteralPath $Run.Root -Filter ('.resume-state-{0}-stream-summary-*.json' -f $script:TenantKey) -File -Force)
         $StreamFiles.Count | Should -Be 1 -Because 'stream 1 wrote its state file; stream 0 could not'
-        # Stream 0 collected nothing (#68's write-ahead count could not be
+        # Stream 0 collected nothing (the write-ahead count could not be
         # saved), so no row is held only in the summaries.
         $Own.Count | Should -Be 0
         $Run.Console | Should -Match '\[stream-0\] ERROR: could not save this stream''s state before collecting Sub A, so it is not collected this run' -Because $Run.Console
@@ -1812,7 +1812,7 @@ function Get-UsageAggregates
     It 'two streams: a run whose resume state cannot be written moves aside at its start a stream resume state file it cannot parse, and keeps and names the files it read' {
         # As above, with no zip gap, and with stream 7's file from an earlier
         # run cut short: it opens but is not valid JSON, so the start moves it
-        # aside (#38). Stream 1's file and the summary-only file are read, and
+        # aside. Stream 1's file and the summary-only file are read, and
         # their records are on no resume state on disk, so they are kept.
         $Run = Invoke-CarryOverRun -Subs @($script:SubA, $script:SubB) -Streams 2 -StreamStateBlocked -UnifiedStateBlocked -Stream7Unparseable
         $Stream7 = Join-Path $Run.Root ('.resume-state-{0}-stream-7.json' -f $script:TenantKey)
@@ -1827,7 +1827,7 @@ function Get-UsageAggregates
 
     It 'two streams: a stream resume state file the start could not parse is moved aside; this run''s stream then writes its own, which the merge reads and keeps for the failed resume state write' {
         # Stream 0's file from an earlier run is cut short, so the start moves
-        # it aside (#38). This run's stream 0 (Sub A, which fails) writes its
+        # it aside. This run's stream 0 (Sub A, which fails) writes its
         # state, and the merge reads it. The resume state cannot be written,
         # so the files the merge read are kept and named.
         $Run = Invoke-CarryOverRun -Subs @($script:SubA, $script:SubB) -Streams 2 -FailSub $script:SubA.Id -Stream0Unparseable -UnifiedStateBlocked
@@ -1842,13 +1842,13 @@ function Get-UsageAggregates
     It 'sequential: the start reads a kept stream resume state file that holds [null] in its failures, from a stream where every subscription worked, as no failure' {
         $Json = '{{"Tenant":"{0}","StreamId":"1","Completed":["{1}"],"FailedAttempts":[null]}}' -f $script:Tenant, $script:SubB.Id
         # The start folds the stream resume state files in on -Resume or
-        # -ResumeFailedOnly (#38). The [null] entry is no failure, so
+        # -ResumeFailedOnly. The [null] entry is no failure, so
         # -ResumeFailedOnly has nothing to retry.
         $Run = Invoke-CarryOverRun -Subs @($script:SubA, $script:SubB) -Stream1StateJson $Json -ResumeFailedOnly
         $Run.Console | Should -Match 'Recovered per-stream state from an interrupted parallel run: 1 completed, 0 failed subscription record\(s\)\.' -Because $Run.Console
         $Run.Console | Should -Match 'ResumeFailedOnly: no failed subscriptions in resume state' -Because $Run.Console
         # Sub A was never completed, so it is named under Not Collected and the
-        # run ends with exit 2 (#68).
+        # run ends with exit 2.
         $Run.ExitCode | Should -Be 2 -Because $Run.Console
         $Run.FailedIds.Count | Should -Be 0
     }
@@ -1943,9 +1943,9 @@ function Get-UsageAggregates
     It 'sequential: a plain run whose listing no longer shows a subscription drops the failure a stale stream state file held for it, and the next -ResumeFailedOnly has nothing to retry' {
         # An earlier parallel run's failure of Sub A is held only in a kept
         # stream state file. This plain run's listing shows only Sub B, which
-        # works. The plain run merges the stale entry in and removes the file
-        # (#38), then drops the entry of a subscription the identity no longer
-        # sees (#68), so the clean run clears the state.
+        # works. The plain run merges the stale entry in and removes the file,
+        # then drops the entry of a subscription the identity no longer
+        # sees, so the clean run clears the state.
         $Run = Invoke-CarryOverRun -Subs @($script:SubB) -Stream1Failed $script:SubA.Id
         $Run.ExitCode | Should -Be 0 -Because $Run.Console
         $Run.Console | Should -Match ('Dropped from the retry list: .+ \({0}\) is no longer visible to the signed-in identity' -f [regex]::Escape($script:SubA.Id)) -Because $Run.Console
@@ -1986,7 +1986,7 @@ function Get-UsageAggregates
     It 'two streams: a plain run whose listing no longer shows a subscription drops the failure a kept stream state file held for it, and the next -ResumeFailedOnly has nothing to retry' {
         # An earlier parallel run's failure of Sub A is held only in stream
         # 1's kept state file. This plain two-stream run's listing does not show
-        # Sub A, so its entry is dropped (#68); stream 1 runs Sub C, which works.
+        # Sub A, so its entry is dropped; stream 1 runs Sub C, which works.
         $Run = Invoke-CarryOverRun -Subs @($script:SubB, $script:SubC) -Streams 2 -Stream1Failed $script:SubA.Id
         $Run.Console | Should -Match '\[stream-1\] done: Sub C' -Because $Run.Console
         $Run.Console | Should -Match ('Dropped from the retry list: .+ \({0}\) is no longer visible to the signed-in identity' -f [regex]::Escape($script:SubA.Id)) -Because $Run.Console
@@ -2034,7 +2034,7 @@ function Get-UsageAggregates
         $Retry.ExitCode | Should -Be 2 -Because ('Sub B and Sub C are not collected yet: ' + $Retry.Console)
         # Sub B and Sub C were never collected, so -ResumeFailedOnly keeps the
         # state for a later -Resume to collect them, and the stream state file
-        # it folded in stays with it (#38). The run after this one folds that
+        # it folded in stays with it. The run after this one folds that
         # file in again and retries Sub A again, so this case ends here.
         $Retry.StateKept | Should -BeTrue -Because $Retry.Console
     }
@@ -2629,7 +2629,7 @@ function Get-UsageAggregates
         $Run = Invoke-CarryOverRun -Subs @($script:SubB, $script:SubC) -Streams $Streams -Stream7Unparseable
         $Run.ExitCode | Should -Be 0 -Because $Run.Console
         $Stream7 = Join-Path $Run.Root ('.resume-state-{0}-stream-7.json' -f $script:TenantKey)
-        # #38's warning (Move-UnreadableStreamStateFile).
+        # The warning of Move-UnreadableStreamStateFile.
         $Warning = 'WARNING: The per-stream state file {0} from an interrupted parallel run could not be read, so its records are not used' -f (Split-Path -Leaf $Stream7)
         @([regex]::Matches($Run.Console, [regex]::Escape($Warning))).Count | Should -Be 1 -Because $Run.Console
         Test-Path -LiteralPath $Stream7 -PathType Leaf | Should -BeFalse
@@ -2662,11 +2662,11 @@ function Get-UsageAggregates
         $Retry.Console | Should -Match '(Processing subscription|done): Sub A' -Because $Retry.Console
         $Retry.ExitCode | Should -Be 2 -Because ('Sub B and Sub C are not collected yet: ' + $Retry.Console)
         # Sub B and Sub C were never collected, so -ResumeFailedOnly keeps the
-        # state for a later -Resume to collect them (#38's rule).
+        # state for a later -Resume to collect them.
         $Retry.StateKept | Should -BeTrue -Because $Retry.Console
 
         # The run after that has nothing to retry; Sub B and Sub C are still
-        # owed (Not Collected), so it ends with exit 2 (#68).
+        # owed (Not Collected), so it ends with exit 2.
         $After = Invoke-CarryOverRun -Subs @($script:SubA, $script:SubB, $script:SubC) -Streams $Streams -ResumeFailedOnly -ReuseHome $Run.Home
         $After.Console | Should -Match 'ResumeFailedOnly: no failed subscriptions in resume state' -Because $After.Console
         $After.ExitCode | Should -Be 2

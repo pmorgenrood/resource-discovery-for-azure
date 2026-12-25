@@ -157,7 +157,7 @@ $Global:ResourceCount = 1
         "param(`$StreamSummaries, `$InventoryRoot, `$TenantID, `$ResumeStateFile, `$CompletedIds, `$FailedAttempts, `$CompletedReports)`n`$ResumeScope = `$TenantID`n" +
         "`$SkippedSubscriptions = @(); `$SubResourceCounts = @(); `$FailedSubscriptions = @(); `$FailedSubscriptionDetail = @(); `$StreamSummaryFailed = @(); `$StreamSummaryCompletedIds = @(); `$UnreadableStreamSummaries = @(); `$DiagFile = `$null; `$RunStartTime = (Get-Date).AddMinutes(-1)`n" +
         "# The run id the parent gives its streams, and the subscriptions each one runs
-        # (from its summary rows, as the parent knows them before it starts; #66).
+        # (from its summary rows, as the parent knows them before it starts).
         `$RunId = 'test-run'; foreach (`$S in @(`$StreamSummaries | Where-Object { `$null -ne `$_ })) { if (-not `$S.PSObject.Properties['ExpectedIds']) { `$Rows = @(try { `$J = Get-Content -LiteralPath `$S.SummaryPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop; @(@(`$J.ResourceCounts) + @(`$J.Failed) | Where-Object { `$null -ne `$_ } | ForEach-Object { [string]`$_.Id }) } catch { }); `$S | Add-Member -NotePropertyName ExpectedIds -NotePropertyValue `$Rows } }`n" +
         $AggText + "`n[pscustomobject]@{ SkippedSubscriptions = @(`$SkippedSubscriptions); SubResourceCounts = @(`$SubResourceCounts); CompletedIds = @(`$CompletedIds); CompletedReports = @(`$CompletedReports); FailedSubscriptions = @(`$FailedSubscriptions) }")
 
@@ -659,7 +659,7 @@ Describe 'Parallel path, end to end: interrupted stream, then -Resume' {
         $HealedReports = @(script:Read-StateReports -Path $State | ForEach-Object Id)
 
         # The unified file now holds the stream file's records (read back), so
-        # the fold removes it (#68), and no later fold reads it again.
+        # the fold removes it, and no later fold reads it again.
         Test-Path -LiteralPath $StreamFile | Should -BeFalse
 
         # The parent leaves out what the fold lists as completed before it slices
@@ -996,7 +996,7 @@ Describe 'A failed attempt, or a run that leaves no zip, clears the completed re
         $S = script:Read-State -Path $script:State
         $Streams = @([pscustomobject]@{ StreamId = 0; SummaryPath = (Join-Path $script:Root '.rda-stream-0-summary.json'); FailuresPath = (Join-Path $script:Root 'failures-stream-0.log'); SubCount = 1; Subs = @([pscustomobject]@{ Id = 'sub-a'; Name = 'Sub A' }) })
         $Agg = & $script:AggregateBlock $Streams $script:Root 't' $script:State $S.Completed @() $S.Reports 6>$null
-        # Not confirmed rather than failed (#66): it is not named under Subscriptions Failed.
+        # Not confirmed rather than failed: it is not named under Subscriptions Failed.
         @($Agg.FailedSubscriptions) | Should -BeNullOrEmpty
         @($Agg.CompletedIds) | Should -BeNullOrEmpty -Because 'sub-a was not collected this run'
         $After = script:Read-State -Path $script:State
@@ -1384,7 +1384,7 @@ Describe 'A failed attempt, or a run that leaves no zip, clears the completed re
     # day ahead.
     It 'a failed save of the resume state after a subscription fails is named at the end, with the command with -Resume as the way on' {
         # Run 1 (BeforeEach) completed sub-a. This run saves the write-ahead count
-        # of sub-a (#68), which takes its completion out, then fails it, and the
+        # of sub-a, which takes its completion out, then fails it, and the
         # save of that failure does not reach the disk: the file keeps the
         # write-ahead entry, so no -Resume skips sub-a, and the banner still
         # names the failed save.

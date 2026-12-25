@@ -218,7 +218,7 @@ Export-ModuleMember -Function Get-AzMetric
 
     # The exit code, as the wrapper computes it at the end.
     # The sign-in and collector flags are worked out above the output check, and
-    # the causes of exit 2 ($ExitTwoReasons) just before the code (#66).
+    # the causes of exit 2 ($ExitTwoReasons) just before the code.
     # The statements from the sign-in flag to the collector flag are lifted
     # whole, so one the wrapper puts between them (the sign-in advice) comes along.
     $AuthAt = script:Find-TopIndex -What 'the sign-in flag' -Match { param($s) $s.Extent.Text -eq '$AuthSkipped = $AuthSkippedPhases.Count -gt 0' }
@@ -253,7 +253,7 @@ Export-ModuleMember -Function Get-AzMetric
     "`$SubWarnings = @(`$Global:RdaRlListWarnings | Where-Object { `$_ }); `$SubErrors = @(`$Global:RdaRlListErrors | Where-Object { `$_ })`n" +
     "`$NoAccessSubs = @(); `$GenuinelyEmptySubs = @(); `$UnknownSubs = @(); `$ConsumptionRecordTotal = 0; `$ConsumptionWindow = Get-ConsumptionWindow`n" +
     "`$AutoTune = [pscustomobject]@{ VCpu = 2; RamGB = 4 }; `$StreamsSrc = 'explicit'; `$ConcurrencySrc = 'auto'; `$AuthSkippedPhases = @(); `$UncarriedSkipped = @()`n" +
-    # The lists and the run id the wrapper sets at its start (#66).
+    # The lists and the run id the wrapper sets at its start.
     "`$FailedSubscriptionDetail = @(); `$StreamSummaryFailed = @(); `$StreamSummaryCompletedIds = @(); `$UnreadableStreamSummaries = @(); `$RunId = [guid]::NewGuid().ToString('N')`n"
     $Params = "param(`$FakeScriptRoot, `$Subscriptions, `$InventoryRoot, `$ResumeStateFile, `$TenantID, `$Resume, `$ResumeFailedOnly, `$ParallelStreams, `$ObfuscateRun, `$RetryLimitReached)`n`$ResumeScope = `$TenantID`n"
     $Result = "`n[pscustomobject]@{ Kind = 'run-result'; SubResourceCounts = @(`$SubResourceCounts); FailedSubscriptions = @(`$FailedSubscriptions); RunSummary = @(`$RunSummaryLines); WrapperExitCode = `$WrapperExitCode }"
@@ -744,7 +744,7 @@ Describe 'Retry limit on the parallel path' {
         $Global:RdaRlFailIds = @()
         $null = script:Invoke-Run -Subs $Subs -Streams 2 -Interrupted
         # The start-up fold takes the completions the cut-off run's streams
-        # saved (#38), so the first -Resume collects only sub-x, which fails, so
+        # saved, so the first -Resume collects only sub-x, which fails, so
         # the state is kept for the next -Resume.
         $Global:RdaRlFailIds = @('sub-x')
         $R1 = script:Invoke-Run -Subs @($script:A, $script:B, $script:X) -Streams 2 -Resume
@@ -773,7 +773,7 @@ Describe 'Retry limit on the parallel path' {
         $Bad = Join-Path $script:Root '.resume-state-e3b98a4da31a-stream-0.json'
         Set-Content -LiteralPath $Bad -Value '{ not json' -NoNewline
         $R = script:Invoke-Run -Subs @($script:A, $script:B) -ResumeFailedOnly
-        # #38's warning (Move-UnreadableStreamStateFile).
+        # The warning of Move-UnreadableStreamStateFile.
         @(script:Get-Lines -Run $R -Like 'WARNING: The per-stream state file .resume-state-e3b98a4da31a-stream-0.json from an interrupted parallel run could not be read*').Count | Should -Be 1
         $R.ExitCode | Should -Be 2
         # Moved aside, kept for the user; the next -ResumeFailedOnly does not see it.
@@ -1570,7 +1570,7 @@ Describe 'The Pending Retries line' {
         $R = script:Invoke-Run -Subs @($script:A, $script:X) -Resume
         @($R.Result.FailedSubscriptions) | Should -BeNullOrEmpty
         # Sub Y is not in this run's listing, so -ResumeFailedOnly could not
-        # collect it: it is not counted under Pending Retries (#62 names it under
+        # collect it: it is not counted under Pending Retries (the run names it under
         # Not Listed, above the lines this harness runs).
         @(script:Get-Lines -Run $R -Like 'Pending Retries:*') | Should -BeNullOrEmpty
     }

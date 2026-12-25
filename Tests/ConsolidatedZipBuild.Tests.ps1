@@ -137,7 +137,7 @@ Describe 'Run-AllSubscriptions.ps1: building the consolidated zip' {
             # This run's own report records: every report zip the test wrote.
             Set-Variable -Name RunReports -Value @(Get-ChildItem -LiteralPath $Root -Recurse -File -Filter 'ResourcesReport_*.zip' -ErrorAction SilentlyContinue | ForEach-Object { [pscustomobject]@{ Id = $_.BaseName; Name = $_.BaseName; Zip = [System.IO.Path]::GetRelativePath($Root, $_.FullName); Obfuscated = $false } })
             # This run's success rows: one per report zip the test wrote, with its
-            # path, as the output check reads them (#66 builds only those).
+            # path, as the output check reads them (the run builds only those).
             Set-Variable -Name SubResourceCounts -Value @(Get-ChildItem -LiteralPath $Root -Recurse -File -Filter 'ResourcesReport_*.zip' -ErrorAction SilentlyContinue | ForEach-Object { [pscustomobject]@{ Id = $_.BaseName; Name = $_.BaseName; Count = 1; Zip = $_.FullName } })
             Set-Variable -Name UnreadableStreamSummaries -Value @()
             $OuterZipFile = $null
@@ -604,7 +604,7 @@ Describe 'Run-AllSubscriptions.ps1: the end of a run without a consolidated zip'
     BeforeAll {
         $script:BannerBlock = [scriptblock]::Create((Find-WrapperIf -Condition '$null -ne $BundleBuildError' -Contains 'FAILED (consolidated zip)').Extent.Text)
         $ExitIf = Find-WrapperIf -Condition '$null -ne $BundleBuildError -or $InventoryFolderGone' -Contains 'exit 2'
-        # The exit code is worked out before the bundle fold (#66): those
+        # The exit code is worked out before the bundle fold: those
         # statements, then from the exit-2 check to the end of the wrapper, as they run.
         $ExitCodeStatements = @($script:WrapperAst.EndBlock.Statements | Where-Object { $_.Extent.Text -match '^\$(AuthSkipped|CollectorsFailed|SubscriptionsFailed|ExitTwoReasons|ConsumptionIncomplete|MetricsIncompleteRun|WrapperExitCode) = ' -or ($_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Extent.Text -match '\$ExitTwoReasons \+= ') } | ForEach-Object { $_.Extent.Text })
         $script:TailText = ($ExitCodeStatements -join "`n") + "`n" + $script:WrapperAst.Extent.Text.Substring($ExitIf.Extent.StartOffset - $script:WrapperAst.Extent.StartOffset)

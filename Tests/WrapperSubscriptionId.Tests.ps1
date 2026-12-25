@@ -157,7 +157,7 @@ function Invoke-AzRestMethod
     if ($Path -match '^/subscriptions/([^/?]+)/providers/Microsoft\.Authorization/roleAssignments\?')
     {
         $Id = $Matches[1]
-        # A denied subscription: no role for the caller, as #38's read-access check reads it.
+        # A denied subscription: no role for the caller, as the read-access check reads it.
         if (@((Get-RdaStandInScenario).DeniedIds) -contains $Id) { return & $Answer 200 @{ value = @() } }
         # A subscription whose role check cannot finish holds a role whose definition cannot be read.
         $Role = if (@((Get-RdaStandInScenario).RoleUnknownIds) -contains $Id) { 'stand-in-unreadable' } else { 'stand-in-reader' }
@@ -182,7 +182,7 @@ function Invoke-AzRestMethod
     if ($Path -match '^/subscriptions/([^/?]+)/providers/Microsoft\.Commerce/UsageAggregates\?')
     {
         Set-Content -LiteralPath (Join-Path $HOME ('usage-' + [guid]::NewGuid().ToString() + '.log')) -Value $Path
-        # No usage access: #38's consumption check reads this path, as the billing phase's cmdlet does.
+        # No usage access: the consumption check reads this path, as the billing phase's cmdlet does.
         if ((Get-RdaStandInScenario).ConsumptionDenied) { return & $Answer 403 @{ error = @{ code = 'AuthorizationFailed'; message = 'stand-in: the client does not have authorization to read usage' } } }
         return & $Answer 200 @{ value = @(@{ properties = @{ quantity = 1.5; meterCategory = 'Stand-in'; instanceData = '' } }) }
     }
@@ -618,7 +618,7 @@ Describe 'The resume state of a -SubscriptionID run is its own' -Skip:$IsWindows
         $null = script:Invoke-Wrapper -EndWhen { (script:Test-Hanging 'C') -and ((script:Read-StateAt $script:State).Completed -join ',') -eq $script:Subs['A'].Id }
         $Whole = script:Read-StateAt $script:State
         $Whole.Completed | Should -Be (script:Get-Ids 'A')
-        # C holds the failed run counted before its collection (write-ahead, #68).
+        # C holds the failed run counted before its collection (write-ahead).
         $Whole.Failed | Should -Be (script:Get-Ids 'B', 'C')
         $WholeHash = script:Get-FileHashOrNone $script:State
 
@@ -942,7 +942,7 @@ Describe 'A -SubscriptionID run whose subscription is gone' -Skip:$IsWindows {
         @{ Case = '-ResumeFailedOnly still checks the subscription on the retry list'; Extra = @('-ResumeFailedOnly'); Denied = 'B'; Code = 1 }
     ) {
         # An unfinished run of the whole tenant: A completed, B failed, the run
-        # was cut off in C (on the retry list by its write-ahead count, #68), D
+        # was cut off in C (on the retry list by its write-ahead count), D
         # never reached.
         script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -Fail 'B' -Hang 'C'
         $null = script:Invoke-Wrapper -EndWhen { (script:Test-Hanging 'C') -and ((script:Read-StateAt $script:State).Failed -join ',') -eq ((script:Get-Ids 'B', 'C') -join ',') }
@@ -995,7 +995,7 @@ Describe 'Run-AllSubscriptions.ps1 -PreflightOnly reads the state a run would re
     AfterEach { script:Write-FailedCaseRuns }
 
     It 'after an interrupted parallel run, checks what the run would collect from the per-stream state: <Case>' -ForEach @(
-        # B failed; C and D hang, each on its stream's retry list by its write-ahead count (#68).
+        # B failed; C and D hang, each on its stream's retry list by its write-ahead count.
         @{ Case = '-ResumeFailedOnly checks the subscription only a per-stream file has on its retry list'; Extra = @('-ResumeFailedOnly'); Denied = 'B'; Code = 1; Collect = 3 }
         @{ Case = 'a continued run leaves out the subscription only a per-stream file has completed'; Extra = @(); Denied = 'A'; Code = 0; Collect = 3 }
     ) {
@@ -1077,7 +1077,7 @@ Describe 'Run-AllSubscriptions.ps1 -PreflightOnly reads the state a run would re
 
     It 'says a -ResumeFailedOnly run would retry nothing because its retry list is empty; the run does as said' {
         # An unfinished run with an empty retry list: the run cut off in B (on
-        # the retry list by its write-ahead count, #68), then a -ResumeFailedOnly
+        # the retry list by its write-ahead count), then a -ResumeFailedOnly
         # that collects B; C and D were never collected, so the state is kept.
         script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -Hang 'B'
         $null = script:Invoke-Wrapper -EndWhen { (script:Test-Hanging 'B') -and ((script:Read-StateAt $script:State).Completed -join ',') -eq $script:Subs['A'].Id }
@@ -1130,7 +1130,7 @@ Describe 'Run-AllSubscriptions.ps1 -PreflightOnly reads the state a run would re
         $R.Text | Should -Contain 'Every check passed.'
         script:Get-RootSnapshot | Should -Be $Before
         $Run = script:Invoke-Wrapper -Arguments @('-ResumeFailedOnly') -Streams 2
-        $Run.ExitCode | Should -Be 2 -Because 'the file is moved aside, so the run goes on (#38), and Sub A and Sub C are not collected yet; exit 1 only when it cannot be moved'
+        $Run.ExitCode | Should -Be 2 -Because 'the file is moved aside, so the run goes on, and Sub A and Sub C are not collected yet; exit 1 only when it cannot be moved'
         @($Run.Text | Where-Object { $_ -like ('Resume state kept, but not a clean run: the per-stream state file {0} could not be read and was moved aside to *; its records were not used.' -f $Stream.Name) }).Count | Should -Be 1
         @($Run.Text | Where-Object { $_ -like 'Not Collected:*2 (Sub A, Sub C)*' }).Count | Should -Be 1 -Because 'what the moved-aside file listed is not used'
         Test-Path -LiteralPath $Stream.FullName | Should -BeFalse

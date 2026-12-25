@@ -46,7 +46,7 @@ BeforeAll {
         "param(`$StreamSummaries, `$InventoryRoot, `$TenantID, `$ResumeStateFile, `$CompletedIds, `$FailedAttempts, `$CompletedReports)`n`$ResumeScope = `$TenantID`n" +
         "`$SkippedSubscriptions = @(); `$SubResourceCounts = @(); `$FailedSubscriptions = @(); `$FailedSubscriptionDetail = @(); `$StreamSummaryFailed = @(); `$StreamSummaryCompletedIds = @(); `$UnreadableStreamSummaries = @(); `$DiagFile = `$null; `$GoneIds = @(); `$RunStartTime = (Get-Date).AddMinutes(-1)`n" +
         "# The run id the parent gives its streams, and the subscriptions each one runs
-        # (from its summary rows, as the parent knows them before it starts; #66).
+        # (from its summary rows, as the parent knows them before it starts).
         `$RunId = 'test-run'; foreach (`$S in @(`$StreamSummaries | Where-Object { `$null -ne `$_ })) { if (-not `$S.PSObject.Properties['ExpectedIds']) { `$Rows = @(try { `$J = Get-Content -LiteralPath `$S.SummaryPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop; @(@(`$J.ResourceCounts) + @(`$J.Failed) | Where-Object { `$null -ne `$_ } | ForEach-Object { [string]`$_.Id }) } catch { }); `$S | Add-Member -NotePropertyName ExpectedIds -NotePropertyValue `$Rows } }`n" +
         (@($Body[$AggStart..($Body.Count - 1)] | ForEach-Object { $_.Extent.Text }) -join "`n"))
     $TmpBase = if ($env:TMPDIR) { $env:TMPDIR } elseif ($env:TEMP) { $env:TEMP } else { '/tmp' }
@@ -95,8 +95,8 @@ Describe 'The per-stream resume state files at the start of a run' {
         $null = script:New-StreamFile -Root $script:Root -N 1 -Failed @([pscustomobject]@{ Id = 'sub-x'; Name = 'Sub X'; LastFailedAt = '2026-01-01T00:00:00Z'; Reason = 'stand-in'; Attempts = 3 })
         $R = script:Invoke-Fold -Root $script:Root -Resume $Resume -ResumeFailedOnly $Rfo
         @($R.Lines | Where-Object { $_ -like 'Recovered per-stream state*' }).Count | Should -Be 1
-        # #38 folds the completion in too; once the unified file holds the
-        # records (read back), the files go (#68), so a later run folds nothing.
+        # The fold takes the completion in too; once the unified file holds the
+        # records (read back), the files go, so a later run folds nothing.
         $R.Completed | Should -Be @('sub-a')
         $R.Failed | Should -Be @('sub-x')
         @(Get-StreamResumeStateFiles -InventoryRoot $script:Root -Tenant 't') | Should -BeNullOrEmpty
@@ -130,7 +130,7 @@ Describe 'The per-stream resume state files at the start of a run' {
         $Path = script:New-StreamFile -Root $script:Root -N 0 -Failed @([pscustomobject]@{ Id = 'sub-x'; Name = 'Sub X'; LastFailedAt = '2026-02-01T00:00:00Z'; Reason = 'newer'; Attempts = 3 })
         Save-CompletedSubscriptionIds -Path $State -Tenant 't' -Ids @() -FailedAttempts @([pscustomobject]@{ Id = 'sub-x'; Name = 'Sub X'; LastFailedAt = '2026-01-01T00:00:00Z'; Reason = 'older'; Attempts = 1 }) -Reports @()
         Mock Save-CompletedSubscriptionIds { }
-        # The read-back fails, so the file stays folded (#38: removed when the
+        # The read-back fails, so the file stays folded (removed when the
         # run clears the state), and the run goes on.
         $null = script:Invoke-Fold -Root $script:Root -Resume $true
         Test-Path -LiteralPath $Path | Should -BeTrue -Because 'the file on disk still holds the older entry'
@@ -150,7 +150,7 @@ Describe 'The per-stream resume state files at the start of a run' {
         $Good = script:New-StreamFile -Root $script:Root -N 0 -Completed @('sub-a')
         $R = script:Invoke-Fold -Root $script:Root -Resume $true
         Test-Path -LiteralPath $Bad | Should -BeFalse
-        Test-Path -LiteralPath $Good | Should -BeFalse -Because 'the unified file holds its records, so the fold removes it (#68)'
+        Test-Path -LiteralPath $Good | Should -BeFalse -Because 'the unified file holds its records, so the fold removes it'
         $Aside = @(Get-ChildItem -LiteralPath $script:Root -Force -Filter '.resume-state-e3b98a4da31a-stream-3.json.unreadable-*')
         $Aside.Count | Should -Be 1
         Get-Content -LiteralPath $Aside[0].FullName -Raw | Should -Be '{ not json'
@@ -165,7 +165,7 @@ Describe 'The per-stream resume state files at the start of a run' {
         $Path = script:New-StreamFile -Root $script:Root -N 0
         Mock Exit-Wrapper { throw ('Exit-Wrapper ' + $Code) }
         $null = script:Invoke-Fold -Root $script:Root -Resume $true
-        # The unified file holds the reconciled state, so the fold removes the file (#68).
+        # The unified file holds the reconciled state, so the fold removes the file.
         Test-Path -LiteralPath $Path | Should -BeFalse
     }
 
@@ -534,7 +534,7 @@ Describe 'Retry-list entries this run leaves out' {
         @($RetryNotListed | ForEach-Object Id) | Should -Be @('sub-gone')
         $Out = @(. ([scriptblock]::Create($NotListedIf[0].Extent.Text)) 6>&1 | ForEach-Object { [string]$_ })
         @($Out | Where-Object { $_ -like 'Not Listed:*Sub Gone (sub-gone)*this run could not collect them*' }).Count | Should -Be 1
-        # The pending count leaves them out (with those past the retry limit, #68).
+        # The pending count leaves them out (with those past the retry limit).
         $script:WrapperSource | Should -Match ([regex]::Escape('$NotListedIdsForPending = @($RetryNotListed | ForEach-Object { [string]$_.Id })'))
         $script:WrapperSource | Should -Match ([regex]::Escape('$NotListedIdsForPending -notcontains [string]$_.Id }).Count'))
     }

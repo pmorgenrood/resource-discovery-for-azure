@@ -1583,7 +1583,7 @@ exit $LASTEXITCODE
         $Run.ExitCode | Should -Be 1
         $Run.InventoryReached | Should -BeFalse
         $Run.RoleCalls.Count | Should -Be 0
-        # The Az PowerShell sign-in (#66) stops first, when the tenant lists no subscription.
+        # The Az PowerShell sign-in stops first, when the tenant lists no subscription.
         $Run.Output | Should -Match ([regex]::Escape('lists no subscriptions for this sign-in; stopping instead of writing an empty report.'))
     }
 
@@ -2848,16 +2848,16 @@ exit 1
         {
             [System.IO.File]::SetUnixFileMode($script:CaseRoot, [System.IO.UnixFileMode]'UserRead, UserWrite, UserExecute')
         }
-        # The run also saves the not-readable list (#62) while the folder is
-        # read-only: that save fails, so the run names it and ends with exit 2 (#61).
+        # The run also saves the not-readable list while the folder is
+        # read-only: that save fails, so the run names it and ends with exit 2.
         # -Resume carries the two earlier reports into a consolidated zip, which
-        # the read-only folder refuses too, and the run names it (#48, #63).
+        # the read-only folder refuses too, and the run names it.
         $R1.ExitCode | Should -Be 2
         $R1.Text | Should -Contain '============== FAILED (resume state not saved) =============='
         $R1.Text | Should -Contain '================ FAILED (consolidated zip) ================'
         $R1.Text | Should -Not -Contain 'Resume state cleared (clean run).'
         # The startup fold saved the records of the per-stream state files and
-        # removed them (#68), before the folder became read-only, so no removal
+        # removed them, before the folder became read-only, so no removal
         # of them fails; the resume state file is kept with their records.
         @($R1.Text | Where-Object { $_ -like 'WARNING: Could not remove the per-stream state file *' }) | Should -BeNullOrEmpty
         @($R1.Text | Where-Object { $_ -like '  The resume state file * is kept, so the next -Resume reads the same state and the per-stream state file(s) above again.*' }) | Should -BeNullOrEmpty

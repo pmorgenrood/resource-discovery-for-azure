@@ -204,7 +204,7 @@ function Invoke-AzRestMethod
     if ($Path -match '^/subscriptions/([^/?]+)/providers/Microsoft\.Authorization/roleAssignments\?')
     {
         $Id = $Matches[1]
-        # A denied subscription: no role for the caller, as #38's read-access check reads it.
+        # A denied subscription: no role for the caller, as the read-access check reads it.
         if (@((Get-RdaStandInScenario).DeniedIds) -contains $Id) { return & $Answer 200 @{ value = @() } }
         return & $Answer 200 @{ value = @(@{ properties = @{ scope = "/subscriptions/$Id"; principalId = 'stand-in-caller'; roleDefinitionId = "/subscriptions/$Id/providers/Microsoft.Authorization/roleDefinitions/stand-in-reader" } }) }
     }
@@ -224,7 +224,7 @@ function Invoke-AzRestMethod
     }
     if ($Path -match '^/subscriptions/([^/?]+)/providers/Microsoft\.Commerce/UsageAggregates\?')
     {
-        # No usage access: #38's consumption check reads this path, as the billing phase's cmdlet does.
+        # No usage access: the consumption check reads this path, as the billing phase's cmdlet does.
         if ((Get-RdaStandInScenario).ConsumptionDenied) { return & $Answer 403 @{ error = @{ code = 'AuthorizationFailed'; message = 'stand-in: the client does not have authorization to read usage' } } }
         return & $Answer 200 @{ value = @(@{ properties = @{ quantity = 1.5; meterCategory = 'Stand-in'; instanceData = '' } }) }
     }
@@ -467,8 +467,8 @@ function global:Add-Type
     {
         @(script:Get-StreamFiles | ForEach-Object { $Raw = Get-Content -LiteralPath $_.FullName -Raw; if ($Raw) { @(($Raw | ConvertFrom-Json).FailedAttempts | Where-Object { $_ }) } })
     }
-    # The reason of the entry a stream writes ahead of each collection (kept
-    # #68 part): it is replaced by the failure, or taken away by a good result.
+    # The reason of the entry a stream writes ahead of each collection:
+    # it is replaced by the failure, or taken away by a good result.
     $script:WriteAheadReason = 'its collection started and no result was saved'
     function script:Get-StreamFailedIds
     {
@@ -671,7 +671,7 @@ Describe 'Parallel -Resume collects only what no earlier run completed' -Skip:$I
     It 'after an interrupted run with more streams than the -Resume uses, and the next two runs end clean' {
         script:Invoke-InterruptedThreeStreamRun
         # The stream files hold no failure, only the entry each stream wrote
-        # ahead of the collection it was cut off in (D, E and F; kept #68 part).
+        # ahead of the collection it was cut off in (D, E and F).
         foreach ($File in script:Get-StreamFiles)
         {
             $Entries = @((Get-Content -LiteralPath $File.FullName -Raw | ConvertFrom-Json).FailedAttempts | Where-Object { $_ })
@@ -798,7 +798,7 @@ Describe 'A one-stream run that clears the resume state deletes the per-stream f
     It 'one-stream -Resume, then <Next>' -ForEach @(@{ Next = '-Resume' }, @{ Next = '-ResumeFailedOnly' }) {
         # Interrupted 2-stream run: stream 0 completes A, stream 1 fails B, then C
         # and D hang. The streams wrote an entry for C and D ahead of their
-        # collection (kept #68 part), so the files hold 3 failed records.
+        # collection, so the files hold 3 failed records.
         script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -Fail 'B' -Hang 'C', 'D'
         $null = script:Invoke-Wrapper -Streams 2 -EndWhen { script:Test-Hanging 'C', 'D' }
         @(script:Get-StreamFiles).Count | Should -Be 2
@@ -838,7 +838,7 @@ Describe 'A one-stream run that clears the resume state deletes the per-stream f
         $null = script:Invoke-Wrapper -Streams 2 -EndWhen { script:Test-Hanging 'C', 'D' }
 
         # Run 1: B is retried, and C and D, whose collection the cut-off run had
-        # started (their write-ahead entries, kept #68 part), on two streams; all
+        # started (their write-ahead entries), on two streams; all
         # succeed. Whether the state is cleared or kept, the per-stream files go.
         script:Set-Scenario -Subs 'A', 'B', 'C', 'D'
         $R1 = script:Invoke-Wrapper -Arguments '-ResumeFailedOnly' -Streams 0 -Environment $script:FourCpu
@@ -900,7 +900,7 @@ Describe 'A run that keeps the resume state deletes the per-stream files it fold
         # Run 1, two streams, interrupted, with no resume state yet: stream 0
         # hangs on A; stream 1 fails B with a newer reason, its first failure,
         # then hangs on D. A and D hold the entry written ahead of their
-        # collection (kept #68 part).
+        # collection.
         script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -Fail 'B' -FailReason 'newer reason' -Hang 'A', 'D'
         $null = script:Invoke-Wrapper -Streams 2 -EndWhen { (script:Test-Hanging 'A', 'D') -and ((script:Get-StreamFailedIds) -join ',') -eq 'sub-a,sub-b,sub-d' -and @(script:Get-StreamFailedEntry | Where-Object { $_.Id -eq 'sub-b' -and $_.Reason -eq 'newer reason' }).Count -eq 1 }
         $Names = @(script:Get-StreamFiles | ForEach-Object { $_.Name } | Sort-Object)
@@ -923,7 +923,7 @@ Describe 'A run that keeps the resume state deletes the per-stream files it fold
 
         # Run 2: every write of the resume state fails. The entry written ahead
         # of A's collection cannot be saved, so the run stops before it collects
-        # anything (exit 2; kept #68 part).
+        # anything (exit 2).
         script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -Fail 'B' -FailReason 'newer reason' -BlockStateWrite
         $R2 = script:Invoke-Wrapper -Arguments '-Resume' -Streams 1
         $R2.ExitCode | Should -Be 2
@@ -958,8 +958,7 @@ Describe 'A run that keeps the resume state deletes the per-stream files it fold
 
     It 'uses the completed and failed subscriptions of a per-stream file holding a list this version does not keep, then moves it aside (the state <State>)' -ForEach @(@{ State = 'kept' }, @{ State = 'cleared' }) {
         # Run 1, two streams, interrupted: stream 0 completes A and fails B;
-        # stream 1 hangs on D, whose entry it wrote ahead of the collection
-        # (kept #68 part).
+        # stream 1 hangs on D, whose entry it wrote ahead of the collection.
         script:Set-Scenario -Subs 'A', 'D', 'B', 'C' -Fail 'B' -Hang 'D'
         $null = script:Invoke-Wrapper -Streams 2 -EndWhen { (script:Test-Hanging 'D') -and ((script:Get-StreamCompletedIds) -join ',') -eq 'sub-a' -and ((script:Get-StreamFailedIds) -join ',') -eq 'sub-b,sub-d' -and @(script:Get-StreamFailedEntry | Where-Object { $_.Id -eq 'sub-b' -and $_.Reason -ne $script:WriteAheadReason }).Count -eq 1 }
         # The stream 0 file also holds a list of per-id records of a kind this version does not keep.
@@ -1038,7 +1037,7 @@ Describe 'A run that keeps the resume state deletes the per-stream files it fold
 
         # Run 2: every write of the resume state fails. A is skipped as
         # completed; the entry written ahead of B's collection cannot be saved,
-        # so the run stops before it collects anything (exit 2; kept #68 part).
+        # so the run stops before it collects anything (exit 2).
         script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -Fail 'B' -BlockStateWrite
         $R2 = script:Invoke-Wrapper -Arguments '-Resume' -Streams 1
         $R2.ExitCode | Should -Be 2
@@ -1093,7 +1092,7 @@ Describe 'A run that keeps the resume state deletes the per-stream files it fold
 
         # Run 2: every write of the resume state fails; the entry written ahead
         # of B's collection cannot be saved, so the run stops before it collects
-        # anything (exit 2; kept #68 part).
+        # anything (exit 2).
         script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -Fail 'B' -BlockStateWrite
         $R2 = script:Invoke-Wrapper -Arguments '-Resume' -Streams 1
         $R2.ExitCode | Should -Be 2
@@ -1127,7 +1126,7 @@ Describe 'A run that keeps the resume state deletes the per-stream files it fold
     It '-ResumeFailedOnly after a cut-off run in which nothing failed retries the collections that were cut off, then the same and -Resume: the recovery line prints in the first run only' {
         # Interrupted 2-stream run in which nothing fails: A and B complete, then
         # C and D hang. The streams wrote an entry for C and D ahead of their
-        # collection (kept #68 part), so they are on the retry list.
+        # collection, so they are on the retry list.
         script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -Hang 'C', 'D'
         $null = script:Invoke-Wrapper -Streams 2 -EndWhen { (script:Test-Hanging 'C', 'D') -and ((script:Get-StreamCompletedIds) -join ',') -eq 'sub-a,sub-b' }
         script:Set-Scenario -Subs 'A', 'B', 'C', 'D'
@@ -1159,7 +1158,7 @@ Describe 'A run that keeps the resume state deletes the per-stream files it fold
 
         # Run 1: every write of the resume state fails. A is skipped as
         # completed; the entry written ahead of B's collection cannot be saved,
-        # so the run stops before it collects anything (exit 2; kept #68 part).
+        # so the run stops before it collects anything (exit 2).
         script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -Fail 'B' -BlockStateWrite
         $R1 = script:Invoke-Wrapper -Arguments '-Resume' -Streams 1
         $R1.ExitCode | Should -Be 2
@@ -1234,7 +1233,7 @@ Describe 'A consolidated zip lost while the run summary is added to it keeps the
         script:Set-Scenario -Subs 'A', 'B', 'C' -LoseZipOnFold
         $R1 = script:Invoke-Wrapper -Streams $Streams -Environment $script:LoseZipEnv
         $R1.ExitCode | Should -Be 2
-        # The zip still has its private build name here, so the error does not name it (#63).
+        # The zip still has its private build name here, so the error does not name it.
         @($R1.Text | Where-Object { $_ -eq 'ERROR: The consolidated zip was lost while the run summary was added to it: the zip is not on disk.' }).Count | Should -Be 1
         script:Test-CleanLine $R1 | Should -BeFalse
         @(Get-ChildItem -LiteralPath $script:Root -File -Filter 'AllSubscriptions_*.zip') | Should -BeNullOrEmpty
@@ -1283,7 +1282,7 @@ Describe 'A per-stream or resume state file that cannot be removed' -Skip:(-not 
 
         # Run 1: B, C and D are collected, then the inventory root becomes
         # read-only. The startup fold removed the per-stream files once the
-        # resume state held their records (#38's fold, kept #68 part), before
+        # resume state held their records (the fold), before
         # the folder turned read-only, so no removal of them fails. The consolidated
         # zip and the last save of the state cannot be written, so the state is kept.
         script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -ReadOnlyAfter 'D'
@@ -1329,7 +1328,7 @@ Describe 'A per-stream or resume state file that cannot be removed' -Skip:(-not 
 
         # Run 1: B fails again, so the state is kept; then the root becomes
         # read-only. The startup fold removed the per-stream files once the
-        # resume state held their records (#38's fold, kept #68 part), before
+        # resume state held their records (the fold), before
         # the folder turned read-only.
         script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -Fail 'B' -ReadOnlyAfter 'D'
         $R1 = script:Invoke-Wrapper -Arguments '-Resume' -Streams 1
@@ -1373,7 +1372,7 @@ Describe 'A per-stream or resume state file that cannot be removed' -Skip:(-not 
         script:Get-Collected $R1 | Should -Be (script:Get-Ids 'A', 'B', 'C', 'D')
         $Names = @(script:Get-StreamFiles | ForEach-Object { $_.Name } | Sort-Object)
         $Names.Count | Should -Be 2 -Because 'the resume state could not be written, so the stream files hold the only record'
-        # #38's end-of-run merge names the files it keeps, by their full paths.
+        # The end-of-run merge names the files it keeps, by their full paths.
         $Paths = @($Names | ForEach-Object { Join-Path $script:Root $_ })
         $Lead = 'WARNING: The resume state file {0} does not hold every record of this run''s per-stream files, so they are kept for the next run: ' -f $script:State
         $Lines = @($R1.Text | Where-Object { $_ -like 'WARNING: The resume state file * does not hold every record of this run''s per-stream files*' })
@@ -1389,7 +1388,7 @@ Describe 'A per-stream or resume state file that cannot be removed' -Skip:(-not 
         $InFiles = @(script:Get-StreamCompletedIds)
         $Missing = @(script:Get-Ids 'A', 'B', 'C', 'D' | Where-Object { $InFiles -notcontains $_ })
         # What a file does not record as completed it holds as the entry written
-        # ahead of that collection (kept #68 part).
+        # ahead of that collection.
         @(script:Get-StreamFailedIds) | Should -Be $Missing
         @(script:Get-StreamFailedEntry | Where-Object { $_.Reason -ne $script:WriteAheadReason }) | Should -BeNullOrEmpty
         @($R1.Text | Where-Object { $_ -match '^\[stream-\d+\] WARNING: failed to persist stream state to ' }).Count | Should -Be $Missing.Count
@@ -1497,7 +1496,7 @@ Describe 'A per-stream state file the end-of-run merge cannot read' -Skip:$IsWin
         $Moved[0].Name | Should -Match ('^{0}\.unreadable-\d{{8}}-\d{{6}}$' -f [regex]::Escape($Name))
         @(script:Get-StreamFiles) | Should -BeNullOrEmpty
         # The warning names the file and where it went, whichever step found it:
-        # the startup fold of the -Resume, or #38's end-of-run merge, which then
+        # the startup fold of the -Resume, or the end-of-run merge, which then
         # counts none of this run's subscriptions as completed (it cannot tell
         # which stream's records were lost) and keeps the resume state.
         if ($Resuming)
@@ -1512,7 +1511,7 @@ Describe 'A per-stream state file the end-of-run merge cannot read' -Skip:$IsWin
             $Warnings[0] | Should -Be ('WARNING: The per-stream state file {0} could not be read, so its records are not used: none of this run''s subscriptions is counted as completed, and a later -Resume collects them all again. It was moved aside to {1}.' -f $Name, $Moved[0].Name)
             $R1.Text | Should -Contain ('Resume state kept, but not a clean run: the per-stream state file {0} could not be read and was moved aside to {1}; its records were not used.' -f $Name, $Moved[0].Name)
             (script:Read-State).Completed | Should -BeNullOrEmpty
-            # #38 does not count a moved-aside per-stream file in the exit code.
+            # The run does not count a moved-aside per-stream file in the exit code.
             $R1.ExitCode | Should -Be 0
         }
         # No zip holds a resume state file, the moved one included.
@@ -1538,7 +1537,7 @@ Describe 'A per-stream state file the end-of-run merge cannot read' -Skip:$IsWin
     It 'keeps the state while a failure is left, and the next -Resume collects what only that file recorded' {
         # Interrupted 3-stream run: streams 0, 1 and 2 hold A and D, B and E, C
         # and F. C completes, A, B and E fail, then D and F hang (their entries
-        # written ahead of the collection, kept #68 part).
+        # written ahead of the collection).
         script:Set-Scenario -Subs 'A', 'B', 'C', 'D', 'E', 'F' -Fail 'A', 'B', 'E' -Hang 'D', 'F'
         $null = script:Invoke-Wrapper -Streams 3 -EndWhen { (script:Test-Hanging 'D', 'F') -and ((script:Get-StreamCompletedIds) -join ',') -eq 'sub-c' -and ((script:Get-StreamFailedIds) -join ',') -eq 'sub-a,sub-b,sub-d,sub-e,sub-f' -and @(script:Get-StreamFailedEntry | Where-Object { $_.Reason -ne $script:WriteAheadReason }).Count -eq 3 }
         $Bad = Join-Path $script:Root ('.resume-state-{0}-stream-2.json' -f ([System.Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes(([string]$script:Tenant).Trim().ToLowerInvariant()))).Substring(0, 12).ToLowerInvariant()))
@@ -1592,7 +1591,7 @@ Describe 'The run id ties per-stream state files to the run that wrote them' -Sk
         # Run 2, -Fresh: C fails now. It starts a new id. A run without -Resume
         # or -ResumeFailedOnly merges the retry entries of the per-stream files
         # an earlier run left (D, E and F, written ahead of their collection)
-        # into the resume state at its start and removes the files (#38), so
+        # into the resume state at its start and removes the files, so
         # none is left or named as another run's.
         script:Set-Scenario -Subs 'A', 'B', 'C', 'D', 'E', 'F' -Fail 'C'
         $R2 = script:Invoke-Wrapper -Arguments '-Fresh' -Streams $Streams
@@ -1642,7 +1641,7 @@ Describe 'The run id ties per-stream state files to the run that wrote them' -Sk
     It 'an interrupted -Resume keeps the id; it folds the files of the run it continues at its start, and the next -Resume folds its own' {
         # Run 1, two streams, interrupted after A. Run 2, -Resume with two
         # streams: it folds run 1's files in at its start and removes them once
-        # the state holds their records (#38's fold), then it is interrupted
+        # the state holds their records (the fold), then it is interrupted
         # after B.
         script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -Hang 'B', 'C'
         $null = script:Invoke-Wrapper -Streams 2 -EndWhen { (script:Test-Hanging 'B', 'C') -and ((script:Get-StreamCompletedIds) -join ',') -eq 'sub-a' }
@@ -1655,7 +1654,7 @@ Describe 'The run id ties per-stream state files to the run that wrote them' -Sk
         @(script:Get-StreamFiles | ForEach-Object { [string](Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json).RunId } | Sort-Object -Unique) | Should -Be @($Id)
 
         # Run 3 folds run 2's files (B completed; C and D written ahead of their
-        # collection, kept #68 part), collects C and D, and clears.
+        # collection), collects C and D, and clears.
         script:Set-Scenario -Subs 'A', 'B', 'C', 'D'
         $R3 = script:Invoke-Wrapper -Arguments '-Resume' -Streams 1
         script:Get-RecoveryLines $R3 | Should -Be @('Recovered per-stream state from an interrupted parallel run: 1 completed, 2 failed subscription record(s).')
@@ -1683,7 +1682,7 @@ Describe 'The run id ties per-stream state files to the run that wrote them' -Sk
         $null = script:Invoke-Wrapper -Arguments '-Resume' -Streams 2 -EndWhen { (script:Test-Hanging 'D') -and ((script:Get-StreamCompletedIds) -join ',') -eq 'sub-b' }
         [string](script:Read-StateFile).RunId | Should -Be $Id
         # Run 3, -Resume with one stream: the files are folded in (B completed, D
-        # written ahead of its collection, kept #68 part), D fails.
+        # written ahead of its collection), D fails.
         script:Set-Scenario -Subs 'A', 'B', 'C', 'D' -Fail 'D'
         $R3 = script:Invoke-Wrapper -Arguments '-Resume' -Streams 1
         script:Get-RecoveryLines $R3 | Should -Be @('Recovered per-stream state from an interrupted parallel run: 1 completed, 1 failed subscription record(s).')
@@ -1694,7 +1693,7 @@ Describe 'The run id ties per-stream state files to the run that wrote them' -Sk
         script:Get-Collected $R4 | Should -Be (script:Get-Ids 'D')
         [string](script:Read-StateFile).RunId | Should -Be $Id
         # Run 5, -ResumeFailedOnly: D succeeds. D has failed 3 runs in a row now
-        # (run 2, cut off while it collected D, counted one: kept #68 retry
+        # (run 2, cut off while it collected D, counted one: the retry
         # limit), so it is retried only with -RetryLimitReached. Its
         # consolidated zip holds Sub D only, so the state is kept, still with
         # the id, for the reports of the others; run 6, the -Resume it names,
@@ -1722,7 +1721,7 @@ Describe 'The run id ties per-stream state files to the run that wrote them' -Sk
         # Run 2, writes work: there is no resume state file, and each stream file
         # carries run 1's id and record, so run 2 continues run 1 from them: A is
         # skipped, the rest is collected, and run 2 ends clean, removing them.
-        # B and C hold the entries written ahead of their collection (kept #68 part).
+        # B and C hold the entries written ahead of their collection.
         script:Set-Scenario -Subs 'A', 'B', 'C', 'D'
         $R2 = script:Invoke-Wrapper -Arguments '-Resume' -Streams 1
         $R2.Text | Should -Contain ('The resume state file is not in the inventory folder, so this run checks the start time, settings and cost window that the per-stream state files of the unfinished run record ({0}).' -f ($Names -join ', '))
@@ -1738,7 +1737,7 @@ Describe 'The run id ties per-stream state files to the run that wrote them' -Sk
     }
 
     It 'a run that does not end clean names the per-stream file another run wrote while it ran, and a clean run moves such a file aside' {
-        # A new run's start removes the per-stream files already on disk (#38); a
+        # A new run's start removes the per-stream files already on disk; a
         # run that continues folds in its own and moves another run's aside where
         # it begins to collect. A file another run writes while this run is going
         # is left: a run that does not end clean names it, a clean run moves it
@@ -1803,7 +1802,7 @@ Describe 'The run id ties per-stream state files to the run that wrote them' -Sk
         New-Item -ItemType Directory -Path ($script:State + '.tmp') -Force | Out-Null
         Set-Content -LiteralPath (Join-Path ($script:State + '.tmp') 'kept') -Value 'x'
         script:Set-Scenario -Subs 'A', 'B'
-        # The entry written ahead of A's collection (kept #68 part) cannot be
+        # The entry written ahead of A's collection cannot be
         # saved, so the sequential run stops there with exit 2.
         $R1 = script:Invoke-Wrapper -Streams 1
         $R1.ExitCode | Should -Be 2
@@ -1868,7 +1867,7 @@ Describe 'The run id ties per-stream state files to the run that wrote them' -Sk
         # Run 2, -Fresh, two streams, every write of the resume state fails. A
         # run without -Resume or -ResumeFailedOnly merges the retry entries of an
         # earlier run's per-stream files into the resume state before it removes
-        # them (#38); that save fails, so it stops with exit 1 and keeps them.
+        # them; that save fails, so it stops with exit 1 and keeps them.
         script:Set-Scenario -Subs 'A', 'B', 'C', 'D', 'E', 'F' -Fail 'C' -BlockStateWrite
         $R2 = script:Invoke-Wrapper -Arguments '-Fresh' -Streams 2
         $R2.ExitCode | Should -Be 1
@@ -1994,7 +1993,7 @@ Describe 'A run that stops before it starts collecting keeps the earlier run id'
         $Worker = Join-Path (Split-Path -Path $script:Wrapper -Parent) 'Run-AllSubscriptions.Stream.ps1'
         switch ($Stop)
         {
-            # #38 stops a run only when no subscription it checks can be read.
+            # The access check stops a run only when no subscription it checks can be read.
             'Access' { script:Set-Scenario -Subs 'A', 'B', 'C' -Denied 'A', 'B', 'C' }
             'Consumption' { script:Set-Scenario -Subs 'A', 'B', 'C' -ConsumptionDenied }
             'Worker' { script:Set-Scenario -Subs 'A', 'B', 'C'; Rename-Item -LiteralPath $Worker -NewName 'Run-AllSubscriptions.Stream.ps1.away' }
@@ -2011,7 +2010,7 @@ Describe 'A run that stops before it starts collecting keeps the earlier run id'
         $R1.Error | Should -BeNullOrEmpty
         if ($Stop -eq 'Worker') { $R1.Text | Should -Contain ('ERROR: parallel worker script not found at {0}.' -f $Worker) }
         script:Get-Collected $R1 | Should -BeNullOrEmpty
-        # #38: a run without -Resume or -ResumeFailedOnly merges the retry
+        # A run without -Resume or -ResumeFailedOnly merges the retry
         # entries of an earlier run's per-stream files into the resume state at
         # its start and removes the files (their completions are not used). The
         # earlier run's id and completed list stay, as before any stop.

@@ -182,7 +182,7 @@ function Invoke-AzRestMethod
         $Id = $Matches[1]
         # The role check hangs; the marker file tells the test it started.
         if ((Get-RdaStandInScenario).HangRoleCheck) { Set-Content -LiteralPath (Join-Path $HOME 'hang-role') -Value $PID; Start-Sleep -Seconds 600 }
-        # A denied subscription: no role for the caller, as #38's read-access check reads it.
+        # A denied subscription: no role for the caller, as the read-access check reads it.
         if (@((Get-RdaStandInScenario).DeniedIds) -contains $Id) { return & $Answer 200 @{ value = @() } }
         # A subscription whose role check cannot finish holds a role whose definition cannot be read.
         $Role = if (@((Get-RdaStandInScenario).RoleUnknownIds) -contains $Id) { 'stand-in-unreadable' } else { 'stand-in-reader' }
@@ -207,7 +207,7 @@ function Invoke-AzRestMethod
     if ($Path -match '^/subscriptions/([^/?]+)/providers/Microsoft\.Commerce/UsageAggregates\?')
     {
         Set-Content -LiteralPath (Join-Path $HOME ('usage-' + [guid]::NewGuid().ToString() + '.log')) -Value $Path
-        # No usage access: #38's consumption check reads this path, as the billing phase's cmdlet does.
+        # No usage access: the consumption check reads this path, as the billing phase's cmdlet does.
         if ((Get-RdaStandInScenario).ConsumptionDenied) { return & $Answer 403 @{ error = @{ code = 'AuthorizationFailed'; message = 'stand-in: the client does not have authorization to read usage' } } }
         return & $Answer 200 @{ value = @(@{ properties = @{ quantity = 1.5; meterCategory = 'Stand-in'; instanceData = '' } }) }
     }
@@ -1346,7 +1346,7 @@ Describe '-ResumeFailedOnly with no unfinished run, and -Fresh with -Resume' -Sk
         $R = script:Invoke-Wrapper -Arguments '-ResumeFailedOnly' -Streams 1
         script:Get-StartLines $R | Should -Be @(('Continuing the run started {0} (1 of 3 subscriptions done). Settings: {1}. To start over, run the same command without -ResumeFailedOnly or -Resume, with -Fresh.' -f $Started, $script:DefaultSettingsText))
         # Sub C is on the retry list too: its failed-run count was written before
-        # its collection, and the run ended in it (#68).
+        # its collection, and the run ended in it.
         script:Get-Collected $R | Should -Be (script:Get-Ids 'B', 'C')
     }
 }
@@ -2345,7 +2345,7 @@ Describe 'What the README and the run say to do when a run without -Resume conti
         # The test files that say what their runs are: by the mode the run is in, not by a switch left out.
         $TestComments = @{
             'Tests/StreamStateFold.Tests.ps1' = @('-Resume and -ResumeFailedOnly fold their records', 'A run without either switch collects every subscription and writes its own state', 'later -Resume would fold the same old records in again')
-            'Tests/ResumeByDefault.Tests.ps1' = @('is not continued by a run without -Resume, which starts a new run', '#38: a run without either switch removes the per-stream files')
+            'Tests/ResumeByDefault.Tests.ps1' = @('is not continued by a run without -Resume, which starts a new run', 'A run without either switch removes the per-stream files')
             'Tests/RetryLimit.Tests.ps1'      = @('A run without -Resume still collects it.', 'A run without -Resume reads and writes the same retry list', 'The run the advice names, without -Resume', 'a run without it is a new run')
         }
         foreach ($File in $TestComments.Keys)
@@ -2724,7 +2724,7 @@ Describe 'The run record in every per-stream state file' -Skip:$IsWindows {
         @($R2.Text | Where-Object { $_ -like 'ERROR: This run stops here*' -or $_ -like 'Recovered per-stream state*' }) | Should -BeNullOrEmpty
         script:Get-Collected $R2 | Should -Be (script:Get-Ids 'A', 'B', 'C', 'D')
         @(script:Get-Calls | Where-Object { $_ -notlike '*|Obfuscate=False|*' }) | Should -BeNullOrEmpty
-        # #38: a new run (Resolve-RunStart chose New: the unfinished run is past
+        # A new run (Resolve-RunStart chose New: the unfinished run is past
         # -ResumeMaxAgeDays) removes the per-stream files of an earlier run as stale at its
         # start, after it merges their retry entries; it does not name them as
         # another run's.
@@ -2786,7 +2786,7 @@ Describe 'The run record in every per-stream state file' -Skip:$IsWindows {
         @($R1.Text | Where-Object { $_ -like 'ERROR: This run stops here*' -or $_ -like 'Recovered per-stream state*' }) | Should -BeNullOrEmpty
         script:Get-Collected $R1 | Should -Be (script:Get-Ids 'A', 'B', 'C', 'D')
         @(script:Get-Calls | Where-Object { $_ -notlike '*|SkipMetrics=False|*' }) | Should -BeNullOrEmpty
-        # #38: removed as stale at the start of the run, without naming them as
+        # Removed as stale at the start of the run, without naming them as
         # another run's (see the test above).
         @($R1.Text | Where-Object { $_ -like '* was moved aside to *' -or $_ -like '*written by another run*' }) | Should -BeNullOrEmpty
         script:Read-State | Should -BeNullOrEmpty
@@ -3020,7 +3020,7 @@ Describe 'One run record in every write, and advice that runs as stated' -Skip:$
         New-Item -ItemType Directory -Path $script:Root -Force | Out-Null
         $StreamName = '.resume-state-{0}-stream-0.json' -f ([System.Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes(([string]$script:Tenant).Trim().ToLowerInvariant()))).Substring(0, 12).ToLowerInvariant())
         Set-Content -LiteralPath (Join-Path $script:Root $StreamName) -Value '{"Completed": 5, "FailedAttempts": "x"}' -Encoding utf8
-        # #38: the startup fold reads the file as one that cannot be read and
+        # The startup fold reads the file as one that cannot be read and
         # moves it aside; the retry list is then empty, and with a per-stream
         # file it could not read the run is not a clean exit 0.
         $R1 = script:Invoke-Wrapper -Arguments '-ResumeFailedOnly' -Streams 1

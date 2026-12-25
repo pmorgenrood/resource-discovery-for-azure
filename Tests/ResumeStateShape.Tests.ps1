@@ -257,7 +257,7 @@ function Get-UsageAggregates
         @($Run.Text | Where-Object { $_ -like '*FAILED (report missing)*' -or $_ -like '*FAILED (consolidated zip)*' }) | Should -BeNullOrEmpty
     }
     function script:Get-ShapeWarnings { param($Run) @($Run.Text | Where-Object { $_ -like 'WARNING: The * is not the right shape (*' }) }
-    # A per-stream state file is read with #38's reader (Read-StreamResumeStateFile):
+    # A per-stream state file is read with its own reader (Read-StreamResumeStateFile):
     # one that is not the shape the stream worker writes is a file that cannot be
     # read, moved aside with this warning (Move-UnreadableStreamStateFile).
     function script:Get-UnreadableWarning { param($Run) @($Run.Text | Where-Object { $_ -like 'WARNING: The per-stream state file * could not be read, so its records are not used:*' }) }
@@ -302,8 +302,8 @@ function Get-UsageAggregates
     $script:MergeNotice = "  This run does not use the file's records and does not write over it. It goes on as usual and ends with exit 1 (exit 2 when a report is missing or a subscription failed), with what to do next at its end."
     $script:LaterMain = '  While the file cannot be moved aside, every later run reads it at its start and stops the same way.'
     $script:LaterStream = "  While the file cannot be moved aside, every later run that continues the unfinished run (with or without -Resume, and -ResumeFailedOnly) reads it at its start and stops the same way. A later run that starts a new run (-Fresh) and runs one stream does not use it and leaves it as it is. One that runs more streams (set by -ParallelStreams, or chosen for this host when it is not given) stops the same way, at its start when one of its streams has this file's number and otherwise at its end."
-    # The same line for a per-stream state file that cannot be read (#38's
-    # reader: also one that is not the shape the stream worker writes).
+    # The same line for a per-stream state file that cannot be read (for the
+    # reader also one that is not the shape the stream worker writes).
     $script:LaterUnreadable = '  While the file cannot be moved aside, every later run that continues the unfinished run (with or without -Resume, and -ResumeFailedOnly) reads it at its start and stops the same way. A later run that starts a new run (-Fresh) does not read it at its start; one that runs more than one stream reads it at its end and stops the same way there, unless one of its streams writes that file first.'
     # The automatic stream count is 2 on a host with 4 logical processors and
     # more than 5 GB of memory.
@@ -315,7 +315,7 @@ function Get-UsageAggregates
     # The lines a run prints when a wrong-shaped file cannot be moved aside, and
     # the remove command it prints.
     function script:Get-StopLines { param($Run) @($Run.Text | Where-Object { $_ -like 'ERROR: The * is not the right shape (*), and it could not be moved aside: *' }) }
-    # The same stop for a per-stream state file that cannot be read (#38's reader).
+    # The same stop for a per-stream state file that cannot be read.
     function script:Get-UnreadableStopLines { param($Run) @($Run.Text | Where-Object { $_ -like 'ERROR: The per-stream state file * could not be read, and it could not be moved aside: *' }) }
     function script:Get-RemoveCommand { param($Run) @($Run.Text | Where-Object { $_ -like "  Remove-Item -LiteralPath '*' -Force" } | ForEach-Object { $_.Trim() }) }
     # The subscriptions the stand-in collection was called for in this case, in order.
@@ -405,7 +405,7 @@ function Get-UsageAggregates
     }
 
     # The same checks for a per-stream state file the startup fold of a -Resume
-    # or -ResumeFailedOnly run cannot read (#38's design): one warning naming the
+    # or -ResumeFailedOnly run cannot read: one warning naming the
     # file and what this run does with the subscriptions it lists, the file
     # moved aside with its content as seeded, nothing on stderr, and the end
     # line that says the run is not a clean run.
@@ -1377,7 +1377,7 @@ Describe 'Wrapper end to end: a wrong-shaped per-stream state file' -Skip:$IsWin
         @(script:Get-MovedAside | ForEach-Object { $_.Name }) | Should -Be @($Moved.Name)
         if ($Switch -eq '-ResumeFailedOnly')
         {
-            # #38: the retry list is empty and a per-stream file could not be
+            # The retry list is empty and a per-stream file could not be
             # read, so the run is not a clean exit 0: exit 2, nothing collected.
             $R1.ExitCode | Should -Be 2
             $R1.Text | Should -Contain 'ResumeFailedOnly: no failed subscriptions in resume state. Nothing to retry.'
@@ -1400,7 +1400,7 @@ Describe 'Wrapper end to end: a wrong-shaped per-stream state file' -Skip:$IsWin
         script:Set-Scenario
         $Seeded = script:Write-StreamText -Text ('{"Completed": 5, "FailedAttempts": "' + $script:Marker + '"}')
 
-        # #38: the file is moved aside as one that cannot be read; the retry
+        # The file is moved aside as one that cannot be read; the retry
         # list is then empty, and with a per-stream file it could not read the
         # run is not a clean exit 0.
         $R1 = script:Invoke-Wrapper -Arguments '-ResumeFailedOnly' -Streams $Streams
@@ -1419,7 +1419,7 @@ Describe 'Wrapper end to end: a wrong-shaped per-stream state file' -Skip:$IsWin
     ) {
         script:Set-Scenario
         $null = script:Write-StreamText -Text ('{"Completed": 5, "FailedAttempts": "' + $script:Marker + '"}')
-        # #38: a run without -Resume or -ResumeFailedOnly removes the per-stream
+        # A run without -Resume or -ResumeFailedOnly removes the per-stream
         # files of an earlier run as stale at its start, after it merges their
         # retry entries (this file holds none it can use).
         $R1 = script:Invoke-Wrapper -Streams $Streams -Environment $script:FourCpu
@@ -1448,7 +1448,7 @@ Describe 'Wrapper end to end: a wrong-shaped per-stream state file' -Skip:$IsWin
         $null = script:Write-StreamText -Text ('{"Completed": ["sub-a"], "FailedAttempts": "' + $script:Marker + '"}') -StreamId 5
         $R1 = script:Invoke-Wrapper -Streams 2
         $R1.ExitCode | Should -Be 0
-        # #38: removed as stale at the start of the run; Sub A, listed in it as
+        # Removed as stale at the start of the run; Sub A, listed in it as
         # completed, is collected (its records are not used).
         $R1.Error | Should -BeNullOrEmpty
         @(script:Get-ShapeWarnings $R1) | Should -BeNullOrEmpty
@@ -1574,7 +1574,7 @@ Describe 'Wrapper end to end: a wrong-shaped state file another program holds op
             Get-Content -LiteralPath $StreamPath -Raw | Should -Be $Seeded
             $R.Error | Should -BeNullOrEmpty
         }
-        # #38: a run without either switch removes the per-stream files of an
+        # A run without either switch removes the per-stream files of an
         # earlier run as stale at its start (it does not rename them), after it
         # merges their retry entries (this file holds none it can use).
         $R4 = script:Invoke-Wrapper -Streams $Streams -Environment $script:FourCpu
@@ -1593,7 +1593,7 @@ Describe 'Wrapper end to end: a wrong-shaped state file another program holds op
         script:Set-Scenario -RenameRefused $script:Stream5Name
         $null = script:Write-StreamText -Text ('{"Completed": ["sub-a"], "FailedAttempts": "' + $script:Marker + '"}') -StreamId 5
         $Stale = Join-Path $script:Root $script:Stream5Name
-        # #38: a run without either switch removes the per-stream files of an
+        # A run without either switch removes the per-stream files of an
         # earlier run at its start; it does not rename them, so the refused
         # rename does not matter and no end-of-run merge finds the file.
         $R1 = script:Invoke-Wrapper -Streams 0 -Environment $script:FourCpu
@@ -1647,7 +1647,7 @@ Describe 'Wrapper end to end: a wrong-shaped state file another program holds op
         script:Set-Scenario -RenameRefused $script:Stream5Name -Fail $Fail
         $null = script:Write-StreamText -Text ('{"Completed": ["sub-a"], "FailedAttempts": "' + $script:Marker + '"}') -StreamId 5
         $Stale = Join-Path $script:Root $script:Stream5Name
-        # #38: a run without either switch removes the per-stream files of an
+        # A run without either switch removes the per-stream files of an
         # earlier run at its start (it does not rename them), so the end-of-run
         # merge never finds this one and the run goes on as usual.
         $R1 = script:Invoke-Wrapper -Streams 2
@@ -1707,7 +1707,7 @@ Describe 'Wrapper end to end: a wrong-shaped state file another program holds op
         $null = script:Write-StreamText -Text '{"Completed": ["sub-a"], "FailedAttempts": "garbage"}' -StreamId 5
         $Stale = Join-Path $script:Root $StaleName
         # Run 1: a report is missing, so exit 2; the stale file was removed at
-        # the start (#38), so there is no stop for it.
+        # the start, so there is no stop for it.
         $R = script:Invoke-Wrapper -Streams 2
         $R.ExitCode | Should -Be 2
         $R.Text | Should -Contain 'ERROR: Per-subscription output verification failed.'
@@ -1760,7 +1760,7 @@ Describe 'Wrapper end to end: per-stream state files and run ids' -Skip:$IsWindo
         script:Set-Scenario
         $null = script:Write-StreamText -Text ('{"Tenant": "' + $script:Tenant + '", "StreamId": "0", ' + $RunIdPart + '"Completed": ["sub-a"], "FailedAttempts": "' + $script:Marker + '"}')
         $StreamPath = Join-Path $script:Root $script:Stream0Name
-        # #38: with no resume state file the run starts a new run, and a run
+        # With no resume state file the run starts a new run, and a run
         # without either switch removes the per-stream files of an earlier run as
         # stale at its start, after it merges their retry entries (this one holds
         # none it can use); its completed list is not used.
@@ -1796,7 +1796,7 @@ Describe 'Wrapper end to end: per-stream state files and run ids' -Skip:$IsWindo
         foreach ($N in 1, 2)
         {
             $R = script:Invoke-Wrapper -Streams $Streams -Environment $script:FourCpu
-            # #38: the startup fold reads the file and stops before the run
+            # The startup fold reads the file and stops before the run
             # chooses its stream count, so both cases stop the same way here.
             $R.ExitCode | Should -Be 1
             $R.Error | Should -BeNullOrEmpty
@@ -1820,7 +1820,7 @@ Describe 'Wrapper end to end: per-stream state files and run ids' -Skip:$IsWindo
     It 'with no resume state file, a two-stream run without either switch removes a wrong-shaped per-stream file it cannot move aside as stale and ends clean, on two runs; no resume state is left' {
         script:Set-Scenario -RenameRefused $script:Stream0Name
         $null = script:Write-StreamText -Text ('{"Completed": 5, "FailedAttempts": "' + $script:Marker + '"}')
-        # #38: with no resume state file the run starts a new run; a run without
+        # With no resume state file the run starts a new run; a run without
         # either switch removes the per-stream files of an earlier run at its
         # start (it does not rename them), so the refused rename does not stop it.
         foreach ($N in 1, 2)
@@ -1929,7 +1929,7 @@ Describe 'Wrapper end to end: a per-stream state file that cannot be read and ca
         # A stream 5 file left cut short: a two-stream run does not write it.
         $Seeded = script:Write-StreamText -Text '{"Completed": ["sub-a"' -StreamId 5
         $Stale = Join-Path $script:Root $script:Stream5Name
-        # #38: a run without either switch reads the per-stream files of an
+        # A run without either switch reads the per-stream files of an
         # earlier run at its start; one it cannot read is moved aside, and one
         # that cannot be moved aside stops the run there, before any collection.
         # No end-of-run merge finds it.

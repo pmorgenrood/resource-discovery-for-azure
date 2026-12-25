@@ -16,7 +16,7 @@
 #   - Get-WrapperExitCode: decides the wrapper's machine-facing exit code
 #     (0/3/4/5) from two independent health signals - auth-skip (Metrics
 #     and/or Consumption skipped for lack of a usable Azure token) and
-#     collector failures (#22, a Services/*/*.ps1 collector threw). Guards
+#     collector failures (a Services/*/*.ps1 collector threw). Guards
 #     against one problem masking the other in the exit code when both occur
 #     in the same run.
 #
