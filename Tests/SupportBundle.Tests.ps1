@@ -293,8 +293,10 @@ Describe 'New-RdaSupportBundle.ps1' {
             Get-ZipEntryText $script:Result.Path 'README.txt' | Should -Match 'listed by name, a file also by size and time'
         }
 
-        It 'says in README.txt that the logs are not masked, even for an -Obfuscate run' {
-            Get-ZipEntryText $script:Result.Path 'README.txt' | Should -Match 'not masked, even for a run made with -Obfuscate'
+        It 'says in README.txt which files hold real names, also for a masked run' {
+            $Readme = (Get-ZipEntryText $script:Result.Path 'README.txt') -replace '\s+', ' '
+            $Readme | Should -BeLike '*PRIVATE: the logs of a run without -Obfuscate or of an older version, and the resume files of every run, hold real names and ids*'
+            $Readme | Should -BeLike '*Not in this zip:*PrivateNames_`*.csv (the real names of the tokens of a masked run)*'
         }
 
         It 'reports that no RunSummary.log was found, as normal for a stopped run' {
@@ -2099,7 +2101,20 @@ Describe 'New-RdaSupportBundle.ps1 console run' {
         $Printed | Should -Match ([regex]::Escape($Zip[0].FullName))
         $Printed | Should -Match 'RunSummary\.log: +none found \(normal for a run stopped with Ctrl\+C'
         $Printed | Should -Match 'Logs copied: +8'
-        $Printed | Should -Match 'PRIVATE'
+        $Printed | Should -BeLike '*PRIVATE: the zip holds real names and ids (the resume files do, also for an -Obfuscate run). Send it over a private channel only.*'
+    }
+
+    It 'leaves the private names of a masked run out, and does not ask to send them by hand' {
+        $Root = New-StoppedRunRoot $script:TestRoot
+        New-TestFile (Join-Path $Root 'PrivateNames_3f9a1c2e.csv') 'Token,Kind,Name,Id,sampleprivatename'
+        $Out = New-OutputFolder
+        $Printed = & $script:ScriptPath -InventoryRoot $Root -OutputPath $Out 6>&1 | Out-String
+        $Zip = @(Get-ChildItem -LiteralPath $Out -Filter 'RdaSupportLogs_*.zip')[0].FullName
+        $Row = @(Get-ZipEntryText $Zip 'manifest.csv' | ConvertFrom-Csv | Where-Object { $_.Path -ceq 'PrivateNames_3f9a1c2e.csv' })
+        $Row.Count | Should -Be 1
+        $Row[0].Action | Should -BeLike 'not read*'
+        $Row[0].Sha256 | Should -BeNullOrEmpty
+        $Printed | Should -Not -Match 'Not taken by name'
     }
 
     It 'names a large file while it reads it for its SHA-256' {

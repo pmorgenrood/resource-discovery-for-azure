@@ -71,9 +71,10 @@
     "% " or "> ", or that holds a prompt sign of a theme (U+276F, U+279C, U+03BB, U+E0B0 to U+E0B7).
     Any other prompt is not told apart, and such a log is then checked and copied whole, as any other.
 
-    The logs are not masked, even for a run made with -Obfuscate: they hold
-    real names and ids (account, subscription ids, resource names) and are the
-    files such a run says to keep local. Send the zip over a private channel only.
+    The logs of a run without -Obfuscate, or of an older version, hold real names
+    and ids (account, subscription ids, resource names). Those of a run with
+    -Obfuscate show tokens, but its resume state, run lock and stream summary files
+    hold real names and ids. Send the zip over a private channel only.
 
 .PARAMETER OutputPath
     The folder to write the zip to. It is made when missing. It may not be
@@ -1079,8 +1080,8 @@ try
         $(if ($null -ne $SinceUtc) { 'Files written at or after (UTC): {0}' -f $SinceUtc.ToString('yyyy-MM-ddTHH:mm:ssZ', [cultureinfo]::InvariantCulture) } else { 'Files: every run in the inventory folder' })
         ('PowerShell:       {0} on {1}' -f $PSVersionTable.PSVersion, [System.Runtime.InteropServices.RuntimeInformation]::OSDescription)
         ''
-        'PRIVATE: the logs are not masked, even for a run made with -Obfuscate. They hold real names and'
-        'ids (account, subscription ids, resource names) and are the files such a run says to keep local.'
+        'PRIVATE: the logs of a run without -Obfuscate or of an older version, and the resume files of'
+        'every run, hold real names and ids (account, subscription ids, resource names).'
         'Send this zip over a private channel only. Do not post it in a public issue.'
         ''
         'In this zip:'
@@ -1097,8 +1098,9 @@ try
         '                 return is shown with a leading '' so a spreadsheet keeps it as text)'
         ''
         'Not in this zip: Consumption, Inventory and Metrics files, report zips, HTML reports, the'
-        'obfuscation dictionary, the .metrics-progress-* folders (metric answers kept for a run that goes on:'
-        'hashes and numbers, no names), environment variables (this script reads none; a transcript can hold what was'
+        'obfuscation dictionary, PrivateNames_*.csv (the real names of the tokens of a masked run),'
+        'the .metrics-progress-* folders (metric answers kept for a run that goes on: hashes and numbers, no names),'
+        'environment variables (this script reads none; a transcript can hold what was'
         'printed after a stop, see below), any file or folder whose name says it can hold'
         'a sign-in or a key (listed by name, a file also by size and time; never opened), and any log, resume file or RunSummary.log whose text'
         'looks like a token or key (known forms only; manifest.csv names the first such line, so a file kept out by'
@@ -1170,6 +1172,6 @@ if ($Counts.Withheld -gt 0)
     if ($WithheldNames.Count -gt 10) { Write-Host ("    and {0} more: manifest.csv names each with its line and reason" -f ($WithheldNames.Count - 10)) -ForegroundColor Yellow }
     Write-Host '    Look at that line: if it holds no key and no password, send that file by hand. A file can hold more such lines.' -ForegroundColor Yellow
 }
-Write-Host 'PRIVATE: the logs are not masked, even for an -Obfuscate run. Send the zip over a private channel only.' -ForegroundColor Yellow
+Write-Host 'PRIVATE: the zip holds real names and ids (the resume files do, also for an -Obfuscate run). Send it over a private channel only.' -ForegroundColor Yellow
 Write-Output $RealZip
 exit 0
