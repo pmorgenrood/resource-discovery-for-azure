@@ -28,13 +28,14 @@
 # Dot-source this file, then call Merge-RecoveryData. On load it runs one step:
 # it checks that Functions/InventoryJson.Functions.ps1 is next to it (throws if
 # not, and the throw stops the caller under any $ErrorActionPreference) and
-# dot-sources it, which defines Write-InventoryJson. So it works when
+# dot-sources it, which defines Write-InventoryJson and the test for a masked
+# record. So it works when
 # dot-sourced on its own. The rest is definitions. Merge-RecoveryData has no
 # dependency on ResourceInventory.ps1's globals; it only reads/writes files and
 # re-invokes Extension/Summary.ps1 to regenerate the HTML report.
 # =============================================================================
 
-# InventoryJson.Functions.ps1 defines only Write-InventoryJson, so loading it
+# InventoryJson.Functions.ps1 defines only its own functions, so loading it
 # sets no variable and leaves the caller's other functions as they were.
 if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'InventoryJson.Functions.ps1') -PathType Leaf))
 {
@@ -237,6 +238,32 @@ function Merge-RecoveryData
         }
         # The comma keeps PowerShell from unrolling the set into its items.
         return , $InventoryTokens
+    }
+
+    # -- Whether an inventory that holds token-like names is a plain one all the same: a
+    #    customer can name a resource 'prod_<guid>'. $true only when no id has a token in
+    #    the place of its subscription, no record is one a masked run writes
+    #    (Test-RdaMaskedInventoryRow), and a record whose id does not start with a real
+    #    subscription GUID holds no token, and at most half of the records with an id hold
+    #    one (Get-RdaMaskedInventorySign). Anything else counts as masked.
+    function Test-InventoryPlain
+    {
+        param([string]$InventoryPath)
+
+        $Guid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+        $InventoryText = Get-Content -LiteralPath $InventoryPath -Raw
+        if ($InventoryText -match "(?i)/subscriptions/(?:prod|nonprod)_$Guid") { return $false }
+        $Records = [System.Collections.Generic.List[object]]::new()
+        foreach ($Section in ($InventoryText | ConvertFrom-Json).PSObject.Properties)
+        {
+            foreach ($Record in @($Section.Value))
+            {
+                if ($null -eq $Record -or $Record -is [string]) { continue }
+                if ([string]$Record.ID -match "^/subscriptions/$Guid(?:/|\z)") { $Records.Add($Record) }
+                elseif (($Record | ConvertTo-Json -Depth 100 -Compress) -match "(?i)\b(?:prod|nonprod)_$Guid\b") { return $false }
+            }
+        }
+        return ((Get-RdaMaskedInventorySign -Record $Records) -eq '')
     }
 
     # -- The tokens of a parsed dictionary: the keys of all its maps.
@@ -482,14 +509,16 @@ function Merge-RecoveryData
         # come here without one; its inventory still holds prod_/nonprod_
         # tokens. Merged with a plain bundle, real names and ids would sit next
         # to masked rows; and with no dictionary the masked rows cannot be
-        # revealed or checked against each other.
+        # revealed or checked against each other. A plain bundle with a resource
+        # really named like a token goes on; one with most of its resources named so,
+        # and a masked one Reveal.ps1 turned back in part, stop (Test-InventoryPlain).
         $MaskedSides = @(foreach ($Side in @(
                     @{ Label = 'gap'; Path = $GapBundlePath; Inv = $GapInventoryFile },
                     @{ Label = 'recovery'; Path = $RecoveryBundlePath; Inv = $RecoveryInventoryFile }
                 ))
             {
                 $MaskedCount = (Get-InventoryMaskedToken -InventoryPath $Side.Inv.FullName).Count
-                if ($MaskedCount -gt 0) { "the {0} bundle '{1}' ({2} masked token(s) in '{3}')" -f $Side.Label, $Side.Path, $MaskedCount, $Side.Inv.Name }
+                if ($MaskedCount -gt 0 -and -not (Test-InventoryPlain -InventoryPath $Side.Inv.FullName)) { "the {0} bundle '{1}' ({2} masked token(s) in '{3}')" -f $Side.Label, $Side.Path, $MaskedCount, $Side.Inv.Name }
             })
         if ($MaskedSides.Count -gt 0)
         {

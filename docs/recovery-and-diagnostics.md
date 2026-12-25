@@ -147,8 +147,11 @@ Behaviour:
   probably not seeded, and a subscription, a resource group or a tag value can
   then carry two tokens in the merged bundle.
   When neither bundle has a dictionary, the merge also stops if either
-  inventory holds masked tokens (`prod_`/`nonprod_` and a GUID), and the error
-  names that bundle. A masked run writes its dictionary in its report folder,
+  inventory holds masked rows (tokens, `prod_`/`nonprod_` and a GUID, in the ids),
+  and the error names that bundle. A masked bundle that `Reveal.ps1` turned back in
+  part counts as masked, so it is not joined with a plain one. A few resources really
+  named like a token do not stop two plain bundles; a bundle where more than half of
+  the resources, or their groups, are named so does. A masked run writes its dictionary in its report folder,
   outside the report zip, so a bundle taken from the zip alone has none: put
   the dictionary back in that bundle folder, then run the merge again.
 

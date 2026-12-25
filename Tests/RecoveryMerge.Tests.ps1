@@ -56,6 +56,16 @@ BeforeAll {
         }
     }
 
+    # The record a masked run writes: a token for the name, the group and the subscription, and in
+    # the id (one flat token for the whole id, as an older version wrote it, or a masked path).
+    function New-MaskedRecord([string]$Token, [switch]$MaskedPath)
+    {
+        $Record = New-Record $Token -Rg $Token
+        $Record.Subscription = $Token
+        $Record.ID = $(if ($MaskedPath) { '/subscriptions/{0}/resourcegroups/{0}/providers/microsoft.compute/virtualmachines/{0}' -f $Token } else { $Token })
+        $Record
+    }
+
     # Write a bundle folder. Inventory is a hashtable of service-name -> record[].
     function New-Bundle
     {
@@ -679,16 +689,18 @@ Describe 'Merge-RecoveryData masking guards (stop before anything is written)' {
     }
 
     It 'stops when neither bundle has a dictionary but the <Masked> inventory holds masked tokens, naming it' -ForEach @(
-        @{ Masked = 'gap' },
-        @{ Masked = 'recovery' },
-        @{ Masked = 'gap and recovery' }
+        @{ Masked = 'gap'; MaskedPath = $true },
+        @{ Masked = 'gap'; MaskedPath = $false },
+        @{ Masked = 'recovery'; MaskedPath = $true },
+        @{ Masked = 'gap and recovery'; MaskedPath = $true }
     ) {
         $C = New-Case
         # A masked run's dictionary sits in its report folder, outside the zip; a bundle taken from the zip alone has none.
-        $GapName = if ($Masked -match 'gap') { 'prod_' + [guid]::NewGuid().ToString() } else { 'vm01' }
-        $RecName = if ($Masked -match 'recovery') { 'nonprod_' + [guid]::NewGuid().ToString() } else { 'app01' }
-        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record $GapName)) })
-        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record $RecName)) })
+        $GapRecord = if ($Masked -match 'gap') { New-MaskedRecord ('prod_' + [guid]::NewGuid().ToString()) -MaskedPath:$MaskedPath } else { New-Record 'vm01' }
+        $RecRecord = if ($Masked -match 'recovery') { New-MaskedRecord ('nonprod_' + [guid]::NewGuid().ToString()) -MaskedPath:$MaskedPath } else { New-Record 'app01' }
+        # A plain row first: one masked row is enough to stop.
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; Disk = @((New-Record 'disk01')); VirtualMachines = @($GapRecord) })
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @($RecRecord) })
         $GapPart = "the gap bundle '{0}' (1 masked token(s) in 'Inventory_{1}.json')" -f $C.Gap, $script:GapBase
         $RecPart = "the recovery bundle '{0}' (1 masked token(s) in 'Inventory_{1}.json')" -f $C.Recovery, $script:RecBase
         $Found = switch ($Masked) { 'gap' { $GapPart } 'recovery' { $RecPart } default { $GapPart + ' and ' + $RecPart } }
@@ -704,7 +716,7 @@ Describe 'Merge-RecoveryData masking guards (stop before anything is written)' {
     It 'goes on to the one-dictionary stop once the masked gap''s dictionary is put back' {
         $C = New-Case
         $Token = 'prod_' + [guid]::NewGuid().ToString()
-        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record $Token)) })
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-MaskedRecord $Token)) })
         New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) })
         { Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue } |
             Should -Throw -ExpectedMessage '*neither bundle has an ObfuscationDictionary*'
@@ -713,6 +725,40 @@ Describe 'Merge-RecoveryData masking guards (stop before anything is written)' {
         New-Bundle -Dir $C.Gap -Base $script:GapBase -Dictionary $GapDict
         { Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue } |
             Should -Throw -ExpectedMessage ('*recovery bundle ''{0}'' has no ObfuscationDictionary*' -f $C.Recovery)
+        Test-Path -Path $C.Output | Should -BeFalse
+    }
+
+    It 'merges two plain bundles that hold a <What> really named like a token, and keeps its name' -ForEach @(
+        @{ What = 'resource'; InGroup = $false }
+        @{ What = 'resource in a group'; InGroup = $true }
+    ) {
+        $C = New-Case
+        $Name = 'prod_' + [guid]::NewGuid().ToString()
+        $Rg = if ($InGroup) { 'nonprod_' + [guid]::NewGuid().ToString() } else { 'rg-app' }
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01'), (New-Record $Name -Rg $Rg)) })
+        # A row without an id (an AVD user count, for one) holds no token.
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record $Name -Rg $Rg), (New-Record 'app01'), [ordered]@{ Name = 'no-id'; Total = 1 }) })
+
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue
+
+        @($Result.Warnings).Count | Should -Be 0
+        $Merged = Get-Content -Raw -LiteralPath $Result.OutputInventory | ConvertFrom-Json
+        @($Merged.VirtualMachines.Name) | Should -Contain $Name
+        @($Merged.AppServices.Name) | Should -Contain $Name
+    }
+
+    It 'stops when a row beside plain rows holds a token and <Case>' -ForEach @(
+        @{ Case = 'has no id'; Row = { param($T) [ordered]@{ Name = $T; Location = 'eastus' } } }
+        @{ Case = 'links to a masked id'; Row = { param($T) $R = New-Record 'nic01'; $R['VM'] = "/subscriptions/$T/resourcegroups/$T/providers/microsoft.compute/virtualmachines/$T"; $R } }
+        @{ Case = 'has a masked name, group and subscription'; Row = { param($T) $R = New-Record $T -Rg $T; $R.Subscription = $T; $R } }
+        @{ Case = 'has a masked name its id does not hold'; Row = { param($T) $R = New-Record 'vm02'; $R.Name = $T; $R } }
+        @{ Case = 'more than half of the resources hold one'; Row = { param($T) (New-Record $T), (New-Record $T -Rg $T) } }
+    ) {
+        $C = New-Case
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) + @(& $Row ('prod_' + [guid]::NewGuid().ToString())) })
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) })
+        { Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue } |
+            Should -Throw -ExpectedMessage '*neither bundle has an ObfuscationDictionary*'
         Test-Path -Path $C.Output | Should -BeFalse
     }
 
