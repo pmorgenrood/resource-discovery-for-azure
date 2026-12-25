@@ -1417,8 +1417,8 @@ function Get-RdaExitCodeLineSet
 # is an error.
 # Coverage and Lists hold the subscriptions themselves, with their real names and
 # ids, for Protect-RdaRunSummary, which writes them by token: those without a
-# report (as Get-RunReportCoverage gives them) and those of the last three detail
-# lists (metrics turned off, Not Listed, Not confirmed). A list whose lines are
+# report (as Get-RunReportCoverage gives them) and those of the last four detail
+# lists (metrics turned off, Marketplace not included, Not Listed, Not confirmed). A list whose lines are
 # not all '<name> (<id>)' is left out, and only its count is written.
 function ConvertFrom-RdaRunSummaryText
 {
@@ -1459,6 +1459,7 @@ function ConvertFrom-RdaRunSummaryText
         'VM sizes incomplete subscriptions (detail):'                                                                    = 'Health VM sizes incomplete subs'
         'Consumption failed subscriptions (detail):'                                                                     = 'Health Consumption failed subs'
         'Metrics turned off subscriptions (detail; -SkipMetrics part way through the run, so their reports have no metrics; the others keep theirs):' = 'Health Metrics turned off subs'
+        'Marketplace not included subscriptions (detail; Microsoft gives no Marketplace usage list for their plan, so their Marketplace usage is not in their reports):' = 'Health Marketplace not included subs'
         'Not Listed (detail):'                                                                                           = 'Not Listed'
         'Not confirmed (detail):'                                                                                        = 'Not confirmed'
     }
@@ -1497,7 +1498,7 @@ function ConvertFrom-RdaRunSummaryText
     $HeadRank = -1
     $DetailListed = @{}
     $Lists = [ordered]@{}
-    foreach ($Key in $DetailKeys[-3..-1]) { $Lists[$Key] = [System.Collections.Generic.List[object]]::new() }
+    foreach ($Key in $DetailKeys[-4..-1]) { $Lists[$Key] = [System.Collections.Generic.List[object]]::new() }
     # The head, as the writer writes it, in its order: Generated, Tool version (Version.json's
     # numbers; an empty one, Version.json unread, is refused), Run started and Run finished
     # when the run had them, Total duration when it had both (and from them), then one blank.
@@ -1842,6 +1843,7 @@ function ConvertFrom-RdaRunSummaryText
     $A.ConsumptionFailedSubs = @(& $Count $Counts['Health Consumption failed subs'] $Plain) + @(& $Count $Counts['Health Consumption sign-in skipped'] { param($i) [pscustomobject]@{ Name = 'entry'; Id = '(auth)'; SubscriptionId = ('auth-{0}' -f $i) } })
     # Written only when above 0 (a log without it has none), as the VM sizes count.
     $A.MetricsOffSubs = @(& $Count $Counts['Health Metrics turned off subs'] $Plain)
+    $A.NoMarketplaceSubs = @(& $Count $Counts['Health Marketplace not included subs'] $Plain)
     # The sections whose every line the read-back holds (parameters, host, counts, health) are
     # written again as the plain run writes them and must read the same, line for line: so a
     # line twice, out of order, or with a word or count the writer does not write is refused.
@@ -1868,7 +1870,7 @@ function ConvertFrom-RdaRunSummaryText
         Failed        = [int]$Counts['Failed']
         CoverageLines = $A.CoverageLines
         Coverage      = $CoverageRead
-        Lists         = [pscustomobject]@{ MetricsOff = $Lists[0].ToArray(); NotListed = $Lists[1].ToArray(); NotConfirmed = $Lists[2].ToArray() }
+        Lists         = [pscustomobject]@{ MetricsOff = $Lists[0].ToArray(); NoMarketplace = $Lists[1].ToArray(); NotListed = $Lists[2].ToArray(); NotConfirmed = $Lists[3].ToArray() }
     }
 }
 
@@ -1910,7 +1912,7 @@ function Protect-RdaRunSummary
     )
     $Arguments = @{}
     foreach ($Key in $Summary.Arguments.Keys) { $Arguments[$Key] = $Summary.Arguments[$Key] }
-    $Subs = @(@(if ($null -ne $Summary.Coverage) { $Summary.Coverage.WithoutReport }) + @($Summary.Lists.MetricsOff) + @($Summary.Lists.NotListed) + @($Summary.Lists.NotConfirmed) | Where-Object { $null -ne $_ })
+    $Subs = @(@(if ($null -ne $Summary.Coverage) { $Summary.Coverage.WithoutReport }) + @($Summary.Lists.MetricsOff) + @($Summary.Lists.NoMarketplace) + @($Summary.Lists.NotListed) + @($Summary.Lists.NotConfirmed) | Where-Object { $null -ne $_ })
     if ($Subs.Count -eq 0) { return [pscustomobject]@{ Lines = @(Get-RunSummaryLogContent @Arguments -Obfuscated); CoverageLines = @($Summary.CoverageLines); NamesPath = $null } }
 
     # The tokens the masked reports hold: each dictionary's subscription tokens with
@@ -1935,6 +1937,7 @@ function Protect-RdaRunSummary
     $CoverageLines = @(if ($null -ne $Summary.Coverage) { Get-RunReportCoverageLines -Coverage $Summary.Coverage -Obfuscated -Tokens $Tokens })
     $Arguments.CoverageLines = $CoverageLines
     if (@($Summary.Lists.MetricsOff).Count -gt 0) { $Arguments.MetricsOffSubs = @($Summary.Lists.MetricsOff) }
+    if (@($Summary.Lists.NoMarketplace).Count -gt 0) { $Arguments.NoMarketplaceSubs = @($Summary.Lists.NoMarketplace) }
     if (@($Summary.Lists.NotListed).Count -gt 0) { $Arguments.RetryNotListed = @($Summary.Lists.NotListed) }
     if (@($Summary.Lists.NotConfirmed).Count -gt 0) { $Arguments.UnconfirmedSubs = @($Summary.Lists.NotConfirmed) }
     return [pscustomobject]@{ Lines = @(Get-RunSummaryLogContent @Arguments -Obfuscated -Tokens $Tokens); CoverageLines = $CoverageLines; NamesPath = $NamesPath }

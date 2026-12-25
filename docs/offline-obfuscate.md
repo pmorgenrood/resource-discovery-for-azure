@@ -50,8 +50,9 @@ resource, a free-text field, a field written as `obfuscated`) are listed in
 A test reads every collector and fails when a collector masks a field that list does not name.
 
 The masked `RunSummary.log` and `MainSummary.html` name a subscription that has no metrics, no report in
-the zip, or is not listed or not confirmed, by its token, with the reason the run gave. A subscription with a
-report in the zip has the token of that report.
+the zip, or is not listed or not confirmed, by its token, with the reason the run gave. `RunSummary.log`
+names those without their Marketplace usage so too. A subscription with a report in the zip has the token of
+that report.
 
 To map the masked report back: `./Reveal.ps1 -InventoryRoot <OutputDirectory>`.
 

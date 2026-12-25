@@ -4086,6 +4086,24 @@ function Get-MetricsOffSubscriptions
         })
 }
 
+# The subscriptions of $Subscriptions ({ Id; Name }: those with a report in this
+# run's consolidated zip) whose report lacks their Marketplace usage, because
+# Microsoft gives no Marketplace usage list for their plan: the ones whose
+# resume-state record ($Reports, New-CompletedReportRecord) has NoMarketplace. A
+# record without that field says no. Returns { Name; Id }, sorted by name, then
+# id, each id once.
+function Get-NoMarketplaceSubscriptions
+{
+    param([object]$Subscriptions = @(), [object]$Reports = @())
+    $ById = Get-LatestCompletedReports -Reports $Reports
+    $Rows = @(foreach ($One in @($Subscriptions | Where-Object { $null -ne $_ }))
+        {
+            $Record = $ById[[string]$One.Id]
+            if ($null -ne $Record -and $null -ne $Record.PSObject.Properties['NoMarketplace'] -and $Record.NoMarketplace -eq $true) { [pscustomobject]@{ Name = [string]$One.Name; Id = [string]$One.Id } }
+        })
+    return @($Rows | Sort-Object -Property Id -Unique | Sort-Object -Property Name, Id)
+}
+
 # Index report records by subscription id, the last record for an id winning.
 # Entries that are not objects with a non-empty string Id (a hand-edited or
 # corrupted state file) are ignored, so they read as "no record" for that id.
@@ -7233,6 +7251,9 @@ function Get-RunSummaryLogContent
         # The subscriptions whose report in this zip has no metrics because a run
         # turned the metrics off part way (Get-MetricsOffSubscriptions: { Name; Id }).
         $MetricsOffSubs = @(),
+        # The subscriptions whose report in this zip lacks their Marketplace usage
+        # (Get-NoMarketplaceSubscriptions: { Name; Id }).
+        $NoMarketplaceSubs = @(),
         [int]$ConsumptionRecordCount = 0,
         # Host size and resolved parallelism (run-environment metadata, not
         # identifiers). Emitted in both modes. Defaults mean "not supplied" and
@@ -7297,6 +7318,7 @@ function Get-RunSummaryLogContent
     $Consumption = @($ConsumptionView.Subscriptions)
     $Limited = @(@($RetryLimited) | Where-Object { $null -ne $_ })
     $MetricsOff = @(@($MetricsOffSubs) | Where-Object { $null -ne $_ })
+    $NoMarketplace = @(@($NoMarketplaceSubs) | Where-Object { $null -ne $_ })
     $NotListed = @(@($RetryNotListed) | Where-Object { $null -ne $_ })
     $Unconfirmed = @(@($UnconfirmedSubs) | Where-Object { $null -ne $_ })
     $Missing = @(@($MissingReports) | Where-Object { $null -ne $_ })
@@ -7458,6 +7480,7 @@ function Get-RunSummaryLogContent
     # Written only when there is one, as for VM sizes above. Not work left: the
     # run collected them as it was asked to.
     if ($MetricsOff.Count -gt 0) { $Lines.Add(('  Metrics turned off subs       : {0}' -f $MetricsOff.Count)) }
+    if ($NoMarketplace.Count -gt 0) { $Lines.Add(('  Marketplace not included subs : {0}' -f $NoMarketplace.Count)) }
 
     # --- Which flag to use ---------------------------------------------------
     # Fail-safe rule: the guide shows whenever work is left, the work-left terms
@@ -7529,10 +7552,11 @@ function Get-RunSummaryLogContent
     # Names, ids and messages are emitted ONLY for a non-obfuscated bundle, where
     # real names already appear throughout the report. An obfuscated bundle names
     # by token the subscriptions the reader of the reports cannot tell from the
-    # counts above: those with metrics turned off, not listed and not confirmed.
+    # counts above: those with metrics turned off, without their Marketplace usage,
+    # not listed and not confirmed.
     if ($Obfuscated -and $null -ne $Tokens -and $Tokens.Count -gt 0)
     {
-        foreach ($List in @{ Head = 'Metrics turned off subscriptions (their reports have no metrics; the others keep theirs):'; Subs = $MetricsOff }, @{ Head = 'Not Listed (by token):'; Subs = $NotListed }, @{ Head = 'Not confirmed (by token):'; Subs = $Unconfirmed })
+        foreach ($List in @{ Head = 'Metrics turned off subscriptions (their reports have no metrics; the others keep theirs):'; Subs = $MetricsOff }, @{ Head = 'Marketplace not included subscriptions (Microsoft gives no Marketplace usage list for their plan, so their Marketplace usage is not in their reports):'; Subs = $NoMarketplace }, @{ Head = 'Not Listed (by token):'; Subs = $NotListed }, @{ Head = 'Not confirmed (by token):'; Subs = $Unconfirmed })
         {
             $Shown = @($List.Subs | ForEach-Object { [string]$Tokens[[string]$_.Id] } | Where-Object { $_ -ne '' } | Sort-Object)
             if ($Shown.Count -eq 0) { continue }
@@ -7615,6 +7639,12 @@ function Get-RunSummaryLogContent
             $Lines.Add('')
             $Lines.Add('Metrics turned off subscriptions (detail; -SkipMetrics part way through the run, so their reports have no metrics; the others keep theirs):')
             foreach ($OffSub in $MetricsOff) { $Lines.Add(('  - {0} ({1})' -f [string]$OffSub.Name, [string]$OffSub.Id)) }
+        }
+        if ($NoMarketplace.Count -gt 0)
+        {
+            $Lines.Add('')
+            $Lines.Add('Marketplace not included subscriptions (detail; Microsoft gives no Marketplace usage list for their plan, so their Marketplace usage is not in their reports):')
+            foreach ($NoMarketplaceSub in $NoMarketplace) { $Lines.Add(('  - {0} ({1})' -f [string]$NoMarketplaceSub.Name, [string]$NoMarketplaceSub.Id)) }
         }
         if ($NotListed.Count -gt 0)
         {

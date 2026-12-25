@@ -1181,6 +1181,25 @@ Describe 'ConvertFrom-RdaRunSummaryText detail lists' {
         @(Get-RunSummaryLogContent @NoneArgs -Obfuscated | Where-Object { $_ -like '*Metrics turned off*' }) | Should -BeNullOrEmpty
     }
 
+    It 'reads the subscriptions without their Marketplace usage, keeps them masked, and refuses their list cut short' {
+        $Why = 'Microsoft gives no Marketplace usage list for their plan, so their Marketplace usage is not in their reports'
+        $Without = @([pscustomobject]@{ Name = 'Sub C'; Id = $script:Guid }, [pscustomobject]@{ Name = 'Sub D'; Id = '22345678-1234-1234-1234-123456789012' })
+        $Lines = script:Get-RoundTrip @(Get-RunSummaryLogContent @script:RsArgs -NoMarketplaceSubs $Without)
+        $Lines | Should -Contain '  Marketplace not included subs : 2'
+        $Head = [array]::IndexOf($Lines, "Marketplace not included subscriptions (detail; $Why):")
+        @($Lines[($Head + 1)..($Head + 2)]) | Should -Be @("  - Sub C ($script:Guid)", '  - Sub D (22345678-1234-1234-1234-123456789012)')
+        $S = ConvertFrom-RdaRunSummaryText -Lines $Lines
+        @($S.Lists.NoMarketplace | ForEach-Object { '{0} ({1})' -f $_.Name, $_.Id }) | Should -Be @("Sub C ($script:Guid)", 'Sub D (22345678-1234-1234-1234-123456789012)')
+        $RsArgs = $S.Arguments
+        $Masked = @(Get-RunSummaryLogContent @RsArgs -Obfuscated)
+        $Masked | Should -Contain '  Marketplace not included subs : 2'
+        ($Masked -join "`n") | Should -Not -Match 'Sub C|Sub D|12345678-1234'
+        { ConvertFrom-RdaRunSummaryText -Lines $Lines[0..($Lines.Count - 2)] } | Should -Throw '*detail list*'
+        $None = @(Get-RunSummaryLogContent @script:RsArgs)
+        @($None | Where-Object { $_ -like '*Marketplace*' }) | Should -BeNullOrEmpty
+        @((ConvertFrom-RdaRunSummaryText -Lines (script:Get-RoundTrip $None)).Arguments.NoMarketplaceSubs) | Should -BeNullOrEmpty
+    }
+
     It 'says the legacy log format by what it is in its comments, not by the builds that wrote it' {
         $Tokens = $null
         $null = [System.Management.Automation.Language.Parser]::ParseFile($PSCommandPath, [ref]$Tokens, [ref]$null)
@@ -2490,7 +2509,7 @@ Describe 'Protect-RdaReport.ps1 takes a consolidated zip, an unzipped one, and a
         New-RdaAllSubHtmlSummary -RunOutputDirectory (Join-Path $script:Work 'run') -HtmlFile $MainFile -ReportFolders @("ResourcesReport$Stamp") -MetricsOffSubs @($InZip) -CoverageLines $CoverageLines *> $null
         (Get-Content -LiteralPath $MainFile -Raw) -replace 'href="ResourcesReport', 'href="HTML' | Set-Content -LiteralPath $MainFile -NoNewline
         Get-RunSummaryLogContent -InvocationParameters ([ordered]@{}) -Version '3.2.3' -StartTime ([datetime]'2026-11-13 08:00:00') -EndTime ([datetime]'2026-11-13 09:00:00') -Visible 3 -Eligible 2 -Processed 1 -CoverageLines $CoverageLines `
-            -MetricsOffSubs @($InZip) -RetryNotListed @($Gone) -WorkLeft -CommandSettings (Get-RetryCommandSettings -Settings (Get-RunDataSettings -Obfuscate $false -SkipMetrics $false -SkipConsumption $false -IncludeDisabled $false -IncludeNetworkResources $false) -DeviceLogin $false -SubscriptionID '') |
+            -MetricsOffSubs @($InZip) -NoMarketplaceSubs @($InZip) -RetryNotListed @($Gone) -WorkLeft -CommandSettings (Get-RetryCommandSettings -Settings (Get-RunDataSettings -Obfuscate $false -SkipMetrics $false -SkipConsumption $false -IncludeDisabled $false -IncludeNetworkResources $false) -DeviceLogin $false -SubscriptionID '') |
             Set-Content -LiteralPath (Join-Path $Copy 'RunSummary.log')
         $Out = Join-Path $script:Work 'out-named'
         $Run = script:Invoke-Protect -Path $Copy -Out $Out
@@ -2510,6 +2529,7 @@ Describe 'Protect-RdaReport.ps1 takes a consolidated zip, an unzipped one, and a
         $Log | Should -Contain ('    - {0}: skipped by the up-front role check (not readable)' -f $Token['Fabrikam Dev'])
         $Token['Fabrikam Dev'] | Should -Match '^nonprod_'
         $Log[[array]::IndexOf($Log, 'Metrics turned off subscriptions (their reports have no metrics; the others keep theirs):') + 1] | Should -BeExactly ('  - ' + $Token['Demo Subscription'])
+        $Log[[array]::IndexOf($Log, 'Marketplace not included subscriptions (Microsoft gives no Marketplace usage list for their plan, so their Marketplace usage is not in their reports):') + 1] | Should -BeExactly ('  - ' + $Token['Demo Subscription'])
         $Log[[array]::IndexOf($Log, 'Not Listed (by token):') + 1] | Should -BeExactly ('  - ' + $Token['Tailspin Toys'])
         # The subscription whose report is in the zip has the token of that report.
         $Dictionary = @(Get-ChildItem -LiteralPath $Out -Recurse -Filter 'ObfuscationDictionary_*.json')

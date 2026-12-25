@@ -1270,6 +1270,20 @@ Describe 'Get-RunSummaryLogContent run-level shareable log' {
         @(Get-RunSummaryLogContent -Obfuscated -MetricsOffSubs @($Visible[1]))[2] | Should -BeExactly '(counts only) so this log is safe to share.'
     }
 
+    It 'names the subscriptions whose report record says it has no Marketplace usage, collected or carried, each once' {
+        $Record = { param($Id, $More = @{}) [pscustomobject](@{ Id = $Id; Name = 'x'; Zip = "$Id/r.zip"; Obfuscated = $false } + $More) }
+        $Sub = { param($Id, $Name) [pscustomobject]@{ Id = $Id; Name = $Name } }
+        $Reports = @((& $Record 'sub-a' @{ NoMarketplace = $true }), (& $Record 'sub-b' @{ NoMarketplace = $true }), (& $Record 'sub-c'), (& $Record 'sub-d' @{ NoMarketplace = $true }), (& $Record 'sub-e' @{ NoMarketplace = $true }), (& $Record 'sub-e'), (& $Record 'sub-f' @{ NoMarketplace = 'yes' }))
+        $Found = @(Get-NoMarketplaceSubscriptions -Subscriptions @((& $Sub 'sub-b' 'Tailspin'), $null, (& $Sub 'sub-a' 'Contoso'), (& $Sub 'sub-c' 'Fabrikam'), (& $Sub 'sub-e' 'Again'), (& $Sub 'sub-b' 'Tailspin')) -Reports $Reports)
+        @($Found | ForEach-Object { '{0} ({1})' -f $_.Name, $_.Id }) | Should -Be @('Contoso (sub-a)', 'Tailspin (sub-b)') -Because 'sub-c has no such field, sub-d is not in the zip, and the last record of sub-e has none'
+        @(Get-NoMarketplaceSubscriptions) | Should -BeNullOrEmpty
+        # Tokens in a masked run, no name and no id.
+        $Lines = @(Get-RunSummaryLogContent -Obfuscated -Tokens @{ 'sub-a' = 'prod_aaaa0000-0000-4000-8000-000000000001' } -NoMarketplaceSubs $Found)
+        $Lines | Should -Contain '  Marketplace not included subs : 2'
+        $Lines[-2..-1] | Should -Be @('Marketplace not included subscriptions (Microsoft gives no Marketplace usage list for their plan, so their Marketplace usage is not in their reports):', '  - prod_aaaa0000-0000-4000-8000-000000000001')
+        ($Lines -join "`n") | Should -Not -Match 'Contoso|Tailspin|sub-[ab]'
+    }
+
     It 'non-obfuscated run includes per-subscription detail' {
         $Lines = Get-RunSummaryLogContent `
             -Visible 5 -Excluded 1 -Eligible 4 -Processed 3 -Skipped 0 `

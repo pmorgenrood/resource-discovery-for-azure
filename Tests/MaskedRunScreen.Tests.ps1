@@ -161,6 +161,42 @@ Describe 'What a -Obfuscate run of the wrapper prints and logs' -Skip:$IsWindows
         finally { $Zip.Dispose() }
     }
 
+    It 'says at the end which reports lack their Marketplace usage, also for a report an earlier run made (<Case>)' -ForEach @(@{ Case = 'plain'; Arguments = @() }, @{ Case = 'masked'; Arguments = @('-Obfuscate') }) {
+        # The first run completes one subscription only; its report record then says that the plan has no Marketplace list.
+        $First = script:Invoke-Case -Case ('market-' + $Case) -NetDownIds $script:Payroll -Arguments $Arguments
+        ($First.Text -join "`n") | Should -Not -Match 'Marketplace Not Included'
+        $StateFile = @(Get-ChildItem -LiteralPath $First.Root -Filter '.resume-state-*.json' -File -Force)[0].FullName
+        $State = Get-Content -LiteralPath $StateFile -Raw | ConvertFrom-Json
+        $Record = @($State.CompletedReports | Where-Object Id -EQ $script:Retail)
+        $Record.Count | Should -Be 1 -Because $First.Why
+        $Record[0] | Add-Member -NotePropertyName NoMarketplace -NotePropertyValue $true
+        $State | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $StateFile -Encoding utf8
+        $Run = script:Invoke-Case -Case ('market-' + $Case) -Arguments (@($Arguments) + '-Resume')
+        $Run.ExitCode | Should -Be 0 -Because $Run.Why
+        $Run.Called | Should -Be @($script:Payroll)
+        $Lines = [string[]]$Run.Text
+        $At = [array]::IndexOf($Lines, 'Marketplace Not Included: 1 subscription(s) - Microsoft gives no Marketplace usage list for their plan, so their Marketplace usage is not in their reports:')
+        $At | Should -BeGreaterThan 0 -Because $Run.Why
+        $Want = '  - Contoso Retail ({0})' -f $script:Retail
+        if ($Case -eq 'masked')
+        {
+            $Token = @(Import-Csv -LiteralPath $Run.Names[0].FullName | Where-Object { $_.Id -eq $script:Retail -and $_.Kind -eq 'Subscription' })[-1].Token
+            $Want = '  - {0} ({1})' -f $Token, ($Token -replace '^.*_', '')
+            script:Get-RealText -Run $Run | Should -BeNullOrEmpty
+        }
+        $Lines[$At + 1] | Should -BeExactly $Want
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $Zip = [System.IO.Compression.ZipFile]::OpenRead(@(Get-ChildItem -LiteralPath $Run.Root -Filter 'AllSubscriptions_ResourcesReport_*.zip' -File | Sort-Object -Property LastWriteTime)[-1].FullName)
+        try
+        {
+            $Reader = [System.IO.StreamReader]::new($Zip.GetEntry('RunSummary.log').Open())
+            $Text = try { $Reader.ReadToEnd() } finally { $Reader.Dispose() }
+        }
+        finally { $Zip.Dispose() }
+        $Text | Should -Match '(?m)^  Marketplace not included subs : 1\r?$'
+        $Text | Should -Match ('(?m)^Marketplace not included subscriptions \(.*\):\r?\n' + [regex]::Escape($(if ($Case -eq 'masked') { '  - ' + $Token } else { $Want })) + '\r?$')
+    }
+
     It 'takes a token of an earlier masked run as -SubscriptionID and collects that subscription only, under the same token' {
         $First = script:Invoke-Case -Case 'typed' -Arguments @('-Obfuscate')
         $Token = @(Import-Csv -LiteralPath $First.Names[0].FullName | Where-Object Id -EQ $script:Payroll)[0].Token

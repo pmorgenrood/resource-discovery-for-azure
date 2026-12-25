@@ -4820,6 +4820,10 @@ if ($null -ne $MetricsOffAt)
     $OffMissingIds = @($MissingReports | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.Id })
     $MetricsOffSubs = @(Get-MetricsOffSubscriptions -Collected @($SubResourceCounts | Where-Object { $null -ne $_ -and $OffMissingIds -notcontains [string]$_.Id }) -Carried $CarriedReports -Reports $CompletedReports -SkipMetrics ([bool]$SkipMetrics))
 }
+# The subscriptions whose report in the consolidated zip lacks their Marketplace
+# usage, collected by this run or carried (Get-NoMarketplaceSubscriptions).
+$ReportGoneIds = @($MissingReports | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.Id })
+$NoMarketplaceSubs = @(Get-NoMarketplaceSubscriptions -Subscriptions (@($SubResourceCounts | Where-Object { $null -ne $_ -and $ReportGoneIds -notcontains [string]$_.Id }) + @($CarriedReports)) -Reports $CompletedReports)
 if ($null -ne $OuterZipFile)
 {
     $ZipReportFolders = @($SubZips | ForEach-Object { $_.Directory.Name } | Sort-Object -Unique)
@@ -5210,6 +5214,15 @@ if ($MetricsOffSubs.Count -gt 0)
     Write-Host ""
     Write-Host ("Metrics Turned Off:      {0} subscription(s) - -SkipMetrics turned the metrics off part way through this run ({1}), so their reports have no metrics; the subscriptions collected earlier in the run keep theirs" -f $MetricsOffSubs.Count, $MetricsOffAt.Text) -ForegroundColor Yellow
     foreach ($m in $MetricsOffSubs) { Write-Host ("  - {0} ({1})" -f $m.Name, $m.Id) -ForegroundColor Yellow }
+    Write-Host ""
+}
+# The subscriptions whose plan has no Marketplace usage list, by name and id. The
+# run collected them as far as it can, so the exit code stays.
+if ($NoMarketplaceSubs.Count -gt 0)
+{
+    Write-Host ""
+    Write-Host ("Marketplace Not Included: {0} subscription(s) - Microsoft gives no Marketplace usage list for their plan, so their Marketplace usage is not in their reports:" -f $NoMarketplaceSubs.Count) -ForegroundColor Yellow
+    foreach ($m in $NoMarketplaceSubs) { Write-Host ("  - {0} ({1})" -f $m.Name, $m.Id) -ForegroundColor Yellow }
     Write-Host ""
 }
 
@@ -5621,6 +5634,7 @@ if ($null -ne $OuterZipFile -and (Test-Path -LiteralPath $OuterZipFile))
             -MissingReportCount $MissingReportCount -MissingReports $MissingReports `
             -CoverageLines $CoverageLines `
             -MetricsOffSubs $MetricsOffSubs `
+            -NoMarketplaceSubs $NoMarketplaceSubs `
             -ConsumptionRecordCount $ConsumptionRecordTotal `
             -HostVCpu $AutoTune.VCpu -HostRamGB $AutoTune.RamGB `
             -Streams $ParallelStreams -StreamsSource $StreamsSrc `
@@ -5631,7 +5645,7 @@ if ($null -ne $OuterZipFile -and (Test-Path -LiteralPath $OuterZipFile))
             -ExitCodeLines $ExitCodeLines `
             -FreshOnly:$ContinueUnsafe `
             -Obfuscated:$Obfuscate `
-            -Tokens (Get-RdaSubscriptionTokenMap -Subscriptions (@($AllSubscriptions) + @($MetricsOffSubs) + @($RetryNotListed) + @($UnconfirmedSubs)))
+            -Tokens (Get-RdaSubscriptionTokenMap -Subscriptions (@($AllSubscriptions) + @($MetricsOffSubs) + @($NoMarketplaceSubs) + @($RetryNotListed) + @($UnconfirmedSubs)))
         $RunSummaryLines | Out-File -LiteralPath (Join-Path $BundleStage 'RunSummary.log') -Encoding utf8
 
         # 2. Unified MainSummary.html at the bundle root (renamed from the
