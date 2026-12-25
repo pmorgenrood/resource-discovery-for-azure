@@ -673,7 +673,7 @@ Get-ChildItem -File -Path ./* -Include *.html, Consumption_*.csv, Inventory_*.js
 
 | Parameter | Type | Description | Example |
 |-----------|------|-------------|----------|
-| `ReportName` | String | **Required.** Company/customer name for file naming | `-ReportName "AcmeCorp"` |
+| `ReportName` | String | **Required.** Company/customer name for file naming. It stays readable with `-Obfuscate`, in the names of the files and on the screen: give a name you can share | `-ReportName "AcmeCorp"` |
 | `TenantID` | String | Target specific Azure tenant | `-TenantID "12345678-1234-1234-1234-123456789012"` |
 | `SubscriptionID` | String | Scan single subscription only | `-SubscriptionID "12345678-1234-1234-1234-123456789012"` |
 | `ResourceGroup` | String | Scan specific resource group only. Takes every name Azure allows, letters of other languages too | `-ResourceGroup "Production-RG"` |

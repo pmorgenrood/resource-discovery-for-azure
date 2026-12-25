@@ -454,6 +454,8 @@ namespace RdaMaskedScreen
                 ids[id] = token;
                 KnowId(id);
                 stay.Add(IdPart(token));
+                // A tenant can be typed as a domain name.
+                if (!BareId.IsMatch(id)) { names.Add(id, token, "Tenant", id, false); }
                 Row(token, "Tenant", "", id);
             }
         }
@@ -463,6 +465,38 @@ namespace RdaMaskedScreen
         {
             lock (gate) { if (!ids.ContainsKey(id)) { KnowId(id); Other(id, "id", "Other id"); } }
         }
+
+        // The same with the token an earlier run gave it.
+        public void AddId(string id, string token)
+        {
+            lock (gate)
+            {
+                if (ids.ContainsKey(id) || others.ContainsKey(id)) { return; }
+                others[id] = token;
+                stay.Add(IdPart(token));
+                KnowId(id);
+                Row(token, "Other id", "", id);
+            }
+        }
+
+        // The resource group a person typed, before the run has read its resources.
+        public void AddGroup(string subscription, string name, string token)
+        {
+            lock (gate)
+            {
+                string id = "/subscriptions/" + subscription + "/resourcegroups/" + name;
+                typedGroups[name] = token;
+                groupTokens[name] = token;
+                stay.Add(IdPart(token));
+                names.Add(name, token, "Resource group", id, IsPlain(name));
+                Row(token, "Resource group", name, id);
+            }
+        }
+
+        // Its name and its token.
+        public KeyValuePair<string, string>[] TypedGroups() { lock (gate) { return new List<KeyValuePair<string, string>>(typedGroups).ToArray(); } }
+
+        private readonly Dictionary<string, string> typedGroups = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         private void KnowId(string id)
         {
@@ -1834,6 +1868,67 @@ function Sync-RdaMaskedSubscription
             $Screen.AddSubscription($Pair.Key, $Name, [string]$Lookup[$Pair.Key])
         }
     }
+}
+
+# Gives what a person typed as -ResourceGroup and -Appid its token before a line
+# names it: the token that was typed for it, or a new one. Nothing in a run without
+# -Obfuscate.
+function Add-RdaMaskedTyped
+{
+    param([AllowNull()][AllowEmptyString()][string]$SubscriptionID, [AllowNull()][AllowEmptyString()][string]$ResourceGroup, [AllowNull()][AllowEmptyString()][string]$Appid, [AllowNull()][object]$TypedGroup, [AllowNull()][object]$TypedApp)
+    $Screen = Get-RdaMaskedScreen
+    if ($null -eq $Screen) { return }
+    if (-not [string]::IsNullOrEmpty($ResourceGroup))
+    {
+        # The report writes this token too, so it starts as a token of the report does.
+        $Token = if ($null -ne $TypedGroup -and $TypedGroup.IsToken -and $TypedGroup.Token -match '^(?:prod|nonprod)_') { [string]$TypedGroup.Token } else { (Get-RdaTokenPrefix -Name $ResourceGroup) + [guid]::NewGuid().ToString() }
+        $Screen.AddGroup([string]$SubscriptionID, $ResourceGroup, $Token)
+    }
+    if ([string]::IsNullOrEmpty($Appid)) { return }
+    if ($null -ne $TypedApp -and $TypedApp.IsToken) { $Screen.AddId($Appid, [string]$TypedApp.Token) } else { $Screen.AddId($Appid) }
+}
+
+# The same as Sync-RdaMaskedSubscription for the group a person typed. $Lookup is
+# the report's table (group name -> token).
+function Sync-RdaMaskedGroup
+{
+    param([Parameter(Mandatory = $true)][hashtable]$Lookup, [AllowNull()][AllowEmptyString()][string]$SubscriptionID)
+    $Screen = Get-RdaMaskedScreen
+    if ($null -eq $Screen) { return }
+    foreach ($Pair in $Screen.TypedGroups())
+    {
+        if (-not $Lookup.ContainsKey($Pair.Key)) { $Lookup[$Pair.Key] = $Pair.Value }
+        elseif ([string]$Lookup[$Pair.Key] -cne $Pair.Value) { $Screen.AddGroup([string]$SubscriptionID, $Pair.Key, [string]$Lookup[$Pair.Key]) }
+    }
+}
+
+# The real name of a resource group a person typed as a token of a masked run: the
+# answer of Resolve-RdaTypedToken. Only a text of the exact form of a token is
+# looked up, and the row of the subscription of the run ($SubscriptionID) comes
+# first. Such a text that no file holds is a problem: Azure would find no group
+# with that name, and the report would be empty.
+function Resolve-RdaTypedGroup
+{
+    param([AllowNull()][AllowEmptyString()][string]$Value, [AllowNull()][AllowEmptyString()][string]$SubscriptionID, [Parameter(Mandatory = $true)][string]$InventoryRoot)
+    $Typed = ([string]$Value).Trim()
+    $Answer = [pscustomobject]@{ Value = $Value; Token = $null; Name = ''; Known = $false; IsToken = $false; Problem = $null }
+    if ($Typed -notmatch '^(?:prod|nonprod|name)_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$') { return $Answer }
+    $Found = @(foreach ($File in @(Get-ChildItem -LiteralPath $InventoryRoot -Filter 'PrivateNames_*.csv' -File -ErrorAction SilentlyContinue | Sort-Object -Property LastWriteTimeUtc -Descending))
+        {
+            $Rows = @(try { Import-Csv -LiteralPath $File.FullName -ErrorAction Stop } catch { $null = $_ })
+            $Rows | Where-Object { $null -ne $_.PSObject.Properties['Token'] -and [string]$_.Token -eq $Typed -and [string]$_.Kind -in 'Resource group', 'Name' -and -not [string]::IsNullOrEmpty([string]$_.Name) }
+        })
+    $Own = @($Found | Where-Object { -not [string]::IsNullOrEmpty($SubscriptionID) -and ([string]$_.Id).StartsWith(('/subscriptions/{0}/' -f $SubscriptionID), [System.StringComparison]::OrdinalIgnoreCase) })
+    $Row = @($Own + $Found)[0]
+    if ($null -eq $Row) { $Answer.Problem = ('it is a token of a masked run, and no PrivateNames_*.csv file in {0} holds it' -f $InventoryRoot); return $Answer }
+    # The rule of the -ResourceGroup parameter.
+    if ([string]$Row.Name -notmatch '^[\p{L}\p{Nd}_.()-]{1,90}(?<!\.)\z') { $Answer.Problem = 'the name behind this token has signs that -ResourceGroup does not take'; return $Answer }
+    $Answer.Value = [string]$Row.Name
+    $Answer.Name = [string]$Row.Name
+    $Answer.Token = [string]$Row.Token
+    $Answer.Known = $true
+    $Answer.IsToken = $true
+    return $Answer
 }
 
 # The real value of a tenant or subscription a person typed as a token of a masked

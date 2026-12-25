@@ -304,7 +304,9 @@ id: on the screen, in the wrapper's and the per-subscription transcripts, in
 - A name of one or two letters, of digits only, or that is a common word of the
   run's own lines (`prod`, `test`, `data`) is masked where a name stands (in
   quotes, in an Azure id, before its id), not inside a sentence.
-- Azure's region names and IP addresses stay as they are.
+- Azure's region names and IP addresses stay as they are, and so do the values you
+  type that are part of a path the run prints: `-ReportName`, `-OutputDirectory`
+  and the folder of `-ObfuscationDictionary`. Give them names you can share.
 
 The run writes the real values to `InventoryReports/PrivateNames_<run key>.csv`,
 with the columns `Token`, `Kind`, `Name` and `Id`. To see which subscription a
@@ -321,8 +323,10 @@ Import-Csv -LiteralPath './InventoryReports/PrivateNames_<run key>.csv' |
   for example).
 - Each run has its own file. A run that continues an unfinished run adds to that
   run's file. The file stays after the run, like the dictionary, and is in no zip.
-- `-SubscriptionID` and `-TenantID` take a token of a file in the inventory folder
-  as the real id. A run started with a subscription's token keeps that token. A token with its prefix (`prod_<guid>`) that is in no file there
+- `-SubscriptionID` and `-TenantID`, and `-ResourceGroup` and `-Appid` of
+  `ResourceInventory.ps1`, take a token of a file in the inventory folder (your
+  `-OutputDirectory`, when the run had one) as the real id or name. A run started
+  with a token keeps that token. A token with its prefix (`prod_<guid>`) that is in no file there
   stops the run with exit code `1`, before it writes anything. A bare GUID that is
   in no file goes to Azure as a real id, and when Azure does not list it the run
   says it can be a token of another run or machine.

@@ -115,10 +115,12 @@ if (-not (Test-Path -LiteralPath $MaskedScreenFunctionsFile -PathType Leaf))
 . $MaskedScreenFunctionsFile
 # A direct run starts its own masked screen. Under -RunAllSubs the script that runs
 # this one has started it, and the print commands and the state are found there.
-# $TypedTenant and $TypedSubscription: a direct run takes the token of an earlier
+# $TypedTenant and the ones below: a direct run takes the token of an earlier
 # masked run of this machine too, as Run-AllSubscriptions.ps1 does.
 $TypedTenant = $null
 $TypedSubscription = $null
+$TypedGroup = $null
+$TypedApp = $null
 $NamesFolder = $null
 if (-not $RunAllSubs.IsPresent)
 {
@@ -126,15 +128,19 @@ if (-not $RunAllSubs.IsPresent)
     $NamesFolder = if ($OutputDirectory) { [string]$OutputDirectory } elseif ($PSVersionTable.Platform -eq 'Unix') { "$HOME/InventoryReports" } else { 'C:\InventoryReports' }
     $TypedTenant = Resolve-RdaTypedToken -Value $TenantID -InventoryRoot $NamesFolder -Kind 'Tenant', 'Host', 'Other id'
     $TypedSubscription = Resolve-RdaTypedToken -Value $SubscriptionID -InventoryRoot $NamesFolder
-    foreach ($Typed in @(@{ Name = 'TenantID'; Answer = $TypedTenant }, @{ Name = 'SubscriptionID'; Answer = $TypedSubscription }))
+    $TypedGroup = Resolve-RdaTypedGroup -Value $ResourceGroup -SubscriptionID $TypedSubscription.Value -InventoryRoot $NamesFolder
+    $TypedApp = Resolve-RdaTypedToken -Value ([string]$Appid) -InventoryRoot $NamesFolder -Kind 'Other id'
+    foreach ($Typed in @(@{ Name = 'TenantID'; Answer = $TypedTenant }, @{ Name = 'SubscriptionID'; Answer = $TypedSubscription }, @{ Name = 'ResourceGroup'; Answer = $TypedGroup }, @{ Name = 'Appid'; Answer = $TypedApp }))
     {
         if ($null -eq $Typed.Answer.Problem) { continue }
         Write-Host ("ERROR: -{0} '{1}' cannot be used: {2}. The run stopped before creating or writing any file (exit 1)." -f $Typed.Name, $Typed.Answer.Value, $Typed.Answer.Problem) -ForegroundColor Red
-        Write-Host '  Next: use the machine of that masked run, or pass the real id.' -ForegroundColor Yellow
+        Write-Host ('  Next: use the machine of that masked run, or pass the real {0}.' -f $(if ($Typed.Name -eq 'ResourceGroup') { 'name' } else { 'id' })) -ForegroundColor Yellow
         exit 1
     }
     if ($TypedTenant.Known) { $TenantID = $TypedTenant.Value }
     if ($TypedSubscription.Known) { $SubscriptionID = $TypedSubscription.Value }
+    if ($TypedGroup.Known) { $ResourceGroup = $TypedGroup.Value }
+    if ($TypedApp.Known) { $Appid = $TypedApp.Value }
     if ($Obfuscate.IsPresent)
     {
         try { Start-RdaMaskedScreen -ToolFolder $PSScriptRoot -KeepPath $NamesFolder }
@@ -147,6 +153,7 @@ if (-not $RunAllSubs.IsPresent)
         Add-RdaMaskedTenant -TenantID ([string]$TenantID) -InventoryRoot $NamesFolder
         if ($TypedSubscription.IsToken -and $TypedSubscription.Name) { Add-RdaMaskedSubscription -Subscriptions ([pscustomobject]@{ Id = $TypedSubscription.Value; Name = $TypedSubscription.Name }) -Typed $TypedSubscription }
         elseif (-not [string]::IsNullOrEmpty($SubscriptionID)) { $script:RdaMaskedScreen.AddId($SubscriptionID) }
+        Add-RdaMaskedTyped -SubscriptionID $SubscriptionID -ResourceGroup $ResourceGroup -Appid ([string]$Appid) -TypedGroup $TypedGroup -TypedApp $TypedApp
         Write-Host 'Masked run (-Obfuscate): this screen and all logs show tokens, not real names or ids. The real names stay on this machine: PrivateNames_*.csv and ObfuscationDictionary_*.json. Do not share those files.' -ForegroundColor Yellow
     }
 }
@@ -2330,6 +2337,7 @@ Function RunInventorySetup()
         # The screen and the logs use the tokens of the report: the subscriptions' before
         # the rows are masked, the groups' and resources' once they have one.
         Sync-RdaMaskedSubscription -Lookup $SubLookup -Subscriptions @($Global:Subscriptions)
+        Sync-RdaMaskedGroup -Lookup $RgLookup -SubscriptionID $SubscriptionID
         Add-RdaObfuscationToken -Rows $TokenLoopRows -SubscriptionIndex $SubIndex
         $TokenLoopRows = $null
         $MaskedScreen = Get-RdaMaskedScreen
