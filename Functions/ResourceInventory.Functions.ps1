@@ -1453,6 +1453,46 @@ function Invoke-ArmBoundedGet
     }
 }
 
+# Puts back the text of each tag value of $Body, an answer of an Azure list, that
+# ConvertFrom-Json turned into a [datetime]: a tag is text, and written from a date it
+# would have another form than the tag has. $Content is the text of the answer.
+# (ConvertFrom-Json -DateKind String needs PowerShell 7.5.)
+function Restore-ArmTagText
+{
+    param($Body, [string] $Content)
+
+    if ($null -eq $Body -or $null -eq $Body.PSObject.Properties['value']) { return }
+    $Items = @($Body.value)
+    $Dated = @(for ($At = 0; $At -lt $Items.Count; $At++)
+        {
+            if ($null -eq $Items[$At] -or $null -eq $Items[$At].PSObject.Properties['tags'] -or $null -eq $Items[$At].tags) { continue }
+            if (@($Items[$At].tags.PSObject.Properties | Where-Object { $_.Value -is [datetime] }).Count -gt 0) { $At }
+        })
+    if ($Dated.Count -eq 0) { return }
+
+    $Document = [System.Text.Json.JsonDocument]::Parse($Content)
+    try
+    {
+        $List = @(foreach ($Part in $Document.RootElement.EnumerateObject()) { if ($Part.Name -eq 'value') { foreach ($Item in $Part.Value.EnumerateArray()) { $Item } } })
+        foreach ($At in $Dated)
+        {
+            foreach ($Part in $List[$At].EnumerateObject())
+            {
+                if ($Part.Name -ne 'tags') { continue }
+                foreach ($Tag in $Part.Value.EnumerateObject())
+                {
+                    $Known = $Items[$At].tags.PSObject.Properties[$Tag.Name]
+                    if ($null -ne $Known -and $Known.Value -is [datetime]) { $Known.Value = $Tag.Value.GetString() }
+                }
+            }
+        }
+    }
+    finally
+    {
+        $Document.Dispose()
+    }
+}
+
 # Every page of the Azure list at $Path ({ value; nextLink }), each one read by
 # Invoke-ArmBoundedGet. A 204 answer (no content) is a list with no items. Any
 # other answer than 200 or 204 throws an HttpRequestException that carries its
@@ -1490,6 +1530,7 @@ function Invoke-ArmGetAllPages
         }
 
         $Body = $Response.Content | ConvertFrom-Json -Depth 50
+        Restore-ArmTagText -Body $Body -Content ([string]$Response.Content)
         foreach ($Item in @($Body.value)) { if ($null -ne $Item) { $Records.Add($Item) } }
         # A last page has no nextLink; read it so Set-StrictMode allows that.
         $Next = if ($null -ne $Body -and $null -ne $Body.PSObject.Properties['nextLink']) { [string]$Body.nextLink } else { '' }

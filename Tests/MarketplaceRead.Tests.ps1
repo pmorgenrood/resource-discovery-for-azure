@@ -729,6 +729,37 @@ Describe 'Marketplace usage read: records without a meter id' {
         Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Warning' -and $Message -like 'Consumption for Alpha: 2 written row(s) have a negative Quantity, 0 an empty MeterId and 0 an empty ResourceId.*' }
     }
 
+    It 'writes a tag that looks like a date as Azure sent it: <Value>' -ForEach @(
+        @{ Value = '2025-01-02T03:04:05Z' }
+        @{ Value = '2025-01-02T03:04:05.1234567+05:30' }
+        @{ Value = '2025-01-02T00:00:00' }
+    ) {
+        # The second record has the tag; the first and the third have none that looks like a date.
+        $Dated = (New-RecordJson $script:AccountId).Replace('"tags":{', '"tags":{"created":"' + $Value + '",').Replace('12.5', '7')
+        $script:Records = @((New-RecordJson $script:AccountId), $Dated, (New-NoMeterRecordJson '3' -Start '2026-11-22T00:00:00Z' -End '2026-11-22T23:59:59Z'))
+        $script:Pages = @(, @(New-UsageRow 1 'Virtual Machines'))
+
+        GetResorceConsumption
+
+        (Get-FailedEntries).Count | Should -Be 0
+        Get-FileRows | Should -BeExactly 'Virtual Machines 1, SaaS 12.5, SaaS 7'
+        $Rows = @(Import-Csv -LiteralPath $Global:ConsumptionFileCsv)
+        $Rows[1].Tags | Should -BeExactly '{"model":"claude-sonnet-5","usage_type":"input-tokens"}'
+        # Read as text: ConvertFrom-Json would turn the value into a date again.
+        $Rows[2].Tags | Should -BeExactly ('{"created":"' + $Value + '","model":"claude-sonnet-5","usage_type":"input-tokens"}')
+        $Rows[2].UsageStartTime | Should -BeExactly '11/21/2026 12:00:00 AM'
+    }
+
+    It 'finds the deployment type of a deployment whose name looks like a date' {
+        $Name = '2025-01-02T03:04:05Z'
+        $Tags = [pscustomobject]@{ value = @([pscustomobject]@{ tags = [pscustomobject]@{ deployment = $Name; model = 'm' } }) } | ConvertTo-Json -Depth 5 -Compress
+        $Body = $Tags | ConvertFrom-Json
+        $Body.value[0].tags.deployment | Should -BeOfType [datetime]
+        Restore-ArmTagText -Body $Body -Content $Tags
+        $Body.value[0].tags.deployment | Should -BeExactly $Name
+        $Body.value[0].tags.model | Should -BeExactly 'm'
+    }
+
     It 'keeps the day of a record whose time names an offset, on a host in <Zone>' -Skip:$IsWindows -ForEach @(
         @{ Zone = 'America/Los_Angeles' }
         @{ Zone = 'Pacific/Auckland' }
