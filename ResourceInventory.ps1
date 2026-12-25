@@ -3361,14 +3361,8 @@ function ExecuteInventoryProcessing()
                         $NegativeQuantityThisPage += Get-NegativeQuantityCount -Rows $HeldResult.Rows
                     }
 
-                    # No -NoTypeInformation: no #TYPE line is the default from PowerShell 6 on, and
-                    # PowerShell 7.7 warns that the switch is obsolete each time it is used, which
-                    # here is once per page.
-                    # https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/export-csv
-                    # (no #TYPE line by default) and
-                    # https://learn.microsoft.com/en-us/powershell/scripting/whats-new/what-s-new-in-powershell-77
-                    # (7.7 marks -NoTypeInformation as an obsolete no-op on the Csv cmdlets).
-                    $NewUsageDataExport | Select-Object InstanceData, MeterCategory, MeterId, MeterName, MeterRegion, MeterSubCategory, Quantity, Unit, UsageStartTime, UsageEndTime, ResourceId, ResourceLocation, ConsumptionMeter, ReservationId, ReservationOrderId, Tags, DeploymentSku | Export-Csv -LiteralPath $Global:ConsumptionFileCsv -Encoding utf8 -Append
+                    # A write that fails (a full disk) throws, so the page counts as not read.
+                    $NewUsageDataExport | Select-Object InstanceData, MeterCategory, MeterId, MeterName, MeterRegion, MeterSubCategory, Quantity, Unit, UsageStartTime, UsageEndTime, ResourceId, ResourceLocation, ConsumptionMeter, ReservationId, ReservationOrderId, Tags, DeploymentSku | Export-CsvRow -LiteralPath $Global:ConsumptionFileCsv
                     # Rows written to the consumption file: a -ResourceGroup run leaves out the
                     # other resource groups' rows, and a page that fails part-way writes none.
                     $ConsumptionRecordsThisSub += $NewUsageDataExport.Count
@@ -3598,6 +3592,10 @@ function ExecuteInventoryProcessing()
         {
             GetResorceConsumption
             $script:UsageRowsWritten = [int]$Global:ConsumptionRecordCount - $RowsBefore
+            # The rows are on the disk, or no subscription counts as read: some disks (a network
+            # share) take a write and say only here that it failed. Once a run: it waits for the disk.
+            try { if (Test-Path -LiteralPath $Global:ConsumptionFileCsv) { $null | Export-CsvRow -LiteralPath $Global:ConsumptionFileCsv -ToDisk } }
+            catch { $script:ConsumptionEnded = @(); throw }
         }
         catch
         {
@@ -3990,7 +3988,7 @@ if ($Obfuscate.IsPresent)
 
     $Dictionary = Get-RdaObfuscationDictionary
 
-    $Dictionary | ConvertTo-Json -depth 5 | Out-File -LiteralPath $Global:DictionaryFile -Encoding utf8
+    Write-RdaDataFile -Path $Global:DictionaryFile -Text ($Dictionary | ConvertTo-Json -depth 5)
     Write-Log -Message ("Obfuscation dictionary saved locally: {0}" -f $Global:DictionaryFile) -Severity 'Success'
     Write-Log -Message ("") -Severity 'Info'
     Write-Log -Message ("=== OBFUSCATION NOTICE ===") -Severity 'Warning'
@@ -4012,7 +4010,7 @@ if ($Obfuscate.IsPresent)
 
 if ($SkipMetrics.IsPresent)
 {
-    @{ Metrics = @() } | ConvertTo-Json -depth 5 -compress | Out-File -LiteralPath $Global:MetricsJsonFile -Encoding utf8
+    Write-RdaDataFile -Path $Global:MetricsJsonFile -Text (@{ Metrics = @() } | ConvertTo-Json -depth 5 -compress)
 }
 else
 {
@@ -4020,7 +4018,7 @@ else
     $MetricsAny = @(Get-ChildItem -LiteralPath $DefaultPath -Filter $MetricsPattern -ErrorAction SilentlyContinue)
     if ($MetricsAny.Count -eq 0)
     {
-        @{ Metrics = @() } | ConvertTo-Json -depth 5 -compress | Out-File -LiteralPath $Global:MetricsJsonFile -Encoding utf8
+        Write-RdaDataFile -Path $Global:MetricsJsonFile -Text (@{ Metrics = @() } | ConvertTo-Json -depth 5 -compress)
     }
 }
 
@@ -4044,7 +4042,7 @@ if ($script:UsageRowsWritten -gt 0) { Assert-RdaUsageFile -Path $Global:Consumpt
 
 if ($SkipConsumption.IsPresent -or !$ConsumptionCreated -or $ConsumptionEmpty)
 {
-    "InstanceData,MeterCategory,MeterId,MeterName,MeterRegion,MeterSubCategory,Quantity,Unit,UsageStartTime,UsageEndTime,ResourceId,ResourceLocation,ConsumptionMeter,ReservationId,ReservationOrderId,Tags,DeploymentSku" | Out-File -LiteralPath $Global:ConsumptionFileCsv -Encoding utf8
+    Write-RdaDataFile -Path $Global:ConsumptionFileCsv -Text "InstanceData,MeterCategory,MeterId,MeterName,MeterRegion,MeterSubCategory,Quantity,Unit,UsageStartTime,UsageEndTime,ResourceId,ResourceLocation,ConsumptionMeter,ReservationId,ReservationOrderId,Tags,DeploymentSku"
 }
 
 # Only JSON files named with this run's stamp go into the zip. With -OutputDirectory

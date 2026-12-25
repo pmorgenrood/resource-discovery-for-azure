@@ -251,7 +251,7 @@ Describe 'Billing row loop: the Consumption CSV byte for byte' {
         $New.FailedSubs | Should -Be $Old.FailedSubs
         $New.FailedSubs | Should -Be 0
         $New.Written | Should -Be $Old.Written
-        # An answer with no rows leaves an empty file (Export-Csv -Append on no input), in both loops.
+        # An answer with no rows leaves an empty file (Export-CsvRow on no input), in both loops.
         if ($Case -eq 'an answer with no rows') { $New.Bytes.Count | Should -Be 0 } else { $New.RecordCount | Should -BeGreaterThan 0 }
         # No page shape adds a row of its own (a page with no row list writes
         # nothing): every data row has its meter id.
@@ -274,19 +274,20 @@ Describe 'Billing row loop: the Consumption CSV byte for byte' {
         $script:ResourceIdDictionary[$script:MissUri.ToLowerInvariant()] | Should -Be $Masked
     }
 
-    # No #TYPE line is the default from PowerShell 6 on, and PowerShell 7.7 warns
-    # that -NoTypeInformation is obsolete each time it is used: once per page here.
-    It 'writes each page without the -NoTypeInformation switch' {
-        # A function of that name runs in place of the cmdlet for the phase, and
+    # A wait for the disk each page would slow a large bill: the run asks for it once, after its last page.
+    It 'writes each page with no wait for the disk' {
+        # A function of that name runs in place of the writer for the phase, and
         # keeps, for each call, whether it named the switch.
         $script:CsvCalls = [System.Collections.Generic.List[bool]]::new()
-        Set-Item -Path function:Export-Csv -Value {
+        $Writer = (Get-Item -Path function:Export-CsvRow).ScriptBlock
+        Set-Item -Path function:Export-CsvRow -Value {
             [CmdletBinding()]
-            param([Parameter(ValueFromPipeline = $true)][object]$InputObject, [string]$LiteralPath, [object]$Encoding, [switch]$Append, [switch]$NoTypeInformation)
-            begin { $script:CsvCalls.Add($PSBoundParameters.ContainsKey('NoTypeInformation')) }
+            param([Parameter(ValueFromPipeline = $true)][object]$InputObject, [string]$LiteralPath, [switch]$ToDisk)
+            begin { $script:CsvCalls.Add($PSBoundParameters.ContainsKey('ToDisk')) }
             process { }
         }
-        $Run = Invoke-Phase -Mode Plain
+        try { $Run = Invoke-Phase -Mode Plain }
+        finally { Set-Item -Path function:Export-CsvRow -Value $Writer }
         $Run.FailedSubs | Should -Be 0
         $script:CsvCalls | Should -HaveCount 3
         @($script:CsvCalls | Where-Object { $_ }) | Should -HaveCount 0

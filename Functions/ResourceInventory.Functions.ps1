@@ -1120,7 +1120,7 @@ function Write-RdaShareableDiagnosticsLog
         }
 
         $DiagnosticsFile = ($DefaultPath + "Diagnostics_" + $ReportName + "_" + $RunDateTime + ".log")
-        ($DiagLines -join [Environment]::NewLine) | Out-File -LiteralPath $DiagnosticsFile -Encoding utf8
+        Write-RdaDataFile -Path $DiagnosticsFile -Text ($DiagLines -join [Environment]::NewLine)
         Write-Log -Message ('Shareable diagnostics log written: {0}' -f (Split-Path -Path $DiagnosticsFile -Leaf)) -Severity 'Info'
         return $DiagnosticsFile
     }
@@ -2484,10 +2484,8 @@ function Export-MarketplaceConsumption
     $Rows = @($Rows)
     if ($Rows.Count -gt 0)
     {
-        # No -NoTypeInformation: no #TYPE line is the default from PowerShell 6.0 on.
-        # https://learn.microsoft.com/powershell/module/microsoft.powershell.utility/export-csv
         $Rows | Select-Object InstanceData, MeterCategory, MeterId, MeterName, MeterRegion, MeterSubCategory, Quantity, Unit, UsageStartTime, UsageEndTime, ResourceId, ResourceLocation, ConsumptionMeter, ReservationId, ReservationOrderId, Tags, DeploymentSku |
-            Export-Csv -LiteralPath $Global:ConsumptionFileCsv -Encoding utf8 -Append
+            Export-CsvRow -LiteralPath $Global:ConsumptionFileCsv
     }
 
     return $Rows.Count

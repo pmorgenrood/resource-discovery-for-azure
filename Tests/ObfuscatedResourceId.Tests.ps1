@@ -25,6 +25,14 @@ BeforeAll {
         $ShapeFn = @($Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $N.Name -eq $Name }, $false))
         if ($ShapeFn.Count -eq 1) { . ([scriptblock]::Create($ShapeFn[0].Extent.Text)) }
     }
+    # The dictionary writer calls these.
+    $CommonAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path (Split-Path $PSScriptRoot -Parent) 'Functions/Common.Functions.ps1'), [ref]$null, [ref]$null)
+    foreach ($Name in 'Write-RdaTextFile', 'Write-RdaDataFile')
+    {
+        $WriteFn = @($CommonAst.FindAll({ param($N) $N -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $N.Name -eq $Name }, $false))
+        if ($WriteFn.Count -ne 1) { throw "$Name was not found in Common.Functions.ps1." }
+        . ([scriptblock]::Create($WriteFn[0].Extent.Text))
+    }
 
     $script:Sub = '12345678-1234-1234-1234-123456789012'   # Azure docs placeholder
     $script:Base = "/subscriptions/$script:Sub/resourcegroups/rg-demo/providers"

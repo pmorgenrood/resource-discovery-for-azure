@@ -436,6 +436,14 @@ function Assert-RdaZipWithinLimit
     finally { $Archive.Dispose() }
 }
 
+# Writes a page as UTF-8 with no byte mark, or throws the reason. Out-File and Set-Content say
+# nothing when the disk is full and the last part of the text is still in their buffer.
+function Write-RdaSummaryPage
+{
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text)
+    [System.IO.File]::WriteAllText($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path), $Text)
+}
+
 function New-RdaAllSubHtmlSummary
 {
     param(
@@ -976,7 +984,7 @@ $ChartsHtml
     $HtmlPartial = '{0}.rda-{1}.partial' -f $HtmlFile, [guid]::NewGuid().ToString('N')
     try
     {
-        $Html | Out-File -LiteralPath $HtmlPartial -Encoding utf8
+        Write-RdaSummaryPage -Path $HtmlPartial -Text ($Html + [Environment]::NewLine)
         [System.IO.File]::Move($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($HtmlPartial), $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($HtmlFile), $true)
     }
     finally
@@ -1086,8 +1094,7 @@ function Copy-RdaBundleSummary
 
     if ([string]::IsNullOrWhiteSpace($MainSummaryFile) -or -not (Test-Path -LiteralPath $MainSummaryFile -PathType Leaf)) { return }
     $Html = (Get-Content -LiteralPath $MainSummaryFile -Raw) -replace 'href="ResourcesReport', 'href="HTML'
-    ConvertTo-RdaBundleLink -Html $Html -BundleRoot $BundleStage |
-        Set-Content -LiteralPath (Join-Path $BundleStage 'MainSummary.html') -Encoding utf8 -NoNewline
+    Write-RdaSummaryPage -Path (Join-Path $BundleStage 'MainSummary.html') -Text (ConvertTo-RdaBundleLink -Html $Html -BundleRoot $BundleStage)
 }
 
 # The collectors a -Service run covered, from the MainSummary.html at the root of

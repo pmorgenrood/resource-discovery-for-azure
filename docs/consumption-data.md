@@ -27,7 +27,7 @@ Per subscription, the collector:
   (so per-resource instance data is included).
 - Pages through the results using the API's **`ContinuationToken`** until there
   are no more pages.
-- Writes each page to the CSV as it goes (`Export-Csv -Append`), so rows are
+- Writes each page to the CSV as it goes, so rows are
   flushed incrementally rather than held in memory to the end.
 
 ### Marketplace usage

@@ -336,16 +336,7 @@ Describe 'Export-MarketplaceConsumption' {
     BeforeEach {
         $Global:ConsumptionFileCsv = 'Consumption.csv'
         $script:Exported = [System.Collections.Generic.List[object]]::new()
-        Mock Export-Csv { $script:Exported.Add($InputObject) } -RemoveParameterType Encoding
-    }
-
-    It 'writes the rows without the -NoTypeInformation switch' {
-        $Row = ConvertTo-MarketplaceConsumptionRow -Record (New-MarketplaceRecord -MeterId 'claude-consumption-units' -Quantity 1 -Tags $script:UsageTags)
-
-        Export-MarketplaceConsumption -Rows @($Row) | Should -Be 1
-
-        $script:Exported.Count | Should -Be 1
-        Should -Invoke Export-Csv -Times 0 -Exactly -ParameterFilter { $PesterBoundParameters.ContainsKey('NoTypeInformation') }
+        Mock Export-CsvRow { $script:Exported.Add($InputObject) }
     }
 
     It 'writes the rows in the consumption CSV columns, without the raw resource ID' {
@@ -359,7 +350,7 @@ Describe 'Export-MarketplaceConsumption' {
 
     It 'writes nothing when there are no rows' {
         Export-MarketplaceConsumption -Rows @() | Should -Be 0
-        Should -Invoke Export-Csv -Times 0
+        Should -Invoke Export-CsvRow -Times 0
     }
 }
 

@@ -685,7 +685,7 @@ Describe 'New-RdaAllSubHtmlSummaryFromZip budget for extracted folders, the bund
         '{"Version":"3.2.3","PublicIP":[{"Name":"pip","Subscription":"Sub"}]}' | Set-Content -LiteralPath (Join-Path $Dir 'Inventory_ResourcesReport_20260102030405095.json')
         $Html = Join-Path $Run 'MainSummary.html'
         Set-Content -LiteralPath $Html -Value 'an earlier summary' -NoNewline
-        Mock Out-File { Set-Content -LiteralPath $LiteralPath -Value '<html>part'; throw 'disk full' } -RemoveParameterType Encoding
+        Mock Write-RdaSummaryPage { Set-Content -LiteralPath $Path -Value '<html>part'; throw 'disk full' }
         { New-RdaAllSubHtmlSummary -RunOutputDirectory $Run -HtmlFile $Html 6>$null } | Should -Throw '*disk full*'
         Get-Content -LiteralPath $Html -Raw | Should -Be 'an earlier summary'
         @(Get-ChildItem -LiteralPath $Run -Filter '*.partial') | Should -BeNullOrEmpty

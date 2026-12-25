@@ -107,6 +107,9 @@ if (-not (Test-Path -LiteralPath $RenderFunctionsFile -PathType Leaf))
 }
 . $RenderFunctionsFile
 
+# Write-RdaDataFile, for a caller that has not loaded it.
+if (-not (Get-Command -Name 'Write-RdaDataFile' -ErrorAction SilentlyContinue)) { . (Join-Path (Split-Path -Path $PSScriptRoot -Parent) 'Functions/Common.Functions.ps1') }
+
 # Self-measure the HTML render (JSON read + all fragment building). Summary CANNOT
 # measure the collection phases - they already ran and are passed in via
 # -PhaseTimings - but it CAN time its own render, so the report shows its own
@@ -978,7 +981,7 @@ $Js
 </html>
 "@
 
-Set-Content -LiteralPath $HtmlFile -Value $Html -Encoding utf8
+Write-RdaDataFile -Path $HtmlFile -Text $Html
 Write-Host ("HTML report written: {0}" -f $HtmlFile) -ForegroundColor Green
 Write-Host ("  Total resources: {0:N0} across {1} service type(s)" -f $TotalResources, $ServiceSummary.Count) -ForegroundColor Green
 $FileSize = (Get-Item -LiteralPath $HtmlFile).Length

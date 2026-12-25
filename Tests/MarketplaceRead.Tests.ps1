@@ -1257,7 +1257,7 @@ Describe 'Marketplace usage read: records without a meter id' {
 
     It 'counts nothing of a page that could not be written' {
         $script:Pages = @(, @(New-UsageRow 12.5))
-        Mock Export-Csv { throw 'stand-in: disk full' }
+        Mock Export-CsvRow { throw 'stand-in: disk full' }
 
         GetResorceConsumption
 

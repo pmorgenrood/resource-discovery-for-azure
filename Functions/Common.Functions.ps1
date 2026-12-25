@@ -502,6 +502,85 @@ function Write-RdaTextFile
     catch { throw $_.Exception.GetBaseException() }
 }
 
+# Write-RdaTextFile for a file that must be whole or not there under its name: the text goes
+# to a temporary file beside $Path, which takes the name once it is whole on the disk. When
+# it throws, $Path is as it was before and the temporary file is removed.
+function Write-RdaDataFile
+{
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string[]]$Text
+    )
+    $FullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    $TempPath = '{0}.{1}.tmp' -f $FullPath, [guid]::NewGuid().ToString('N')
+    try
+    {
+        Write-RdaTextFile -Path $TempPath -Text $Text
+        [System.IO.File]::Move($TempPath, $FullPath, $true)
+    }
+    catch { throw ('{0} was not written: {1}' -f $FullPath, $_.Exception.GetBaseException().Message) }
+    finally
+    {
+        try { [System.IO.File]::Delete($TempPath) } catch { $null = $_ }
+    }
+}
+
+# Adds the rows from the pipeline to a CSV file: the same bytes as
+# 'Export-Csv -LiteralPath $LiteralPath -Encoding utf8 -Append', with the header line when
+# the file is new or empty. Export-Csv says nothing when the disk is full and its last rows
+# are still in its buffer; this throws the reason, and the file then ends where it ended
+# before the call, so it never holds a part of a row. With -ToDisk the whole file is on the
+# disk when this returns: a wait for the disk, so for the last rows only, not for each page.
+# Call it inside a try, as Write-RdaTextFile.
+function Export-CsvRow
+{
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$LiteralPath,
+        [Parameter(ValueFromPipeline = $true)][object]$InputObject,
+        [switch]$ToDisk
+    )
+    begin
+    {
+        # Each row is turned into its line as it comes, so a large page is held as text only.
+        $Lines = [System.Collections.Generic.List[string]]::new()
+        $ToCsv = { ConvertTo-Csv }.GetSteppablePipeline()
+        $ToCsv.Begin($true)
+    }
+    process { if ($null -ne $InputObject) { foreach ($Line in $ToCsv.Process($InputObject)) { $Lines.Add($Line) } } }
+    end
+    {
+        foreach ($Line in $ToCsv.End()) { $Lines.Add($Line) }
+        $ToCsv.Dispose()
+        try
+        {
+            $FullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LiteralPath)
+            # No buffer of its own (1), so only the writer holds text back, until its Flush.
+            $File = [System.IO.FileStream]::new($FullPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read, 1)
+            try
+            {
+                $Start = $File.Seek(0, [System.IO.SeekOrigin]::End)
+                try
+                {
+                    $Writer = [System.IO.StreamWriter]::new($File, [System.Text.UTF8Encoding]::new($false), 65536)
+                    if ($Start -gt 0 -and $Lines.Count -gt 0) { $Lines.RemoveAt(0) }
+                    foreach ($Line in $Lines) { $Writer.WriteLine($Line) }
+                    $Writer.Flush()
+                    if ($ToDisk) { $File.Flush($true) }
+                }
+                catch
+                {
+                    $Reason = $_
+                    try { $File.SetLength($Start) } catch { $null = $_ }
+                    throw $Reason
+                }
+            }
+            finally { $File.Dispose() }
+        }
+        catch { throw $_.Exception.GetBaseException() }
+    }
+}
+
 # ---- Role check -------------------------------------------------------------
 # Resource Graph returns 0 rows rather than an error for a subscription the
 # signed-in identity cannot read, and a list of the subscription's resource

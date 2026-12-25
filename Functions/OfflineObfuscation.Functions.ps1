@@ -1924,7 +1924,7 @@ function Get-RdaReportShape
     if ($Records.Count -ne 1) { throw 'The metric record was not found once in Extension/Metrics.ps1.' }
     $MetricKeys = @([regex]::Matches($Records[0].Groups['b'].Value, "'(\w+)'\s*=") | ForEach-Object { $_.Groups[1].Value })
     $InvAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'ResourceInventory.ps1'), [ref]$null, [ref]$null)
-    $Select = @($InvAst.FindAll({ param($N) $N -is [System.Management.Automation.Language.CommandAst] -and $N.GetCommandName() -eq 'Select-Object' -and $N.Extent.Text -match 'InstanceData, MeterCategory' -and $N.Parent.Extent.Text -match 'Export-Csv' }, $true))
+    $Select = @($InvAst.FindAll({ param($N) $N -is [System.Management.Automation.Language.CommandAst] -and $N.GetCommandName() -eq 'Select-Object' -and $N.Extent.Text -match 'InstanceData, MeterCategory' -and $N.Parent.Extent.Text -match 'Export-CsvRow' }, $true))
     if ($Select.Count -ne 1) { throw 'The Consumption CSV columns were not found once in ResourceInventory.ps1.' }
     $Columns = @($Select[0].CommandElements | Select-Object -Skip 1 | Where-Object { $_ -is [System.Management.Automation.Language.ArrayLiteralAst] } | ForEach-Object { $_.Elements } | ForEach-Object { $_.Extent.Text })
     $Info = @($InvAst.FindAll({ param($N) $N -is [System.Management.Automation.Language.HashtableAst] -and @($N.KeyValuePairs | Where-Object { $_.Item1.Extent.Text -eq 'IsHAEnabled' }).Count -gt 0 -and @($N.KeyValuePairs | Where-Object { $_.Item1.Extent.Text -eq 'ConsumptionMeter' }).Count -gt 0 }, $true))

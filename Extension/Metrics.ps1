@@ -1097,7 +1097,7 @@ function Add-MetricRecord
         }
 
         $OutputPath = $FilePath + "_" + $RangeIdx + ".json"
-        $Tmp | ConvertTo-Json -depth 5 -compress | Out-File -LiteralPath $OutputPath -Encoding utf8
+        Write-RdaDataFile -Path $OutputPath -Text ($Tmp | ConvertTo-Json -depth 5 -compress)
         $Tmp.Metrics.Clear()
     }
 
