@@ -70,6 +70,20 @@ Function Global:Protect-FreeTextValue([string]$Value)
     return $Global:FreeTextDictionary[$Value]
 }
 
+# The token a resource's masked id holds at part $Part (the id split at '/'): the name of
+# the resource, or of a resource it is in. Part 8 is the first name after the provider, 10
+# and 12 the names below it. A field that names the row's own resource or its parent takes
+# its token from here, so it equals that part of the row's ID and that resource's own Name.
+# 'obfuscated' when $Dictionary holds no masked id with that part for $Id. Defined Global
+# for the collectors, as Protect-FreeTextValue is.
+Function Global:Get-RdaMaskedIdPart($Dictionary, [string]$Id, [int]$Part)
+{
+    if ([string]::IsNullOrEmpty($Id) -or $null -eq $Dictionary -or -not $Dictionary.ContainsKey($Id)) { return 'obfuscated' }
+    $Parts = ([string]$Dictionary[$Id]).Split('/')
+    if ($Parts.Count -le $Part -or [string]::IsNullOrEmpty($Parts[$Part])) { return 'obfuscated' }
+    return $Parts[$Part]
+}
+
 # Azure's fixed words in an App Service's siteProperties, by where they stand. A word is kept
 # only in its place, so a real name that is also one of these words elsewhere is masked.
 #   SettingNames: a whole value that names a setting (LinuxFxVersion).

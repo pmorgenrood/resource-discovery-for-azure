@@ -23,7 +23,7 @@ if ($Task -eq 'Processing')
                 'OsName'               = $Data.osName;
                 'OsVersion'            = $Data.osVersion;
                 'OsSku'                = $Data.osSku;
-                'DomainName'           = if ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0) { 'obfuscated' } else { $Data.domainName };
+                'DomainName'           = if ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0) { Protect-FreeTextValue ([string]$Data.domainName) } else { $Data.domainName };
             }
 
             [void]$Tmp.Add($Obj)

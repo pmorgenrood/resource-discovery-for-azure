@@ -1609,6 +1609,7 @@ Describe 'Protect-RdaOfflineField masks a collector field from its plain value' 
     }
 
     It 'writes the fixed values, free text tokens, the Front Door policy list and a public IP''s link as a run does' {
+        # A row whose id the run did not mask gives no name token.
         (& $script:Mask 'NetApp' @{ ID = 'x'; NetAppAccount = 'acct'; CapacityPool = 'pool'; Volume = 'vol' }).Volume | Should -Be 'obfuscated'
         (& $script:Mask 'DataExplorerCluster' @{ ID = 'x'; StateReason = 'why' }).StateReason | Should -BeNullOrEmpty
         $Token = (& $script:Mask 'AKS' @{ ID = 'x'; NodePoolName = 'pool-dev' }).NodePoolName

@@ -38,7 +38,7 @@ if ($Task -eq 'Processing')
                 'ID'                   = $1.id;
                 'Subscription'         = $Sub1.Name;
                 'ResourceGroup'        = $1.RESOURCEGROUP;
-                'Clusters'             = if ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0) { 'obfuscated' } else { $1.NAME };
+                'Clusters'             = if ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0) { Get-RdaMaskedIdPart -Dictionary $ResourceIdDictionary -Id $1.id -Part 8 } else { $1.NAME };
                 'Location'             = $1.LOCATION;
                 'AROVersion'           = $Data.clusterProfile.version;
                 'OutboundType'         = $Data.networkProfile.outboundType;

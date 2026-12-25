@@ -22,9 +22,9 @@ if ($Task -eq 'Processing')
                 'Subscription'                      = $Sub1.Name;
                 'ResourceGroup'                     = $1.RESOURCEGROUP;
                 'Location'                          = $1.LOCATION;
-                'NetAppAccount'                     = if ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0) { 'obfuscated' } else { $NetApp };
-                'CapacityPool'                      = if ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0) { 'obfuscated' } else { $CapacityPool };
-                'Volume'                            = if ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0) { 'obfuscated' } else { $Volume };
+                'NetAppAccount'                     = if ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0) { Get-RdaMaskedIdPart -Dictionary $ResourceIdDictionary -Id $1.id -Part 8 } else { $NetApp };
+                'CapacityPool'                      = if ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0) { Get-RdaMaskedIdPart -Dictionary $ResourceIdDictionary -Id $1.id -Part 10 } else { $CapacityPool };
+                'Volume'                            = if ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0) { Get-RdaMaskedIdPart -Dictionary $ResourceIdDictionary -Id $1.id -Part 12 } else { $Volume };
                 'ServiceLevel'                      = $Data.serviceLevel;
                 'QuotaTB'                           = [string]$Quota;
                 'Protocol'                          = [string]$Data.protocolTypes;

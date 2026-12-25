@@ -24,7 +24,7 @@ if ($Task -eq 'Processing')
                 'BillingModel'          = $Sku.family;
                 'CircuitStatus'         = $Data.circuitProvisioningState;
                 'ProviderStatus'        = $Data.serviceProviderProvisioningState;
-                'Provider'              = if ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0) { 'obfuscated' } else { $Data.serviceProviderProperties.serviceProviderName };
+                'Provider'              = if ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0) { Protect-FreeTextValue ([string]$Data.serviceProviderProperties.serviceProviderName) } else { $Data.serviceProviderProperties.serviceProviderName };
                 'Bandwidth'             = $Data.bandwidthInMbps;
                 'ERLocation'            = $Data.peeringLocation;
                 'GlobalReachEnabled'    = $Data.globalReachEnabled;

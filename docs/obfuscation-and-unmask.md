@@ -141,6 +141,9 @@ obfuscation.
 - **Resource ID** and **Resource Name** tokens are generated once per real
   resource ID during the build pass, so each resource keeps one stable ID token
   and one stable name token for the rest of the run.
+- The **hub name** of a Virtual WAN (`HUBName`) has a token of its own kind. The row
+  of the same hub in the bill has another token, so the two cannot be joined by it,
+  and two hubs of one name share one token. `Reveal.ps1 -All` gives both back.
 - A masked **Resource ID** keeps the ARM shape: every name segment is replaced
   with the token of what it names (the subscription, the resource group, and
   each resource, a parent included), and the type and provider segments are
@@ -379,13 +382,14 @@ the masked report has them:
 
 | Inventory part | Field | Masked report |
 |---|---|---|
-| `ARCServers` | `DomainName` | `obfuscated` |
-| `NetApp` | `NetAppAccount`, `CapacityPool`, `Volume` | `obfuscated` |
-| `VirtualWAN` | `HUBName`, `LinkProviderName` | `obfuscated` |
-| `ExpressRoute` | `Provider` | `obfuscated` |
-| `ARO` | `Clusters` | `obfuscated` |
 | `DataExplorerCluster` | `StateReason` | empty |
 | HTML report | tenant id | not shown |
+
+In a report of an older version of the tool, these fields hold `obfuscated` in every
+row too: `DomainName` of `ARCServers`, `NetAppAccount`, `CapacityPool` and `Volume` of
+`NetApp`, `HUBName` and `LinkProviderName` of `VirtualWAN`, `Provider` of
+`ExpressRoute`, and `Clusters` of `ARO`. Run the tool again with `-Obfuscate`, or mask the
+plain report again (`Protect-RdaReport.ps1`), to get a token there.
 
 A field that points at another resource holds that resource's token when the
 run collected it. When the run did not (another subscription, or a type the

@@ -140,6 +140,8 @@ function Get-RdaLiveMaskFunction
 # plain one. The kinds:
 #   Value      always this value (the collector writes it whatever Azure sent).
 #   FreeText   Protect-FreeTextValue of the plain text.
+#   OwnPart    part Part of the masked id of the row's own id (Get-RdaMaskedIdPart): the
+#              name token of the row's resource or of one it is in.
 #   IdRef      the plain value is a full resource id: the id's masked form when the
 #              run knows the id, else 'obfuscated'; an empty value stays as it is.
 #              NoneIs: the value that means "no id", which stays too.
@@ -169,13 +171,13 @@ function Get-RdaOfflineFieldRule
         @{ Section = 'DataExplorerCluster'; Field = 'StateReason'; Kind = 'Value'; Value = $null }
         @{ Section = 'VMDisk'; Field = 'AssociatedResource'; Kind = 'NameRef'; Sections = @('VirtualMachines'); Also = @('VMSS'); WholeId = $true }
         @{ Section = 'ComputeSnapshots'; Field = 'SourceResourceId'; Kind = 'IdRef'; Target = 'VMDisk' }
-        @{ Section = 'NetApp'; Field = 'NetAppAccount'; Kind = 'Value'; Value = 'obfuscated' }
-        @{ Section = 'NetApp'; Field = 'CapacityPool'; Kind = 'Value'; Value = 'obfuscated' }
-        @{ Section = 'NetApp'; Field = 'Volume'; Kind = 'Value'; Value = 'obfuscated' }
-        @{ Section = 'ExpressRoute'; Field = 'Provider'; Kind = 'Value'; Value = 'obfuscated' }
+        @{ Section = 'NetApp'; Field = 'NetAppAccount'; Kind = 'OwnPart'; Part = 8 }
+        @{ Section = 'NetApp'; Field = 'CapacityPool'; Kind = 'OwnPart'; Part = 10 }
+        @{ Section = 'NetApp'; Field = 'Volume'; Kind = 'OwnPart'; Part = 12 }
+        @{ Section = 'ExpressRoute'; Field = 'Provider'; Kind = 'FreeText' }
         @{ Section = 'PublicIP'; Field = 'AssociatedResource'; Kind = 'PublicIpRef' }
-        @{ Section = 'VirtualWAN'; Field = 'HUBName'; Kind = 'Value'; Value = 'obfuscated' }
-        @{ Section = 'VirtualWAN'; Field = 'LinkProviderName'; Kind = 'Value'; Value = 'obfuscated' }
+        @{ Section = 'VirtualWAN'; Field = 'HUBName'; Kind = 'FreeText' }
+        @{ Section = 'VirtualWAN'; Field = 'LinkProviderName'; Kind = 'FreeText' }
         @{ Section = 'AppServices'; Field = 'SiteProperties'; Kind = 'Walk' }
         @{ Section = 'AutomationAcc'; Field = 'AutomationAccountName'; Kind = 'FreeText' }
         @{ Section = 'AutomationAcc'; Field = 'RunbookName'; Kind = 'FreeText' }
@@ -186,9 +188,9 @@ function Get-RdaOfflineFieldRule
         @{ Section = 'AVD'; Field = 'Hostname'; Kind = 'NameOfId'; IdField = 'HostId' }
         @{ Section = 'AVDUsers'; Field = 'HostId'; Kind = 'IdRef'; Target = 'VirtualMachines' }
         @{ Section = 'AVDUsers'; Field = 'Hostname'; Kind = 'NameOfId'; IdField = 'HostId' }
-        @{ Section = 'ARCServers'; Field = 'DomainName'; Kind = 'Value'; Value = 'obfuscated' }
+        @{ Section = 'ARCServers'; Field = 'DomainName'; Kind = 'FreeText' }
         @{ Section = 'AppServices'; Field = 'ServerFarmId'; Kind = 'IdRef'; Target = 'AppServicePlan' }
-        @{ Section = 'ARO'; Field = 'Clusters'; Kind = 'Value'; Value = 'obfuscated' }
+        @{ Section = 'ARO'; Field = 'Clusters'; Kind = 'OwnPart'; Part = 8 }
         @{ Section = 'VirtualMachines'; Field = 'Set'; Kind = 'IdRef'; Target = 'VMSS' }
         @{ Section = 'CloudServices'; Field = 'RoleName'; Kind = 'FreeText'; Within = 'Roles' }
         @{ Section = 'SQLMI'; Field = 'InstancePoolName'; Kind = 'IdRef' }
@@ -327,6 +329,7 @@ function Protect-RdaOfflineField
         {
             'Value' { $Rule.Value }
             'FreeText' { Protect-FreeTextValue $Text }
+            'OwnPart' { Get-RdaMaskedIdPart -Dictionary $ResourceIdDictionary -Id ([string]$Plain['ID']) -Part $Rule.Part }
             # Every text value of the object masked part by part, as the collector masks it.
             'Walk' { , (Protect-SitePropertiesValue $Value) }
             'IdRef'
