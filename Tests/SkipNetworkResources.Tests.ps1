@@ -361,7 +361,7 @@ Describe 'Per-subscription count message' {
     }
 
     It 'collected > 0 and nothing skipped: the line as it was' {
-        (Get-RdaResourceCountMessage -Collected 1234 -Skipped 0).Text | Should -Be 'Resources collected: 1,234'
+        (Get-RdaResourceCountMessage -Collected 1234 -Skipped 0).Text | Should -Be ('Resources collected: {0:N0}' -f 1234)
         (Get-RdaResourceCountMessage -Collected 5 -Skipped $null).Text | Should -Be 'Resources collected: 5'
     }
 

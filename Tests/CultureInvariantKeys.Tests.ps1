@@ -100,8 +100,8 @@ Describe 'Direct run under <Culture>, -ResourceGroup ''<ResourceGroup>''' -ForEa
 
     It 'logs the resource group in small letters with a dotted i' {
         if (-not $ResourceGroup) { Set-ItResult -Skipped -Because 'this run has no -ResourceGroup' }
-        $script:Run.Console | Should -Match 'And from Resource Group: rg-infra'
-        $script:Run.Console | Should -Not -Match ([string][char]0x0131)
+        $script:Run.Console | Should -MatchExactly 'And from Resource Group: rg-infra'
+        $script:Run.Console | Should -Not -MatchExactly ([string][char]0x0131)
     }
 }
 
