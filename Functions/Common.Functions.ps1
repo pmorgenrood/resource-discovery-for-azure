@@ -4631,6 +4631,10 @@ function Global:Get-RdaBoundedCallState
 # hold what was written before it, and the error itself is not in -Errors, since
 # it is thrown: what is thrown is the cmdlet's own error record. After the time
 # limit the lists hold nothing of that call: they are filled when a call ends.
+# With -Failed (a table) the error of a command that ran, and the time limit, are
+# not thrown: the error record is put there as Error, and nothing is returned. It is for a
+# caller that goes on without the answer: PowerShell writes each error that leaves a
+# function into a running transcript, caught or not. A call that was not run throws.
 # A call that hands back no answer at all throws, and says so. That is: a
 # function or a script file (a command that runs in the caller's runspace) that
 # leaves by a plain break or continue (outside a loop or switch of its own); and,
@@ -4706,7 +4710,8 @@ function Global:Invoke-RdaBoundedCommand
         [Parameter(Mandatory = $true)][ValidateRange(0.001, 86400)][double]$TimeoutSeconds,
         [switch]$ChangesProcessContext,
         [System.Collections.Generic.List[object]]$Warnings,
-        [System.Collections.Generic.List[object]]$Errors
+        [System.Collections.Generic.List[object]]$Errors,
+        [hashtable]$Failed
     )
     # A null -Parameters is refused, not read as an empty table: the command is not run.
     if ($null -eq $Parameters) { & { $ErrorActionPreference = 'Stop'; throw [System.InvalidOperationException]::new('The command was not run: -Parameters is null.') } }
@@ -4774,6 +4779,7 @@ function Global:Invoke-RdaBoundedCommand
                 $Errors.Add((Hide-RdaProxySignInInError -ErrorObject $E))
             }
         }
+        if ($null -ne $InlineFailure -and $null -ne $Failed) { try { throw $InlineFailure } catch { $Failed['Error'] = $_ }; return }
         if ($null -ne $InlineFailure) { & { $ErrorActionPreference = 'Stop'; throw $InlineFailure } }
         return $InlineOutput
     }
@@ -4874,6 +4880,7 @@ function Global:Invoke-RdaBoundedCommand
         # a call only once, and counts that repeat as one of its 5 waits.
         $Timeout.Data['RdaBoundedTimeout'] = $true
         $Timeout.Data['RdaBoundedTimeoutSeconds'] = $TimeoutSeconds
+        if ($null -ne $Failed) { try { throw $Timeout } catch { $Failed['Error'] = $_ }; return }
         & { $ErrorActionPreference = 'Stop'; throw $Timeout }
     }
     $Failure = $null
@@ -4922,7 +4929,9 @@ function Global:Invoke-RdaBoundedCommand
     }
     # The error text can hold the user and the password of a proxy address, and a running
     # transcript gets the text of what is thrown here.
-    if ($null -ne $Failure) { $Failure = Hide-RdaProxySignInInError -ErrorObject $Failure; & { $ErrorActionPreference = 'Stop'; throw $Failure } }
+    if ($null -ne $Failure) { $Failure = Hide-RdaProxySignInInError -ErrorObject $Failure }
+    if ($null -ne $Failure -and $null -ne $Failed) { try { throw $Failure } catch { $Failed['Error'] = $_ }; return }
+    if ($null -ne $Failure) { & { $ErrorActionPreference = 'Stop'; throw $Failure } }
     return $Output
 }
 

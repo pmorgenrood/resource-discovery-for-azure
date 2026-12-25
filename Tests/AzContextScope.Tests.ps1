@@ -153,7 +153,8 @@ Describe 'Consumption step context switch' {
         @($Global:ConsumptionFailedSubs).Count | Should -Be 0 -Because 'the switch succeeded, so the subscription is not skipped'
         Should -Invoke -CommandName Set-AzContext -Times 1 -Exactly
         Should -Invoke -CommandName Set-AzContext -Times 1 -Exactly -ParameterFilter { $Subscription -eq $script:DocsGuid -and $Scope -eq 'Process' } -Because 'a switch without -Scope Process is also saved as the user''s default subscription'
-        Should -Invoke -CommandName Get-UsageAggregates -Times 1 -Exactly
+        # The last reported day on its own, then the window.
+        Should -Invoke -CommandName Get-UsageAggregates -Times 2 -Exactly
     }
 
     It 'switches to each subscription in turn for this process only' {
@@ -166,6 +167,6 @@ Describe 'Consumption step context switch' {
         Should -Invoke -CommandName Set-AzContext -Times 2 -Exactly
         Should -Invoke -CommandName Set-AzContext -Times 1 -Exactly -ParameterFilter { $Subscription -eq $script:OtherSubId -and $Scope -eq 'Process' }
         Should -Invoke -CommandName Set-AzContext -Times 1 -Exactly -ParameterFilter { $Subscription -eq $script:DocsGuid -and $Scope -eq 'Process' }
-        Should -Invoke -CommandName Get-UsageAggregates -Times 2 -Exactly
+        Should -Invoke -CommandName Get-UsageAggregates -Times 4 -Exactly
     }
 }

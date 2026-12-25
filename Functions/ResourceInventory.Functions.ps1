@@ -2139,7 +2139,9 @@ function Get-MarketplaceUsageSummary
 
 # One usage page of the subscription $Subscription: Get-UsageAggregates with $Parameters,
 # in the time limit of a usage page (Invoke-RdaBoundedCommand). Throws what the call
-# throws once it is not asked again; with -Once it is asked once, with no wait.
+# throws once it is not asked again. With -RetryOnce it is asked again once at most, by
+# the same rule. With -Failed (a table) no error of the call is thrown, for a caller that
+# goes on without the page: the last one is put there as Error.
 function Read-ConsumptionUsagePage
 {
     param(
@@ -2147,7 +2149,8 @@ function Read-ConsumptionUsagePage
         [Parameter(Mandatory)] [hashtable] $Parameters,
         [bool] $UsageTakesProfile,
         [string] $Activity = 'a usage page',
-        [switch] $Once
+        [switch] $RetryOnce,
+        [hashtable] $Failed
     )
 
     # Each page is read in this subscription's context, checked here and
@@ -2164,8 +2167,9 @@ function Read-ConsumptionUsagePage
     }
     if ($UsageTakesProfile) { $Parameters.DefaultProfile = $PageContext }
 
-    $ConsumptionMaxRetries = 3
+    $ConsumptionMaxRetries = if ($RetryOnce) { 1 } else { 3 }
     $ConsumptionAttempt = 0
+    $ConsumptionAsked = 0
     # Waits for the network that ended well, for this page; capped so a page that
     # times out while Azure answers health checks still ends in the retries below.
     $ConsumptionNetworkWaits = 0
@@ -2174,11 +2178,17 @@ function Read-ConsumptionUsagePage
     {
         try
         {
-            return Invoke-RdaBoundedCommand -CommandName 'Get-UsageAggregates' -Parameters $Parameters -TimeoutSeconds (Get-RdaCallTimeoutSeconds -Kind Consumption)
+            if ($null -ne $Failed) { $Failed.Clear() }
+            $Page = Invoke-RdaBoundedCommand -CommandName 'Get-UsageAggregates' -Parameters $Parameters -TimeoutSeconds (Get-RdaCallTimeoutSeconds -Kind Consumption) -Failed $Failed
+            # Thrown and caught in this function, so the rules below are the same for both forms.
+            if ($null -ne $Failed -and $null -ne $Failed['Error']) { throw $Failed['Error'] }
+            return $Page
         }
         catch
         {
-            if ($Once) { throw }
+            $ConsumptionAsked++
+            if ($null -ne $Failed) { $Failed['Error'] = $_ }
+            if ($RetryOnce -and $ConsumptionAsked -gt 1) { if ($null -ne $Failed) { return }; throw }
             # A network failure (DNS, a dropped connection, a page that did not answer in
             # time) waits for Azure and asks for the same page with the same token again:
             # it uses up no attempt, and the page is written once, after it is read.
@@ -2194,13 +2204,13 @@ function Read-ConsumptionUsagePage
             }
             # Azure was not reachable for the whole wait: more tries of this page would
             # each wait out their time limit on the same lost network.
-            if ($NetworkFailure -and (Test-RdaNetworkDown)) { throw }
+            if ($NetworkFailure -and (Test-RdaNetworkDown)) { if ($null -ne $Failed) { return }; throw }
             $ConsumptionAttempt++
             # Retried unless a retry cannot change the outcome, as the up-front
             # check retries (Invoke-ConsumptionCallWithRetry): a refusal (401, 403,
             # access denied), a sign-in that cannot be used, a bad request (400) or
             # not found (404) fails the same way again. Any other failure, including one not recognised, is retried.
-            if ($ConsumptionAttempt -gt $ConsumptionMaxRetries -or (Get-ConsumptionErrorKind -Exception $_.Exception) -ne 'Transient') { throw }
+            if ($ConsumptionAttempt -gt $ConsumptionMaxRetries -or (Get-ConsumptionErrorKind -Exception $_.Exception) -ne 'Transient') { if ($null -ne $Failed) { return }; throw }
             $ConsumptionBackoffSeconds = [int][math]::Pow(2, $ConsumptionAttempt)
             Write-Log -Message ("Consumption page query failed for {0} (attempt {1}/{2}): {3}. Retrying in {4}s..." -f $Subscription.Name, $ConsumptionAttempt, $ConsumptionMaxRetries, $_.Exception.Message, $ConsumptionBackoffSeconds) -Severity 'Warning'
             Start-Sleep -Seconds $ConsumptionBackoffSeconds
@@ -2213,19 +2223,65 @@ function Read-ConsumptionUsagePage
 # asked for, so usage reported on two days can be one row of a long window and two rows of
 # its days, with the same sum. $Sums has the first 16 bytes of the key's SHA-256 for each,
 # so the size of an instance text does not count. Full: more than $Most of them, so none is
-# kept. Broken: a row that cannot be added was read. Such sums prove nothing.
+# kept. Broken: a row that cannot be added was read. Such sums prove nothing. -CountRows:
+# Rows has how many rows each of them was read from, and Plain what each is without the rest
+# of its instance text (Get-ConsumptionPlainKey).
 function New-ConsumptionRowSum
 {
-    param([int] $Most = 1000000)
-    return [pscustomobject]@{ Sums = [System.Collections.Generic.Dictionary[guid, decimal]]::new(); Most = $Most; Full = $false; Broken = $false }
+    param([int] $Most = 1000000, [switch] $CountRows)
+    return [pscustomobject]@{ Sums = [System.Collections.Generic.Dictionary[guid, decimal]]::new(); Rows = $(if ($CountRows) { [System.Collections.Generic.Dictionary[guid, int]]::new() }); Plain = $(if ($CountRows) { [System.Collections.Generic.Dictionary[guid, string]]::new() }); Most = $Most; Full = $false; Broken = $false }
 }
 
-# Adds the usage rows $Rows, as Azure sent them, to $RowSum.
+# A usage row by its meter and usage time ($Head) and its resource id, in lower case. The rest
+# of an instance text, such as a tag, can change in a day, and Azure can write an id in
+# another letter case. A row that names no resource is known by its whole instance text.
+function Get-ConsumptionPlainKey
+{
+    param([string] $Head, [string] $InstanceData)
+
+    $Uri = Get-ConsumptionRowResourceUri -InstanceData $InstanceData
+    if ([string]::IsNullOrEmpty($Uri)) { return $Head + '|' + $InstanceData }
+    return $Head + '|' + $Uri.ToLowerInvariant()
+}
+
+# The plain keys of the rows of $RowSum (made with -CountRows) that are usage: a sum of zero
+# is none, and Azure can leave such a row out of a longer window.
+function Get-ConsumptionUsagePlainKey
+{
+    param([Parameter(Mandatory)] $RowSum)
+
+    $Plain = [System.Collections.Generic.HashSet[string]]::new()
+    foreach ($Key in $RowSum.Sums.Keys) { if ($RowSum.Sums[$Key] -ne 0) { $null = $Plain.Add($RowSum.Plain[$Key]) } }
+    return , $Plain
+}
+
+# What a pull is to bring of the reported day $RowSum (made with -CountRows).
+#   Wanted  the keys of its rows, but for a sum of zero, that the pull has not brought
+#           (Add-ConsumptionRowSum)
+#   Heads   the meters and usage times of these rows
+#   Seen    the plain keys of the rows of the pull with one of these meters and usage times
+function New-ConsumptionAwaitedRow
+{
+    param([Parameter(Mandatory)] $RowSum)
+
+    $Awaited = [pscustomobject]@{ Wanted = [System.Collections.Generic.HashSet[guid]]::new(); Heads = [System.Collections.Generic.HashSet[string]]::new(); Seen = [System.Collections.Generic.HashSet[string]]::new() }
+    foreach ($Key in $RowSum.Sums.Keys)
+    {
+        if ($RowSum.Sums[$Key] -eq 0) { continue }
+        $null = $Awaited.Wanted.Add($Key)
+        $null = $Awaited.Heads.Add(($RowSum.Plain[$Key].Split('|', 4)[0..2] -join '|'))
+    }
+    return $Awaited
+}
+
+# Adds the usage rows $Rows, as Azure sent them, to $RowSum, and takes them out of
+# $Awaited (New-ConsumptionAwaitedRow).
 function Add-ConsumptionRowSum
 {
-    param([Parameter(Mandatory)] $RowSum, $Rows)
+    param([Parameter(Mandatory)] $RowSum, $Rows, $Awaited)
 
-    if ($RowSum.Full) { return }
+    $Waits = $null -ne $Awaited -and $Awaited.Wanted.Count -gt 0
+    if ($RowSum.Full -and -not $Waits) { return }
     $Hash = [System.Security.Cryptography.SHA256]::Create()
     $Half = [byte[]]::new(16)
     foreach ($Row in $Rows)
@@ -2233,17 +2289,31 @@ function Add-ConsumptionRowSum
         if ($null -eq $Row) { continue }
         $Quantity = $Row.Quantity -as [decimal]
         if ($null -eq $Row.Quantity -or $null -eq $Quantity -or $Row.UsageStartTime -isnot [datetime] -or $Row.UsageEndTime -isnot [datetime]) { $RowSum.Broken = $true; continue }
-        $Text = '{0}|{1}|{2}|{3}' -f ([string]$Row.MeterId).ToLowerInvariant(), $Row.UsageStartTime.Ticks, $Row.UsageEndTime.Ticks, [string]$Row.InstanceData
+        $Head = '{0}|{1}|{2}' -f ([string]$Row.MeterId).ToLowerInvariant(), $Row.UsageStartTime.Ticks, $Row.UsageEndTime.Ticks
+        $Text = $Head + '|' + [string]$Row.InstanceData
         [System.Array]::Copy($Hash.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Text)), $Half, 16)
         $Key = [guid]::new($Half)
+        if ($Waits -and $Awaited.Heads.Contains($Head))
+        {
+            $null = $Awaited.Wanted.Remove($Key)
+            $null = $Awaited.Seen.Add((Get-ConsumptionPlainKey -Head $Head -InstanceData $Row.InstanceData))
+        }
+        if ($RowSum.Full) { continue }
         $Sum = [decimal]0
         $null = $RowSum.Sums.TryGetValue($Key, [ref]$Sum)
         $RowSum.Sums[$Key] = $Sum + $Quantity
+        if ($null -ne $RowSum.Rows)
+        {
+            $Count = 0
+            $null = $RowSum.Rows.TryGetValue($Key, [ref]$Count)
+            $RowSum.Rows[$Key] = $Count + 1
+            if ($Count -eq 0) { $RowSum.Plain[$Key] = Get-ConsumptionPlainKey -Head $Head -InstanceData $Row.InstanceData }
+        }
         if ($RowSum.Sums.Count -gt $RowSum.Most)
         {
             $RowSum.Full = $true
             $RowSum.Sums = [System.Collections.Generic.Dictionary[guid, decimal]]::new()
-            break
+            if (-not $Waits) { break }
         }
     }
     $Hash.Dispose()
@@ -2276,8 +2346,13 @@ function Compare-ConsumptionRowSum
 # (https://learn.microsoft.com/en-us/previous-versions/azure/reference/mt219001(v=azure.100)).
 # Settled is $true only when every day ends on a page that is not full, with no next-page
 # marker sent twice, below $MaxPages pages in all. Else Reason says why not, and the days
-# after that one are not read. RowSum has the rows read (Add-ConsumptionRowSum). -Once: one
-# try for each page and no wait. Never throws.
+# after that one are not read. A day with no usage is an answer with no row: the cmdlet
+# gives an answer object for each HTTP 200 and an error for any other status
+# (https://github.com/Azure/azure-sdk-for-net/blob/6fe785ef9f703b5133eb4d40b360c4c62cf1e697/src/ResourceManagement/Commerce/UsageAggregates/Generated/UsageAggregationManagementClient.cs),
+# so nothing at all is no answer. RowSum has the rows read (Add-ConsumptionRowSum), with
+# -CountRows as New-ConsumptionRowSum gives it. -RetryOnce: each page is asked
+# for again once at most, and Reason has no text of the error.
+# Never throws.
 function Read-ConsumptionDay
 {
     param(
@@ -2287,11 +2362,13 @@ function Read-ConsumptionDay
         [bool] $UsageTakesProfile,
         [int] $MaxPages = 10000,
         [int] $FullPageRows = 1000,
-        [switch] $Once
+        [switch] $CountRows,
+        [switch] $RetryOnce
     )
 
-    $Read = [pscustomobject]@{ Settled = $false; Reason = ''; RowSum = New-ConsumptionRowSum; Days = 0 }
+    $Read = [pscustomobject]@{ Settled = $false; Reason = ''; RowSum = New-ConsumptionRowSum -CountRows:$CountRows; Days = 0 }
     $Pages = 0
+    $Failed = @{}
     for ($Day = $Start; $Day -lt $End; $Day = $Day.AddDays(1))
     {
         $DayText = $Day.ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)
@@ -2305,7 +2382,14 @@ function Read-ConsumptionDay
             try
             {
                 $Parameters = @{ ReportedStartTime = $Day; ReportedEndTime = $Day.AddDays(1); AggregationGranularity = 'Daily'; ShowDetails = $true; ContinuationToken = $Marker }
-                $Data = Read-ConsumptionUsagePage -Subscription $Subscription -Parameters $Parameters -UsageTakesProfile $UsageTakesProfile -Activity ('the usage of {0} reported on {1}' -f $Subscription.Name, $DayText) -Once:$Once
+                $Data = Read-ConsumptionUsagePage -Subscription $Subscription -Parameters $Parameters -UsageTakesProfile $UsageTakesProfile -Activity ('consumption page {0} of {1}, reported on {2}' -f $Pages, $Subscription.Name, $DayText) -RetryOnce:$RetryOnce -Failed $Failed
+                if ($null -ne $Failed['Error'])
+                {
+                    $Status = Get-ConsumptionErrorStatusCode -Exception $Failed['Error'].Exception
+                    $Read.Reason = 'no answer for {0}{1}' -f $DayText, $(if (-not $RetryOnce) { ' ({0})' -f $Failed['Error'].Exception.Message } elseif ($null -ne $Status) { ' (HTTP {0})' -f $Status })
+                    return $Read
+                }
+                if ($null -eq $Data) { throw 'Azure gave back nothing' }
                 $Rows = @($Data.UsageAggregations.Properties | Where-Object { $null -ne $_ })
                 Add-ConsumptionRowSum -RowSum $Read.RowSum -Rows $Rows
                 if ($Read.RowSum.Full) { $Read.Reason = 'more than {0:N0} usage rows by {1}' -f $Read.RowSum.Most, $DayText; return $Read }

@@ -93,7 +93,8 @@ Describe 'The consumption phase of a direct run over every subscription after ne
         GetResorceConsumption
         $Global:RdaNetworkDown | Should -BeTrue
         Should -Invoke Set-AzContext -Times 1 -Exactly
-        Should -Invoke Get-UsageAggregates -Times 1 -Exactly
+        # The last reported day on its own, then the first usage page.
+        Should -Invoke Get-UsageAggregates -Times 2 -Exactly
         $Gaps = @($Global:ConsumptionFailedSubs | Where-Object { $null -ne $_ })
         @($Gaps | ForEach-Object { $_.Id }) | Should -Be @('sub-a', 'sub-b', 'sub-c')
         @($Gaps | Where-Object { $_.Complete -ne $false }).Count | Should -Be 0
@@ -122,16 +123,19 @@ Describe 'The consumption phase of a direct run over every subscription after ne
         $Gaps[0].Message | Should -MatchExactly 'the\ Azure\ context\ is\ on\ subscription\ sub\-a,\ not\ this\ one'
     }
 
-    It 'waits at most 5 times for one usage page while each wait ends well, then ends on its retries (9 requests)' {
+    It 'waits at most 5 times for one usage page while each wait ends well, then ends on its retries (9 requests of that page)' {
         $Global:Subscriptions = @([pscustomobject]@{ Id = 'sub-a'; Name = 'Alpha' })
         # Past 20 waits the wait gives up, so a page with no cap still ends here.
         $Global:RdaTestWaits = 0
         Mock Wait-RdaNetworkRecovery { $Global:RdaTestWaits++; $Global:RdaTestWaits -le 20 }
         Mock Set-AzContext { $script:LastContext = $Subscription; [pscustomobject]@{ Subscription = [pscustomobject]@{ Id = $Subscription } } }
         GetResorceConsumption
-        Should -Invoke Wait-RdaNetworkRecovery -Times 5 -Exactly
+        Should -Invoke Wait-RdaNetworkRecovery -Times 5 -Exactly -ParameterFilter { $Activity -ceq 'consumption page 1 of Alpha' }
         # 5 asked again after a wait, then 1 + 3 retries.
-        Should -Invoke Get-UsageAggregates -Times 9 -Exactly
+        Should -Invoke Get-UsageAggregates -Times 9 -Exactly -ParameterFilter { $ReportedStartTime -eq $script:ConsumptionWindow.Start }
+        # The last reported day, asked for on its own before that page: one wait, and asked for again once.
+        Should -Invoke Wait-RdaNetworkRecovery -Times 6 -Exactly
+        Should -Invoke Get-UsageAggregates -Times 11 -Exactly
         $Global:RdaNetworkDown | Should -BeFalse
         @($Global:ConsumptionFailedSubs | Where-Object { $null -ne $_ -and $_.Id -eq 'sub-a' -and $_.Complete -eq $false }).Count | Should -Be 1
     }
@@ -309,7 +313,8 @@ Describe 'A -RunAllSubs run whose subscription list does not hold its subscripti
         $script:SubscriptionID = 'sub-x'
         LoginSession
         GetResorceConsumption
-        Should -Invoke Get-UsageAggregates -Times 1 -Exactly
+        # The last reported day on its own, then the window.
+        Should -Invoke Get-UsageAggregates -Times 2 -Exactly
         @($Global:ConsumptionFailedSubs | Where-Object { $null -ne $_ }) | Should -HaveCount 0
         $Global:RdaTenantSubscriptionCache.Tenant | Should -Be 'tenant-a'
     }

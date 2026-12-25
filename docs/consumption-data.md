@@ -266,9 +266,29 @@ row count and that of the check are then both exact multiples of 1,000) and the 
 days do not settle it. A run
 that continues the unfinished run reads the same window again, so it can flag
 the subscription again, up to the retry limit. A new run on a later day reads
-another window, with other counts. A pull whose last page is part-full asks for
-nothing more. The page size of 1,000 rows is what the usage API sends;
+another window, with other counts.
+The page size of 1,000 rows is what the usage API sends;
 Microsoft's documentation does not give it.
+
+Azure can also end the pages early on a page that is not full. So before each pull the phase
+reads the last reported day of the window on its own (one request on most subscriptions,
+about 1 second), and the pull must bring every row of it: a row of the same resource, meter
+and usage day, as the rest of the text of a row, such as a tag, can change in a day. A row whose
+usage adds up to zero doesn't count. When a row is missing, that day is read
+again, with the same retries as a usage page. The subscription's consumption is INCOMPLETE
+when a row is in both reads and not in the pull: `Azure ended the usage pages early: the
+newest usage is missing, …`. It is INCOMPLETE too when the second read gets no answer, only
+a part of the day, no usage at all, or not every row of the first read that the pull has: a
+row the first read brought and the pull lacks then counts as missing, and the line adds that
+Azure did not confirm it. The first read of the day is asked for again once, by the
+rule for a usage page: after a wait of 2 seconds, or once Azure answers again after a lost
+network. When it still gets no answer, one line in the log says that the newest usage was not
+checked, the debug log has the day and the HTTP status, and the pull runs as always.
+Azure sends the rows mostly in order of
+usage day, and the rows of the last reported day stand near the end but not always last. So
+this read can't see usage missing from the middle of a pull, or a pull that lacks only the
+few rows after those of the last reported day, or only one of two rows of the same resource,
+meter and usage day.
 
 ## The columns
 

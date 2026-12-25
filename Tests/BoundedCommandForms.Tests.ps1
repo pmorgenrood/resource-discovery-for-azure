@@ -368,6 +368,38 @@ Describe 'Invoke-RdaBoundedCommand: a cmdlet that fails, in each form of the cal
         $Again.Out | Should -Be @('one', 'two')
     }
 
+    # PowerShell writes each error that leaves a function into a running transcript, caught or not.
+    It 'hands the error over with -Failed, and throws nothing: <Name>' -ForEach @(
+        @{ Name = 'a cmdlet that throws'; Command = 'Get-RdaTestProbe'; P = @{ Mode = 'Terminate' }; Text = 'stand-in: ThrowTerminatingError'; Lines = $true }
+        @{ Name = 'a cmdlet that writes an error, as the Az cmdlets do'; Command = 'Get-RdaTestProbe'; P = @{ Mode = 'WriteError' }; Text = 'stand-in: non-terminating error'; Lines = $true }
+        @{ Name = 'a function that throws'; Command = 'Get-RdaTestFn'; P = @{ Mode = 'Throw' }; Text = 'stand-in: function throw'; Lines = $false }
+    ) {
+        $Call = @{ CommandName = $Command; Parameters = $P; TimeoutSeconds = 20 }
+        $Log = @(foreach ($Handed in $true, $false)
+            {
+                $Transcript = Join-Path $TestDrive ('transcript-{0}.txt' -f [guid]::NewGuid().ToString('N'))
+                $null = Start-Transcript -LiteralPath $Transcript -UseMinimalHeader
+                try
+                {
+                    if ($Handed) { $Failed = @{}; $Out = Invoke-RdaBoundedCommand @Call -Failed $Failed }
+                    else { try { $null = Invoke-RdaBoundedCommand @Call } catch { $Thrown = $_ } }
+                }
+                finally { $null = Stop-Transcript }
+                [System.IO.File]::ReadAllText($Transcript)
+            })
+        $Out | Should -BeNullOrEmpty
+        $Failed['Error'] | Should -BeOfType ([System.Management.Automation.ErrorRecord])
+        $Failed['Error'].Exception.Message | Should -BeExactly $Text
+        $Failed['Error'].Exception.GetType() | Should -Be $Thrown.Exception.GetType()
+        $Failed['Error'].FullyQualifiedErrorId | Should -BeExactly $Thrown.FullyQualifiedErrorId
+        # The function's own throw is in the transcript in both forms.
+        if ($Lines) { $Log[0] | Should -Not -Match 'TerminatingError' }
+        $Log[1] | Should -Match 'TerminatingError'
+        $Failed = @{}
+        Invoke-RdaBoundedCommand -CommandName 'Get-RdaTestProbe' -Parameters @{ Mode = 'Two' } -TimeoutSeconds 20 -Failed $Failed | Should -Be @('one', 'two')
+        $Failed.Count | Should -Be 0
+    }
+
     It 'keeps the error record of a terminating error: type, category, target and details' -ForEach @(@{ Form = 'none' }, @{ Form = 'W' }, @{ Form = 'E' }, @{ Form = 'WE' }) {
         $Failed = Invoke-RdaTestCall -P @{ Mode = 'Terminate' } -Form $Form
         $Failed.Thrown.Exception.GetType().Name | Should -Be 'ProbeException'
@@ -743,6 +775,19 @@ Describe 'Invoke-RdaBoundedCommand: what a call leaves in the runspace of the po
 }
 
 Describe 'Invoke-RdaBoundedCommand: a call given up at its limit' {
+    It 'hands the time limit over with -Failed: it throws nothing and leaves no error line in a running transcript' {
+        $Failed = @{}
+        $Transcript = Join-Path $TestDrive ('transcript-{0}.txt' -f [guid]::NewGuid().ToString('N'))
+        $script:Gate.Reset()
+        $null = Start-Transcript -LiteralPath $Transcript -UseMinimalHeader
+        try { $Out = Invoke-RdaBoundedCommand -CommandName 'Get-RdaTestProbe' -Parameters @{ Mode = 'Block' } -TimeoutSeconds 0.5 -Failed $Failed }
+        finally { $null = Stop-Transcript; $script:Gate.Set() }
+        $Out | Should -BeNullOrEmpty
+        $Failed['Error'].Exception.Message | Should -BeExactly 'Get-RdaTestProbe did not answer within 0.5 s'
+        Test-RdaBoundedTimeout -Exception $Failed['Error'].Exception | Should -BeTrue
+        [System.IO.File]::ReadAllText($Transcript) | Should -Not -Match 'TerminatingError'
+    }
+
 
     It 'is told to stop: a cmdlet that reacts to the request (Start-Sleep) ends at once, not when its sleep is over' {
         $Queue = Get-RdaAbandonedCallQueue -Kind Runspace

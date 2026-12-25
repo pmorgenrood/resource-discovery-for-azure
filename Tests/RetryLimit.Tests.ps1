@@ -60,7 +60,7 @@ if (@($Global:RdaRlIncompleteIds) -contains $SubscriptionID)
 }
 if (@($Global:RdaRlConsumptionFailIds) -contains $SubscriptionID)
 {
-    $Global:ConsumptionFailedSubs = @(@($Global:ConsumptionFailedSubs | Where-Object { $null -ne $_ }) + [pscustomobject]@{ Name = $SubscriptionID; Id = $SubscriptionID; Message = "stand-in: access denied (stopped at consumption page 1, after 0 record(s); this subscription's consumption is INCOMPLETE)"; Complete = $false; PageAtFailure = 1; RecordsCollected = 0 })
+    $Global:ConsumptionFailedSubs = @(@($Global:ConsumptionFailedSubs | Where-Object { $null -ne $_ }) + [pscustomobject]@{ Name = $SubscriptionID; Id = $SubscriptionID; Message = $(if ($Global:RdaRlConsumptionMessage) { $Global:RdaRlConsumptionMessage } else { "stand-in: access denied (stopped at consumption page 1, after 0 record(s); this subscription's consumption is INCOMPLETE)" }); Complete = $false; PageAtFailure = 1; RecordsCollected = 0 })
 }
 $Root = $Global:RdaRlRoot
 $Stamp = (Get-Date -Format 'yyyyMMddHHmmssfff') + $SubscriptionID
@@ -324,6 +324,7 @@ Export-ModuleMember -Function Get-AzMetric
         $Global:RdaRlFailIds = @()
         $Global:RdaRlIncompleteIds = @()
         $Global:RdaRlConsumptionFailIds = @()
+        $Global:RdaRlConsumptionMessage = ''
         $Global:RdaRlNoZipIds = @()
         $Global:RdaRlMetricsIds = @()
         $Global:RdaRlDisks = @('disk-1')
@@ -347,7 +348,7 @@ AfterAll {
     if ($null -ne $script:OriginalModulePath) { $env:PSModulePath = $script:OriginalModulePath }
     $env:RDA_RL_METRICS_THROTTLE = ''
     $env:RDA_RL_METRICS_NOTFOUND = ''
-    Remove-Variable -Name RdaRlRoot, RdaRlFailIds, RdaRlIncompleteIds, RdaRlConsumptionFailIds, RdaRlNoZipIds, RdaRlHome, RdaRlCalls, RdaRlAlsoVisible, RdaRlListWarnings, RdaRlListErrors, RdaRlUnreadableIds, RdaRlAllowPartialAccess, RdaRlMetricsIds, RdaRlDisks, DefaultPath -Scope Global -ErrorAction SilentlyContinue
+    Remove-Variable -Name RdaRlRoot, RdaRlFailIds, RdaRlIncompleteIds, RdaRlConsumptionFailIds, RdaRlConsumptionMessage, RdaRlNoZipIds, RdaRlHome, RdaRlCalls, RdaRlAlsoVisible, RdaRlListWarnings, RdaRlListErrors, RdaRlUnreadableIds, RdaRlAllowPartialAccess, RdaRlMetricsIds, RdaRlDisks, DefaultPath -Scope Global -ErrorAction SilentlyContinue
     if ($script:TestBase -and (Test-Path $script:TestBase)) { Remove-Item -Path $script:TestBase -Recurse -Force }
 }
 
@@ -871,6 +872,19 @@ Describe 'Retry limit for a subscription whose billing download fails on every r
         @(script:Get-Lines -Run $Run4 -Like '*FAILED (consumption)*').Count | Should -Be 0
         @(script:Get-Lines -Run $Run4 -Like 'Not retried: Sub X (sub-x) failed 3 runs in a row; last reason: Consumption incomplete*').Count | Should -Be 1
         $Run4.Result.WrapperExitCode | Should -Be 2 -Because 'the retry-limit rule decides that run, and it is not exited 3 for a subscription it did not collect'
+    }
+
+    It 'ends after three runs a subscription whose newest usage is missing in each run, and keeps its reports (<Streams> stream(s))' -ForEach @(@{ Streams = 1 }, @{ Streams = 2 }) {
+        $Global:RdaRlConsumptionFailIds = @('sub-x')
+        $Global:RdaRlConsumptionMessage = 'Azure ended the usage pages early: the newest usage is missing, 2 usage row(s) for 2 resource and meter pair(s), reported on 2026-10-25, the last day of the window; Azure did not confirm it, as it gave no clear answer when asked for that day again (stopped at consumption page 1, after 10 record(s); this subscription''s consumption is INCOMPLETE)'
+        $Subs = @($script:A, $script:B, $script:X)
+        $Runs = foreach ($n in 1..4) { script:Invoke-Run -Subs $Subs -Streams $Streams -Resume:($n -gt 1) }
+        @($Runs.Result.WrapperExitCode) | Should -Be @(3, 3, 3, 2)
+        @($Runs | ForEach-Object { @($_.Calls) -contains 'sub-x' }) | Should -Be @($true, $true, $true, $false)
+        @(script:Get-Lines -Run $Runs[3] -Like 'Not retried: Sub X (sub-x) failed 3 runs in a row; last reason: Consumption incomplete: Azure ended the usage pages early: the newest usage is missing*').Count | Should -Be 1
+        $Zips = @(Get-ChildItem -LiteralPath $script:Root -Recurse -File -Filter 'ResourcesReport_*sub-x.zip')
+        $Zips.Count | Should -Be 3 -Because 'each run that collected it wrote a report, and no later run removes one'
+        @($Zips | Where-Object { $_.Length -eq 0 }).Count | Should -Be 0
     }
 
     It 'a run whose billing downloads all succeed exits 0' {

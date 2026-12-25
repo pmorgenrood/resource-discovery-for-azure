@@ -456,6 +456,8 @@ Describe 'Marketplace usage read: consumption complete or not' {
         Mock Start-Sleep { }
         Mock Wait-RdaNetworkRecovery { $false }
         Mock Get-UsageAggregates { [pscustomobject]@{ UsageAggregations = @(); ContinuationToken = $null } }
+        # No usage in the last reported day read on its own (ConsumptionDataCheck.Tests.ps1 covers it).
+        Mock Read-ConsumptionDay { [pscustomobject]@{ Settled = $true; Reason = ''; RowSum = New-ConsumptionRowSum; Days = 1 } } -ParameterFilter { $RetryOnce }
     }
 
     AfterEach {
@@ -732,6 +734,8 @@ Describe 'Marketplace usage read: records without a meter id' {
         Mock Start-Sleep { }
         Mock Wait-RdaNetworkRecovery { $false }
         Mock Invoke-AzRestMethod { Get-StandInAnswer -Path $Path -Records $script:Records }
+        # No usage in the last reported day read on its own (ConsumptionDataCheck.Tests.ps1 covers it).
+        Mock Read-ConsumptionDay { [pscustomobject]@{ Settled = $true; Reason = ''; RowSum = New-ConsumptionRowSum; Days = 1 } } -ParameterFilter { $RetryOnce }
         Mock Get-UsageAggregates {
             $Page = $script:Pages[$script:PageAt]
             $script:PageAt++

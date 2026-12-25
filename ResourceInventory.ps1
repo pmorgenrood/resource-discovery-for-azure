@@ -3075,6 +3075,15 @@ function ExecuteInventoryProcessing()
             $MoreUsageFound = $false
             $CheckDone = $false
             $UsageRowSum = New-ConsumptionRowSum
+            # The rows of the last reported day, read on its own before the pull, that the pull
+            # has not brought. A pull that Azure ends early on a page that is not full lacks
+            # them, but for a cut in the few rows that can stand after them. Read before the
+            # pull: usage that Azure adds late is then in the pull too. A row counts as read
+            # when the pull has a row of its resource, meter and usage time.
+            $LastDayAwaited = $null
+            $LastDayCut = $false
+            $LastReportedDay = $ReportedEndTime.AddDays(-1)
+            $LastDayNote = 'Consumption for {0}: the last reported day was not read whole for its check: {1}.'
             $DayRead = @{ Subscription = $sub; Start = $ReportedStartTime; End = $ReportedEndTime; UsageTakesProfile = $UsageTakesProfile; MaxPages = $MaxPages; FullPageRows = $FullPageRows }
 
             # How the Marketplace read ended (Get-MarketplaceConsumptionRows): a failed
@@ -3094,6 +3103,17 @@ function ExecuteInventoryProcessing()
 
             try
             {
+                if ($LastReportedDay -ge $ReportedStartTime)
+                {
+                    $LastDay = Read-ConsumptionDay -Subscription $sub -Start $LastReportedDay -End $ReportedEndTime -UsageTakesProfile $UsageTakesProfile -MaxPages $MaxPages -FullPageRows $FullPageRows -CountRows -RetryOnce
+                    $LastDayAwaited = New-ConsumptionAwaitedRow -RowSum $LastDay.RowSum
+                    if (-not $LastDay.Settled)
+                    {
+                        Write-Log -Message ('Consumption for {0}: the newest usage was not checked: Azure gave no whole answer when asked for {1}, the last day of the window, alone. The usage pages are read as always.' -f $sub.Name, $LastReportedDay.ToString('yyyy-MM-dd', $InvariantCulture)) -Severity 'Info'
+                        Write-Log -Message ($LastDayNote -f $sub.Name, $LastDay.Reason) -Severity 'Info' -NoConsole -ToDebugLog
+                    }
+                }
+
                 $MarketplaceRows = Get-MarketplaceConsumptionRows -SubscriptionId $sub.Id -SubscriptionName $sub.Name -Start $ReportedStartTime -End $ReportedEndTime -Outcome $MarketplaceRead
                 $MarketplaceMatcher = New-MarketplaceMatcher -Rows $MarketplaceRows -Waiting $MarketplaceRead['Waiting']
 
@@ -3164,7 +3184,7 @@ function ExecuteInventoryProcessing()
                     }
 
                     # Every row Azure sent, before the -ResourceGroup filter below.
-                    Add-ConsumptionRowSum -RowSum $UsageRowSum -Rows $UsageData.UsageAggregations.Properties
+                    Add-ConsumptionRowSum -RowSum $UsageRowSum -Rows $UsageData.UsageAggregations.Properties -Awaited $LastDayAwaited
 
                     # An array even for one row, since each row is replaced in place below.
                     $UsageDataExport = @($UsageData.UsageAggregations.Properties | Select-Object InstanceData, MeterCategory, MeterId, MeterName, MeterRegion, MeterSubCategory, Quantity, Unit, UsageStartTime, UsageEndTime)
@@ -3373,6 +3393,33 @@ function ExecuteInventoryProcessing()
                     Write-Log -Message ("Consumption for {0}: the last usage page was full and had no next-page marker; the check of the days from {1} to {2} ({3} page(s)) found no usage after {4}, the last usage day read, so the pull is complete." -f $sub.Name, $CheckFrom.ToString('yyyy-MM-dd', $InvariantCulture), $ReportedEndTime.ToString('yyyy-MM-dd', $InvariantCulture), $CheckPages, $LastDayText) -Severity 'Info' -NoConsole -ToDebugLog
                 }
 
+                $LastDayMissing = @(if ($null -ne $LastDayAwaited) { $LastDayAwaited.Wanted | Where-Object { -not $LastDayAwaited.Seen.Contains($LastDay.RowSum.Plain[$_]) } })
+                if ($LastDayMissing.Count -gt 0)
+                {
+                    # Rows are missing already, so the day is asked for as often as a usage page.
+                    # Only a whole answer with usage clears a row that it does not bring: a refusal,
+                    # a part of the day or a day that is empty all at once says nothing on it, and
+                    # neither does one that lacks usage of the first read that the pull has.
+                    $DayAgain = Read-ConsumptionDay -Subscription $sub -Start $LastReportedDay -End $ReportedEndTime -UsageTakesProfile $UsageTakesProfile -MaxPages $MaxPages -FullPageRows $FullPageRows -CountRows
+                    $NotWhole = if (-not $DayAgain.Settled) { $DayAgain.Reason } elseif ($DayAgain.RowSum.Broken) { 'a usage row has no quantity or no usage time' } elseif ($DayAgain.RowSum.Sums.Count -eq 0) { 'it had usage before the pull and has none after it' } else { '' }
+                    if (-not $NotWhole)
+                    {
+                        $UsageAgain = Get-ConsumptionUsagePlainKey -RowSum $DayAgain.RowSum
+                        $UsageFound = Get-ConsumptionUsagePlainKey -RowSum $LastDay.RowSum
+                        foreach ($Key in $LastDayMissing) { $null = $UsageFound.Remove($LastDay.RowSum.Plain[$Key]) }
+                        if (-not $UsageFound.IsSubsetOf($UsageAgain)) { $NotWhole = 'it lacks usage that the pull has' }
+                        else { $LastDayMissing = @($LastDayMissing | Where-Object { $UsageAgain.Contains($LastDay.RowSum.Plain[$_]) }) }
+                    }
+                    if ($NotWhole) { Write-Log -Message ($LastDayNote -f $sub.Name, $NotWhole) -Severity 'Info' -NoConsole -ToDebugLog }
+                    if ($LastDayMissing.Count -gt 0)
+                    {
+                        $LastDayCut = $true
+                        $RowsShort = 0
+                        foreach ($Key in $LastDayMissing) { $RowsShort += $LastDay.RowSum.Rows[$Key] }
+                        throw ('Azure ended the usage pages early: the newest usage is missing, {0} usage row(s) for {1} resource and meter pair(s), reported on {2}, the last day of the window{3}' -f $RowsShort, $LastDayMissing.Count, $LastReportedDay.ToString('yyyy-MM-dd', $InvariantCulture), $(if ($NotWhole) { '; Azure did not confirm it, as it gave no clear answer when asked for that day again' }))
+                    }
+                }
+
                 $HeldResult = Resolve-MarketplaceHeldRow -Matcher $MarketplaceMatcher -Held $MarketplaceHeld
                 $MarketplaceLastRows = @(Get-MarketplaceRowsToWrite -Matcher $MarketplaceMatcher -Rows $MarketplaceRows)
                 $RowsAfterPages = @($HeldResult.Rows) + $MarketplaceLastRows
@@ -3411,14 +3458,15 @@ function ExecuteInventoryProcessing()
                     }
                 }
                 # The check and $CutAdvice are named only when the check failed or found a
-                # cut; a failure after a check that found the pull complete is named as it is.
+                # cut, $CutAdvice also when rows of the last reported day are missing. A failure
+                # after a check that found the pull complete is named as it is.
                 $CheckFailed = $null -ne $CheckFrom -and -not $CheckDone
                 if ($CheckFailed -and -not $MoreUsageFound)
                 {
                     $StopReason = ("The usage pages may have ended early: a full page of {0} rows came with no next-page marker, and the check for usage from {1}, the last usage day read, failed: {2}" -f $FullPageRows, $LastDayText, $StopReason)
                 }
                 $ConsumptionFailureMessage = ("{0} (stopped at consumption page {1}, after {2} record(s); this subscription's consumption is INCOMPLETE)" -f $StopReason, $ConsumptionPageIndex, $ConsumptionRecordsThisSub)
-                if ($CheckFailed) { $ConsumptionFailureMessage += ' ' + $CutAdvice }
+                if ($CheckFailed -or $LastDayCut) { $ConsumptionFailureMessage += ' ' + $CutAdvice }
                 $ConsumptionFailureFacts = (Get-RdaErrorFacts $StopError)
                 Write-Log -Message ("Consumption query failed for {0}: {1}" -f $sub.Name, $ConsumptionFailureMessage) -Severity 'Warning'
                 if ($MarketplaceRead['RecordsRead'] -gt 0)

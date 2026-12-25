@@ -25,6 +25,8 @@
 # With -RefuseMarketplaceIds the billing calls work and Azure refuses the
 # Marketplace usage of those subscriptions (HTTP 403): the run warns at its
 # start, goes on, and ends the same way.
+# With -CutIds the pull of those subscriptions lacks a row that Azure has of the
+# last reported day, and Azure refuses that day when it is asked for again.
 # Placeholder ids only; no live Azure.
 #
 # Not run on Windows, as the other child-process harnesses.
@@ -46,7 +48,7 @@ BeforeAll {
 
     $script:Harness = Join-Path $script:WorkDir 'run.ps1'
     @'
-param([string]$Tree, [string]$StandIns, [string]$Out, [string]$FailIds = '', [switch]$SignInLapse, [string]$RefuseMarketplaceIds = '', [string]$NotOfferedIds = '', [switch]$SkipConsumption, [string]$ResourceGroup = '', [switch]$RunAllSubs)
+param([string]$Tree, [string]$StandIns, [string]$Out, [string]$FailIds = '', [switch]$SignInLapse, [string]$RefuseMarketplaceIds = '', [string]$NotOfferedIds = '', [string]$CutIds = '', [switch]$SkipConsumption, [string]$ResourceGroup = '', [switch]$RunAllSubs)
 $PSStyle.OutputRendering = 'PlainText'
 $Global:RdaSessionInitialized = $true
 $Global:AzPowerShellLoaded = $true
@@ -56,6 +58,8 @@ $Global:StandInSubs = @(
     [pscustomobject]@{ Id = '12345678-1234-1234-1234-123456789012'; Name = 'Sub A' },
     [pscustomobject]@{ Id = 'placeholder-subscription-b'; Name = 'Sub B' })
 $Global:StandInFailIds = @($FailIds -split ',' | Where-Object { $_ })
+$Global:StandInCutIds = @($CutIds -split ',' | Where-Object { $_ })
+$Global:StandInDayAsked = @()
 # -SignInLapse: the token cannot be refreshed when the consumption phase checks
 # the sign-in (Test-DataPlaneAuthReady), so the phase is skipped for the sign-in.
 $Global:StandInSignInLapse = $SignInLapse.IsPresent
@@ -137,6 +141,14 @@ function global:Get-AzUsageAggregate
 {
     [CmdletBinding()] param($ReportedStartTime, $ReportedEndTime, $AggregationGranularity, $ShowDetails, $ContinuationToken)
     if ($Global:StandInFailIds -contains $Global:StandInContextSub) { throw 'stand-in: the usage service returned an error for this page' }
+    if (($ReportedEndTime - $ReportedStartTime).Days -eq 1 -and $Global:StandInCutIds -contains $Global:StandInContextSub)
+    {
+        if ($Global:StandInDayAsked -contains $Global:StandInContextSub) { throw 'stand-in: not now (429 Too Many Requests)' }
+        $Global:StandInDayAsked += $Global:StandInContextSub
+        $Row = New-StandInUsageRow -Sub $Global:StandInContextSub
+        $Row.MeterId = 'meter-2'
+        return [pscustomobject]@{ UsageAggregations = @([pscustomobject]@{ Properties = $Row }); ContinuationToken = $null }
+    }
     [pscustomobject]@{ UsageAggregations = @([pscustomobject]@{ Properties = (New-StandInUsageRow -Sub $Global:StandInContextSub) }); ContinuationToken = $null }
 }
 function global:Get-UsageAggregates { Get-AzUsageAggregate @args }
@@ -156,7 +168,7 @@ exit $LASTEXITCODE
 
     function Invoke-DirectRun
     {
-        param([string]$FailIds = '', [switch]$SignInLapse, [string]$RefuseMarketplaceIds = '', [string]$NotOfferedIds = '', [switch]$SkipConsumption, [string]$ResourceGroup = '', [switch]$RunAllSubs)
+        param([string]$FailIds = '', [switch]$SignInLapse, [string]$RefuseMarketplaceIds = '', [string]$NotOfferedIds = '', [string]$CutIds = '', [switch]$SkipConsumption, [string]$ResourceGroup = '', [switch]$RunAllSubs)
         $CaseHome = Join-Path $script:WorkDir ('home_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
         $Out = Join-Path $CaseHome 'out'
         New-Item -ItemType Directory -Path $Out -Force | Out-Null
@@ -164,7 +176,7 @@ exit $LASTEXITCODE
         try
         {
             $env:HOME = $CaseHome
-            $Console = @(& pwsh -NoProfile -NonInteractive -File $script:Harness -Tree $script:Tree -StandIns $script:StandIns -Out $Out -FailIds $FailIds -SignInLapse:$SignInLapse -RefuseMarketplaceIds $RefuseMarketplaceIds -NotOfferedIds $NotOfferedIds -SkipConsumption:$SkipConsumption -ResourceGroup $ResourceGroup -RunAllSubs:$RunAllSubs 2>&1 | ForEach-Object { [string]$_ })
+            $Console = @(& pwsh -NoProfile -NonInteractive -File $script:Harness -Tree $script:Tree -StandIns $script:StandIns -Out $Out -FailIds $FailIds -SignInLapse:$SignInLapse -RefuseMarketplaceIds $RefuseMarketplaceIds -NotOfferedIds $NotOfferedIds -CutIds $CutIds -SkipConsumption:$SkipConsumption -ResourceGroup $ResourceGroup -RunAllSubs:$RunAllSubs 2>&1 | ForEach-Object { [string]$_ })
             $ExitCode = $LASTEXITCODE
         }
         finally
@@ -304,6 +316,17 @@ Describe 'Direct run whose Marketplace usage Azure refuses' -Skip:$script:SkipRe
         $Run.Asked | Should -BeNullOrEmpty
         $Run.Console | Should -Not -Match 'Marketplace'
         $Run.Exit | Should -Be 0 -Because $Run.Console
+    }
+}
+
+Describe 'Direct run whose usage pull lacks a row of the last reported day' -Skip:$script:SkipReason {
+    It 'writes the report, says what is missing and that Azure did not confirm it, and exits 3' {
+        $Run = Invoke-DirectRun -CutIds '12345678-1234-1234-1234-123456789012'
+        $Run.Zip.Count | Should -Be 1 -Because $Run.Console
+        $Run.End | Should -Match 'Consumption Failures:\s+1 subscription\(s\)'
+        $Run.End | Should -Match 'the newest usage is missing, 1 usage row\(s\) for 1 resource and meter pair\(s\), reported on \d{4}-\d\d-\d\d, the last day of the window; Azure did not confirm it, as it gave no clear answer when asked for that day again \('
+        $Run.End | Should -Not -Match 'Sub B \('
+        $Run.Exit | Should -Be 3 -Because $Run.Console
     }
 }
 
