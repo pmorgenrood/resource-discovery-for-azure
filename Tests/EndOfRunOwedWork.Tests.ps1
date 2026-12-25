@@ -56,11 +56,11 @@ BeforeAll {
         "& `$ClearStateDue")
 
     # The statements that work out $OnNoRetryList, in the wrapper's order, run with the lists they read.
-    $OffList = @($Ast.EndBlock.Statements | Where-Object { $_.Extent.Text -match '^\$(OnRetryListIds|FailedOffRetryList|NotReachedOffRetryList|SignInStopOffRetryList|OnNoRetryList) = ' })
+    $OffList = @($Ast.EndBlock.Statements | Where-Object { $_.Extent.Text -match '^\$(OnRetryListIds|FailedOffRetryList|NotReachedOffRetryList|SignInStopOffRetryList|NoOutcomeOffRetryList|OnNoRetryList) = ' })
     if (@($OffList | Where-Object { $_.Extent.Text.StartsWith('$OnNoRetryList = ') }).Count -ne 1) { throw 'Expected one $OnNoRetryList in the wrapper.' }
     $script:OnNoRetryListBlock = [scriptblock]::Create(
         "param([hashtable]`$Left)`n" +
-        "`$FailedAttempts = @(); `$FailedSubscriptionDetail = @(); `$NotAttemptedSubscriptions = @(); `$SignInStopSubscriptions = @(); `$NotCollected = @()`n" +
+        "`$FailedAttempts = @(); `$FailedSubscriptionDetail = @(); `$NotAttemptedSubscriptions = @(); `$SignInStopSubscriptions = @(); `$NoOutcome = @(); `$NotCollected = @()`n" +
         "foreach (`$Name in @(`$Left.Keys)) { Set-Variable -Name `$Name -Value `$Left[`$Name] }`n" +
         (@($OffList | ForEach-Object { $_.Extent.Text }) -join "`n") + "`n" +
         "`$OnNoRetryList")
@@ -117,6 +117,8 @@ Describe 'The clear of the resume state at the end of the run' {
         @{ Case = 'a subscription that failed'; Owed = @{ FailedSubscriptions = @('Sub A') } }
         @{ Case = 'a subscription the run did not reach because Azure could not be reached'; Owed = @{ NotAttemptedSubscriptions = @([pscustomobject]@{ Id = 'sub-a'; Name = 'Sub A' }) } }
         @{ Case = 'a subscription the run did not collect because the sign-in ran out'; Owed = @{ SignInStopSubscriptions = @([pscustomobject]@{ Id = 'sub-a'; Name = 'Sub A' }) } }
+        @{ Case = 'a subscription with no report and no record of why'; Owed = @{ NoOutcome = @([pscustomobject]@{ Id = 'sub-a'; Name = 'Sub A' }) } }
+        @{ Case = 'an exit code that comes from the records alone'; Owed = @{ ExitCodeFromRecords = $true } }
         @{ Case = 'a subscription whose report a network stop kept incomplete'; Owed = @{ NetworkStopKept = @([pscustomobject]@{ Id = 'sub-a'; Name = 'Sub A' }) } }
     ) {
         & $script:ClearDueBlock $Owed $script:State | Should -BeFalse
@@ -126,6 +128,11 @@ Describe 'The clear of the resume state at the end of the run' {
 Describe 'A subscription on no retry list at the end of the run' {
     It 'is one the lost sign-in left not started that the retry list does not hold' {
         & $script:OnNoRetryListBlock @{ SignInStopSubscriptions = $script:SignInStop } | Should -BeTrue
+    }
+
+    It 'is one with no report and no record of why that the retry list does not hold' {
+        & $script:OnNoRetryListBlock @{ NoOutcome = $script:SignInStop } | Should -BeTrue
+        & $script:OnNoRetryListBlock @{ NoOutcome = $script:SignInStop; FailedAttempts = @([pscustomobject]@{ Id = 'sub-c' }) } | Should -BeFalse
     }
 
     It 'is not one the lost sign-in left that the retry list holds' {

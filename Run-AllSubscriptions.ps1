@@ -1490,6 +1490,13 @@ else
     $Subscriptions = @($AllSubscriptions | Where-Object { $_.State -eq 'Enabled' })
     $Excluded = @($AllSubscriptions | Where-Object { $_.State -ne 'Enabled' })
 }
+# Every visible subscription is in one of the two lists. An error in the lines above leaves some in neither,
+# and the run would go on without them, or with none, so it stops before it writes a state or collects anything.
+if ($Subscriptions.Count + $Excluded.Count -ne $AllSubscriptions.Count)
+{
+    Write-Host ("ERROR: The list of subscriptions could not be sorted by state: {0} visible, {1} sorted. Look for an error above. Nothing was collected (exit 1)." -f $AllSubscriptions.Count, ($Subscriptions.Count + $Excluded.Count)) -ForegroundColor Red
+    Exit-Wrapper -Code 1
+}
 
 Write-Host ("Subscriptions visible: {0}" -f $AllSubscriptions.Count) -ForegroundColor Cyan
 if ($Excluded.Count -gt 0)
@@ -1987,6 +1994,10 @@ if ($GoneNotReadable.Count -gt 0)
     Save-CompletedSubscriptionIds -Path $ResumeStateFile -Tenant $ResumeScope -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports -NotReadable $NotReadableIds
     $DroppedGoneEntries = $true
 }
+
+# Every subscription this run answers for, before any is left out: at the end each must have an outcome (see
+# $NoOutcome). A name of its own: under pwsh -File the inner script replaces $Subscriptions.
+$ScopeSubscriptions = @($Subscriptions)
 
 if ($ResumeFailedOnly)
 {
@@ -2818,6 +2829,12 @@ if ($ParallelStreams -le 1)
         {
             $SubscriptionHandled = $true
             $SubThrew = $true
+            # Noted as failed first, so an error while the text below is made cannot lose
+            # it; taken back below when the network or the sign-in stopped it.
+            $FailedBefore = $FailedSubscriptions
+            $FailedDetailBefore = $FailedSubscriptionDetail
+            $FailedSubscriptions += $Sub.Name
+            $FailedSubscriptionDetail += [pscustomobject]@{ Name = $Sub.Name; Id = $Sub.Id }
             # Surface the full exception chain so failures (e.g. report/JSON write
             # errors, OOM in long CloudShell runs, file-handle leaks) are
             # diagnosable instead of being summarised to a single line. See #16.
@@ -2919,10 +2936,10 @@ if ($ParallelStreams -le 1)
             # The write-ahead step already took any earlier completion of this
             # sub out, so a later -Resume collects it again. Stopped by the
             # network: named as not collected below instead.
-            if (-not $Global:RdaNetworkDown -and $null -eq $Loss)
+            if ($Global:RdaNetworkDown -or $null -ne $Loss)
             {
-                $FailedSubscriptions += $Sub.Name
-                $FailedSubscriptionDetail += [pscustomobject]@{ Name = $Sub.Name; Id = $Sub.Id }
+                $FailedSubscriptions = $FailedBefore
+                $FailedSubscriptionDetail = $FailedDetailBefore
             }
             # Persist the failure to the resume-state file so a future run with
             # -ResumeFailedOnly can target it. Use the exception message as the
@@ -3148,6 +3165,12 @@ else
             {
                 $SubscriptionHandled = $true
                 $SubThrew = $true
+                # Noted as failed first, so an error while the text below is made cannot lose
+                # it; taken back below when the network or the sign-in stopped it.
+                $FailedBefore = $FailedSubscriptions
+                $FailedDetailBefore = $FailedSubscriptionDetail
+                $FailedSubscriptions += $Sub.Name
+                $FailedSubscriptionDetail += [pscustomobject]@{ Name = $Sub.Name; Id = $Sub.Id }
                 # Match the sequential branch's diagnostic detail so users do not
                 # get a degraded error report when -ParallelStreams collapses to a
                 # single subscription. Mirrors the catch handler around line 615.
@@ -3185,10 +3208,10 @@ else
                 }
                 # Same as the sequential branch: the write-ahead step already took
                 # any earlier completion out, and a network stop is named below.
-                if (-not $Global:RdaNetworkDown -and $null -eq $Loss)
+                if ($Global:RdaNetworkDown -or $null -ne $Loss)
                 {
-                    $FailedSubscriptions += $Sub.Name
-                    $FailedSubscriptionDetail += [pscustomobject]@{ Name = $Sub.Name; Id = $Sub.Id }
+                    $FailedSubscriptions = $FailedBefore
+                    $FailedSubscriptionDetail = $FailedDetailBefore
                 }
                 # Mirror the sequential branch: persist failure to the
                 # resume-state file so -ResumeFailedOnly works even for the
@@ -4664,6 +4687,14 @@ else
     if ($ExpectedZipCount -gt 0) { $MissingReportCount = $ExpectedZipCount; $InventoryFolderGone = $true }
 }
 
+# A run that has a report and no consolidated zip is not a success, also when none of the ends above said so.
+# A run that rightly has nothing to collect has no report, so it keeps its code.
+if ($null -eq $OuterZipFile -and $null -eq $BundleBuildError -and -not $InventoryFolderGone -and @(@($RunReports) + @($UnconfirmedStreamReports) + @($CarriedReports) | Where-Object { $null -ne $_ }).Count -gt 0)
+{
+    $BundleBuildError = 'This run has reports, but no consolidated zip was made of them (look for an error above).'
+    Write-Host ("ERROR: {0}" -f $BundleBuildError) -ForegroundColor Red
+}
+
 # Aggregate "main" HTML summary across all per-subscription reports from
 # THIS run. Built on EVERY run that produced a consolidated zip (it was
 # previously opt-in via -MainSummary; that switch is now implied and the
@@ -4804,6 +4835,13 @@ if ($ResumeFailedOnly)
     $MissingRunIds = @(@($MissingReports) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.Id })
     $ZipOwedIds = @(Get-ZipOwedSubscriptionIds -CompletedIds $CompletedIds -InZipIds @(@($SubResourceCounts) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.Id } | Where-Object { $MissingRunIds -notcontains $_ }))
 }
+# The subscriptions with no outcome: not completed, no report, not named as failed, incomplete, skipped, not
+# collected or past the retry limit. An error the run does not expect can leave one so. They are read from the
+# records of the subscriptions, not from the flags the exit code is made of, and start as all of them, so an
+# error here does not hide one. They are named under Not Collected, the state is kept and the code is 2.
+$NoOutcome = @($ScopeSubscriptions)
+$OutcomeIds = @(@($CompletedIds) + @(@($RunReports) + @($NoReportSubs) + @($UnconfirmedSubs) + @($FailedSubscriptionDetail) + @($NotAttemptedSubscriptions) + @($TimeLimitSubscriptions) + @($SignInStopSubscriptions) + @($RetryLimitedOwed) + @($NotCollected) + @(if ($null -ne $AccessDecision) { $AccessDecision.Inaccessible }) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.Id }))
+$NoOutcome = @(Get-NotCollectedSubscriptions -Eligible $ScopeSubscriptions -CompletedIds $OutcomeIds -NotReadableIds $NotReadableIds)
 # Whether a subscription is left that is on no retry list, so that only a run
 # that continues this one collects it: one this -ResumeFailedOnly run left out
 # ($NotCollected), one the network stop left uncollected that has no entry in
@@ -4811,7 +4849,8 @@ if ($ResumeFailedOnly)
 # entry, and in a -ResumeFailedOnly run each of them is an entry), one the
 # time limit left not started that has no entry either, one the
 # lost sign-in left not started that has no entry either (named under Sign-In
-# Ran Out), or one that failed in a stream that could not save it, so it
+# Ran Out), one with no outcome that has no entry either, or one that failed
+# in a stream that could not save it, so it
 # stands under Subscriptions Failed but is not on the list. While it holds,
 # the summary below does not name -ResumeFailedOnly as a way on.
 $OnRetryListIds = @($FailedAttempts | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.Id })
@@ -4819,13 +4858,15 @@ $FailedOffRetryList = @($FailedSubscriptionDetail | Where-Object { $null -ne $_ 
 $NotReachedOffRetryList = @($NotAttemptedSubscriptions | Where-Object { $null -ne $_ -and $OnRetryListIds -notcontains [string]$_.Id })
 $SignInStopOffRetryList = @($SignInStopSubscriptions | Where-Object { $null -ne $_ -and $OnRetryListIds -notcontains [string]$_.Id })
 $TimeLimitOffRetryList = @($TimeLimitSubscriptions | Where-Object { $null -ne $_ -and $OnRetryListIds -notcontains [string]$_.Id })
-$OnNoRetryList = $NotCollected.Count -gt 0 -or $NotReachedOffRetryList.Count -gt 0 -or $TimeLimitOffRetryList.Count -gt 0 -or $SignInStopOffRetryList.Count -gt 0 -or $FailedOffRetryList.Count -gt 0
+$NoOutcomeOffRetryList = @($NoOutcome | Where-Object { $null -ne $_ -and $OnRetryListIds -notcontains [string]$_.Id })
+$OnNoRetryList = $NotCollected.Count -gt 0 -or $NoOutcomeOffRetryList.Count -gt 0 -or $NotReachedOffRetryList.Count -gt 0 -or $TimeLimitOffRetryList.Count -gt 0 -or $SignInStopOffRetryList.Count -gt 0 -or $FailedOffRetryList.Count -gt 0
 # Whether the end of the run prints the command with -Resume for what stopped it
-# (the network, the lost sign-in, the time limit) or for the zip a
+# (the network, the lost sign-in, the time limit), for a subscription with no
+# outcome or for the zip a
 # -ResumeFailedOnly run owes. That command collects the retry list too and puts
 # every report into the one zip, so Pending Retries and Subscriptions Failed
 # then point to it and name no second one.
-$ResumeCommandBelow = $NetworkStopKept.Count -gt 0 -or $NotAttemptedSubscriptions.Count -gt 0 -or $TimeLimitSubscriptions.Count -gt 0 -or $SignInStopSubscriptions.Count -gt 0 -or $ZipOwedIds.Count -gt 0
+$ResumeCommandBelow = $NetworkStopKept.Count -gt 0 -or $NotAttemptedSubscriptions.Count -gt 0 -or $TimeLimitSubscriptions.Count -gt 0 -or $SignInStopSubscriptions.Count -gt 0 -or $NoOutcome.Count -gt 0 -or $ZipOwedIds.Count -gt 0
 # Every entry keeps the state, those past the limit included: clearing the
 # state would forget their count, so the next -Resume would collect them again
 # from the first attempt and the limit would never end the cycle. They leave
@@ -5237,6 +5278,22 @@ if ($TimeLimitSubscriptions.Count -gt 0)
         Write-Host ('  ' + (Get-WrapperRunCommand -TenantID $TenantID -Mode '-Resume' -Settings $RetryCommandSettings)) -ForegroundColor Yellow
     }
 }
+if ($NoOutcome.Count -gt 0)
+{
+    Write-Host ("Not Collected:           {0} ({1}) - this run has no report of them and no record of why (look for an error above)" -f $NoOutcome.Count, (@($NoOutcome | ForEach-Object { $_.Name }) -join ', ')) -ForegroundColor Red
+    if ($ContinueUnsafe)
+    {
+        Write-Host ("Start a new run to collect them ({0}):" -f (Get-FreshOnlyReason)) -ForegroundColor Yellow
+        Write-Host ('  ' + $FreshCommand) -ForegroundColor Yellow
+    }
+    else
+    {
+        Write-Host "Run this command to go on:" -ForegroundColor Yellow
+        # One that is past the retry limit is collected only with -RetryLimitReached.
+        if (@($NoOutcome | Where-Object { $RetryLimitedIds -contains [string]$_.Id }).Count -gt 0) { Write-Host ('  ' + (Get-RetryLimitReachedCommand -TenantID $TenantID -Settings $RetryCommandSettings)) -ForegroundColor Yellow }
+        else { Write-Host ('  ' + (Get-WrapperRunCommand -TenantID $TenantID -Mode '-Resume' -Settings $RetryCommandSettings)) -ForegroundColor Yellow }
+    }
+}
 # Sorted with en-US rules. In .NET globalization-invariant mode (some slim
 # containers) no culture can be made by name and such a sort throws; there the
 # host's own culture is the invariant one, so the sort is given no -Culture.
@@ -5330,7 +5387,7 @@ $SubscriptionsFailed = @($FailedSubscriptions | Where-Object { $null -ne $_ }).C
 # The other causes of 2 (a missing report, as for the verification gap).
 $ExitTwoReasons = @()
 # Whether this run clears the resume state when it ends (the test of the clear below).
-$ClearStateDue = { $FailedSubscriptions.Count -eq 0 -and $RetryOwedCount -eq 0 -and $NotCollected.Count -eq 0 -and $ZipOwedIds.Count -eq 0 -and $null -eq $BundleBuildError -and -not ($MissingReportCount -gt 0) -and $UnreadableStreamSummaries.Count -eq 0 -and $LeftStreamFiles.Count -eq 0 -and -not $RunEndUnreadable -and $NotAttemptedSubscriptions.Count -eq 0 -and $TimeLimitSubscriptions.Count -eq 0 -and $SignInStopSubscriptions.Count -eq 0 -and $NetworkStopKept.Count -eq 0 -and (Test-Path -LiteralPath $ResumeStateFile -PathType Leaf) }
+$ClearStateDue = { $FailedSubscriptions.Count -eq 0 -and $RetryOwedCount -eq 0 -and $NotCollected.Count -eq 0 -and $ZipOwedIds.Count -eq 0 -and $null -eq $BundleBuildError -and -not ($MissingReportCount -gt 0) -and $UnreadableStreamSummaries.Count -eq 0 -and $LeftStreamFiles.Count -eq 0 -and -not $RunEndUnreadable -and $NotAttemptedSubscriptions.Count -eq 0 -and $TimeLimitSubscriptions.Count -eq 0 -and $SignInStopSubscriptions.Count -eq 0 -and $NoOutcome.Count -eq 0 -and -not $ExitCodeFromRecords -and $NetworkStopKept.Count -eq 0 -and (Test-Path -LiteralPath $ResumeStateFile -PathType Leaf) }
 # Read here, before RunSummary.log goes into the zip: a save of the resume state that failed in this run, with no
 # later save that worked, gives 2, with or without a state file, so the log in the zip, the last lines and the
 # exit code agree. While the file is there and the run keeps it, the FAILED banner below says what to do. No
@@ -5361,6 +5418,7 @@ if ($MissingReportCount -gt 0) { $ExitTwoReasons += 'a report of this run is mis
 if ($NotAttemptedSubscriptions.Count -gt 0) { $ExitTwoReasons += 'a subscription was not collected because Azure could not be reached (see Not Collected)' }
 if ($TimeLimitSubscriptions.Count -gt 0) { $ExitTwoReasons += 'the time limit (-TimeLimitMinutes) was over before every subscription was collected (see Not Collected); the resume state is kept' }
 if ($SignInStopSubscriptions.Count -gt 0) { $ExitTwoReasons += 'a subscription was not collected because the sign-in to Azure ran out (see Sign-In Ran Out)' }
+if ($NoOutcome.Count -gt 0) { $ExitTwoReasons += 'a subscription has no report and no record of why (see Not Collected); the resume state is kept' }
 if ($ZipOwedIds.Count -gt 0) { $ExitTwoReasons += 'the reports of subscriptions completed earlier in the run are not in this -ResumeFailedOnly zip (see Not finished above)' }
 # A -ResumeFailedOnly run that retried its list and leaves a subscription not
 # collected (named under Not Collected above; the state is kept for it) is not
@@ -5383,6 +5441,27 @@ $MetricsIncompleteRun = @(Get-MetricsIncompleteEntries -Entries $Global:MetricsF
 # the cleared state count them, so such a run does not call itself clean.
 $NotReadableSkippedCount = @(if ($null -ne $AccessDecision) { @($AccessDecision.Inaccessible) | Where-Object { $null -ne $_ } }).Count
 $WrapperExitCode = Get-WrapperExitCode -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -SubscriptionsFailed ($SubscriptionsFailed -or $UnreadableStreamSummaries.Count -gt 0) -ReportsMissing ($ExitTwoReasons.Count -gt 0) -ConsumptionFailed $ConsumptionIncomplete -MetricsIncomplete $MetricsIncompleteRun -NetworkStopped ($NetworkStopKept.Count -gt 0) -StateFileNotMoved ($StreamStateNotMoved.Count -gt 0)
+# A flag above can be lost to an error the run does not expect, so the code is held against the records: with no
+# value it is 2, and 0 needs each subscription complete or not readable (1 and 3-5: complete, or with a report; so
+# too after a stream's state file that could not be read, which leaves none complete, whatever the run collected).
+# The reason goes into the lines below, so the text and the code say the same, and the state is kept.
+$ExitCodeFromRecords = $false
+if ($null -eq $WrapperExitCode)
+{
+    $ExitTwoReasons += 'the exit code of this run could not be worked out (look for an error above); the resume state is kept'
+    $WrapperExitCode = 2
+    $ExitCodeFromRecords = $true
+}
+if ($WrapperExitCode -ne 2)
+{
+    $SettledIds = @(@($CompletedIds) + @(if ($WrapperExitCode -ne 0 -or $RunEndUnreadable) { @($RunReports) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.Id } }) + @(if ($null -ne $AccessDecision) { @($AccessDecision.Inaccessible) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.Id } }))
+    if (@(Get-NotCollectedSubscriptions -Eligible $ScopeSubscriptions -CompletedIds $SettledIds -NotReadableIds $NotReadableIds).Count -gt 0)
+    {
+        $ExitTwoReasons += 'a subscription of this run is not complete (see the lines above); the resume state is kept'
+        $WrapperExitCode = 2
+        $ExitCodeFromRecords = $true
+    }
+}
 $ExitCodeLines = @(Get-WrapperExitCodeSummary -AuthSkipped $AuthSkipped -CollectorsFailed $CollectorsFailed -SubscriptionsFailed $SubscriptionsFailed -UnreadableStreams $UnreadableStreamSummaries -ReportMade ($null -ne $OuterZipFile -and (Test-Path -LiteralPath $OuterZipFile)) -OtherReasons $ExitTwoReasons -StateFileNotMoved ($StreamStateNotMoved.Count -gt 0) -ConsumptionFailed $ConsumptionIncomplete -MetricsIncomplete $MetricsIncompleteRun -MetricsEntries $Global:MetricsFailedSubs -NotReadableSkipped $NotReadableSkippedCount -NetworkStopped ($NetworkStopKept.Count -gt 0))
 
 # --- Fold run-level extras into the consolidated bundle --------------
@@ -5443,8 +5522,8 @@ if ($null -ne $OuterZipFile -and (Test-Path -LiteralPath $OuterZipFile))
             -Streams $ParallelStreams -StreamsSource $StreamsSrc `
             -Concurrency $ConcurrencyLimit -ConcurrencySource $ConcurrencySrc `
             -CommandSettings $LogCommandSettings `
-            -WorkLeft:(($FailedSubscriptions.Count -gt 0) -or ($NotAttemptedSubscriptions.Count -gt 0) -or ($TimeLimitSubscriptions.Count -gt 0) -or ($SignInStopSubscriptions.Count -gt 0) -or ($RetryOwedCount -gt 0) -or ($NotCollected.Count -gt 0) -or ($ZipOwedIds.Count -gt 0) -or ($MissingReportCount -gt 0)) `
-            -NotListedOnly:((@($RetryNotListed).Count -gt 0) -and (@($RetryNotListed).Count -eq $RetryOwedCount) -and ($FailedSubscriptions.Count -eq 0) -and ($NotAttemptedSubscriptions.Count -eq 0) -and ($TimeLimitSubscriptions.Count -eq 0) -and ($SignInStopSubscriptions.Count -eq 0) -and ($NotCollected.Count -eq 0) -and ($ZipOwedIds.Count -eq 0) -and ($MissingReportCount -eq 0)) `
+            -WorkLeft:(($FailedSubscriptions.Count -gt 0) -or ($NotAttemptedSubscriptions.Count -gt 0) -or ($TimeLimitSubscriptions.Count -gt 0) -or ($SignInStopSubscriptions.Count -gt 0) -or ($NoOutcome.Count -gt 0) -or ($RetryOwedCount -gt 0) -or ($NotCollected.Count -gt 0) -or ($ZipOwedIds.Count -gt 0) -or ($MissingReportCount -gt 0)) `
+            -NotListedOnly:((@($RetryNotListed).Count -gt 0) -and (@($RetryNotListed).Count -eq $RetryOwedCount) -and ($FailedSubscriptions.Count -eq 0) -and ($NotAttemptedSubscriptions.Count -eq 0) -and ($TimeLimitSubscriptions.Count -eq 0) -and ($SignInStopSubscriptions.Count -eq 0) -and ($NoOutcome.Count -eq 0) -and ($NotCollected.Count -eq 0) -and ($ZipOwedIds.Count -eq 0) -and ($MissingReportCount -eq 0)) `
             -ExitCodeLines $ExitCodeLines `
             -FreshOnly:$ContinueUnsafe `
             -Obfuscated:$Obfuscate

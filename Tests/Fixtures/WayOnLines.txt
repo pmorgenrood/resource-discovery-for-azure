@@ -292,7 +292,10 @@ Run-AllSubscriptions.ps1	Write-Host ('  ' + (Get-WrapperRunCommand -TenantID $Te
 Run-AllSubscriptions.ps1	Write-Host ('  ' + (Get-WrapperRunCommand -TenantID $TenantID -Mode '-Resume' -Settings $RetryCommandSettings)) -ForegroundColor Yellow
 Run-AllSubscriptions.ps1	Write-Host ('  ' + (Get-WrapperRunCommand -TenantID $TenantID -Mode '-Resume' -Settings $RetryCommandSettings)) -ForegroundColor Yellow
 Run-AllSubscriptions.ps1	Write-Host ("Start a new run to collect them ({0}):" -f (Get-FreshOnlyReason)) -ForegroundColor Yellow
+Run-AllSubscriptions.ps1	Write-Host ("Start a new run to collect them ({0}):" -f (Get-FreshOnlyReason)) -ForegroundColor Yellow
 Run-AllSubscriptions.ps1	Write-Host "Run this command to go on:" -ForegroundColor Yellow
+Run-AllSubscriptions.ps1	Write-Host "Run this command to go on:" -ForegroundColor Yellow
+Run-AllSubscriptions.ps1	else { Write-Host ('  ' + (Get-WrapperRunCommand -TenantID $TenantID -Mode '-Resume' -Settings $RetryCommandSettings)) -ForegroundColor Yellow }
 Run-AllSubscriptions.ps1	Write-Host ('  A -ResumeFailedOnly run would retry nothing, so it would end with exit 2: {0}. It collects nothing and names the run to go on with; run it without -PreflightOnly to see that.' -f $PfWhy) -ForegroundColor Red
 Run-AllSubscriptions.ps1	Write-PendingRetrySkippedSummary -FailedAttempts @($FailedAttempts | Where-Object { $null -ne $_ -and $RetryLimitedIds -notcontains [string]$_.Id }) -Decision $AccessDecision -ReRun $(if ($ContinueUnsafe) { 'start a new run with -Fresh (below)' } else { 'run the same command without -Fresh or -ResumeFailedOnly, with -Resume (below)' })
 Run-AllSubscriptions.ps1	else { Write-Host "    Re-run for these subscriptions so the role check covers them." -ForegroundColor Yellow }
