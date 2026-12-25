@@ -4333,8 +4333,17 @@ function Global:Invoke-RdaBoundedCommand
     $Command = if ($Found.Count -gt 0) { $Found[0] } else { $null }
     if ($null -ne $Command -and $Command.CommandType -eq 'Alias') { $Command = $Command.ResolvedCommand }
     # RDA_BOUNDED_CALLS=0 runs every call here, without a limit, in the caller's
-    # runspace: a way back if the other runspace misbehaves on some host.
+    # runspace: a way back if the other runspace misbehaves on some host. A call can
+    # then wait without end, and the variable may be left from an earlier session or
+    # set in a profile, so each run says once that it is set.
     $Inline = $env:RDA_BOUNDED_CALLS -eq '0'
+    if ($Inline)
+    {
+        $State = Get-RdaBoundedCallState
+        [System.Threading.Monitor]::Enter($State)
+        try { $SaidBefore = $State.ContainsKey('LimitsOffSaid'); $State['LimitsOffSaid'] = $true } finally { [System.Threading.Monitor]::Exit($State) }
+        if (-not $SaidBefore) { Write-Log -Message 'The environment variable RDA_BOUNDED_CALLS is 0, so the Azure calls have no time limit: a call on a dead connection can wait without end. To turn the time limits on, stop this run (Ctrl+C), remove the variable (Remove-Item Env:RDA_BOUNDED_CALLS) and start again.' -Severity 'Warning' }
+    }
     if ($null -eq $Command -or $Command.CommandType -ne 'Cmdlet' -or $Inline)
     {
         # A table that cannot be copied is thrown under Stop: the command is not run.
@@ -4950,6 +4959,10 @@ function Global:Reset-RdaNetworkState
     $Global:RdaStreamProcess = $false
     # A direct ResourceInventory.ps1 run sets it again after this reset.
     $Global:RdaDirectRun = $false
+    # The line that says the time limits are off is due once a run.
+    $State = Get-RdaBoundedCallState
+    [System.Threading.Monitor]::Enter($State)
+    try { $State.Remove('LimitsOffSaid') } finally { [System.Threading.Monitor]::Exit($State) }
     # How many given-up calls each list holds as this run starts: the ones before
     # are an earlier run's (Get-RdaStuckCallCount -EarlierRuns).
     $Global:RdaAbandonedBaseline = @{

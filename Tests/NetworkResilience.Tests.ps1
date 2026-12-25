@@ -385,6 +385,31 @@ namespace RDA_NAMESPACE
             $env:RDA_BOUNDED_CALLS = $Saved
         }
     }
+
+    It 'warns once a run that the time limits are off, and never when they are on' {
+        $Saved = $env:RDA_BOUNDED_CALLS
+        Mock Write-Log { }
+        $IsLine = { $Severity -eq 'Warning' -and ([string]$Message).StartsWith('The environment variable RDA_BOUNDED_CALLS is 0, so the Azure calls have no time limit', [System.StringComparison]::Ordinal) }
+        try
+        {
+            $env:RDA_BOUNDED_CALLS = $null
+            Reset-RdaNetworkState
+            $null = Invoke-RdaBoundedCommand -CommandName 'Get-Random' -TimeoutSeconds 60
+            Should -Invoke Write-Log -Times 0 -Exactly -ParameterFilter $IsLine
+            $env:RDA_BOUNDED_CALLS = '0'
+            foreach ($I in 1..3) { $null = Invoke-RdaBoundedCommand -CommandName 'Get-Random' -TimeoutSeconds 60 }
+            Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter $IsLine
+            # The next run in the same session says it again.
+            Reset-RdaNetworkState
+            foreach ($I in 1..3) { $null = Invoke-RdaBoundedCommand -CommandName 'Get-Random' -TimeoutSeconds 60 }
+            Should -Invoke Write-Log -Times 2 -Exactly -ParameterFilter $IsLine
+        }
+        finally
+        {
+            $env:RDA_BOUNDED_CALLS = $Saved
+            Reset-RdaNetworkState
+        }
+    }
 }
 
 Describe 'Get-RdaCallTimeoutSeconds' {

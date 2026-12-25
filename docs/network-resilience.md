@@ -587,7 +587,8 @@ pwsh -NoProfile -File ./Run-AllSubscriptions.ps1 -TenantID "12345678-1234-1234-1
 
 The environment variable `RDA_BOUNDED_CALLS` set to `0` turns every time limit
 off, metric requests included. Use it only when the time-limited calls misbehave
-on your host:
+on your host. A run with it says once, in a warning, that its Azure calls have no
+time limit:
 
 ```powershell
 $env:RDA_BOUNDED_CALLS = '0'
