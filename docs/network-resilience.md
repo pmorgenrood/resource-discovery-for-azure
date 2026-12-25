@@ -334,7 +334,9 @@ an error, as for any token check there that gives no token.
   subscription closer to the retry limit (3 failed runs in a row).
 - Every subscription completed before the stop stays completed.
 - The run still builds the consolidated zip of the reports it has, and prints
-  the command to go on:
+  the command to go on. It is one command, with `-Resume`: it collects the
+  subscriptions on the retry list too, and its zip holds the reports of the
+  whole run:
 
 ```text
 Not Collected:           2 (sub-c, sub-d) - Azure could not be reached for 10 minutes, so the run stopped before it collected them; no failed run is counted for them

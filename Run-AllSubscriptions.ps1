@@ -4784,6 +4784,12 @@ $NotReachedOffRetryList = @($NotAttemptedSubscriptions | Where-Object { $null -n
 $SignInStopOffRetryList = @($SignInStopSubscriptions | Where-Object { $null -ne $_ -and $OnRetryListIds -notcontains [string]$_.Id })
 $TimeLimitOffRetryList = @($TimeLimitSubscriptions | Where-Object { $null -ne $_ -and $OnRetryListIds -notcontains [string]$_.Id })
 $OnNoRetryList = $NotCollected.Count -gt 0 -or $NotReachedOffRetryList.Count -gt 0 -or $TimeLimitOffRetryList.Count -gt 0 -or $SignInStopOffRetryList.Count -gt 0 -or $FailedOffRetryList.Count -gt 0
+# Whether the end of the run prints the command with -Resume for what stopped it
+# (the network, the lost sign-in, the time limit) or for the zip a
+# -ResumeFailedOnly run owes. That command collects the retry list too and puts
+# every report into the one zip, so Pending Retries and Subscriptions Failed
+# then point to it and name no second one.
+$ResumeCommandBelow = $NetworkStopKept.Count -gt 0 -or $NotAttemptedSubscriptions.Count -gt 0 -or $TimeLimitSubscriptions.Count -gt 0 -or $SignInStopSubscriptions.Count -gt 0 -or $ZipOwedIds.Count -gt 0
 # Every entry keeps the state, those past the limit included: clearing the
 # state would forget their count, so the next -Resume would collect them again
 # from the first attempt and the limit would never end the cycle. They leave
@@ -5102,6 +5108,10 @@ if ($FailedSubscriptions.Count -gt 0)
     {
         Write-Host ("Start a new run to retry them: {0}. It collects every subscription: {1}." -f $FreshCommand, (Get-FreshOnlyReason)) -ForegroundColor Yellow
     }
+    elseif ($ResumeCommandBelow -and -not $OnNoRetryList)
+    {
+        Write-Host "The command below, with -Resume, retries them too (those past the retry limit only with -RetryLimitReached)." -ForegroundColor Yellow
+    }
     else
     {
         # Not 'with -Resume' alone: after a -Fresh run, the same command plus -Resume
@@ -5149,6 +5159,7 @@ elseif ($PendingRetryCount -gt 0)
     # -Resume is still a -ResumeFailedOnly run, and after -Fresh it stops with exit 1.
     elseif ($OnNoRetryList) { Write-Host "Run the same command without -Fresh or -ResumeFailedOnly, with -Resume, to retry them and to collect the subscriptions under Not Collected or Sign-In Ran Out below that are on no retry list; one that is still without a read role is named and not collected." -ForegroundColor Yellow }
     elseif ($RoleCheckPending.Count -gt 0) { Write-Host "Run the same command without -Fresh or -ResumeFailedOnly, with -Resume, to retry them." -ForegroundColor Yellow }
+    elseif ($ResumeCommandBelow) { Write-Host "The command below, with -Resume, retries them too." -ForegroundColor Yellow }
     else { Write-Host "Re-run with -ResumeFailedOnly to retry them." -ForegroundColor Yellow }
     # A subscription whose role check could not finish, or whose two answers
     # disagree, keeps the state, so every later run continues this one, and a new

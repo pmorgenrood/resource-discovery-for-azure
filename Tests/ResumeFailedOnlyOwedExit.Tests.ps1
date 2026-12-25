@@ -351,6 +351,7 @@ Describe 'The way on a run names while a subscription is on no retry list' -Skip
     BeforeAll {
         $script:ResumeAdvice = 'Run the same command without -Fresh or -ResumeFailedOnly, with -Resume, to retry them and to collect the subscriptions under Not Collected or Sign-In Ran Out below that are on no retry list; one that is still without a read role is named and not collected.'
         $script:RetryListAdvice = 'Re-run with -ResumeFailedOnly to retry them.'
+        $script:BelowAdvice = 'The command below, with -Resume, retries them too.'
         $script:NotFailedOnly = 'Not -ResumeFailedOnly: it would leave out a subscription that is on no retry list (named under Subscriptions Failed above, or under Not Collected or Sign-In Ran Out below).'
         $script:StaysLine = "It stays in the retry list, so the command this run names at its end collects 'Sub {0}' again (after 3 failed runs in a row, only with -RetryLimitReached)."
 
@@ -634,7 +635,7 @@ function Invoke-AzRestMethod
         $R2.Text | Should -Not -Contain $script:RetryListAdvice -Because $R2.Why
     }
 
-    It 'names the retry of the list when the network stops the run on its last subscription with no report: that one is on the retry list' {
+    It 'names one command when the network stops the run on its last subscription with no report, and it leads to the whole report' {
         # Sub A and Sub B complete. The network stops the run on Sub C and keeps no report of it, so Sub C
         # is under Not Collected and on the retry list: no subscription is on no retry list.
         $CaseHome = script:New-CaseHome
@@ -643,25 +644,18 @@ function Invoke-AzRestMethod
         $R1.Completed | Should -Be @('A', 'B') -Because $R1.Why
         $R1.RetryList | Should -Be @('C') -Because $R1.Why
         @($R1.Text | Where-Object { $_ -like 'Not Collected:*(Sub C) - Azure could not be reached*' }).Count | Should -Be 1 -Because $R1.Why
-        $R1.Text | Should -Contain $script:RetryListAdvice -Because $R1.Why
+        $R1.Text | Should -Contain $script:BelowAdvice -Because $R1.Why
+        script:Get-FailedOnlyWayOn $R1.Text | Should -BeNullOrEmpty -Because $R1.Why
         $R1.Text | Should -Not -Contain $script:ResumeAdvice -Because $R1.Why
-
-        # That mode does not leave Sub C out: it collects it. Its zip holds that one report, so it ends 2
-        # and prints the command that puts every report of the run into one zip.
-        $R2 = script:Invoke-Step -CaseHome $CaseHome -ExtraArguments (script:Get-TypedArguments -Line $script:RetryListAdvice)
-        $R2.ExitCode | Should -Be 2 -Because $R2.Why
-        $R2.Reports | Should -Be @('C') -Because $R2.Why
-        $R2.Completed | Should -Be @('A', 'B', 'C') -Because $R2.Why
-        @($R2.Text | Where-Object { $_ -like 'Not Collected:*' }) | Should -BeNullOrEmpty -Because $R2.Why
-        $Switches = @(script:Get-PrintedSwitches $R2.Text)
-        $Switches | Should -Be @('-Resume') -Because $R2.Why
-        $R3 = script:Invoke-Step -CaseHome $CaseHome -ExtraArguments $Switches
-        $R3.ExitCode | Should -Be 0 -Because $R3.Why
-        $R3.Reports | Should -Be @('A', 'B', 'C') -Because $R3.Why
-        $R3.StateKept | Should -BeFalse -Because $R3.Why
+        $Switches = @(script:Get-PrintedSwitches $R1.Text)
+        $Switches | Should -Be @('-Resume') -Because $R1.Why
+        $R2 = script:Invoke-Step -CaseHome $CaseHome -ExtraArguments $Switches
+        $R2.ExitCode | Should -Be 0 -Because $R2.Why
+        $R2.Reports | Should -Be @('A', 'B', 'C') -Because $R2.Why
+        $R2.StateKept | Should -BeFalse -Because $R2.Why
     }
 
-    It 'a -ResumeFailedOnly run that the network stops on its list, with every other subscription completed, still names the retry of the list' {
+    It 'a -ResumeFailedOnly run that the network stops on its list, with every other subscription completed, names one command, and it leads to the whole report' {
         # Sub A and Sub B are on the retry list (a collector read only part of their rows), Sub C completed.
         $CaseHome = script:New-CaseHome
         $R1 = script:Invoke-Step -CaseHome $CaseHome -Scenario @{ CollectorIncompleteIds = @('A', 'B') }
@@ -671,16 +665,39 @@ function Invoke-AzRestMethod
         $R2 = script:Invoke-Step -CaseHome $CaseHome -Scenario @{ NetDownNoZipIds = @('A') } -ExtraArguments '-ResumeFailedOnly'
         $R2.RetryList | Should -Be @('A', 'B') -Because $R2.Why
         @($R2.Text | Where-Object { $_ -like 'Not Collected:*' -and $_ -like '*no run has completed these*' }) | Should -BeNullOrEmpty -Because $R2.Why
-        $R2.Text | Should -Contain $script:RetryListAdvice -Because $R2.Why
+        $R2.Text | Should -Contain $script:BelowAdvice -Because $R2.Why
+        script:Get-FailedOnlyWayOn $R2.Text | Where-Object { $_ -notlike 'Continuing the run started*' -and $_ -notlike 'Not finished: *' -and $_ -notlike 'Exit code *' } | Should -BeNullOrEmpty -Because $R2.Why
         $R2.Text | Should -Not -Contain $script:ResumeAdvice -Because $R2.Why
+        $Switches = @(script:Get-PrintedSwitches $R2.Text)
+        $Switches | Should -Be @('-Resume') -Because $R2.Why
+        $R3 = script:Invoke-Step -CaseHome $CaseHome -ExtraArguments $Switches
+        $R3.ExitCode | Should -Be 0 -Because $R3.Why
+        $R3.Reports | Should -Be @('A', 'B', 'C') -Because $R3.Why
+        $R3.StateKept | Should -BeFalse -Because $R3.Why
     }
 
-    It 'still names the retry of the list when the run leaves no subscription on no retry list' {
+    It 'a run that the network stops on its last subscription, whose report is kept, names one command, and it leads to the whole report' {
+        $CaseHome = script:New-CaseHome
+        $R1 = script:Invoke-Step -CaseHome $CaseHome -Scenario @{ NetDownAfterZipIds = @('C'); NoGapIds = @('C') }
+        $R1.ExitCode | Should -Be 3 -Because $R1.Why
+        $R1.Completed | Should -Be @('A', 'B') -Because $R1.Why
+        $R1.Text | Should -Contain $script:BelowAdvice -Because $R1.Why
+        script:Get-FailedOnlyWayOn $R1.Text | Should -BeNullOrEmpty -Because $R1.Why
+        $Switches = @(script:Get-PrintedSwitches $R1.Text)
+        $Switches | Should -Be @('-Resume') -Because $R1.Why
+        $R2 = script:Invoke-Step -CaseHome $CaseHome -ExtraArguments $Switches
+        $R2.ExitCode | Should -Be 0 -Because $R2.Why
+        $R2.Reports | Should -Be @('A', 'B', 'C') -Because $R2.Why
+        $R2.StateKept | Should -BeFalse -Because $R2.Why
+    }
+
+    It 'names the one command below when the run leaves no subscription on no retry list' {
         # One subscription: the network stops the run on it. It is on the retry list, and no other is left.
         $CaseHome = script:New-CaseHome
         $R1 = script:Invoke-Step -CaseHome $CaseHome -Names @('A') -Scenario @{ NetDownAfterZipIds = @('A'); NoGapIds = @('A') }
         $R1.ExitCode | Should -Be 3 -Because $R1.Why
-        $R1.Text | Should -Contain $script:RetryListAdvice -Because $R1.Why
+        $R1.Text | Should -Contain $script:BelowAdvice -Because $R1.Why
+        script:Get-FailedOnlyWayOn $R1.Text | Should -BeNullOrEmpty -Because $R1.Why
         $R1.Text | Should -Not -Contain $script:ResumeAdvice -Because $R1.Why
         @($R1.Text | Where-Object { $_ -like 'Not Collected:*' }) | Should -BeNullOrEmpty -Because $R1.Why
     }
