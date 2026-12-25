@@ -790,6 +790,42 @@ Describe 'Marketplace usage read: records without a meter id' {
         $Rows[1].UsageStartTime | Should -BeExactly '11/20/2026 12:00:00 AM'
     }
 
+    It 'finds the bare row whose times are the local times of the host with no zone, in <Zone>: <Case>' -Skip:$IsWindows -ForEach @(
+        foreach ($Zone in 'America/Los_Angeles', 'Asia/Kolkata', 'Pacific/Auckland', 'Etc/UTC')
+        {
+            @{ Zone = $Zone; Case = 'a record with a meter id'; Metered = $true; Expected = 'Virtual Machines 1, SaaS 12.5' }
+            @{ Zone = $Zone; Case = 'a record without one'; Metered = $false; Expected = 'SaaS 12.5, Virtual Machines 1' }
+        }
+    ) {
+        $script:Records = @(if ($Metered) { New-RecordJson $script:AccountId } else { New-NoMeterRecordJson '12.5' })
+        $Saved = $env:TZ
+        try
+        {
+            $env:TZ = $Zone
+            [System.TimeZoneInfo]::ClearCachedData()
+            $Row = New-UsageRow 12.5
+            foreach ($Column in 'UsageStartTime', 'UsageEndTime')
+            {
+                $Row.Properties.$Column = [datetime]::SpecifyKind($Row.Properties.$Column.ToLocalTime(), [System.DateTimeKind]::Unspecified)
+            }
+            $script:Pages = @(, @($Row, (New-UsageRow 1 'Virtual Machines')))
+            GetResorceConsumption
+        }
+        finally
+        {
+            if ($null -eq $Saved) { Remove-Item -Path 'Env:TZ' -ErrorAction SilentlyContinue } else { $env:TZ = $Saved }
+            [System.TimeZoneInfo]::ClearCachedData()
+        }
+
+        (Get-FailedEntries).Count | Should -Be 0
+        Get-FileRows | Should -BeExactly $Expected
+    }
+
+    It 'takes a time with no zone as UTC when it is no midnight of UTC either way' {
+        Get-ConsumptionUsageDay -Value ([datetime]::SpecifyKind([datetime]'2026-11-21T13:17:00', [System.DateTimeKind]::Unspecified)) | Should -BeExactly '2026-11-21'
+        Get-ConsumptionUsageDay -Value ([datetime]::SpecifyKind([datetime]'2026-11-21', [System.DateTimeKind]::Unspecified)) | Should -BeExactly '2026-11-21'
+    }
+
     It 'counts a refund of a record with a meter id, written after the last page, in the negative Quantity warning' {
         $script:Records = @((New-RecordJson $script:AccountId).Replace('12.5', '-2.5'), (New-RecordJson $script:AccountId).Replace('12.5', '3').Replace('claude-consumption-units', 'other-units'))
         $script:Pages = @(, @((New-UsageRow 2 'Virtual Machines'), (New-UsageRow -1 'Virtual Machines')))

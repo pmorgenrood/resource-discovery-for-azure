@@ -1770,6 +1770,13 @@ function Get-ConsumptionUsageDay
     }
     if ($null -eq $Time) { return '' }
     if ($Time.Kind -eq [System.DateTimeKind]::Local) { $Time = $Time.ToUniversalTime() }
+    elseif ($Time.Kind -eq [System.DateTimeKind]::Unspecified -and $Time.TimeOfDay -ne [timespan]::Zero)
+    {
+        # Usage is asked for by the day, and such a row starts at midnight UTC. A time
+        # with no zone that is midnight UTC only as a local time of the host is one.
+        $AsLocal = [datetime]::SpecifyKind($Time, [System.DateTimeKind]::Local).ToUniversalTime()
+        if ($AsLocal.TimeOfDay -eq [timespan]::Zero) { $Time = $AsLocal }
+    }
     return $Time.ToString('yyyy-MM-dd', [cultureinfo]::InvariantCulture)
 }
 
