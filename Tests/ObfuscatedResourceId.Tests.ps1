@@ -689,6 +689,31 @@ Describe 'The seed is checked when it is read' {
         }
     }
 
+    It 'keeps the path of a seed that holds a flat token beside it for one id in one letter case (a merged report), in either order, and names no resource with two ids by case: <RealId>' -ForEach @(
+        @{ RealId = '/providers/Microsoft.Capacity/reservationOrders/$system' }
+        @{ RealId = '/providers/Microsoft.Capacity/reservationOrders/order-a' }
+    ) {
+        foreach ($Order in 1, 2)
+        {
+            $script:SeedWarnings.Clear()
+            $Path = "/providers/Microsoft.Capacity/reservationOrders/$(New-Tok)"
+            $Flat = New-Tok
+            $Map = [ordered]@{}
+            if ($Order -eq 1) { $Map[$Flat] = $RealId; $Map[$Path] = $RealId } else { $Map[$Path] = $RealId; $Map[$Flat] = $RealId }
+            Invoke-SeededRun -SeedMaps @{ ResourceIdMap = $Map } -Rows @()
+            $Global:ResourceIdDictionary[$RealId] | Should -BeExactly $Path -Because "order $Order"
+            ($script:SeedWarnings -join "`n") | Should -Not -Match 'by case' -Because "order $Order"
+        }
+    }
+
+    It 'warns when the seed gives one resource two masked ids of the right shape in one letter case' {
+        $script:SeedWarnings.Clear()
+        $Vm = "$script:Base/microsoft.compute/virtualmachines/vm-a"
+        $M = { "/subscriptions/$(New-Tok)/resourcegroups/$(New-Tok)/providers/microsoft.compute/virtualmachines/$(New-Tok)" }
+        Invoke-SeededRun -SeedMaps @{ ResourceIdMap = @{ (& $M) = $Vm; (& $M) = $Vm } } -Rows @()
+        ($script:SeedWarnings -join "`n") | Should -Match 'gives 1 resource\(s\) two masked ids'
+    }
+
     It 'masks a tenant-level id with the name $system again when the seed holds one flat token for it, and the next two seeded runs keep it' {
         $Order = '/providers/Microsoft.Capacity/reservationOrders/$system'
         $Flat = New-Tok

@@ -2013,18 +2013,26 @@ Function RunInventorySetup()
                 # Ids are looked up ignoring case, so two seeded entries for one
                 # real id in two casings (an older build's dictionary) become
                 # one: say so now, before a recovery merge meets it. (Not of an
-                # entry that kept the name '$system': a merged dictionary holds
-                # it beside the id that masks the name, which is the one kept.)
+                # entry that kept the name '$system', nor of one real id in one
+                # casing with an id of the right shape and one of another shape:
+                # a merged dictionary holds an older bundle's form beside the
+                # form this build writes, which is the one kept.)
                 $SeedCaseTwice = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                # Real id -> its text in the entry that is kept.
+                $SeedKeptText = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
                 foreach ($SeedProp in $SeedDictionary.ResourceIdMap.PSObject.Properties)
                 {
                     if ($ResourceIdDictionary.ContainsKey($SeedProp.Value) -and $ResourceIdDictionary[$SeedProp.Value] -cne $SeedProp.Name)
                     {
-                        if (-not (Test-ObfuscatedIdKeepsSystem -RealId $SeedProp.Value -MaskedId $SeedProp.Name) -and -not (Test-ObfuscatedIdKeepsSystem -RealId $SeedProp.Value -MaskedId $ResourceIdDictionary[$SeedProp.Value])) { [void]$SeedCaseTwice.Add([string]$SeedProp.Value) }
-                        # Of two casings, keep one of the right shape if there is one.
-                        if ((Test-ObfuscatedIdShape -RealId $SeedProp.Value -MaskedId $ResourceIdDictionary[$SeedProp.Value]) -and -not (Test-ObfuscatedIdShape -RealId $SeedProp.Value -MaskedId $SeedProp.Name)) { continue }
+                        $KeptGood = Test-ObfuscatedIdShape -RealId $SeedProp.Value -MaskedId $ResourceIdDictionary[$SeedProp.Value]
+                        $NextGood = Test-ObfuscatedIdShape -RealId $SeedProp.Value -MaskedId $SeedProp.Name
+                        $TwoForms = $KeptGood -ne $NextGood -and [string]$SeedProp.Value -ceq $SeedKeptText[$SeedProp.Value]
+                        if (-not $TwoForms -and -not (Test-ObfuscatedIdKeepsSystem -RealId $SeedProp.Value -MaskedId $SeedProp.Name) -and -not (Test-ObfuscatedIdKeepsSystem -RealId $SeedProp.Value -MaskedId $ResourceIdDictionary[$SeedProp.Value])) { [void]$SeedCaseTwice.Add([string]$SeedProp.Value) }
+                        # Of two, keep one of the right shape if there is one.
+                        if ($KeptGood -and -not $NextGood) { continue }
                     }
                     $ResourceIdDictionary[$SeedProp.Value] = $SeedProp.Name
+                    $SeedKeptText[$SeedProp.Value] = [string]$SeedProp.Value
                 }
                 if ($SeedCaseTwice.Count -gt 0)
                 {
