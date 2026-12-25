@@ -3432,6 +3432,8 @@ function ExecuteInventoryProcessing()
                     # The window ends at the start of the day after its last day.
                     $MarketplaceUnmatched = Get-MarketplaceUnmatchedCount -Matcher $MarketplaceMatcher -Waiting $MarketplaceRead['Waiting'] -Rows $MarketplaceRows -Written $MarketplaceLastRows -LastDay $ReportedEndTime.AddDays(-1).ToString('yyyy-MM-dd', $InvariantCulture)
                     Write-Log -Message (Get-MarketplaceUsageSummary -Name $sub.Name -Read $MarketplaceRead['RecordsRead'] -Written $MarketplaceWritten -PlanCharges $MarketplaceRead['PlanCharges'] -Unmatched $MarketplaceUnmatched -Estimated $MarketplaceRead['Estimated']) -Severity 'Info'
+                    $MarketplaceOver = Get-MarketplaceUsageOverText -Matcher $MarketplaceMatcher -Rows $MarketplaceRows
+                    if ($MarketplaceOver) { Write-Log -Message ('Marketplace usage: Azure sent more usage than its Marketplace records hold, and the rest is not in the file: {0}.' -f $MarketplaceOver) -Severity 'Info' }
                 }
             }
             catch

@@ -650,6 +650,42 @@ Describe 'Marketplace usage read: consumption complete or not' {
         $Global:ConsumptionRecordCount | Should -Be 2
     }
 
+    # Each record holds 12.5. The usage rows a record covers are left out for it, so what they hold on top of the records is in the file in no form.
+    It 'names the usage that Azure sent on top of what the Marketplace records of its resource, meter and day hold: <Case>' -ForEach @(
+        @{ Case = 'the usage row has as much'; Bare = @(12.5); Records = 1; Over = '' }
+        @{ Case = 'two usage rows add up to as much'; Bare = @(12.2, 0.3); Records = 1; Over = '' }
+        @{ Case = 'the usage row has less, as on a day that is there in part'; Bare = @(10); Records = 1; Over = '' }
+        @{ Case = 'the last digits differ'; Bare = @(12.500000000001); Records = 1; Over = '' }
+        @{ Case = 'two records for two usage rows'; Bare = @(20, 5); Records = 2; Over = '' }
+        @{ Case = 'no usage row'; Bare = @(); Records = 1; Over = '' }
+        @{ Case = 'a usage row has no record'; Bare = @(12.5, 3.25); Records = 1; Over = '1 resource and day pair(s), 3.25 of meter claude-consumption-units' }
+        @{ Case = 'the same in a masked run'; Bare = @(12.5, 3.25); Records = 1; Over = '1 resource and day pair(s), 3.25 of meter claude-consumption-units'; Masked = $true }
+        @{ Case = 'on two days'; Bare = @(13, 14); Records = 1; Days = 2; Over = '2 resource and day pair(s), 2 of meter claude-consumption-units' }
+        @{ Case = 'the pull stops, so the rows are not all known'; Bare = @(12.5, 3.25); Records = 1; Over = ''; Stops = $true }
+    ) {
+        function Get-ObfuscatedResourceId { param([string]$ResourceId) 'masked-{0}' -f $ResourceId.Length }
+        $script:Obfuscate = [switch][bool]$Masked
+        $script:List = @(foreach ($Number in 1..$Records) { New-RecordJson $script:AccountId })
+        if ($Days) { $script:List += (New-RecordJson $script:AccountId).Replace('2026-11-21', '2026-11-22') }
+        Mock Invoke-AzRestMethod { Get-StandInAnswer -Path $Path -Records $script:List }
+        $script:Usage = @(foreach ($Quantity in $Bare) { $Row = New-BareUsageRow ([datetime]'2026-11-21'); $Row.Properties.Quantity = $Quantity; $Row })
+        if ($Days) { $script:Usage[1].Properties.UsageStartTime = [datetime]'2026-11-22' }
+        $script:Stops = [bool]$Stops
+        Mock Get-UsageAggregates {
+            if ($ContinuationToken) { throw (New-TestStatusHttpException -Message 'stand-in: usage refused' -Status Forbidden) }
+            [pscustomobject]@{ UsageAggregations = $script:Usage; ContinuationToken = $(if ($script:Stops) { 'page-2' }) }
+        }
+
+        GetResorceConsumption
+
+        # The file is the same with the line as without it: the records, and no row of their usage rows.
+        @(Import-Csv -LiteralPath $Global:ConsumptionFileCsv | ForEach-Object { '{0} {1}' -f $_.MeterCategory, $_.Quantity }) | Should -Be (@('SaaS 12.5') * $script:List.Count)
+        @($Global:ConsumptionFailedSubs | Where-Object { $null -ne $_ }).Count | Should -Be ([int][bool]$Stops)
+        $script:Told = 'Marketplace usage: Azure sent more usage than its Marketplace records hold, and the rest is not in the file: {0}.' -f $Over
+        Should -Invoke Write-Log -Times ([int]($Over -ne '')) -Exactly -ParameterFilter { $Severity -eq 'Info' -and $Message -ceq $script:Told }
+        Should -Invoke Write-Log -Times ([int]($Over -ne '')) -Exactly -ParameterFilter { $Message -like 'Marketplace usage: *' }
+    }
+
     It 'marks the consumption incomplete, and reads the usage pages, when a Marketplace row cannot be built' {
         Mock Invoke-AzRestMethod { New-Page -Records @(New-RecordJson) }
         Mock ConvertTo-MarketplaceConsumptionRow { throw 'stand-in: the row could not be built' }

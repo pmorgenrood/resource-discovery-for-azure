@@ -108,6 +108,10 @@ amounts can still change
 ([Marketplaces list](https://learn.microsoft.com/en-us/rest/api/consumption/marketplaces/list)),
 so a later run can give other ones. The rows in the file have no such mark.
 
+The bare usage rows that a record with a meter ID covers can hold more usage than the records
+of their resource, meter and day, when Azure has no record for a part of it. That part is not
+in the file, and a line in the log says how much it is, by meter.
+
 A pull can stop before its last page: a usage page that still fails after its
 retries, a page that can't be written to the file, the page limit, a next-page marker
 sent twice, a pull that Azure ended early (below), or an Azure context that is on

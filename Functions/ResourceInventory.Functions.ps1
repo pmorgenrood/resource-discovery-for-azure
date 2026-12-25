@@ -1849,7 +1849,8 @@ function Get-MarketplaceAmountText
 #   KeptKeys       in those groups, the usage keys that have both a bare row and a row
 #                  with a meter id: their usage is what the bare rows hold
 #   BareGroups     those groups that have a bare row that stays in the file
-#   LeftOutKeys    in the other groups, the usage keys that have a bare row that was left out
+#   LeftOutKeys    in the other groups, the usage keys that have a bare row that was left out,
+#                  each with the quantity of these rows
 #   PlanMeters     for each offer and plan, its meter ids and the usage days they are seen on
 function New-MarketplaceMatcher
 {
@@ -1863,7 +1864,7 @@ function New-MarketplaceMatcher
         MeteredRows   = @{}
         KeptKeys      = [System.Collections.Generic.HashSet[string]]::new()
         BareGroups    = [System.Collections.Generic.HashSet[string]]::new()
-        LeftOutKeys   = [System.Collections.Generic.HashSet[string]]::new()
+        LeftOutKeys   = @{}
         PlanMeters    = @{}
     }
 
@@ -1921,7 +1922,7 @@ function Select-MarketplaceMatch
     $Group = Get-MarketplaceUsageKey -ResourceId $ResourceId -Day $Day
     if (-not $Matcher.WaitingGroups.Contains($Group))
     {
-        if ($Covered) { $null = $Matcher.LeftOutKeys.Add($UsageKey) }
+        if ($Covered) { $Matcher.LeftOutKeys[$UsageKey] = [decimal]$Matcher.LeftOutKeys[$UsageKey] + [decimal]($Quantity -as [decimal]) }
         return [pscustomobject]@{ Keep = -not $Covered; Held = $null }
     }
 
@@ -2081,6 +2082,35 @@ function Get-MarketplaceRowsToWrite
                 @($Left | Where-Object { [object]::ReferenceEquals($_, $Row) }).Count -gt 0) { continue }
             $Row
         })
+}
+
+# What the bare rows left out for the rows with a meter id $Rows (LeftOutKeys) hold on top of
+# them, once the usage pages are read: '' when it is nothing, else how many resources and days
+# have it, and how much by meter. A row with a meter id that holds more than its bare rows is as
+# it should be: the window can have only a part of a day.
+function Get-MarketplaceUsageOverText
+{
+    param([Parameter(Mandatory)] [hashtable] $Matcher, [object[]] $Rows)
+
+    $Held = @{}
+    $Meters = @{}
+    foreach ($Row in $Rows)
+    {
+        $Key = Get-MarketplaceUsageKey -ResourceId $Row.RawResourceId -MeterId $Row.MeterId -Day $Row.UsageDay
+        $Held[$Key] = [decimal]$Held[$Key] + [decimal]($Row.Quantity -as [decimal])
+        $Meters[$Key] = [string]$Row.MeterId
+    }
+    $Pairs = 0
+    $Over = @{}
+    foreach ($Key in $Matcher.LeftOutKeys.Keys)
+    {
+        $Rest = $Matcher.LeftOutKeys[$Key] - $Held[$Key]
+        if ($Rest -le [math]::Abs($Held[$Key]) * 1e-9) { continue }
+        $Pairs++
+        $Over[$Meters[$Key]] = [decimal]$Over[$Meters[$Key]] + $Rest
+    }
+    if ($Pairs -eq 0) { return '' }
+    return '{0} resource and day pair(s), {1}' -f $Pairs, (@($Over.Keys | Sort-Object | ForEach-Object { '{0} of meter {1}' -f (Get-MarketplaceAmountText -Value $Over[$_]), $_ }) -join ', ')
 }
 
 # The records that found no usage row, once the usage pages are read, by what is true
