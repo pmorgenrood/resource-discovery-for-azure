@@ -721,6 +721,40 @@ foreach ($1 in $Resources)
     }
 }
 
+Describe 'Get-RdaReportWord' {
+    BeforeAll { $script:Words = Get-RdaReportWord -Shape (Get-RdaReportShape -RepoRoot $script:RepoRoot) }
+
+    It 'holds the word <Word>, which every report holds as <What>' -ForEach @(
+        @{ Word = 'VirtualMachines'; What = 'a section and a type' }
+        @{ Word = 'virtualmachinescalesets'; What = 'a type' }
+        @{ Word = 'microsoft.containerservice'; What = 'a provider' }
+        @{ Word = 'capacitypools'; What = 'a child type' }
+        @{ Word = 'ResourceGroup'; What = 'a field' }
+        @{ Word = 'MetricPercentile'; What = 'a metric field' }
+        @{ Word = 'MeterSubCategory'; What = 'a column of the bill' }
+    ) {
+        $script:Words.Contains($Word) | Should -BeTrue
+    }
+
+    It 'holds no word of a longer text of the code, and none that is no name of a section, field, column, provider or type' {
+        foreach ($Word in 'subscriptions', 'resourcegroups', 'vm01', 'contoso', 'web-prod-01', 'obfuscated', '') { $script:Words.Contains($Word) | Should -BeFalse -Because "'$Word' is no such word" }
+        @($script:Words | Where-Object { $_ -notmatch '^[A-Za-z][A-Za-z0-9_]*(\.[a-z]+)*\z' }) | Should -BeNullOrEmpty
+    }
+
+    It 'leaves a real name that only holds such a word (<Name>) to be found in a masked file' -ForEach @(
+        @{ Name = 'VirtualMachinesEast' }
+        @{ Name = 'my-virtualmachines' }
+        @{ Name = 'virtualmachines-01' }
+    ) {
+        $File = Join-Path $TestDrive ('left-' + [guid]::NewGuid().ToString('N') + '.html')
+        $Clean = Join-Path $TestDrive ('clean-' + [guid]::NewGuid().ToString('N') + '.html')
+        [System.IO.File]::WriteAllText($File, "<td>$Name</td><td>/virtualmachines/</td>")
+        [System.IO.File]::WriteAllText($Clean, '<td>x</td><td>/virtualmachines/</td>')
+        $Real = Get-RdaRealValueSet -ExtraValue @("/subscriptions/0/resourcegroups/rg-far-01/providers/microsoft.compute/virtualmachines/$Name", '/subscriptions/0/resourcegroups/rg-far-01/providers/microsoft.compute/virtualmachines/VirtualMachines')
+        @(Test-RdaMaskedOutputLeak -Path $File, $Clean -RealValue $Real -Exempt $script:Words).File | Should -Be @(Split-Path -Path $File -Leaf)
+    }
+}
+
 Describe 'Publish-RdaOfflineOutput' {
     It 'moves each item and records it, and on a name already there stops and removes nothing it did not move' {
         $Dir = Join-Path ([IO.Path]::GetTempPath()) ('RdaPub_' + [guid]::NewGuid().ToString('N'))
@@ -2950,6 +2984,27 @@ Describe 'Protect-RdaReport.ps1 masks what a plain report holds only in part as 
         # The masked inventory holds the two words as Azure's type words, where the scan reads them.
         $Inventory = $M.Members[@($M.Members.Keys | Where-Object { $_ -like 'Inventory_*' })[0]]
         foreach ($Word in 'microsoft.compute/virtualmachines/', 'microsoft.storage/storageaccounts/') { $Inventory.Contains($Word) | Should -BeTrue -Because $Word }
+    }
+
+    It 'masks a report with a VM named <Name>, a word every report holds as <What>, and leaves the name in no masked field' -ForEach @(
+        @{ Name = 'VirtualMachines'; What = 'a section and a type' }
+        @{ Name = 'virtualmachinescalesets'; What = 'a type' }
+        @{ Name = 'ResourceGroup'; What = 'a field' }
+    ) {
+        $PlainInventory = ConvertFrom-RdaJsonText -Text (@((script:Read-Zip $script:PlainRun.ZipPath).GetEnumerator() | Where-Object { $_.Key -like 'Inventory_*' })[0].Value)
+        $OldId = [string]$PlainInventory['VirtualMachines'][0]['ID']
+        $NewId = $OldId.Substring(0, $OldId.LastIndexOf('/') + 1) + $Name.ToLowerInvariant()
+        $Rename = { param($T) [regex]::Replace($T, ([regex]::Escape($OldId) + '(?![A-Za-z0-9_.-])'), $NewId, 'IgnoreCase') }
+        # The report holds a scale set, whose masked id has its type word. Its AKS row names the same word as the pool
+        # type, a field no one masks, and so lets it pass: that is taken out here, so only the code's type words do.
+        $RenameNoWord = { param($T) (& $Rename $T) -replace '"virtualmachinescalesets"', '"other"' }
+        $M = & $script:Masked (& $script:Change @{ 'Inventory_*.json' = $RenameNoWord; 'Metrics_*.json' = $Rename; 'Consumption_*.csv' = $Rename })
+        $M.Dict.ResourceIdMap.Values | Should -Contain $NewId -Because 'the VM of that name is masked, and Reveal gives it back'
+        $InventoryText = @($M.Members.GetEnumerator() | Where-Object { $_.Key -like 'Inventory_*' })[0].Value
+        $InventoryText.Contains('/virtualmachinescalesets/') | Should -BeTrue -Because 'the masked id of the scale set holds its type'
+        $InventoryText | Should -Not -Match '"virtualmachinescalesets"' -Because 'no field but an id holds the word'
+        $Masked = ConvertFrom-RdaJsonText -Text $InventoryText
+        foreach ($Section in @($Masked.Keys | Where-Object { $_ -ne 'Version' })) { foreach ($Row in @($Masked[$Section])) { foreach ($Field in 'Name', 'ResourceGroup', 'Subscription') { [string]$Row[$Field] | Should -Not -Be $Name }; [string]$Row['ID'] | Should -Not -Match ('/' + $Name + '\z') } }
     }
 
     It 'refuses a report whose logs, page or consumption hold text a run does not write there' {

@@ -60,6 +60,8 @@ foreach ($F in 'Functions/Common.Functions.ps1', 'Functions/ResourceInventory.Fu
 foreach ($Block in (Get-RdaLiveMaskFunction -RepoRoot $PSScriptRoot)) { . $Block }
 # What a run of this code writes: anything else in the plain report is refused.
 $Shape = Get-RdaReportShape -RepoRoot $PSScriptRoot
+# The words every report holds as its own form: no name is left in a file by them.
+$ReportWords = Get-RdaReportWord -Shape $Shape
 Initialize-RdaOfflineType
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -278,7 +280,7 @@ try
 
         # The values this report holds in fields no one masks (its own, so one report's
         # Azure words never hide another report's real values).
-        $Exempt = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $Exempt = [System.Collections.Generic.HashSet[string]]::new($ReportWords, [System.StringComparer]::OrdinalIgnoreCase)
         # A fresh token space per report, as each subscription's run has its own,
         # built as a run's Variables builds it (ids keyed ignoring case).
         $Global:ResourceIdDictionary = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([System.StringComparer]::OrdinalIgnoreCase)
@@ -797,9 +799,9 @@ try
         $ReportZipOut = Join-Path $Out $ReportZip.Name
         Compress-RdaReportArchive -Path @($ZipFiles | ForEach-Object { [WildcardPattern]::Escape($_) }) -DestinationPath $ReportZipOut -CompressionLevel Fastest
         $ReportReal = @(Get-RdaRealValueSet -ExtraValue $ExtraReal.ToArray())
-        # Logs hold no Azure words of the report's fields: scanned with no exemption.
+        # Logs hold no Azure words of the report's fields: scanned with the report's own words only.
         $Scans.Add([pscustomobject]@{ Files = @($ZipFiles | Where-Object { $_ -notlike '*.log' }); Real = $ReportReal; Exempt = $Exempt })
-        $Scans.Add([pscustomobject]@{ Files = @($ZipFiles | Where-Object { $_ -like '*.log' }); Real = $ReportReal; Exempt = $null })
+        $Scans.Add([pscustomobject]@{ Files = @($ZipFiles | Where-Object { $_ -like '*.log' }); Real = $ReportReal; Exempt = $ReportWords })
         $SubFolders.Add($Folder)
         foreach ($V in $ReportReal) { [void]$AllRealValues.Add($V) }
         $ReportExempt[$Folder] = $Exempt
@@ -877,13 +879,14 @@ try
         # wrapper's; each inner zip is read by its name, not its place.
         $OuterItems = @($SubFolders | ForEach-Object { Join-Path (Join-Path $WorkOut $_) ("ResourcesReport_{0}.zip" -f $_.Substring('ResourcesReport'.Length)) }) + @(Get-ChildItem -LiteralPath $Stage -Force | Sort-Object Name | ForEach-Object { $_.FullName })
         Compress-RdaReportArchive -Path @($OuterItems | ForEach-Object { [WildcardPattern]::Escape($_) }) -DestinationPath $OuterZip -CompressionLevel Optimal
-        # Each report page copy with its own report's exemptions; the run's own summaries with none.
+        # Each report page copy with its own report's exemptions; the run's own summaries with
+        # the report's own words only.
         foreach ($Folder in $SubFolders)
         {
             $Copies = @(Get-ChildItem -LiteralPath (Join-Path $Stage ($Folder -replace '^ResourcesReport', 'HTML')) -File | Select-Object -ExpandProperty FullName)
             $Scans.Add([pscustomobject]@{ Files = $Copies; Real = @($AllRealValues); Exempt = $ReportExempt[$Folder] })
         }
-        $Scans.Add([pscustomobject]@{ Files = @(Get-ChildItem -LiteralPath $Stage -File | Select-Object -ExpandProperty FullName); Real = @($AllRealValues); Exempt = $null })
+        $Scans.Add([pscustomobject]@{ Files = @(Get-ChildItem -LiteralPath $Stage -File | Select-Object -ExpandProperty FullName); Real = @($AllRealValues); Exempt = $ReportWords })
     }
 
     # --- The last check: no real value in any file written to share --------------

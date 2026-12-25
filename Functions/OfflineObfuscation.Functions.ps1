@@ -1840,6 +1840,8 @@ function ConvertFrom-RdaRunSummaryText
 #   ConsumptionColumns  the Consumption CSV header, in order (the Select-Object of
 #                    the consumption loop in ResourceInventory.ps1);
 #   InstanceInfo     the additionalInfo keys of the InstanceData column (the same loop);
+#   TypeWords        the provider names and type words of the types a collector or the
+#                    metrics step names ('microsoft.compute/virtualmachines');
 #   FixedLists       collector name -> field -> the keys of the records of a list the
 #                    collector builds with +=, in its order, each with the words its value
 #                    is read through ($null: a whole number), for a list that holds
@@ -1856,9 +1858,13 @@ function Get-RdaReportShape
     $Raw = @{}
     $Nested = @{}
     $FixedLists = @{}
+    $TypeWords = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    # The words of a type in one text constant of the code, and of no longer text (an id in one holds names).
+    $AddTypeWord = { param([string]$Constant) if ($Constant -match '^microsoft(?:\.[a-z]+)+(?:/[a-z]+)+\z') { foreach ($Word in $Constant.Split('/')) { [void]$TypeWords.Add($Word) } } }
     foreach ($File in Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'Services') -Recurse -Filter '*.ps1' -File)
     {
         $Ast = [System.Management.Automation.Language.Parser]::ParseFile($File.FullName, [ref]$null, [ref]$null)
+        foreach ($Text in $Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true)) { & $AddTypeWord $Text.Value }
         $Records = @($Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.AssignmentStatementAst] -and $N.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $N.Left.VariablePath.UserPath -ieq 'Obj' }, $true) | ForEach-Object { $_.Right.FindAll({ param($N) $N -is [System.Management.Automation.Language.HashtableAst] }, $false) } | Select-Object -First 1000)
         $Fields = @($Records | ForEach-Object { $_.KeyValuePairs } | ForEach-Object { $_.Item1.Extent.Text.Trim("'", '"') })
         # A field set on $Obj after it is built: $Obj['Roles'] = ... or $Obj.Roles = ...
@@ -1920,6 +1926,7 @@ function Get-RdaReportShape
     # The metric record is built inside a script block the parallel workers run, which the
     # parser reads as text, so its keys are read from the text: the one hashtable with MetricTotalCount.
     $MetricsText = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Extension/Metrics.ps1'))
+    foreach ($Text in [regex]::Matches($MetricsText, "'([^'\r\n]*)'")) { & $AddTypeWord $Text.Groups[1].Value }
     $Records = @([regex]::Matches($MetricsText, "@\{(?<b>[^{}]*'MetricTotalCount'\s*=[^{}]*)\}"))
     if ($Records.Count -ne 1) { throw 'The metric record was not found once in Extension/Metrics.ps1.' }
     $MetricKeys = @([regex]::Matches($Records[0].Groups['b'].Value, "'(\w+)'\s*=") | ForEach-Object { $_.Groups[1].Value })
@@ -1937,9 +1944,35 @@ function Get-RdaReportShape
         MetricFields       = [System.Collections.Generic.HashSet[string]]::new([string[]]$MetricKeys, [System.StringComparer]::Ordinal)
         ConsumptionColumns = [string[]]$Columns
         InstanceInfo       = [string[]]@($Info[0].KeyValuePairs | ForEach-Object { $_.Item1.Extent.Text })
+        TypeWords          = $TypeWords
         # The phase names a run times (the diagnostics log prints them as given).
         PhaseNames         = [string[]]@([regex]::Matches([System.IO.File]::ReadAllText((Join-Path $RepoRoot 'ResourceInventory.ps1')), '\$script:PhaseTimings\[''([^'']+)''\]') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
     }
+}
+
+# The words of a report's own form: its section, field and column names and the provider and
+# type words of the ids it holds. Every report holds them whatever its resources are called,
+# so a resource named like one (a VM named 'VirtualMachines', whose masked id holds
+# '/virtualmachines/') is not left in a masked report by them: Test-RdaMaskedOutputLeak gets
+# them as exempt. A masked field that still holds such a name is found by Test-RdaMaskedSlot.
+# They are read from the code only ($Shape), never from the report's ids: a real name can
+# stand where a type is read in an id that is not as Azure writes one.
+# shortcut: a type that only a bill row holds and no collector names is not among them, so a
+# report with a resource named like that type, and such a row, is still refused; upgrade with
+# a list of Azure's types.
+function Get-RdaReportWord
+{
+    param([Parameter(Mandatory = $true)]$Shape)
+
+    $Words = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $Words.UnionWith($Shape.TypeWords)
+    $Words.UnionWith([string[]]@($Shape.Sections.Keys))
+    foreach ($Fields in @($Shape.Sections.Values) + @(foreach ($Lists in $Shape.Nested.Values) { $Lists.Values })) { $Words.UnionWith([string[]]@($Fields)) }
+    $Words.UnionWith($Shape.MetricFields)
+    $Words.UnionWith([string[]]@($Shape.ConsumptionColumns))
+    $Words.UnionWith([string[]]@($Shape.InstanceInfo))
+    $Words.UnionWith([string[]]@('Microsoft.Resources', 'ResourceUri', 'additionalInfo'))
+    return , $Words
 }
 
 # The first thing in a plain inventory that a run of this code does not write: a
