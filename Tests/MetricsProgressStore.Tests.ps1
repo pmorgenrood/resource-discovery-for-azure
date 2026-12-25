@@ -624,3 +624,18 @@ Describe 'Removing the kept answers' {
         Get-RdaMetricsProgressPath -InventoryRoot $script:Inventory -Key '0123456789ab' -RunId '../elsewhere' | Should -BeExactly ''
     }
 }
+
+Describe 'The estimate at the start of a run' {
+    It 'takes the kept requests off, and counts them again when they will not be used' {
+        New-Case
+        $null = Invoke-Start (New-Estate) -StopAtBatch 2 -Killed
+        Get-RdaMetricsProgressRequestCount -Folder $script:Folder -SubscriptionId $script:SubId | Should -Be 63
+        Get-RdaMetricsProgressRequestCount -Folder $script:Folder -SubscriptionId ([guid]::NewGuid().ToString()) | Should -Be 0
+        Mock Get-RdaMetricsRequestEstimate { [pscustomobject]@{ Skipped = $null; Subscriptions = @([pscustomobject]@{ SubscriptionId = $script:SubId; Requests = [long]71; BatchRequests = [long]3 }) } }
+        $Say = { param([bool]$Batch) [string](Write-RdaMetricsEstimate -SubscriptionIds $script:SubId -MetricsScript $script:MetricsScript -UseBatchMetrics $Batch -MetricsProgressFolder $script:Folder 6>&1) }
+        & $Say $false | Should -BeLike 'Metrics: about 8 Azure Monitor requests in 1 subscription*'
+        Mock Get-RdaMetricsProgressTool { 'f' * 32 }
+        & $Say $false | Should -BeLike 'Metrics: about 71 Azure Monitor requests in 1 subscription*'
+        Get-RdaMetricsProgressRequestCount -Folder $script:Folder -SubscriptionId $script:SubId | Should -Be 0
+    }
+}

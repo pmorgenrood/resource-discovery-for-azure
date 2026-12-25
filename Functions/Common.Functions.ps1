@@ -3628,7 +3628,10 @@ function Write-RdaMetricsEstimate
         [Parameter(Mandatory = $true)][string]$MetricsScript,
         [bool]$UseBatchMetrics,
         [string[]]$PerCallSubscriptionIds = @(),
-        [bool]$CheckOnly = $false
+        [bool]$CheckOnly = $false,
+        # The answers a run that was stopped has kept: they are not asked again,
+        # so they are taken off the count.
+        [string]$MetricsProgressFolder
     )
     try
     {
@@ -3639,6 +3642,16 @@ function Write-RdaMetricsEstimate
         {
             Write-Verbose ('The "Metrics:" line is left out for the {0} subscription(s) of this run: {1}.' -f $Ids.Count, $Estimate.Skipped)
             return
+        }
+        if (-not [string]::IsNullOrEmpty($MetricsProgressFolder))
+        {
+            foreach ($Row in $Estimate.Subscriptions)
+            {
+                if ($Row.Requests -le 0) { continue }
+                $Left = [math]::Max([long]0, [long]$Row.Requests - [long](Get-RdaMetricsProgressRequestCount -Folder $MetricsProgressFolder -SubscriptionId ([string]$Row.SubscriptionId)))
+                $Row.BatchRequests = [long][math]::Ceiling($Row.BatchRequests * ($Left / [double]$Row.Requests))
+                $Row.Requests = $Left
+            }
         }
         $Cloud = ''
         try { $Cloud = [string](Get-AzContext).Environment.Name } catch { $Cloud = '' }

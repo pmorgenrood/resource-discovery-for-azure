@@ -2388,7 +2388,7 @@ function Resolve-RunStart
         # Said once the settings check below passes, so a run it stops does
         # not claim to continue; the metrics claim only when metrics are
         # collected (the settings check makes the stored setting the same).
-        $Later = if ($Settings['SkipMetrics']) { '' } else { '; the metrics of the subscriptions it collects cover a later period than those collected earlier in that run' }
+        $Later = if ($Settings['SkipMetrics']) { '' } else { '; the metrics of the subscriptions it starts cover a later period than those collected earlier in that run' }
         $AgeWarning = 'WARNING: {0}. This run continues it because {1} was passed{2}.' -f $What, $Switch, $Later
     }
 

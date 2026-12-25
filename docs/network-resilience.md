@@ -344,8 +344,8 @@ Progress is saved per subscription, in the resume state file
 | Subscription | Saved state | What `-Resume` does |
 |---|---|---|
 | Completed before the stop | Completed, with the path of its report zip | Skips it and carries its report zip into the new consolidated zip. |
-| Stopped By Network (report kept, incomplete) | On the retry list, with its reason; its failed-run count as it was before this run | Collects it again from the start. |
-| Not Collected, being collected at the stop | On the retry list; its failed-run count as it was before this run | Collects it again from the start. |
+| Stopped By Network (report kept, incomplete) | On the retry list, with its reason; its failed-run count as it was before this run | Collects it again; its metrics go on from the answers already read. |
+| Not Collected, being collected at the stop | On the retry list; its failed-run count as it was before this run | Collects it again; its metrics go on from the answers already read. |
 | Not Collected, not reached | No change: not completed | Collects it. |
 
 Limits on progress inside one subscription:
@@ -353,10 +353,12 @@ Limits on progress inside one subscription:
 - While the process runs, the current request is kept in memory: the same
   metric request, or the same usage page with Azure's continuation token for the
   next page. That is what lets the run send the same call again after a short outage.
-- None of that is saved to disk. After the process ends, there is no saved point
-  inside a subscription: no last metric collected and no last usage page.
-- So an unfinished subscription is collected again from the start: its
-  inventory, all its metrics and all its usage pages.
+- Metric answers are saved to disk as they come in: at the end of each batch of
+  about 250 metrics, at least every 5 minutes while requests are answered, and at
+  Ctrl+C. A later run that continues this one asks Azure Monitor only for the
+  rest (see [Metrics of a subscription that was stopped](../README.md#metrics-of-a-subscription-that-was-stopped)).
+- The rest of an unfinished subscription is collected again from the start: its
+  inventory and all its usage pages. No last usage page is saved.
 - A half-written report is never used: a subscription counts as completed only
   once its report zip is written and no part of it is incomplete.
 - The consolidated zip of a run that stopped still holds the incomplete report
@@ -536,7 +538,7 @@ pwsh -NoProfile -File ./Run-AllSubscriptions.ps1 -TenantID "12345678-1234-1234-1
   console (see [During the checks before collection](#during-the-checks-before-collection)).
   A service principal or managed identity sign-in needs no person and has the
   time limit in the table above.
-- Progress inside a subscription is not saved (see
+- Of the progress inside a subscription, only its metric answers are saved (see
   [What is kept, and what is collected again](#what-is-kept-and-what-is-collected-again)).
 - The health check proves only that Azure Resource Manager answers over HTTPS.
   It says nothing about access. A call that still fails after Azure answers uses

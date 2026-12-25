@@ -380,10 +380,15 @@ function Invoke-RdaWrapperProcess
         # More wrapper arguments, after -TenantID and -ParallelStreams (with -Launch File only).
         [string[]]$ExtraArguments = @(),
         # pwsh reads the profile of the case's home (<case home>/.config/powershell/profile.ps1), as a pwsh started without -NoProfile does.
-        [switch]$WithProfile
+        [switch]$WithProfile,
+        # The process stops at Ctrl+C (SIGINT) as one started in a terminal does, also when this test process ignores it (Get-RdaInterruptSkip).
+        [switch]$TakesInterrupt
     )
     if ($Launch -eq 'Command' -and $ExtraArguments.Count -gt 0) { throw '-ExtraArguments is for -Launch File only.' }
-    $Info = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh'))
+    $Pwsh = Join-Path $PSHOME 'pwsh'
+    $Perl = if ($TakesInterrupt) { Get-Command -Name perl -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 } else { $null }
+    $Info = [System.Diagnostics.ProcessStartInfo]::new($(if ($Perl) { $Perl.Source } else { $Pwsh }))
+    if ($Perl) { foreach ($Arg in '-e', '$SIG{INT} = "DEFAULT"; exec { $ARGV[0] } @ARGV or die "exec: $!"', $Pwsh) { $Info.ArgumentList.Add($Arg) } }
     $Start = if ($Launch -eq 'Command') { @('-Command', ("& '{0}' -TenantID '{1}' -ParallelStreams {2}" -f [string]($Tool.Wrapper), [string]($Tenant), [string]($Streams))) } else { @(@('-File', $Tool.Wrapper, '-TenantID', $Tenant, '-ParallelStreams', [string]$Streams) + $ExtraArguments) }
     $First = if ($WithProfile) { @('-NoLogo', '-NonInteractive') } else { @('-NoLogo', '-NoProfile', '-NonInteractive') }
     foreach ($Arg in @($First + $Start)) { $Info.ArgumentList.Add($Arg) }
@@ -409,6 +414,17 @@ function Invoke-RdaWrapperProcess
     $Proc.WaitForExit()
     $Text = @(([string]$Out.Result -replace "`e\[[0-9;]*m", '') -split "`r?`n")
     return [pscustomobject]@{ Ended = $Ended; ExitCode = $Proc.ExitCode; Text = $Text; Error = [string]$Err.Result }
+}
+
+# Why a test that sends Ctrl+C (SIGINT) to a run skips on this host, or $null when
+# it runs. A test runner that a non-interactive shell started in the background
+# ignores the signal, and so does every process it starts. perl sets it back.
+function Get-RdaInterruptSkip
+{
+    if (Get-Command -Name perl -CommandType Application -ErrorAction SilentlyContinue) { return $null }
+    $Ignored = @(Get-Content -LiteralPath '/proc/self/status' -ErrorAction SilentlyContinue | Where-Object { $_ -like 'SigIgn:*' } | Where-Object { ([Convert]::ToUInt64(($_ -replace '^SigIgn:\s*', ''), 16) -band 2) -ne 0 })
+    if ($Ignored.Count -eq 0) { return $null }
+    return 'this test process ignores Ctrl+C (SIGINT), so the run it starts would too, and perl is not there to set it back'
 }
 
 # The wrapper's inventory root for a case: <case home>/InventoryReports, or, on

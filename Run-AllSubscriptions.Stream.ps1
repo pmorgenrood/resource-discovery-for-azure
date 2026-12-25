@@ -81,8 +81,12 @@ param (
     [string]   $ObfuscationDictionary = '',
     # The key of the parent's resume state (Get-ResumeStateScope), which names
     # this stream's state file: a -Service run has its own. Empty: the tenant.
+    [string]   $ResumeScope = '',
+    # The parent's folder of metric answers kept while they are collected
+    # (Functions/MetricsProgress.Functions.ps1), forwarded to every
+    # ResourceInventory.ps1. Empty: nothing is kept.
     # Last, so the position of every earlier parameter stays as it was.
-    [string]   $ResumeScope = ''
+    [string]   $MetricsProgressFolder = ''
 )
 
 # ---------------------------------------------------------------------------
@@ -109,6 +113,7 @@ if (-not (Test-Path -LiteralPath $CommonFunctionsFile -PathType Leaf))
     exit 1
 }
 . $CommonFunctionsFile
+. (Join-Path $PSScriptRoot 'Functions/MetricsProgress.Functions.ps1')
 
 # The supported Az.Accounts version (Get-RdaAzAccountsMinimumVersion). The
 # wrapper stops when this file is missing, but the worker checks too: without
@@ -344,6 +349,7 @@ if ($SkipConsumption) { $InventoryPassthrough['SkipConsumption'] = $true }
 if ($IncludeNetworkResources) { $InventoryPassthrough['IncludeNetworkResources'] = $true }
 if ($UseBatchMetrics) { $InventoryPassthrough['UseBatchMetrics'] = $true }
 if ($UseBatchMetrics -and @($MetricsBatchPerCallSubscriptionIds).Count -gt 0) { $InventoryPassthrough['MetricsBatchPerCallSubscriptionIds'] = [string[]]$MetricsBatchPerCallSubscriptionIds }
+if (-not [string]::IsNullOrEmpty($MetricsProgressFolder)) { $InventoryPassthrough['MetricsProgressFolder'] = $MetricsProgressFolder }
 $InventoryPassthrough['ConcurrencyLimit'] = $ConcurrencyLimit
 if (-not [string]::IsNullOrEmpty($ConsumptionWindowStart)) { $InventoryPassthrough['ConsumptionWindowStart'] = $ConsumptionWindowStart }
 if (-not [string]::IsNullOrEmpty($ConsumptionWindowEnd)) { $InventoryPassthrough['ConsumptionWindowEnd'] = $ConsumptionWindowEnd }
@@ -592,6 +598,8 @@ for ($i = 0; $i -lt $PairCount; $i++)
             $Completed += $SubId
             $FailedAttempts = Remove-FailedAttempt -Existing $FailedAttempts -Id $SubId
             Write-StreamState -Path $StreamStateFile -Completed @($Completed) -FailedAttempts $FailedAttempts -Reports $Reports
+            # Its metrics are in a report this file names, so the kept answers go.
+            if (-not [string]::IsNullOrEmpty($MetricsProgressFolder)) { Remove-RdaMetricsProgress -Folder $MetricsProgressFolder -SubscriptionId $SubId }
         }
     }
     catch

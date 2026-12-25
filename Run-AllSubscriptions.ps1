@@ -478,6 +478,7 @@ if (-not (Test-Path -LiteralPath $CommonFunctionsFile -PathType Leaf))
     exit 1
 }
 . $CommonFunctionsFile
+. (Join-Path $PSScriptRoot 'Functions/MetricsProgress.Functions.ps1')
 # Read while this is still the top of the call stack: whether a Ctrl+C stop, or
 # a given-up Azure call, may set the exit code of (or end) this pwsh process
 # (see Test-RdaOwnsProcessExit).
@@ -2447,6 +2448,11 @@ else
     Write-Host ("Parallelism: -ParallelStreams {0} ({1}), -ConcurrencyLimit {2} ({3}). Pass either flag to override." -f $ParallelStreams, $StreamsSrc, $ConcurrencyLimit, $ConcurrencySrc) -ForegroundColor DarkGray
 }
 
+# The folder that keeps this run's metric answers while they are collected, so
+# that a run that was stopped goes on with them; it is named with the run id, so
+# only a run that continues this one reads it.
+$MetricsProgressFolder = Get-RdaMetricsProgressPath -InventoryRoot $InventoryRoot -Key (Get-TenantFileKey -Tenant $ResumeScope) -RunId $RunRecord.RunId
+
 # About how many Azure Monitor requests the metrics step will send for the
 # subscriptions this run collects (those the Microsoft.Insights preflight above
 # reads), and for a big estate a suggestion of -UseBatchMetrics. One line; it
@@ -2454,7 +2460,7 @@ else
 # be made only leaves the line out (Write-RdaMetricsEstimate).
 if (-not $SkipMetrics)
 {
-    Write-RdaMetricsEstimate -SubscriptionIds $InsightsScope -MetricsScript (Join-Path $PSScriptRoot 'Extension/Metrics.ps1') -UseBatchMetrics ([bool]$UseBatchMetrics) -PerCallSubscriptionIds $MetricsBatchPerCallIds
+    Write-RdaMetricsEstimate -SubscriptionIds $InsightsScope -MetricsScript (Join-Path $PSScriptRoot 'Extension/Metrics.ps1') -UseBatchMetrics ([bool]$UseBatchMetrics) -PerCallSubscriptionIds $MetricsBatchPerCallIds -MetricsProgressFolder $MetricsProgressFolder
 }
 
 # Build passthrough hashtable for optional switches
@@ -2466,6 +2472,7 @@ if ($SkipConsumption) { $InventoryPassthrough['SkipConsumption'] = $true }
 if ($IncludeNetworkResources) { $InventoryPassthrough['IncludeNetworkResources'] = $true }
 if ($UseBatchMetrics) { $InventoryPassthrough['UseBatchMetrics'] = $true }
 if ($UseBatchMetrics -and $MetricsBatchPerCallIds.Count -gt 0) { $InventoryPassthrough['MetricsBatchPerCallSubscriptionIds'] = [string[]]$MetricsBatchPerCallIds }
+if (-not $SkipMetrics -and -not [string]::IsNullOrEmpty($MetricsProgressFolder)) { $InventoryPassthrough['MetricsProgressFolder'] = $MetricsProgressFolder }
 if ($Service.Count -gt 0) { $InventoryPassthrough['Service'] = [string[]]$Service }
 if (-not [string]::IsNullOrEmpty($ObfuscationDictionary)) { $InventoryPassthrough['ObfuscationDictionary'] = $ObfuscationDictionary }
 # Always forward ConcurrencyLimit so the operator can tune metrics-phase
@@ -2753,6 +2760,8 @@ if ($ParallelStreams -le 1)
             if ($StateChanged)
             {
                 Save-CompletedSubscriptionIds -Path $ResumeStateFile -Tenant $ResumeScope -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports
+                # Its metrics are in a report the state names, so the kept answers go.
+                if (-not [string]::IsNullOrEmpty($MetricsProgressFolder) -and -not $ResumeStateSaveFailed -and $CompletedIds -contains $Sub.Id) { Remove-RdaMetricsProgress -Folder $MetricsProgressFolder -SubscriptionId $Sub.Id }
             }
             $SubscriptionHandled = $true
         }
@@ -3078,6 +3087,8 @@ else
                     $CompletedIds += $Sub.Id
                     $FailedAttempts = Remove-FailedAttempt -Existing $FailedAttempts -Id $Sub.Id
                     Save-CompletedSubscriptionIds -Path $ResumeStateFile -Tenant $ResumeScope -Ids $CompletedIds -FailedAttempts $FailedAttempts -Reports $CompletedReports
+                    # Same as the sequential branch.
+                    if (-not [string]::IsNullOrEmpty($MetricsProgressFolder) -and -not $ResumeStateSaveFailed) { Remove-RdaMetricsProgress -Folder $MetricsProgressFolder -SubscriptionId $Sub.Id }
                 }
                 $SubscriptionHandled = $true
             }
@@ -3351,6 +3362,7 @@ else
                 if ($SkipConsumption) { $WorkerArgs.SkipConsumption = $true }
                 if ($IncludeNetworkResources) { $WorkerArgs.IncludeNetworkResources = $true }
                 if ($UseBatchMetrics) { $WorkerArgs.UseBatchMetrics = $true }
+                if (-not [string]::IsNullOrEmpty($MetricsProgressFolder)) { $WorkerArgs.MetricsProgressFolder = $MetricsProgressFolder }
                 if ($UseBatchMetrics -and $MetricsBatchPerCallIds.Count -gt 0) { $WorkerArgs.MetricsBatchPerCallSubscriptionIds = [string[]]$MetricsBatchPerCallIds }
                 # A -Service run: its collectors, and the key of its own resume
                 # state, which names the stream's state file.
@@ -5479,6 +5491,8 @@ if (& $ClearStateDue)
         {
             $StateFilesLeft = @(Remove-ResumeStateFiles -StreamFiles $StreamFilesToRemove -StateFile $ResumeStateFile)
         }
+        # With the state gone no run continues this one.
+        if (-not [string]::IsNullOrEmpty($MetricsProgressFolder) -and $StateFilesLeft.Count -eq 0) { Remove-RdaMetricsProgress -Folder $MetricsProgressFolder }
         # A run that skipped subscriptions as not readable is complete, but not clean: the line counts them, as
         # its exit code line does.
         if ($StateFilesLeft.Count -eq 0 -and @($UnreadableStreamFiles | Where-Object { $null -ne $_ }).Count -eq 0 -and $UnusedListStreamFiles.Count -eq 0 -and $WrongShapeStateFiles.Count -eq 0 -and $StreamStateNotMoved.Count -eq 0 -and -not $ResumeStateSaveFailed)

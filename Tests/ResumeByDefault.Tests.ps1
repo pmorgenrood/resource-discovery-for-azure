@@ -887,7 +887,7 @@ Describe 'The age of the unfinished run' -Skip:$IsWindows {
             'continues with a warning'
             {
                 script:Get-StartLines $R | Should -Be @(
-                    ('WARNING: The unfinished run started {0}, more than 7 days ago. This run continues it because -Resume was passed; the metrics of the subscriptions it collects cover a later period than those collected earlier in that run.' -f $Started)
+                    ('WARNING: The unfinished run started {0}, more than 7 days ago. This run continues it because -Resume was passed; the metrics of the subscriptions it starts cover a later period than those collected earlier in that run.' -f $Started)
                     $Continue
                 )
                 script:Get-Collected $R | Should -Be (script:Get-Ids 'C', 'D')
@@ -920,7 +920,7 @@ Describe 'The age of the unfinished run' -Skip:$IsWindows {
             else
             {
                 script:Get-StartLines $R | Should -Be @(
-                    ('WARNING: {0}. This run continues it because -Resume was passed; the metrics of the subscriptions it collects cover a later period than those collected earlier in that run.' -f $Problem)
+                    ('WARNING: {0}. This run continues it because -Resume was passed; the metrics of the subscriptions it starts cover a later period than those collected earlier in that run.' -f $Problem)
                     ('Continuing the unfinished run (its start time cannot be read; 2 of 4 subscriptions done). Settings: {0}. Pass -Fresh to start over.' -f $script:DefaultSettingsText)
                 )
                 script:Get-Collected $R | Should -Be (script:Get-Ids 'C', 'D')
@@ -2897,7 +2897,7 @@ Describe 'One run record in every write, and advice that runs as stated' -Skip:$
         if ($null -eq $Match) { return }
         $R2 = script:Invoke-Wrapper -Arguments $Match -Streams 1
         $R2.ExitCode | Should -Be 0
-        $Tail = if ($Metrics) { '; the metrics of the subscriptions it collects cover a later period than those collected earlier in that run.' } else { '.' }
+        $Tail = if ($Metrics) { '; the metrics of the subscriptions it starts cover a later period than those collected earlier in that run.' } else { '.' }
         $R2.Text | Should -Contain ('WARNING: The unfinished run started {0}, more than 7 days ago. This run continues it because {1} was passed{2}' -f $Started, $Switch, $Tail)
         script:Get-Collected $R2 | Should -Be (script:Get-Ids 'C', 'D')
         $R3 = script:Invoke-Wrapper -Arguments $Next -Streams 1
