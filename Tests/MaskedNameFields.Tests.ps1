@@ -3,8 +3,8 @@
 #
 # WHY THIS TEST EXISTS
 # --------------------
-# Under -Obfuscate a domain, a provider, a hub, a NetApp account, pool and volume,
-# and a cluster name are each a token. So rows can be told apart and joined, and
+# Under -Obfuscate a domain, a provider, a hub, a device vendor, a NetApp account, pool
+# and volume, and a cluster name are each a token. So rows can be told apart and joined, and
 # Reveal.ps1 -All gives the real value back. One real value has one token: in every
 # row and field, when a finished plain report is masked (Protect-RdaReport.ps1), in a
 # run with the dictionary of an earlier one (-ObfuscationDictionary), and when that run
@@ -19,6 +19,7 @@ BeforeDiscovery {
         @{ Section = 'ARCServers'; Field = 'DomainName'; Collector = 'Services/Compute/ARCServers.ps1'; Real = 'shop.example' }
         @{ Section = 'ExpressRoute'; Field = 'Provider'; Collector = 'Services/Networking/ExpressRoute.ps1'; Real = 'sample telecom' }
         @{ Section = 'VirtualWAN'; Field = 'HUBName'; Collector = 'Services/Networking/VirtualWAN.ps1'; Real = 'hub-east' }
+        @{ Section = 'VirtualWAN'; Field = 'DeviceVendor'; Collector = 'Services/Networking/VirtualWAN.ps1'; Real = 'sample edge works' }
         @{ Section = 'VirtualWAN'; Field = 'LinkProviderName'; Collector = 'Services/Networking/VirtualWAN.ps1'; Real = 'sample telecom' }
         @{ Section = 'NetApp'; Field = 'NetAppAccount'; Collector = 'Services/Storage/NetApp.ps1'; Real = 'netapp-shop'; Part = 8 }
         @{ Section = 'NetApp'; Field = 'CapacityPool'; Collector = 'Services/Storage/NetApp.ps1'; Real = 'pool-a'; Part = 10 }
@@ -47,10 +48,10 @@ BeforeAll {
         @{ id = "/subscriptions/$($script:Guid)/resourcegroups/rg-a/providers/$Id"; name = $Name; type = $Type; resourceGroup = 'rg-a'; location = 'eastus'; subscriptionId = $script:Guid; sku = @{ tier = 't'; family = 'f' }; properties = $Properties }
     }
 
-    # The made-up estate. $Domain and $Provider are the values Azure sent.
+    # The made-up estate. $Domain, $Provider and $Vendor are the values Azure sent.
     function New-Estate
     {
-        param($Domain = 'shop.example', $Provider = 'sample telecom')
+        param($Domain = 'shop.example', $Provider = 'sample telecom', $Vendor = 'sample edge works')
         $Id = { param($Text) "/subscriptions/$($script:Guid)/resourcegroups/rg-a/providers/$Text" }
         $Links = @(@{ properties = @{ linkProperties = @{ linkProviderName = $Provider; linkSpeedInMbps = 100 } } })
         $Records = @(
@@ -59,7 +60,7 @@ BeforeAll {
             New-Record -Id 'microsoft.network/expressroutecircuits/er-a' -Type 'microsoft.network/expressroutecircuits' -Properties @{ serviceProviderProperties = @{ serviceProviderName = $Provider }; peeringLocation = 'city' }
             New-Record -Id 'microsoft.network/virtualwans/wan-a' -Type 'microsoft.network/virtualwans' -Properties @{ virtualHubs = @(@{ id = & $Id 'microsoft.network/virtualhubs/hub-east' }); vpnSites = @(@{ id = & $Id 'microsoft.network/vpnsites/site-a' }) }
             New-Record -Id 'microsoft.network/virtualhubs/hub-east' -Type 'microsoft.network/virtualhubs' -Properties @{ state = 'ready' }
-            New-Record -Id 'microsoft.network/vpnsites/site-a' -Type 'microsoft.network/vpnsites' -Properties @{ deviceProperties = @{ deviceVendor = 'v' }; vpnSiteLinks = $Links }
+            New-Record -Id 'microsoft.network/vpnsites/site-a' -Type 'microsoft.network/vpnsites' -Properties @{ deviceProperties = @{ deviceVendor = $Vendor }; vpnSiteLinks = $Links }
             New-Record -Id 'microsoft.netapp/netappaccounts/netapp-shop' -Type 'microsoft.netapp/netappaccounts' -Properties @{ state = 'ready' }
             New-Record -Id 'microsoft.netapp/netappaccounts/netapp-shop/capacitypools/pool-a/volumes/vol-a' -Type 'microsoft.netapp/netappaccounts/capacitypools/volumes' -Properties @{ serviceLevel = 'premium'; usageThreshold = 1099511627776 } -Name 'netapp-shop/pool-a/vol-a'
             New-Record -Id 'microsoft.netapp/netappaccounts/netapp-shop/capacitypools/pool-a/volumes/vol-b' -Type 'microsoft.netapp/netappaccounts/capacitypools/volumes' -Properties @{ serviceLevel = 'premium'; usageThreshold = 1099511627776 } -Name 'netapp-shop/pool-a/vol-b'
@@ -178,22 +179,23 @@ Describe 'A name with no row of its own, or a part of the row''s own id, is a to
         $Rows[0].Volume | Should -Not -Be $Rows[1].Volume
     }
 
-    It 'leaves an empty <Field> of <Section> empty, in a run and when the plain report is masked later' -ForEach @($script:Fields | Where-Object { $_.Field -in 'DomainName', 'Provider', 'LinkProviderName' }) {
+    It 'leaves an empty <Field> of <Section> empty, in a run and when the plain report is masked later' -ForEach @($script:Fields | Where-Object { $_.Field -in 'DomainName', 'Provider', 'LinkProviderName', 'DeviceVendor' }) {
         foreach ($Empty in $null, '')
         {
-            $Records = New-Estate -Domain $Empty -Provider $Empty
+            $Records = New-Estate -Domain $Empty -Provider $Empty -Vendor $Empty
             Initialize-MaskedRun -Records $Records
-            (Get-Row $Collector $Records)[0].$Field | Should -BeNullOrEmpty
+            $Live = (Get-Row $Collector $Records)[0].$Field
+            $Live | Should -BeNullOrEmpty
             $Row = (Get-Row $Collector $Records -Plain)[0]
             Protect-RdaOfflineField -Row $Row -Rules @(Get-RdaOfflineFieldRule | Where-Object { $_.Section -eq $Section }) -NameIndexes @{}
-            $Row.$Field | Should -BeNullOrEmpty
+            $Row.$Field | Should -BeExactly $Live -Because 'both ways of masking write the same'
         }
     }
 
     It 'is given back by Reveal -All, every field' {
         $Masked = [ordered]@{}
         $Plain = [ordered]@{}
-        foreach ($Case in @{ Section = 'ARCServers'; Collector = 'Services/Compute/ARCServers.ps1'; Fields = @('DomainName') }, @{ Section = 'ExpressRoute'; Collector = 'Services/Networking/ExpressRoute.ps1'; Fields = @('Provider') }, @{ Section = 'VirtualWAN'; Collector = 'Services/Networking/VirtualWAN.ps1'; Fields = @('HUBName', 'LinkProviderName') }, @{ Section = 'NetApp'; Collector = 'Services/Storage/NetApp.ps1'; Fields = @('NetAppAccount', 'CapacityPool', 'Volume') }, @{ Section = 'ARO'; Collector = 'Services/Compute/ARO.ps1'; Fields = @('Clusters') })
+        foreach ($Case in @{ Section = 'ARCServers'; Collector = 'Services/Compute/ARCServers.ps1'; Fields = @('DomainName') }, @{ Section = 'ExpressRoute'; Collector = 'Services/Networking/ExpressRoute.ps1'; Fields = @('Provider') }, @{ Section = 'VirtualWAN'; Collector = 'Services/Networking/VirtualWAN.ps1'; Fields = @('HUBName', 'DeviceVendor', 'LinkProviderName') }, @{ Section = 'NetApp'; Collector = 'Services/Storage/NetApp.ps1'; Fields = @('NetAppAccount', 'CapacityPool', 'Volume') }, @{ Section = 'ARO'; Collector = 'Services/Compute/ARO.ps1'; Fields = @('Clusters') })
         {
             $Plain[$Case.Section] = @(Get-Row $Case.Collector $script:Records -Plain | ForEach-Object { $_ } | Select-Object -Property $Case.Fields)
             $Masked[$Case.Section] = @(Get-Row $Case.Collector $script:Records | ForEach-Object { $_ } | Select-Object -Property $Case.Fields)

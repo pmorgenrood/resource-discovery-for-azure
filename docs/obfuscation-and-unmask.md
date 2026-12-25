@@ -63,6 +63,9 @@ deterministically into `$Global:FreeTextDictionary` (same real value → same
 `prod_`/`nonprod_` token within a run) and recorded in the dictionary's
 `FreeTextMap`, so `Reveal.ps1` can restore them locally
 (`-Fields FreeText` or `-All`). They remain masked in the shared report.
+The vendor of a VPN site's device (`DeviceVendor` of `VirtualWAN`), which a person types,
+is such a token too. A report that an older version masked holds the word itself: mask the
+plain report again (`Protect-RdaReport.ps1`) to get a token there.
 
 An App Service's `SiteProperties` (Azure's own object: its runtime or container
 image settings) is masked part by part, with the same tokens. Its own keys (and

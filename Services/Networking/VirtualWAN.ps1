@@ -35,7 +35,7 @@ if ($Task -eq 'Processing')
                             'Location'                      = $1.LOCATION;
                             'HUBName'                       = if ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0) { Protect-FreeTextValue ([string]$2.name) } else { [string]$2.name };
                             'HUBLocation'                   = [string]$2.location;
-                            'DeviceVendor'                  = [string]$3.properties.deviceProperties.deviceVendor;
+                            'DeviceVendor'                  = if ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0) { Protect-FreeTextValue ([string]$3.properties.deviceProperties.deviceVendor) } else { [string]$3.properties.deviceProperties.deviceVendor };
                             'LinkProviderName'              = if ($null -ne $ResourceIdDictionary -and $ResourceIdDictionary.Count -gt 0) { Protect-FreeTextValue ([string]$3.properties.vpnSiteLinks.properties.linkProperties.linkProviderName) } else { [string]$3.properties.vpnSiteLinks.properties.linkProperties.linkProviderName };
                             'LinkSpeedMbps'                 = [string]$3.properties.vpnSiteLinks.properties.linkProperties.linkSpeedInMbps;
                         }

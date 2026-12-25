@@ -177,6 +177,7 @@ function Get-RdaOfflineFieldRule
         @{ Section = 'ExpressRoute'; Field = 'Provider'; Kind = 'FreeText' }
         @{ Section = 'PublicIP'; Field = 'AssociatedResource'; Kind = 'PublicIpRef' }
         @{ Section = 'VirtualWAN'; Field = 'HUBName'; Kind = 'FreeText' }
+        @{ Section = 'VirtualWAN'; Field = 'DeviceVendor'; Kind = 'FreeText' }
         @{ Section = 'VirtualWAN'; Field = 'LinkProviderName'; Kind = 'FreeText' }
         @{ Section = 'AppServices'; Field = 'SiteProperties'; Kind = 'Walk' }
         @{ Section = 'AutomationAcc'; Field = 'AutomationAccountName'; Kind = 'FreeText' }
