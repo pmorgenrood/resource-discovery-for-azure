@@ -3037,8 +3037,9 @@ function ExecuteInventoryProcessing()
             $UsageData = $null
             # The next-page markers Azure has sent in this pull. An answer that brings one
             # of them again would lead back to pages already read, so it is not used and
-            # the subscription is INCOMPLETE. The check below asks for another range, so it
-            # starts with none.
+            # the subscription is INCOMPLETE, unless the reported days, read one by one,
+            # hold the same usage (Test-ConsumptionPullWhole). The check below asks for another
+            # range, so it starts with none.
             $SeenMarkers = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
 
             # Azure can end the usage pages early: an answer with no next-page marker
@@ -3115,7 +3116,11 @@ function ExecuteInventoryProcessing()
                     $NextMarker = if ('ContinuationToken' -in $UsageData.psobject.properties.name) { [string]$UsageData.ContinuationToken } else { '' }
                     if ($NextMarker -and -not $SeenMarkers.Add($NextMarker))
                     {
-                        throw 'Azure sent the same next-page marker a second time, so this page and any page after it were not used'
+                        # The rows read may still be all: the reported days can prove it.
+                        $Doubt = 'Azure sent the same next-page marker a second time, so this page and any page after it were not used'
+                        if (-not (Test-ConsumptionPullWhole -RowSum $UsageRowSum -DayRead $DayRead -Doubt $Doubt)) { throw $Doubt }
+                        $CheckDone = $true
+                        break
                     }
 
                     # A page of the check (set below the row loop): read, not written.
@@ -3154,7 +3159,6 @@ function ExecuteInventoryProcessing()
                             else { '' }
                             if ($Doubt -and -not (Test-ConsumptionPullWhole -RowSum $UsageRowSum -DayRead $DayRead -Doubt $Doubt)) { throw $Doubt }
                             $CheckDone = $true
-                            Write-Log -Message ("Consumption for {0}: the last usage page was full and had no next-page marker; the check of the days from {1} to {2} ({3} page(s)) found no usage after {4}, the last usage day read, so the pull is complete." -f $sub.Name, $CheckFrom.ToString('yyyy-MM-dd', $InvariantCulture), $ReportedEndTime.ToString('yyyy-MM-dd', $InvariantCulture), $CheckPages, $LastDayText) -Severity 'Info' -NoConsole -ToDebugLog
                         }
                         continue
                     }
@@ -3362,6 +3366,12 @@ function ExecuteInventoryProcessing()
                         else { $CheckFrom = $null }
                     }
                 } while ($MorePages)
+
+                # The check of a full last page, or the reported days after a doubt, found the pull complete.
+                if ($null -ne $CheckFrom)
+                {
+                    Write-Log -Message ("Consumption for {0}: the last usage page was full and had no next-page marker; the check of the days from {1} to {2} ({3} page(s)) found no usage after {4}, the last usage day read, so the pull is complete." -f $sub.Name, $CheckFrom.ToString('yyyy-MM-dd', $InvariantCulture), $ReportedEndTime.ToString('yyyy-MM-dd', $InvariantCulture), $CheckPages, $LastDayText) -Severity 'Info' -NoConsole -ToDebugLog
+                }
 
                 $HeldResult = Resolve-MarketplaceHeldRow -Matcher $MarketplaceMatcher -Held $MarketplaceHeld
                 $MarketplaceLastRows = @(Get-MarketplaceRowsToWrite -Matcher $MarketplaceMatcher -Rows $MarketplaceRows)

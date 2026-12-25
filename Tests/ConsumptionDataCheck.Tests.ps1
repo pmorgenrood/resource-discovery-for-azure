@@ -691,12 +691,14 @@ Describe 'Consumption phase (GetResorceConsumption in ResourceInventory.ps1)' {
             $script:Calls++
             # Ends a loop with no guard, so the test fails instead of running on.
             if ($script:Calls -gt 50) { throw 'stand-in: the pages did not stop (403 Forbidden)' }
+            # A reported day read on its own: usage the pull does not have.
+            if (($ReportedEndTime - $ReportedStartTime).Days -eq 1) { $script:Calls--; return New-DatedUsagePage -Count 1 -FirstDay $ReportedStartTime -LastDay $ReportedStartTime -Group 'rg-more' }
             # The answer that brings a marker again is the page that brought it first.
             $Number = [array]::IndexOf($script:Markers, $script:Markers[[math]::Min($script:Calls, $script:Markers.Count) - 1]) + 1
             [pscustomobject]@{ UsageAggregations = @(New-UsageRow -ResourceUri ('/subscriptions/sub-a/resourceGroups/rg-one/providers/Microsoft.Network/networkSecurityGroups/nsg-{0}' -f $Number)); ContinuationToken = $script:Markers[$Number - 1] }
         }
         GetResorceConsumption
-        Should -Invoke Get-UsageAggregates -Times $Page -Exactly
+        Should -Invoke Get-UsageAggregates -Times $Page -Exactly -ParameterFilter { ($ReportedEndTime - $ReportedStartTime).Days -gt 1 }
         $Written = @((Import-Csv -Path $Global:ConsumptionFileCsv).ResourceId)
         $Written.Count | Should -Be ($Page - 1)
         @($Written | Select-Object -Unique).Count | Should -Be $Written.Count
@@ -707,6 +709,45 @@ Describe 'Consumption phase (GetResorceConsumption in ResourceInventory.ps1)' {
         $Entry.PageAtFailure | Should -Be $Page
         $Entry.RecordsCollected | Should -Be ($Page - 1)
         $Global:ConsumptionRecordCount | Should -Be ($Page - 1)
+    }
+
+    It 'collects the subscription when Azure sends a next-page marker again and the reported days, read one by one, hold the same usage: <Case>' -ForEach @(
+        @{ Case = 'the rows are whole'; Missing = $false; Failed = 0 }
+        @{ Case = 'a page is missing'; Missing = $true; Failed = 1 }
+    ) {
+        $script:ConsumptionWindow = Get-ConsumptionWindow -Now ([datetime]'2026-10-27T10:00:00')
+        # The answer to the marker is the page it came with: Azure leads back to it.
+        $script:FirstPage = New-DatedUsagePage -Count 3 -FirstDay ([datetime]'2026-10-01') -LastDay ([datetime]'2026-10-20') -Token 'page-2'
+        $script:Bill = @($script:FirstPage) + @(if ($Missing) { New-DatedUsagePage -Count 1 -FirstDay ([datetime]'2026-10-20') -LastDay ([datetime]'2026-10-20') -Group 'rg-more' })
+        Mock Get-UsageAggregates {
+            if (($ReportedEndTime - $ReportedStartTime).Days -eq 1) { return New-DayPage -Page $script:Bill -Day $ReportedStartTime }
+            $script:FirstPage
+        }
+        GetResorceConsumption
+        @($Global:ConsumptionFailedSubs | Where-Object { $null -ne $_ }).Count | Should -Be $Failed
+        @(Import-Csv -Path $Global:ConsumptionFileCsv).Count | Should -Be 3
+        $Global:ConsumptionRecordCount | Should -Be 3
+        Should -Invoke Get-UsageAggregates -Times 2 -Exactly -ParameterFilter { ($ReportedEndTime - $ReportedStartTime).Days -gt 1 }
+        Should -Invoke Write-Log -Times (1 - $Failed) -Exactly -ParameterFilter { $NoConsole -and $ToDebugLog -and $Message -ceq 'Consumption for Alpha: Azure sent the same next-page marker a second time, so this page and any page after it were not used. The 30 reported days, read one by one, hold the same usage as the pull, so the pull is complete.' }
+        # The last page read had a next-page marker, so the line of a full page without one would be wrong here.
+        Should -Invoke Write-Log -Times 0 -Exactly -ParameterFilter { $Message -match 'had no next-page marker' }
+    }
+
+    It 'collects the subscription when Azure sends a marker of the check again and the reported days, read one by one, hold the same usage' {
+        $script:ConsumptionWindow = Get-ConsumptionWindow -Now ([datetime]'2026-10-27T10:00:00')
+        $script:FullPage = New-DatedUsagePage -Count 1000 -FirstDay ([datetime]'2026-10-01') -LastDay ([datetime]'2026-10-20') -LastDayRows 40
+        $script:CheckPage = New-DatedUsagePage -Count 10 -FirstDay ([datetime]'2026-10-20') -LastDay ([datetime]'2026-10-20') -Token 'check-2'
+        Mock Get-UsageAggregates {
+            if (($ReportedEndTime - $ReportedStartTime).Days -eq 1) { return New-DayPage -Page $script:FullPage -Day $ReportedStartTime }
+            if ($ReportedStartTime -eq $script:ConsumptionWindow.Start) { return $script:FullPage }
+            $script:CheckPage
+        }
+        GetResorceConsumption
+        # The last page of the pull was full and had no marker, so the line of its check is right here.
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $NoConsole -and $ToDebugLog -and $Message -ceq 'Consumption for Alpha: the last usage page was full and had no next-page marker; the check of the days from 2026-10-20 to 2026-10-26 (1 page(s)) found no usage after 2026-10-20, the last usage day read, so the pull is complete.' }
+        @($Global:ConsumptionFailedSubs | Where-Object { $null -ne $_ }).Count | Should -Be 0
+        $Global:ConsumptionRecordCount | Should -Be 1000
+        @(Import-Csv -Path $Global:ConsumptionFileCsv).Count | Should -Be 1000
     }
 
     It 'takes two markers that differ in letter case only as two pages' {
@@ -1217,7 +1258,7 @@ Describe 'Consumption phase (GetResorceConsumption in ResourceInventory.ps1)' {
             $script:CheckPage
         }
         GetResorceConsumption
-        Should -Invoke Get-UsageAggregates -Times 3 -Exactly
+        Should -Invoke Get-UsageAggregates -Times 3 -Exactly -ParameterFilter { ($ReportedEndTime - $ReportedStartTime).Days -gt 1 }
         @($Global:ConsumptionFailedSubs).Count | Should -Be 1
         $Global:ConsumptionFailedSubs[0].Message | Should -Match '^The usage pages may have ended early: .* the last usage day read, failed: Azure sent the same next-page marker a second time, so this page and any page after it were not used \(stopped at consumption page 3, after 1000 record\(s\)'
         $Global:ConsumptionFailedSubs[0].RecordsCollected | Should -Be 1000

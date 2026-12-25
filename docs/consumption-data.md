@@ -219,7 +219,9 @@ subscription has the same limit of 10,000 pages (see
 
 If Azure sends a next-page marker it has already sent in the same pull, the pull
 stops at once and the page that brought it is not written, so no page is in the
-file twice. That subscription's consumption is INCOMPLETE too:
+file twice. The reported days then decide, as after a check that proves nothing (next
+section): when they hold the same usage as the pull, the consumption is complete, else it
+is INCOMPLETE too:
 `Azure sent the same next-page marker a second time, so this page and any page after it were not used`.
 The check of the next section is guarded the same way, with its own markers.
 
@@ -238,7 +240,8 @@ the rows of that day in the pull and in this check:
 | as many rows of that day as the pull, none of a later day | complete |
 | a row of a later day, or more rows of that day than the pull | INCOMPLETE (`Azure ended the usage pages early: …`) |
 | fewer rows of that day than the pull, or its own last page is full with no next-page marker | the check proves nothing, so the reported days decide (below): complete, or INCOMPLETE (`The usage pages may have ended early: …`) |
-| an error, or a next-page marker sent twice | INCOMPLETE (`The usage pages may have ended early: …`) |
+| a next-page marker sent twice | the same: the reported days decide |
+| an error | INCOMPLETE (`The usage pages may have ended early: …`) |
 
 When the check proves nothing, the phase reads each reported day of the window on its own.
 A window of one day has its own pages and its own end, so it does not end where the long
