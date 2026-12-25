@@ -537,6 +537,8 @@ if ($Task -eq 'Processing' -or $Task -eq 'Estimate')
             $DbProperties = if ($null -ne $sqlDb.PSObject.Properties['properties']) { $sqlDb.properties } else { $null }
             $CurrentSku = if ($null -ne $DbProperties -and $null -ne $DbProperties.PSObject.Properties['currentSku']) { $DbProperties.currentSku } else { $null }
             $CurrentTier = if ($null -ne $CurrentSku -and $null -ne $CurrentSku.PSObject.Properties['tier']) { [string]$CurrentSku.tier } else { '' }
+            $CurrentName = if ($null -ne $CurrentSku -and $null -ne $CurrentSku.PSObject.Properties['name']) { [string]$CurrentSku.name } else { '' }
+            $Objective = if ($null -ne $DbProperties -and $null -ne $DbProperties.PSObject.Properties['currentServiceObjectiveName']) { [string]$DbProperties.currentServiceObjectiveName } else { '' }
 
             # A dedicated SQL pool (formerly SQL DW) is a database of the DataWarehouse
             # SKU tier, whose kind holds 'datawarehouse'. It has DWU metrics, and Azure
@@ -578,9 +580,13 @@ if ($Task -eq 'Processing' -or $Task -eq 'Estimate')
             # A Hyperscale database has no storage_percent: the list cited above marks
             # it "Not applicable to data warehouses or hyperscale databases", and Azure
             # rejects it (BadRequest). Such a database is known by its SKU tier (its
-            # sku or its properties.currentSku) or by an SKU name that starts with HS_.
+            # sku or its properties.currentSku) or by a name that starts with HS_: of one
+            # of these two SKUs, or of its current service objective (HS_Gen5_2):
+            # https://learn.microsoft.com/en-us/rest/api/sql/databases/get
+            # The service objective it was asked to change to does not count: until the
+            # change is done it is a database of its old tier.
             # Its storage and allocated_data_storage are asked as for any database.
-            $IsHyperscale = $SkuTier -eq 'Hyperscale' -or $CurrentTier -eq 'Hyperscale' -or $SkuName -like 'HS_*'
+            $IsHyperscale = $SkuTier -eq 'Hyperscale' -or $CurrentTier -eq 'Hyperscale' -or $SkuName -like 'HS_*' -or $CurrentName -like 'HS_*' -or $Objective -like 'HS_*'
             if (-not $IsHyperscale)
             {
                 $MetricDefs.Add([RdaMetricDefinition]@{ MetricIndex = $MetricCountId++; MetricName = 'storage_percent'; StartTime = $MetricTimeOneDay; EndTime = $MetricEndTime; Interval = '1.00:00:00'; Aggregation = 'Maximum'; Measure = 'Largest'; Id = $sqlDb.Id; SubName = $Subscription.Name; ResourceGroup = $sqlDb.ResourceGroup; Name = $sqlDb.Name; Location = $sqlDb.Location; Service = 'SQL Database'; Series = 'false' })

@@ -374,10 +374,13 @@ Describe 'Metrics.ps1 Azure Monitor requests per resource' {
         @{ Case = 'its SKU tier'; Sku = @{ tier = 'Hyperscale' }; CurrentSku = $null }
         @{ Case = 'the tier of its current SKU'; Sku = $null; CurrentSku = @{ tier = 'Hyperscale' } }
         @{ Case = 'an SKU name that starts with HS_'; Sku = @{ name = 'HS_Gen5' }; CurrentSku = $null }
+        @{ Case = 'the name of its current SKU'; Sku = $null; CurrentSku = @{ name = 'HS_Gen5' } }
+        @{ Case = 'its current service objective'; Sku = $null; CurrentSku = $null; Objective = 'HS_Gen5_2' }
     ) {
         $Hs = New-TestResource -Type 'microsoft.sql/servers/databases' -Provider 'Microsoft.Sql/servers/sql-test/databases' -Name 'db-hs' -Kind 'v12.0,user,vcore'
         if ($Sku) { $Hs | Add-Member -NotePropertyName sku -NotePropertyValue ([pscustomobject]$Sku) }
         if ($CurrentSku) { $Hs | Add-Member -NotePropertyName properties -NotePropertyValue ([pscustomobject]@{ currentSku = [pscustomobject]$CurrentSku }) }
+        if ($Objective) { $Hs | Add-Member -NotePropertyName properties -NotePropertyValue ([pscustomobject]@{ currentServiceObjectiveName = $Objective }) }
         # Azure rejects storage_percent for a Hyperscale database.
         $Run = Invoke-MetricsRun -Resources @($Hs) -RunName ('sql-hs-' + ($Case -replace '\W', '')) -Invalid 'db-hs|storage_percent'
 
@@ -392,7 +395,7 @@ Describe 'Metrics.ps1 Azure Monitor requests per resource' {
     It 'still asks a General Purpose vCore database for storage_percent' {
         $Gp = New-TestResource -Type 'microsoft.sql/servers/databases' -Provider 'Microsoft.Sql/servers/sql-test/databases' -Name 'db-gp' -Kind 'v12.0,user,vcore'
         $Gp | Add-Member -NotePropertyName sku -NotePropertyValue ([pscustomobject]@{ name = 'GP_Gen5'; tier = 'GeneralPurpose' })
-        $Gp | Add-Member -NotePropertyName properties -NotePropertyValue ([pscustomobject]@{ currentSku = [pscustomobject]@{ name = 'GP_Gen5'; tier = 'GeneralPurpose' } })
+        $Gp | Add-Member -NotePropertyName properties -NotePropertyValue ([pscustomobject]@{ currentSku = [pscustomobject]@{ name = 'GP_Gen5'; tier = 'GeneralPurpose' }; currentServiceObjectiveName = 'GP_Gen5_2'; requestedServiceObjectiveName = 'HS_Gen5_2' })
         $Run = Invoke-MetricsRun -Resources @($Gp) -RunName 'sql-gp'
 
         $Daily = @($Run.Calls | Where-Object { $_.AggregationType -eq 'Maximum' -and $_.TimeGrain -eq '1.00:00:00' })
