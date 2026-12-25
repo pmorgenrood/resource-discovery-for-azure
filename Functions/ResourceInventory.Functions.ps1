@@ -1503,14 +1503,18 @@ function Restore-ArmTagText
 # here, so the token never goes to a host named in the answer. It throws on a
 # nextLink that is not an absolute http(s) URL with a path (one starting with
 # '//' names a host), on one that names a page already read (the list would
-# never end), and when the list offers more than $MaxPages pages.
+# never end), and when the list offers more than $MaxPages pages. With -Failed (a
+# table) that HttpRequestException is not thrown: it is put there as Error, and what
+# is returned is not the list. PowerShell writes each error that leaves a function into
+# a running transcript, caught or not, also one the caller then finds to be no failure.
 function Invoke-ArmGetAllPages
 {
     param(
         [Parameter(Mandatory)] [string] $Path,
         [ValidateSet('Graph', 'Consumption')] [string] $TimeoutKind = 'Graph',
         [string] $Activity = 'an Azure list',
-        [int] $MaxPages = 10000
+        [int] $MaxPages = 10000,
+        [hashtable] $Failed
     )
 
     $Records = [System.Collections.Generic.List[object]]::new()
@@ -1526,6 +1530,7 @@ function Invoke-ArmGetAllPages
         {
             $Failure = New-ConsumptionHttpException -Message ("GET {0} returned HTTP {1}: {2}" -f $Target, $Response.StatusCode, $Response.Content) -Status $Status
             $Failure.Data['RdaArmErrorCodes'] = @((Get-AzGraphErrorInfo -Content ([string]$Response.Content)).Codes)
+            if ($null -ne $Failed) { $Failed['Error'] = $Failure; break }
             throw $Failure
         }
 
@@ -1628,7 +1633,9 @@ function Test-MarketplaceOfferUnsupported
 # The Marketplace usage of one subscription for the window $Start to $End, as
 # consumption rows. $Outcome, when given, is filled with how the read ended:
 # Read is 'Ok'; 'Unsupported' for a subscription whose offer has no
-# Marketplace usage API (Test-MarketplaceOfferUnsupported), with one Info line;
+# Marketplace usage API (Test-MarketplaceOfferUnsupported, or a refusal and a billing
+# agreement without the list, Get-MarketplaceUnlistedPlan), with two Info lines and
+# Plan, that agreement's name or '';
 # or 'Failed' with the failure's Message and its Facts (Get-RdaErrorFacts), with
 # one Warning line. Either of the last two returns no rows; so does a failure
 # while the rows are built. A -ResourceGroup run keeps a record by the test the
@@ -1652,12 +1659,14 @@ function Get-MarketplaceConsumptionRows
     )
 
     $Outcome['Read'] = 'Ok'
+    $Failed = @{}
     try
     {
         # In the invariant culture, so the dates are the Gregorian ones the API
         # takes whatever the culture of the host.
         $Filter = [uri]::EscapeDataString([string]::Format([cultureinfo]::InvariantCulture, "properties/usageStart ge '{0:yyyy-MM-ddTHH:mm:ssZ}' and properties/usageEnd le '{1:yyyy-MM-ddTHH:mm:ssZ}'", $Start, $End))
-        $Records = Invoke-ArmGetAllPages -Path ("/subscriptions/{0}/providers/Microsoft.Consumption/marketplaces?api-version=2024-08-01&`$filter={1}" -f $SubscriptionId, $Filter) -TimeoutKind 'Consumption' -Activity ('the Marketplace usage read of {0}' -f $SubscriptionName)
+        $Records = Invoke-ArmGetAllPages -Path ("/subscriptions/{0}/providers/Microsoft.Consumption/marketplaces?api-version=2024-08-01&`$filter={1}" -f $SubscriptionId, $Filter) -TimeoutKind 'Consumption' -Activity ('the Marketplace usage read of {0}' -f $SubscriptionName) -Failed $Failed
+        if ($null -ne $Failed['Error']) { throw $Failed['Error'] }
 
         $Kept = [System.Collections.Generic.List[object]]::new()
         foreach ($Record in $Records)
@@ -1709,16 +1718,34 @@ function Get-MarketplaceConsumptionRows
     }
     catch
     {
-        if (Test-MarketplaceOfferUnsupported -Exception $_.Exception)
+        $Failure = $_
+        $Status = Get-ConsumptionErrorStatusCode -Exception $Failure.Exception
+        $Plan = ''
+        $Unsupported = Test-MarketplaceOfferUnsupported -Exception $Failure.Exception
+        if (-not $Unsupported -and $null -ne $Status -and (Test-MarketplacePlanOpen -Status $Status -Codes @($Failure.Exception.Data['RdaArmErrorCodes'])))
+        {
+            try
+            {
+                $Plan = Get-MarketplaceUnlistedPlan -Response (Invoke-ArmBoundedGet -Path (Get-BillingAgreementPath -SubscriptionId $SubscriptionId) -TimeoutKind 'Consumption' -Activity ('the read of the billing agreement of {0}' -f $SubscriptionName))
+            }
+            catch
+            {
+                Write-Verbose ('Billing agreement of {0}: no answer ({1}).' -f $SubscriptionId, $_.Exception.GetType().Name)
+            }
+            $Unsupported = $Plan -ne ''
+        }
+        if ($Unsupported)
         {
             $Outcome['Read'] = 'Unsupported'
-            Write-Log -Message ("Marketplace consumption: the offer of {0} has no Marketplace usage API (Azure answered HTTP {1}), so it has no Marketplace rows; this is not a failed read." -f $SubscriptionName, (Get-ConsumptionErrorStatusCode -Exception $_.Exception)) -Severity 'Info'
+            $Outcome['Plan'] = $Plan
+            Write-Log -Message ("Marketplace consumption: the offer of {0} has no Marketplace usage API (Azure answered HTTP {1}), so it has no Marketplace rows; this is not a failed read." -f $SubscriptionName, $Status) -Severity 'Info'
+            Write-Log -Message ("Marketplace consumption: Microsoft gives no Marketplace usage list for the plan of {0}{1}, so its Marketplace usage is not in the file." -f $SubscriptionName, $(if ($Plan) { ' ({0})' -f $Plan })) -Severity 'Info'
             return , [System.Collections.Generic.List[object]]::new()
         }
         $Outcome['Read'] = 'Failed'
-        $Outcome['Message'] = [string]$_.Exception.Message
-        $Outcome['Facts'] = Get-RdaErrorFacts $_
-        Write-Log -Message ("Marketplace consumption: could not read Marketplace usage for {0}, so Claude and other Marketplace models are missing from its consumption: {1}" -f $SubscriptionName, $_.Exception.Message) -Severity 'Warning'
+        $Outcome['Message'] = [string]$Failure.Exception.Message
+        $Outcome['Facts'] = Get-RdaErrorFacts $Failure
+        Write-Log -Message ("Marketplace consumption: could not read Marketplace usage for {0}, so Claude and other Marketplace models are missing from its consumption: {1}" -f $SubscriptionName, $Failure.Exception.Message) -Severity 'Warning'
         return , [System.Collections.Generic.List[object]]::new()
     }
 

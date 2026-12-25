@@ -50,6 +50,8 @@
 # its own, <home>/marketplace-asked-<a new guid>.txt, and a subscription in the
 # list ends with the consumption gap ResourceInventory.ps1 records for a refusal.
 # Without this list the answer is HTTP 404, as for any path with no stand-in.
+# MarketplaceNotOfferedIds lists the subscriptions whose plan has no Marketplace
+# usage list, as ResourceInventory.ps1 leaves them in $Global:MarketplaceNotOfferedSubs.
 # Every call of the stand-in adds its subscription id to <home>/called.txt.
 # Each call opens the file for itself alone and tries again while another call
 # holds it. So no call is lost when two streams record at the same moment: on
@@ -184,6 +186,7 @@ if (@($Scenario.CollectorIncompleteIds) -contains $SubscriptionID)
     if ($null -eq $Global:CollectorFailures) { $Global:CollectorFailures = @() }
     $Global:CollectorFailures += [pscustomobject]@{ Id = $SubscriptionID; Module = 'AVDUsers'; Message = 'AVD user counts: 1 of 1 host pool(s) not read after their retries (QueryFailed).'; Facts = ''; Incomplete = $true }
 }
+$Global:MarketplaceNotOfferedSubs = @(if (@($Scenario.MarketplaceNotOfferedIds) -contains $SubscriptionID -and -not $SkipConsumption) { [pscustomobject]@{ Name = $SubscriptionID; Id = $SubscriptionID; Plan = 'Microsoft Customer Agreement' } })
 if (@($Scenario.MarketplaceRefusedIds) -contains $SubscriptionID -and -not $SkipConsumption)
 {
     if ($null -eq $Global:ConsumptionFailedSubs) { $Global:ConsumptionFailedSubs = @() }

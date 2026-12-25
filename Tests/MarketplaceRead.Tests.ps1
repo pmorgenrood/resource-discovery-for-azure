@@ -446,6 +446,7 @@ Describe 'Marketplace usage read: consumption complete or not' {
         $Global:ConsumptionFileCsv = Join-Path $TestDrive ('consumption-{0}.csv' -f [guid]::NewGuid().ToString('N').Substring(0, 8))
         $Global:ConsumptionRecordCount = $null
         $Global:ConsumptionFailedSubs = $null
+        $Global:MarketplaceNotOfferedSubs = $null
         $script:SubscriptionID = $script:SubId
         $script:ConsumptionWindow = [pscustomobject]@{ Start = [datetime]'2026-11-01'; End = [datetime]'2026-12-01' }
         $script:ResourceGroup = $null
@@ -518,6 +519,84 @@ Describe 'Marketplace usage read: consumption complete or not' {
         Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Info' -and $Message -like 'Marketplace consumption: the offer of Alpha has no Marketplace usage API (Azure answered HTTP 400)*' }
         Should -Invoke Write-Log -Times 0 -Exactly -ParameterFilter { $Severity -eq 'Warning' }
         Should -Invoke Invoke-AzRestMethod -Times 1 -Exactly
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Info' -and $Message -ceq 'Marketplace consumption: Microsoft gives no Marketplace usage list for the plan of Alpha, so its Marketplace usage is not in the file.' }
+        @($Global:MarketplaceNotOfferedSubs | ForEach-Object { '{0}|{1}|{2}' -f $_.Name, $_.Id, $_.Plan }) | Should -Be @('Alpha|{0}|' -f $script:SubId)
+    }
+
+    It 'does not mark a refused subscription incomplete when its billing agreement is <Agreement> (HTTP <Status>)' -ForEach @(
+        @{ Status = 403; Agreement = 'MicrosoftCustomerAgreement'; Plan = 'Microsoft Customer Agreement' }
+        @{ Status = 400; Agreement = 'MicrosoftPartnerAgreement'; Plan = 'Microsoft Partner Agreement' }
+        @{ Status = 404; Agreement = 'MicrosoftCustomerAgreement'; Plan = 'Microsoft Customer Agreement' }
+    ) {
+        $script:Status, $script:Agreement, $script:Plan = $Status, $Agreement, $Plan
+        Mock Invoke-AzRestMethod {
+            if ($Path -like '*/billingProperty/*') { return [pscustomobject]@{ StatusCode = 200; Content = ('{"properties":{"billingAccountAgreementType":"' + $script:Agreement + '"}}') } }
+            [pscustomobject]@{ StatusCode = $script:Status; Content = '{"error":{"code":"IndirectCostDisabled","message":"stand-in"}}' }
+        }
+
+        # PowerShell writes an error that leaves a function into a running transcript, also when it is caught. This refusal is no failure.
+        $Transcript = Join-Path $TestDrive ('transcript-{0}.txt' -f [guid]::NewGuid().ToString('N'))
+        $null = Start-Transcript -LiteralPath $Transcript -UseMinimalHeader
+        try { GetResorceConsumption }
+        finally { $null = Stop-Transcript }
+        [System.IO.File]::ReadAllText($Transcript) | Should -Not -Match 'TerminatingError'
+
+        @($Global:ConsumptionFailedSubs | Where-Object { $null -ne $_ }).Count | Should -Be 0
+        @($Global:MarketplaceNotOfferedSubs | ForEach-Object { '{0}|{1}|{2}' -f $_.Name, $_.Id, $_.Plan }) | Should -Be @('Alpha|{0}|{1}' -f $script:SubId, $Plan)
+        Should -Invoke Invoke-AzRestMethod -Times 2 -Exactly
+        Should -Invoke Invoke-AzRestMethod -Times 1 -Exactly -ParameterFilter { $Method -eq 'GET' -and $Path -ceq ('/subscriptions/{0}/providers/Microsoft.Billing/billingProperty/default?api-version=2024-04-01' -f $script:SubId) }
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Info' -and $Message -ceq ('Marketplace consumption: the offer of Alpha has no Marketplace usage API (Azure answered HTTP {0}), so it has no Marketplace rows; this is not a failed read.' -f $script:Status) }
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Info' -and $Message -ceq ('Marketplace consumption: Microsoft gives no Marketplace usage list for the plan of Alpha ({0}), so its Marketplace usage is not in the file.' -f $script:Plan) }
+        Should -Invoke Write-Log -Times 0 -Exactly -ParameterFilter { $Severity -eq 'Warning' }
+    }
+
+    It 'marks a refused subscription incomplete when its billing agreement <Case>' -ForEach @(
+        @{ Case = 'is an Enterprise Agreement'; BillingStatus = 200; Billing = '{"properties":{"billingAccountAgreementType":"EnterpriseAgreement"}}' }
+        @{ Case = 'is one of the pay-as-you-go plans'; BillingStatus = 200; Billing = '{"properties":{"billingAccountAgreementType":"MicrosoftOnlineServicesProgram"}}' }
+        @{ Case = 'is another'; BillingStatus = 200; Billing = '{"properties":{"billingAccountAgreementType":"Other"}}' }
+        @{ Case = 'is not in the answer'; BillingStatus = 200; Billing = '{"properties":{}}' }
+        @{ Case = 'comes in an answer that is not JSON'; BillingStatus = 200; Billing = 'MicrosoftCustomerAgreement' }
+        @{ Case = 'comes with a refusal'; BillingStatus = 403; Billing = '{"properties":{"billingAccountAgreementType":"MicrosoftCustomerAgreement"}}' }
+        @{ Case = 'gets no answer'; BillingStatus = 0; Billing = '' }
+    ) {
+        $script:BillingStatus, $script:Billing = $BillingStatus, $Billing
+        Mock Invoke-AzRestMethod {
+            if ($Path -like '*/billingProperty/*')
+            {
+                if ($script:BillingStatus -eq 0) { throw [System.Management.Automation.PSInvalidOperationException]::new('Run Connect-AzAccount to login.') }
+                return [pscustomobject]@{ StatusCode = $script:BillingStatus; Content = $script:Billing }
+            }
+            [pscustomobject]@{ StatusCode = 403; Content = '{"error":{"code":"IndirectCostDisabled","message":"stand-in"}}' }
+        }
+
+        GetResorceConsumption
+
+        $Entries = @($Global:ConsumptionFailedSubs | Where-Object { $null -ne $_ })
+        $Entries.Count | Should -Be 1
+        $Entries[0].Message | Should -BeLike "Marketplace usage could not be read: GET /subscriptions/*/marketplaces*returned HTTP 403*(this subscription's consumption is INCOMPLETE)"
+        @($Global:MarketplaceNotOfferedSubs | Where-Object { $null -ne $_ }).Count | Should -Be 0
+        Should -Invoke Invoke-AzRestMethod -Times 2 -Exactly
+    }
+
+    It 'does not ask for the billing agreement when the read ends with <Case>' -ForEach @(
+        @{ Case = 'a refusal for want of the right'; Status = 403; Content = '{"error":{"code":"AuthorizationFailed","message":"stand-in"}}'; Calls = 1 }
+        @{ Case = 'a refusal for want of the right, named in the details'; Status = 403; Content = '{"error":{"code":"Forbidden","message":"stand-in","details":[{"code":"AuthorizationFailed"}]}}'; Calls = 1 }
+        @{ Case = 'a refusal with no code'; Status = 403; Content = 'not JSON'; Calls = 1 }
+        @{ Case = 'a sign-in that is not taken'; Status = 401; Content = '{"error":{"code":"InvalidAuthenticationToken","message":"stand-in"}}'; Calls = 1 }
+        @{ Case = 'throttling'; Status = 429; Content = '{"error":{"code":"TooManyRequests","message":"stand-in"}}'; Calls = 4 }
+        @{ Case = 'Azure is busy (503)'; Status = 503; Content = '{"error":{"code":"ServiceUnavailable","message":"stand-in"}}'; Calls = 4 }
+    ) {
+        $script:Status, $script:Content = $Status, $Content
+        Mock Invoke-AzRestMethod {
+            if ($Path -like '*/billingProperty/*') { return [pscustomobject]@{ StatusCode = 200; Content = '{"properties":{"billingAccountAgreementType":"MicrosoftCustomerAgreement"}}' } }
+            [pscustomobject]@{ StatusCode = $script:Status; Content = $script:Content }
+        }
+
+        GetResorceConsumption
+
+        @($Global:ConsumptionFailedSubs | Where-Object { $null -ne $_ }).Count | Should -Be 1
+        @($Global:MarketplaceNotOfferedSubs | Where-Object { $null -ne $_ }).Count | Should -Be 0
+        Should -Invoke Invoke-AzRestMethod -Times $Calls -Exactly
     }
 
     It 'writes the header and row bytes of a good read, and marks nothing incomplete' {
@@ -619,6 +698,7 @@ Describe 'Marketplace usage read: records without a meter id' {
         $Global:ConsumptionFileCsv = Join-Path $TestDrive ('nometer-{0}.csv' -f [guid]::NewGuid().ToString('N').Substring(0, 8))
         $Global:ConsumptionRecordCount = $null
         $Global:ConsumptionFailedSubs = $null
+        $Global:MarketplaceNotOfferedSubs = $null
         $script:SubscriptionID = $script:SubId
         $script:ConsumptionWindow = [pscustomobject]@{ Start = [datetime]'2026-11-01'; End = [datetime]'2026-12-01' }
         $script:ResourceGroup = $null
@@ -1220,6 +1300,7 @@ Describe 'Marketplace usage read: records with a meter id only' {
         $Global:ConsumptionFileCsv = Join-Path $TestDrive 'metered-only.csv'
         $Global:ConsumptionRecordCount = $null
         $Global:ConsumptionFailedSubs = $null
+        $Global:MarketplaceNotOfferedSubs = $null
         $script:SubscriptionID = $script:SubId
         $script:ConsumptionWindow = [pscustomobject]@{ Start = [datetime]'2026-11-01'; End = [datetime]'2026-12-01' }
         $script:ResourceGroup = $null

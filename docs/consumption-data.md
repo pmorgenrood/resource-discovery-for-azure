@@ -135,9 +135,18 @@ When Azure answers a Marketplace read with the error code
 `SubscriptionTypeNotSupported` or `DisallowedOperation`, which Microsoft lists
 for an offer it does not support
 ([error codes](https://learn.microsoft.com/en-us/azure/cost-management-billing/costs/cost-management-error-codes)),
-RDA logs one info line and the subscription's consumption is not marked
-incomplete. Microsoft does not show which answer a Microsoft Customer Agreement
-or CSP subscription gets; any other answer counts as a failed read.
+the subscription's consumption is not marked incomplete. Microsoft does not show which
+answer a Microsoft Customer Agreement or CSP subscription gets. So when Azure refuses
+the read (HTTP 4xx, but not 401, 408 or 429) with another error code, but not
+`AuthorizationFailed`, RDA asks once for the subscription's
+[billing agreement](https://learn.microsoft.com/en-us/rest/api/billing/billing-property/get)
+and reads its type only: for a Microsoft Customer Agreement or a Microsoft Partner
+Agreement the consumption is not marked incomplete either. Any other answer counts as a
+failed read.
+
+The Marketplace usage of a subscription on such a plan is not in the file. Two info lines
+in the log say so, and the end of the run names each such subscription under
+`Marketplace Not Included`.
 
 ### Up-front consumption data check
 

@@ -46,7 +46,7 @@ BeforeAll {
 
     $script:Harness = Join-Path $script:WorkDir 'run.ps1'
     @'
-param([string]$Tree, [string]$StandIns, [string]$Out, [string]$FailIds = '', [switch]$SignInLapse, [string]$RefuseMarketplaceIds = '', [switch]$SkipConsumption, [string]$ResourceGroup = '', [switch]$RunAllSubs)
+param([string]$Tree, [string]$StandIns, [string]$Out, [string]$FailIds = '', [switch]$SignInLapse, [string]$RefuseMarketplaceIds = '', [string]$NotOfferedIds = '', [switch]$SkipConsumption, [string]$ResourceGroup = '', [switch]$RunAllSubs)
 $PSStyle.OutputRendering = 'PlainText'
 $Global:RdaSessionInitialized = $true
 $Global:AzPowerShellLoaded = $true
@@ -66,6 +66,9 @@ $Global:PSDefaultParameterValues['Test-SubscriptionRoleAccessAll:ThrottleLimit']
 $Global:PSDefaultParameterValues['Invoke-ConsumptionDataCheck:ThrottleLimit'] = 1
 $Global:PSDefaultParameterValues['Write-MarketplaceRightReport:ThrottleLimit'] = 1
 $Global:StandInRefuseMarketplaceIds = @($RefuseMarketplaceIds -split ',' | Where-Object { $_ })
+$Global:StandInNotOfferedIds = @($NotOfferedIds -split ',' | Where-Object { $_ })
+# What an earlier run in the same window left: this run must not name it.
+$Global:MarketplaceNotOfferedSubs = @([pscustomobject]@{ Name = 'Earlier'; Id = 'earlier-run'; Plan = '' })
 
 function global:New-StandInUsageRow
 {
@@ -122,8 +125,10 @@ function global:Invoke-AzRestMethod
         # The question at the start asks for one record; the consumption phase reads the whole list.
         Add-Content -LiteralPath (Join-Path $env:HOME 'marketplace-asked.txt') -Value ('{0} {1}' -f $Sub, $(if ($Target -match 'top=1$') { 'start' } else { 'phase' }))
         if ($Global:StandInRefuseMarketplaceIds -contains $Sub) { return [pscustomobject]@{ StatusCode = 403; Content = '{"error":{"code":"AuthorizationFailed","message":"stand-in: the client does not have authorization"}}' } }
+        if ($Global:StandInNotOfferedIds -contains $Sub) { return [pscustomobject]@{ StatusCode = 403; Content = '{"error":{"code":"IndirectCostDisabled","message":"stand-in"}}' } }
         return (& $Json @{ value = @() })
     }
+    if ($Target -match 'Microsoft\.Billing/billingProperty/default\?') { return (& $Json @{ properties = @{ billingAccountAgreementType = 'MicrosoftCustomerAgreement' } }) }
     throw ('no stand-in for {0} {1}' -f $Method, $Target)
 }
 # The billing phase: Get-UsageAggregates reads the subscription of the current
@@ -151,7 +156,7 @@ exit $LASTEXITCODE
 
     function Invoke-DirectRun
     {
-        param([string]$FailIds = '', [switch]$SignInLapse, [string]$RefuseMarketplaceIds = '', [switch]$SkipConsumption, [string]$ResourceGroup = '', [switch]$RunAllSubs)
+        param([string]$FailIds = '', [switch]$SignInLapse, [string]$RefuseMarketplaceIds = '', [string]$NotOfferedIds = '', [switch]$SkipConsumption, [string]$ResourceGroup = '', [switch]$RunAllSubs)
         $CaseHome = Join-Path $script:WorkDir ('home_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
         $Out = Join-Path $CaseHome 'out'
         New-Item -ItemType Directory -Path $Out -Force | Out-Null
@@ -159,7 +164,7 @@ exit $LASTEXITCODE
         try
         {
             $env:HOME = $CaseHome
-            $Console = @(& pwsh -NoProfile -NonInteractive -File $script:Harness -Tree $script:Tree -StandIns $script:StandIns -Out $Out -FailIds $FailIds -SignInLapse:$SignInLapse -RefuseMarketplaceIds $RefuseMarketplaceIds -SkipConsumption:$SkipConsumption -ResourceGroup $ResourceGroup -RunAllSubs:$RunAllSubs 2>&1 | ForEach-Object { [string]$_ })
+            $Console = @(& pwsh -NoProfile -NonInteractive -File $script:Harness -Tree $script:Tree -StandIns $script:StandIns -Out $Out -FailIds $FailIds -SignInLapse:$SignInLapse -RefuseMarketplaceIds $RefuseMarketplaceIds -NotOfferedIds $NotOfferedIds -SkipConsumption:$SkipConsumption -ResourceGroup $ResourceGroup -RunAllSubs:$RunAllSubs 2>&1 | ForEach-Object { [string]$_ })
             $ExitCode = $LASTEXITCODE
         }
         finally
@@ -302,6 +307,28 @@ Describe 'Direct run whose Marketplace usage Azure refuses' -Skip:$script:SkipRe
     }
 }
 
+Describe 'Direct run of a subscription whose plan has no Marketplace usage list' -Skip:$script:SkipReason {
+    It 'names it at the end of the run, warns of nothing at the start, and exits 0' {
+        $Run = Invoke-DirectRun -NotOfferedIds 'placeholder-subscription-b'
+        $Run.Zip.Count | Should -Be 1 -Because $Run.Console
+        $Lines = @($Run.End -split "`n" | ForEach-Object { $_.TrimEnd() })
+        $At = [array]::IndexOf($Lines, 'Marketplace Not Included: 1 subscription(s) - Microsoft gives no Marketplace usage list for their plan, so their Marketplace usage is not in their reports:')
+        $At | Should -BeGreaterThan 0 -Because $Run.Console
+        $Lines[$At + 1] | Should -BeExactly '  - Sub B (placeholder-subscription-b)'
+        @($Lines | Where-Object { $_ -like 'Marketplace Not Included*' }).Count | Should -Be 1
+        $Run.Console | Should -Match 'Microsoft gives no Marketplace usage list for the plan of Sub B \(Microsoft Customer Agreement\), so its Marketplace usage is not in the file\.'
+        $Run.Console | Should -Not -Match 'Azure refused the Marketplace usage'
+        $Run.Console | Should -Not -Match 'Earlier'
+        $Run.Exit | Should -Be 0 -Because $Run.Console
+    }
+
+    It 'leaves the line to the run that started it, under -RunAllSubs' {
+        $Run = Invoke-DirectRun -NotOfferedIds '12345678-1234-1234-1234-123456789012' -RunAllSubs
+        $Run.Console | Should -Match 'Microsoft gives no Marketplace usage list for the plan of Sub A'
+        $Run.Console | Should -Not -Match 'Marketplace Not Included'
+    }
+}
+
 Describe 'Direct run whose billing pull succeeded for every subscription' -Skip:$script:SkipReason {
     It 'prints no consumption failure block' {
         $Clean = Invoke-DirectRun
@@ -310,6 +337,7 @@ Describe 'Direct run whose billing pull succeeded for every subscription' -Skip:
         $Clean.End | Should -Not -Match 'Consumption Failures'
         $Clean.Console | Should -Not -Match 'FAILED \(consumption\)'
         $Clean.Console | Should -Not -Match 'Azure refused the Marketplace usage'
+        $Clean.Console | Should -Not -Match 'Marketplace Not Included'
         @($Clean.Asked | Where-Object { $_ -like '* start' }).Count | Should -Be 2
         $Clean.Exit | Should -Be 0
     }

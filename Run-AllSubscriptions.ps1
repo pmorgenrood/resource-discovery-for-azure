@@ -2711,7 +2711,7 @@ if ($ParallelStreams -le 1)
             # current truth.
             $StateChanged = $false
             # Record the zip this run wrote, replacing any earlier record for the sub.
-            $NewReport = New-CompletedReportRecord -InventoryRoot $InventoryRoot -Id $Sub.Id -Name $Sub.Name -ZipPath $Global:ZipOutputFile -Obfuscated ([bool]$Obfuscate) -NoMetrics ([bool]$SkipMetrics)
+            $NewReport = New-CompletedReportRecord -InventoryRoot $InventoryRoot -Id $Sub.Id -Name $Sub.Name -ZipPath $Global:ZipOutputFile -Obfuscated ([bool]$Obfuscate) -NoMetrics ([bool]$SkipMetrics) -NoMarketplace (Test-MarketplaceNotOffered -Id $Sub.Id)
             if ($null -ne $NewReport) { $RunReports = @(@($RunReports) + $NewReport) }
             $IncompleteReason = Get-IncompleteDataReason -MetricsEntries $Global:MetricsFailedSubs -MetricsBefore $MetricsGapsBefore -ConsumptionEntries $Global:ConsumptionFailedSubs -ConsumptionBefore $ConsumptionGapsBefore -CollectorEntries $Global:CollectorFailures -CollectorBefore $CollectorGapsBefore
             # A run whose network wait gave up while it was collected, and that still wrote its
@@ -3052,7 +3052,7 @@ else
                     try { Write-Verbose ("Could not write the completion line: {0}" -f $NarrationError) }
                     catch { $null = $_ }
                 }
-                $NewReport = New-CompletedReportRecord -InventoryRoot $InventoryRoot -Id $Sub.Id -Name $Sub.Name -ZipPath $Global:ZipOutputFile -Obfuscated ([bool]$Obfuscate) -NoMetrics ([bool]$SkipMetrics)
+                $NewReport = New-CompletedReportRecord -InventoryRoot $InventoryRoot -Id $Sub.Id -Name $Sub.Name -ZipPath $Global:ZipOutputFile -Obfuscated ([bool]$Obfuscate) -NoMetrics ([bool]$SkipMetrics) -NoMarketplace (Test-MarketplaceNotOffered -Id $Sub.Id)
                 $IncompleteReason = Get-IncompleteDataReason -MetricsEntries $Global:MetricsFailedSubs -MetricsBefore $MetricsGapsBefore -ConsumptionEntries $Global:ConsumptionFailedSubs -ConsumptionBefore $ConsumptionGapsBefore -CollectorEntries $Global:CollectorFailures -CollectorBefore $CollectorGapsBefore
                 # The same rule for a run the network stopped as the sequential branch.
                 $IncompleteReason = Get-NetworkStopIncompleteReason -IncompleteReason $IncompleteReason -ReportWritten ($null -ne $NewReport)

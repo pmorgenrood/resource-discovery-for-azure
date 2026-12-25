@@ -146,6 +146,57 @@ Describe 'Write-MarketplaceRightReport, one subscription at a time' {
         $script:Printed | Should -BeExactly @(@('WARNING: Azure refused the Marketplace usage of {0} of {0} subscription(s) to this identity (HTTP 403):' -f $Shown.Count) + $Named + @($Advice) + $script:RightLines[1] | ForEach-Object { 'Yellow|' + $_ })
     }
 
+    It 'names no subscription whose billing agreement is <Agreement>: Microsoft gives no Marketplace usage list for it' -ForEach @(
+        @{ Agreement = 'MicrosoftCustomerAgreement' }
+        @{ Agreement = 'MicrosoftPartnerAgreement' }
+    ) {
+        $script:Agreement = $Agreement
+        $script:Answers = @{
+            'id-A' = $script:Refusal
+            'id-B' = { if ($Path -like '*/billingProperty/*') { script:New-Answer 200 ('{"properties":{"billingAccountAgreementType":"' + $script:Agreement + '"}}') } else { script:New-Answer 403 '{"error":{"code":"IndirectCostDisabled"}}' } }
+        }
+
+        Write-MarketplaceRightReport -Subscriptions @((script:New-Sub 'A'), (script:New-Sub 'B')) -Window $script:Window -ThrottleLimit 1
+
+        $script:Printed | Should -BeExactly @(@(
+                'WARNING: Azure refused the Marketplace usage of 1 of 2 subscription(s) to this identity (HTTP 403):'
+                '  - Sub A (id-A): AuthorizationFailed'
+            ) + $script:RightLines | ForEach-Object { 'Yellow|' + $_ })
+        $script:Asked.Count | Should -Be 3
+        $script:Asked[2] | Should -BeExactly 'GET /subscriptions/id-B/providers/Microsoft.Billing/billingProperty/default?api-version=2024-04-01'
+    }
+
+    It 'names a refused subscription when its billing agreement is <Case>' -ForEach @(
+        @{ Case = 'an Enterprise Agreement'; Billing = { script:New-Answer 200 '{"properties":{"billingAccountAgreementType":"EnterpriseAgreement"}}' } }
+        @{ Case = 'not in the answer'; Billing = { script:New-Answer 200 '{"properties":{}}' } }
+        @{ Case = 'refused too'; Billing = { script:New-Answer 403 '{"error":{"code":"AuthorizationFailed"}}' } }
+        @{ Case = 'not answered'; Billing = { throw [System.TimeoutException]::new('Invoke-AzRestMethod did not answer within 30 s') } }
+    ) {
+        $script:Billing = $Billing
+        $script:Answers = @{ 'id-A' = { if ($Path -like '*/billingProperty/*') { & $script:Billing } else { script:New-Answer 403 '{"error":{"code":"IndirectCostDisabled"}}' } } }
+
+        Write-MarketplaceRightReport -Subscriptions @(script:New-Sub 'A') -Window $script:Window -ThrottleLimit 1
+
+        $script:Printed[1] | Should -BeExactly 'Yellow|  - Sub A (id-A): IndirectCostDisabled'
+        $script:Asked.Count | Should -Be 2
+        $Global:RdaNetworkDown | Should -BeFalse
+        Should -Invoke Start-Sleep -Times 0 -Exactly
+    }
+
+    It 'does not ask for the billing agreement after <Case>' -ForEach @(
+        @{ Case = 'a refusal for want of the right'; Content = '{"error":{"code":"AuthorizationFailed"}}' }
+        @{ Case = 'a refusal for want of the right, named in the details'; Content = '{"error":{"code":"Forbidden","details":[{"code":"AuthorizationFailed"}]}}' }
+        @{ Case = 'a refusal with no code'; Content = 'not JSON' }
+    ) {
+        $script:Content = $Content
+        $script:Answers = @{ 'id-A' = { if ($Path -like '*/billingProperty/*') { script:New-Answer 200 '{"properties":{"billingAccountAgreementType":"MicrosoftCustomerAgreement"}}' } else { script:New-Answer 403 $script:Content } } }
+
+        Write-MarketplaceRightReport -Subscriptions @(script:New-Sub 'A') -Window $script:Window -ThrottleLimit 1
+
+        $script:Asked.Count | Should -Be 1
+        $script:Printed[0] | Should -BeExactly 'Yellow|WARNING: Azure refused the Marketplace usage of 1 of 1 subscription(s) to this identity (HTTP 403):'
+    }
+
     It 'says how many subscriptions it could not check when it names a refused one' {
         # The third call waits past the time for this check, so the last two are not asked.
         $script:Answers = @{
@@ -280,6 +331,41 @@ namespace RdaRightStandIn
     }
 }
 
+Describe 'The report record of a subscription whose plan has no Marketplace usage list' {
+    BeforeAll {
+        . (Join-Path $script:RepoRoot 'Functions/RunAllSubscriptions.Functions.ps1')
+        $script:RecordRoot = Join-Path $TestDrive 'inv'
+        $script:RecordZip = Join-Path $script:RecordRoot 'ResourcesReport_1/ResourcesReport_1.zip'
+        New-Item -ItemType Directory -Path (Split-Path $script:RecordZip) -Force | Out-Null
+        Set-Content -LiteralPath $script:RecordZip -Value 'x'
+    }
+
+    BeforeEach { $script:SavedList = Get-Variable -Name MarketplaceNotOfferedSubs -Scope Global -ValueOnly -ErrorAction SilentlyContinue }
+
+    AfterEach { $Global:MarketplaceNotOfferedSubs = $script:SavedList }
+
+    It 'has NoMarketplace only for that subscription, and keeps the shape of a record without it' {
+        $With = New-CompletedReportRecord -InventoryRoot $script:RecordRoot -Id 'sub-a' -Name 'Sub A' -ZipPath $script:RecordZip -Obfuscated $false -NoMarketplace $false
+        @($With.PSObject.Properties.Name) | Should -Be @('Id', 'Name', 'Zip', 'Obfuscated')
+        $Without = New-CompletedReportRecord -InventoryRoot $script:RecordRoot -Id 'sub-b' -Name 'Sub B' -ZipPath $script:RecordZip -Obfuscated $false -NoMetrics $true -NoMarketplace $true
+        @($Without.PSObject.Properties.Name) | Should -Be @('Id', 'Name', 'Zip', 'Obfuscated', 'NoMetrics', 'NoMarketplace')
+        $Without.NoMarketplace | Should -BeTrue
+    }
+
+    It 'reads the list of the run, by id, also under Set-StrictMode: <Case>' -ForEach @(
+        @{ Case = 'the list names it'; List = @([pscustomobject]@{ Name = 'Other'; Id = 'sub-x'; Plan = '' }, [pscustomobject]@{ Name = 'Sub A'; Id = 'SUB-A'; Plan = 'Microsoft Customer Agreement' }); Expected = $true }
+        @{ Case = 'the list names another'; List = @([pscustomobject]@{ Name = 'Other'; Id = 'sub-x'; Plan = '' }); Expected = $false }
+        @{ Case = 'an empty list'; List = @(); Expected = $false }
+        @{ Case = 'no list'; List = $null; Expected = $false }
+    ) {
+        if ($null -eq $List) { Remove-Variable -Name MarketplaceNotOfferedSubs -Scope Global -ErrorAction SilentlyContinue }
+        else { $Global:MarketplaceNotOfferedSubs = $List }
+        $Found = & { Set-StrictMode -Version Latest; Test-MarketplaceNotOffered -Id 'sub-a' }
+        $Found | Should -BeOfType [bool]
+        $Found | Should -Be $Expected
+    }
+}
+
 Describe 'Run-AllSubscriptions.ps1 and the Marketplace right' -Skip:$IsWindows {
     BeforeAll {
         $script:Tool = New-RdaWrapperProcessTool -TestBase $script:TestBase
@@ -335,6 +421,35 @@ Describe 'Run-AllSubscriptions.ps1 and the Marketplace right' -Skip:$IsWindows {
         $Run.Asked | Should -Be @($script:SubList.Id | Sort-Object)
         @($Run.Text | Where-Object { $_ -match 'Marketplace usage|marketplaces/read' }) | Should -BeNullOrEmpty
         $Run.Exit | Should -Be 0 -Because $Run.Why
+    }
+
+    It 'keeps in the record of a report that its plan has no Marketplace usage list, in the next run and the one after: <Case>' -ForEach @(
+        @{ Case = 'one after another'; Streams = 1 }
+        @{ Case = 'two streams'; Streams = 2 }
+    ) {
+        $Ids = @($script:SubList.Id)
+        $CaseHome = Join-Path $script:TestBase ('case-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory -Path (Join-Path $CaseHome 'InventoryReports') -Force | Out-Null
+        $File = Join-Path $CaseHome 'scenario.json'
+        # The last subscription loses the network in every run, so the state stays.
+        $Json = [pscustomobject]@{ Tenant = $script:Tenant; Subscriptions = $script:SubList; MarketplaceRefusedIds = @(); MarketplaceNotOfferedIds = @($Ids[0]); NetDownIds = @($Ids[3]) } | ConvertTo-Json -Depth 4
+        Set-Content -LiteralPath $File -Value ([string]$Json) -Encoding utf8
+        foreach ($Round in 1..3)
+        {
+            Remove-Item -LiteralPath (Join-Path $CaseHome 'called.txt') -Force -ErrorAction SilentlyContinue
+            $Extra = @(if ($Round -gt 1) { '-Resume' })
+            $Run = Invoke-RdaWrapperProcess -Tool $script:Tool -CaseHome $CaseHome -Scenario $File -Tenant $script:Tenant -Streams $Streams -ExtraArguments $Extra
+            $Why = "run $Round`n" + ([string[]]$Run.Text -join "`n") + "`n" + $Run.Error
+            $Called = @(Get-Content -LiteralPath (Join-Path $CaseHome 'called.txt'))
+            if ($Round -gt 1) { $Called | Should -Not -Contain $Ids[0] -Because $Why }
+            $State = Get-Content -LiteralPath @(Get-ChildItem -LiteralPath (Join-Path $CaseHome 'InventoryReports') -Filter '.resume-state-*.json' -File -Force)[0].FullName -Raw | ConvertFrom-Json
+            $Without = @($State.CompletedReports | Where-Object { $_.Id -eq $Ids[0] })
+            $Without.Count | Should -Be 1 -Because $Why
+            $Without[0].NoMarketplace | Should -BeTrue -Because $Why
+            $With = @($State.CompletedReports | Where-Object { $_.Id -ne $Ids[0] })
+            $With.Count | Should -BeGreaterThan 0 -Because $Why
+            foreach ($Record in $With) { @($Record.PSObject.Properties.Name) | Should -Be @('Id', 'Name', 'Zip', 'Obfuscated') -Because $Why }
+        }
     }
 
     It 'does not ask with <Switch>' -ForEach @(

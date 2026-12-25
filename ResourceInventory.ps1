@@ -3458,7 +3458,13 @@ function ExecuteInventoryProcessing()
             }
             # The Marketplace usage of a failed read is missing from the file, so the
             # subscription's consumption is incomplete, as after a failed usage page. A
-            # subscription whose offer has no Marketplace usage API ('Unsupported') is not.
+            # subscription whose offer has no Marketplace usage API ('Unsupported') is not:
+            # the end of the run names it.
+            if ($MarketplaceRead['Read'] -eq 'Unsupported')
+            {
+                if ($null -eq $Global:MarketplaceNotOfferedSubs) { $Global:MarketplaceNotOfferedSubs = @() }
+                $Global:MarketplaceNotOfferedSubs += [pscustomobject]@{ Name = [string]$sub.Name; Id = [string]$sub.Id; Plan = [string]$MarketplaceRead['Plan'] }
+            }
             if ($MarketplaceRead['Read'] -eq 'Failed')
             {
                 $ConsumptionFailedThisSub = $true
@@ -3626,6 +3632,10 @@ function FinalizeOutputs
 # runs it once per subscription, so the lists and flags of the subscription before
 # are dropped here and do not stay in memory for the rest of the run.
 $Global:RdaVmSizeSkuCache = @{}
+# The subscriptions of this run whose plan has no Marketplace usage list
+# (GetResorceConsumption), in every mode: the wrapper or a stream reads it after each
+# subscription (Test-MarketplaceNotOffered), a direct run prints it at its end.
+$Global:MarketplaceNotOfferedSubs = @()
 
 if (-not $RunAllSubs.IsPresent)
 {
@@ -4052,6 +4062,7 @@ $CollectorFailureCount = @(@($script:CollectorFailuresThisRun) | Where-Object { 
 $ConsumptionIncomplete = @(Get-ConsumptionMissingEntries -Entries $Global:ConsumptionFailedSubs -RunSubscriptions @($Global:Subscriptions | Where-Object { $null -ne $_ -and ([string]::IsNullOrEmpty($SubscriptionID) -or $_.Id -eq $SubscriptionID) }))
 if (-not $RunAllSubs.IsPresent -and $ZipWritten)
 {
+    Write-MarketplaceNotOfferedSummary -Subscriptions $Global:MarketplaceNotOfferedSubs
     $ConsumptionSignInSkipped = @(@($Global:ConsumptionFailedSubs) | Where-Object { $null -ne $_ -and [string]$_.Id -eq '(auth)' }).Count -gt 0
     $RetryTenant = if (-not [string]::IsNullOrEmpty($TenantID)) { $TenantID } else { $script:RdaRunTenant }
     # Each command carries this run's resource group, settings, sign-in switches

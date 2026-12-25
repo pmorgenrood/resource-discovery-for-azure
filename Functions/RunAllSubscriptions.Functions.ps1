@@ -3840,6 +3840,9 @@ function Write-MissingReportBanner
 # Obfuscated is the -Obfuscate setting the report was written with. A report
 # collected with -SkipMetrics also has NoMetrics = $true, so a run that carries
 # it names it among the subscriptions without metrics (Get-MetricsOffSubscriptions).
+# A report of a subscription whose plan has no Marketplace usage list also has
+# NoMarketplace = $true, so the run and one that carries it can name it. A record
+# without one of these says no.
 # Returns $null when there is no zip on disk at $ZipPath or it is not under the
 # inventory root; such a subscription is then reported by a later -Resume run
 # instead of carried.
@@ -3851,7 +3854,8 @@ function New-CompletedReportRecord
         [string]$Name,
         [string]$ZipPath,
         [bool]$Obfuscated,
-        [bool]$NoMetrics
+        [bool]$NoMetrics,
+        [bool]$NoMarketplace
     )
     if ([string]::IsNullOrWhiteSpace($InventoryRoot) -or [string]::IsNullOrWhiteSpace($Id) -or [string]::IsNullOrWhiteSpace($ZipPath)) { return $null }
     if (-not (Test-Path -LiteralPath $ZipPath -PathType Leaf)) { return $null }
@@ -3871,7 +3875,18 @@ function New-CompletedReportRecord
         Obfuscated = $Obfuscated
     }
     if ($NoMetrics) { $Record | Add-Member -NotePropertyName 'NoMetrics' -NotePropertyValue $true }
+    if ($NoMarketplace) { $Record | Add-Member -NotePropertyName 'NoMarketplace' -NotePropertyValue $true }
     return $Record
+}
+
+# Whether ResourceInventory.ps1, just run for the subscription $Id, found that its plan
+# has no Marketplace usage list ($Global:MarketplaceNotOfferedSubs, which each run of it
+# starts empty). A list that was never set names none, also under Set-StrictMode.
+function Test-MarketplaceNotOffered
+{
+    param([string]$Id)
+    $Listed = Get-Variable -Name 'MarketplaceNotOfferedSubs' -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+    return (@($Listed | Where-Object { $null -ne $_ -and [string]$_.Id -eq $Id }).Count -gt 0)
 }
 
 # The subscriptions whose report in this run's consolidated zip has no metrics,

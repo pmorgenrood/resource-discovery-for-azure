@@ -2483,10 +2483,57 @@ function Get-MarketplaceUnsupportedOfferCode
     return @('SubscriptionTypeNotSupported', 'DisallowedOperation')
 }
 
+# Whether the answer to a Marketplace read, HTTP $Status with the error codes $Codes,
+# leaves open that the subscription's plan has no such list, so the plan is asked for
+# (Get-BillingAgreementPath): a refusal (4xx, but not 401, 408 or 429) that names a
+# code, and not AuthorizationFailed, which names the missing right.
+function Test-MarketplacePlanOpen
+{
+    param([int]$Status, [object[]]$Codes)
+    $Named = @($Codes | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+    return ($Status -ge 400 -and $Status -lt 500 -and $Status -notin 401, 408, 429 -and $Named.Count -gt 0 -and $Named -notcontains 'AuthorizationFailed')
+}
+
+# The path that gives the billing agreement of a subscription
+# (https://learn.microsoft.com/en-us/rest/api/billing/billing-property/get).
+function Get-BillingAgreementPath
+{
+    param([Parameter(Mandatory = $true)][string]$SubscriptionId)
+    return ('/subscriptions/{0}/providers/Microsoft.Billing/billingProperty/default?api-version=2024-04-01' -f $SubscriptionId)
+}
+
+# The name of the billing agreement in $Response, an answer to
+# Get-BillingAgreementPath, when Microsoft gives no Marketplace usage list for it, else
+# ''. The list serves Enterprise Agreement, pay-as-you-go, MSDN and Visual Studio
+# subscriptions only
+# (https://learn.microsoft.com/en-us/azure/cost-management-billing/automate/migrate-consumption-marketplaces-api).
+# Nothing else of the answer is read. Never throws.
+function Get-MarketplaceUnlistedPlan
+{
+    param([object]$Response)
+    try
+    {
+        $Status = [int]$Response.StatusCode
+        if ($Status -lt 200 -or $Status -ge 300) { return '' }
+        $Type = [string](ConvertFrom-Json -InputObject ([string]$Response.Content) -ErrorAction Stop).properties.billingAccountAgreementType
+    }
+    catch
+    {
+        return ''
+    }
+    switch ($Type)
+    {
+        'MicrosoftCustomerAgreement' { return 'Microsoft Customer Agreement' }
+        'MicrosoftPartnerAgreement' { return 'Microsoft Partner Agreement' }
+    }
+    return ''
+}
+
 # Asks once whether the identity may read the Marketplace usage of the subscription
 # $Item (Id, Name): the list the consumption phase reads, in the same window, at
 # most one record of it. Refused is $true only for an HTTP 403 whose error codes
-# name no offer the API does not serve; Code is then AuthorizationFailed when the
+# name no offer the API does not serve, of a subscription that is on no plan without
+# the list as far as Azure says (Test-MarketplacePlanOpen, one more question); Code is then AuthorizationFailed when the
 # answer holds it, else its first error code. Checked is $true when the answer says
 # whether Azure serves the list: a list, a refusal, or an offer without the API.
 # Any other answer, or none within $TimeoutSeconds, says nothing about the right: it
@@ -2534,6 +2581,17 @@ function Get-MarketplaceReadRefusal
     foreach ($Code in $Codes) { if ($Code -in (Get-MarketplaceUnsupportedOfferCode)) { $Result.Checked = $true; return $Result } }
     if ($Status -ne 403) { return $Result }
     $Result.Checked = $true
+    if ((Test-MarketplacePlanOpen -Status $Status -Codes $Codes) -and [datetime]::UtcNow -lt $Deadline)
+    {
+        try
+        {
+            if (Get-MarketplaceUnlistedPlan -Response (Invoke-RdaBoundedCommand -CommandName 'Invoke-AzRestMethod' -Parameters @{ Method = 'GET'; Path = (Get-BillingAgreementPath -SubscriptionId $Id) } -TimeoutSeconds $TimeoutSeconds)) { return $Result }
+        }
+        catch
+        {
+            Write-Verbose ('Billing agreement of {0}: no answer ({1}).' -f $Id, $_.Exception.GetType().Name)
+        }
+    }
     $Result.Refused = $true
     if ($Codes -contains 'AuthorizationFailed') { $Result.Code = 'AuthorizationFailed' }
     elseif ($Codes.Count -gt 0) { $Result.Code = $Codes[0] }
@@ -2547,7 +2605,8 @@ function Get-MarketplaceReadRefusal
 # for a refusal with no code or with AuthorizationFailed; another code names another
 # reason. Prints nothing when it refused none. The run goes on either way: this
 # only says at the start what the consumption phase would say at its read. One call
-# per subscription, each given up after $TimeoutSeconds; no call starts later than
+# per subscription, and one more after a refusal that leaves its plan open, each
+# given up after $TimeoutSeconds; no call starts later than
 # $BudgetSeconds after the first, so the start waits at most the two together.
 function Write-MarketplaceRightReport
 {
@@ -2812,6 +2871,22 @@ function Write-ConsumptionFailureSummary
         Write-Host ('  - {0}' -f $Message) -ForegroundColor Yellow
     }
     Write-Host '  Note: the consumption sheet in this report is empty or incomplete for these subscriptions.' -ForegroundColor Yellow
+}
+
+# At the end of a run: the subscriptions $Subscriptions ({ Name; Id }) whose plan has no
+# Marketplace usage list. The run read all Azure gives for them, so the exit code stays.
+# Prints nothing when there is none.
+function Write-MarketplaceNotOfferedSummary
+{
+    param([object[]]$Subscriptions)
+    $Rows = @($Subscriptions | Where-Object { $null -ne $_ })
+    if ($Rows.Count -eq 0) { return }
+    Write-Host ''
+    Write-Host ('Marketplace Not Included: {0} subscription(s) - Microsoft gives no Marketplace usage list for their plan, so their Marketplace usage is not in their reports:' -f $Rows.Count) -ForegroundColor Yellow
+    foreach ($Sub in $Rows)
+    {
+        Write-Host ('  - {0} ({1})' -f $Sub.Name, $Sub.Id) -ForegroundColor Yellow
+    }
 }
 
 # End-of-run list of the subscriptions the consumption data check passed with

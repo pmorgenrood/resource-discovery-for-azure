@@ -96,11 +96,11 @@ and the run goes on.
 |---|---|---|
 | Resource Graph page (resource discovery, resource counts) | 120 s | up to 5 |
 | Usage (consumption) page | 180 s | up to 5 |
-| Marketplace usage page | 180 s | up to 5 |
+| Marketplace usage page, and the billing agreement asked for after a refusal | 180 s | up to 5 |
 | Foundry account and model deployment reads for Marketplace usage | 120 s | up to 5 |
 | Switch to a subscription before its usage is read | 120 s | up to 5 |
 | Up-front role and usage checks | 120 s | up to 5 |
-| Up-front question whether the Marketplace usage may be read (asked once, never repeated; none starts later than 60 s after the first) | 30 s | none |
+| Up-front question whether the Marketplace usage may be read (asked once, never repeated, and the billing agreement once after a refusal; none starts later than 60 s after the first) | 30 s | none |
 | Sign-in token checks, tenant lookup, tenant switches, subscription lists | 120 s | up to 5 |
 | Service principal and managed identity sign-in of a direct run, and their reconnect | 600 s | up to 5 |
 | Microsoft Fabric capacity calls | 120 s | up to 5 for the subscription's Fabric step |
