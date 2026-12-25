@@ -164,6 +164,30 @@ Describe 'Run-AllSubscriptions.ps1: building the consolidated zip' {
         (Get-ZipEntryNames -Path $R.OuterZipFile) | Should -Be @('ResourcesReport_X1.zip')
     }
 
+    # The value of the session that starts the run: Compress-Archive, a function of a
+    # module, reads it there and not from the script. With Stop its progress bar is an
+    # error, and with Inquire it asks, which a session that cannot ask turns into one.
+    It 'is built when the session''s $ProgressPreference is <Value>, and the session keeps that value' -ForEach @(
+        @{ Value = 'Stop' }
+        @{ Value = 'Inquire' }
+        @{ Value = 'SilentlyContinue' }
+    ) {
+        $Root = Join-Path $TestDrive ('progress-' + $Value)
+        $null = New-SubReport -Root $Root -Stamp 'S1'
+        $null = New-SubReport -Root $Root -Stamp 'S2'
+        $Saved = $Global:ProgressPreference
+        try
+        {
+            $Global:ProgressPreference = $Value
+            $R = Invoke-BundleBlock -Root $Root
+            $After = [string]$Global:ProgressPreference
+        }
+        finally { $Global:ProgressPreference = $Saved }
+        $R.BundleBuildError | Should -BeNullOrEmpty
+        (Get-ZipEntryNames -Path $R.OuterZipFile | Sort-Object) | Should -Be @('ResourcesReport_S1.zip', 'ResourcesReport_S2.zip')
+        $After | Should -Be $Value
+    }
+
     It 'nothing is under the name a run ships while the zip is built: the zip is written under a name of its own in the folder, then moved to it, and that file is not left' {
         $Root = Join-Path $TestDrive 'reserved-kept'
         $null = New-SubReport -Root $Root -Stamp 'R1'

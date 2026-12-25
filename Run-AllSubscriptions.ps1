@@ -219,18 +219,8 @@ if ($InformationPreference -in 'Stop', 'Inquire') { $InformationPreference = 'Co
 # process open. Those two values become 'Continue' here too; any other value
 # stays. This sets the script's own value, which is the session's value when
 # the script is started with pwsh -File or dot-sourced in the session itself.
-# For this preference the step that builds the consolidated zip still meets
-# the session's value, as Compress-Archive is a function of a module. So:
-# started as ./Run-AllSubscriptions.ps1 at a prompt, with & or with
-# pwsh -Command, from a session that itself holds the setting, the run
-# collects every subscription, but under 'Stop', and under 'Inquire' in a
-# session that cannot ask, the consolidated zip is not built and the run ends
-# with exit code 2 (with pwsh -Command the pwsh process itself, when it ends,
-# can end with another code, such as 1 or 0, unless the command ends with
-# exit $LASTEXITCODE);
-# under 'Inquire' at a prompt the session asks at that step. Under 'Stop' the
-# error names ProgressPreference. The way out: start it with
-# pwsh -NoProfile -File, or take the setting out of the session.
+# Compress-Archive, a function of a module, meets the session's value and not
+# this one: the step that builds the consolidated zip sets that one for itself.
 if ($ProgressPreference -in 'Stop', 'Inquire') { $ProgressPreference = 'Continue' }
 # And for a session's defaults ($PSDefaultParameterValues) of the four common
 # parameters that ForEach-Object -Parallel refuses (-ErrorAction,
@@ -4578,7 +4568,16 @@ if (Test-Path -LiteralPath $InventoryRoot -PathType Container)
             # at the start; build with System.IO.Compression when such a HOME must
             # be supported.
             $PartialZip = Join-Path $InventoryRoot ('rda-build-{0}.partial' -f [guid]::NewGuid().ToString('N'))
-            Compress-Archive -LiteralPath $SubZips.FullName -DestinationPath ([WildcardPattern]::Escape($PartialZip)) -ErrorAction Stop
+            # The progress bar of Compress-Archive follows the session's own
+            # $ProgressPreference: Stop would end the zip step, and Inquire would
+            # ask in it. The session gets its value back.
+            $SessionProgress = $Global:ProgressPreference
+            try
+            {
+                if ($SessionProgress -in 'Stop', 'Inquire') { $Global:ProgressPreference = 'Continue' }
+                Compress-Archive -LiteralPath $SubZips.FullName -DestinationPath ([WildcardPattern]::Escape($PartialZip)) -ErrorAction Stop
+            }
+            finally { $Global:ProgressPreference = $SessionProgress }
             $ZipProblem = Get-ConsolidatedZipProblem -Path $PartialZip -SubZipNames $SubZips.Name
             if ($ZipProblem)
             {
