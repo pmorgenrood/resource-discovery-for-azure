@@ -1418,7 +1418,7 @@ Function RunInventorySetup()
                 # HomeTenantId: a subscription delegated with Azure Lighthouse
                 # has the customer's tenant as its home), plus the tenant the
                 # sign-in is on.
-                $Listed = try { @(Invoke-RdaBoundedAzCall -CommandName 'Get-AzSubscription' -Parameters @{ WarningAction = 'SilentlyContinue' } -Activity 'the subscription list') }
+                $Listed = try { @(Invoke-RdaBoundedAzCall -CommandName 'Get-AzSubscription' -Parameters @{ WarningAction = 'SilentlyContinue' } -Warnings ([System.Collections.Generic.List[object]]::new()) -Activity 'the subscription list' -HostUri (Get-RdaSignInUri)) }
                 catch { Write-Log -Message ('Could not list the subscriptions: {0}' -f $_.Exception.Message) -Severity 'Error'; @() }
                 $SortCulture = Get-RdaSortCulture -Name 'en-US'
                 $Tenants = @(@(@($Listed).TenantId) + @(Get-AzPsSignedInTenant) | Where-Object { $_ } | Sort-Object -Unique @SortCulture)
@@ -1541,7 +1541,7 @@ Function RunInventorySetup()
         if (!$TargetTenant)
         {
             Write-Log -Message ('Tenant ID not specified. Use -TenantID parameter if you want to specify directly.') -Severity 'Warning'
-            $Listed = try { @(Invoke-RdaBoundedAzCall -CommandName 'Get-AzSubscription' -Parameters @{ WarningAction = 'SilentlyContinue' } -Activity 'the subscription list') }
+            $Listed = try { @(Invoke-RdaBoundedAzCall -CommandName 'Get-AzSubscription' -Parameters @{ WarningAction = 'SilentlyContinue' } -Warnings ([System.Collections.Generic.List[object]]::new()) -Activity 'the subscription list' -HostUri (Get-RdaSignInUri)) }
             catch { Write-Log -Message ('Could not list the subscriptions: {0}' -f $_.Exception.Message) -Severity 'Error'; @() }
             $SortCulture = Get-RdaSortCulture -Name 'en-US'
             $Tenants = @(@($Listed).HomeTenantId | Where-Object { $_ } | Sort-Object -Unique @SortCulture)

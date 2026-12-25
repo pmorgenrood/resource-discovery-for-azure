@@ -2658,8 +2658,10 @@ function Get-RdaTenantSubscriptions
     # (-Errors) keep the subscriptions it did list. Each error is logged and added,
     # as text, to -Problems, so the caller can tell a list that failed from one
     # that is empty.
+    # A list that failed for the network only in a warning throws too (-Warnings). It
+    # asks the sign-in address for a token of the tenant first (-HostUri).
     $ListErrors = [System.Collections.Generic.List[object]]::new()
-    $Found = try { @(Invoke-RdaBoundedAzCall -CommandName 'Get-AzSubscription' -Parameters @{ TenantId = $Tenant; WarningAction = 'SilentlyContinue' } -Errors $ListErrors -Activity 'the subscription list') }
+    $Found = try { @(Invoke-RdaBoundedAzCall -CommandName 'Get-AzSubscription' -Parameters @{ TenantId = $Tenant; WarningAction = 'SilentlyContinue' } -Warnings ([System.Collections.Generic.List[object]]::new()) -Errors $ListErrors -Activity 'the subscription list' -HostUri (Get-RdaSignInUri)) }
     catch { $ListErrors.Add($_); @() }
     foreach ($ListError in $ListErrors)
     {
@@ -2707,7 +2709,8 @@ function Get-AzPsSignedInTenant
 #  'Ok'         a token came back, with no warning but the known harmless ones;
 #  'Unanswered' no answer came: the check ran out of its time limit, or the
 #               network did not carry it, after the waits of the bounded call
-#               when it makes them (Test-RdaBoundedTimeout, Test-RdaNetworkFailure);
+#               when it makes them (Test-RdaBoundedTimeout, Test-RdaNetworkFailure),
+#               also when the cmdlet said so only in a warning;
 #  'Refused'    any other failure: an error, a warning, or no token.
 # Text is the error or the warnings, for the caller to read. Failure is the
 # exception of a check that threw ($null otherwise), for its error fields.
@@ -2753,6 +2756,8 @@ function Get-AzPsTokenProbe
             )
         })
     $WarningText = [string](@($RealWarnings | ForEach-Object { [string]$_.Message }) -join ' ')
+    # Without the network wait a network failure can still come back as a warning.
+    if (Test-RdaNetworkWarningText -Text $WarningText) { return [pscustomobject]@{ Kind = 'Unanswered'; Text = $WarningText; Failure = $null; ExpiresOn = $null } }
     if ($RealWarnings.Count -gt 0) { return [pscustomobject]@{ Kind = 'Refused'; Text = $WarningText; Failure = $null; ExpiresOn = $null } }
     if ($null -eq $Token -or [string]::IsNullOrWhiteSpace($Token.Token)) { return [pscustomobject]@{ Kind = 'Refused'; Text = 'no token came back'; Failure = $null; ExpiresOn = $null } }
     $ExpiresOn = $null
@@ -4563,6 +4568,14 @@ function Global:Invoke-RdaBoundedCommand
 # error is not thrown or listed. A command that takes no common parameters lists
 # nothing (see above Invoke-RdaBoundedCommand), so its written failure is not
 # waited for with -Errors either, under the preference Continue.
+# A cmdlet can also write a network failure only as a warning, and end with no
+# output and no error: Get-AzSubscription and Get-AzAccessToken write "Unable to
+# acquire token for tenant '<tenant>' with error '<message>'" (RMProfileClient,
+# https://github.com/Azure/azure-powershell/blob/main/src/Accounts/Accounts/Models/RMProfileClient.cs).
+# So with -Warnings a try that hands back nothing and leaves such a warning (read
+# by its text, Test-RdaNetworkWarningText: a warning carries no exception) is a
+# failed try too. After the last try the text of the warning is thrown, and the
+# warning is taken out of the list. A try with any output keeps it, and its warnings.
 # The cost of never handing back a half answer: with -Errors a try that lists a
 # network failure does not hand back its output, also when the rest of the answer
 # was whole, and also when the command caught the failure itself and went past it
@@ -4605,6 +4618,20 @@ function Global:Invoke-RdaBoundedAzCall
                 if ($Errors[$I] -is [System.Management.Automation.ErrorRecord] -and (Test-RdaNetworkFailure -Exception $Errors[$I])) { $Listed = $Errors[$I]; break }
             }
         }
+        # A network failure that the cmdlet wrote only as a warning (see above).
+        $Warned = $null
+        if ($null -eq $Failure -and $null -eq $Listed -and $null -ne $Warnings -and @($Output | Where-Object { $null -ne $_ }).Count -eq 0)
+        {
+            for ($I = $WarningsGiven; $I -lt $Warnings.Count; $I++)
+            {
+                if (Test-RdaNetworkWarningText -Text ([string]$Warnings[$I])) { $Warned = $Warnings[$I]; break }
+            }
+            if ($null -ne $Warned)
+            {
+                $Failure = [System.InvalidOperationException]::new([string]$Warned)
+                $Failure.Data['RdaNetworkWarning'] = $true
+            }
+        }
         if ($null -eq $Failure -and $null -eq $Listed) { return $Output }
         $Cause = if ($null -ne $Listed) { $Listed } else { $Failure }
         $OwnTimeout = Test-RdaBoundedTimeout -Exception $Cause
@@ -4627,6 +4654,7 @@ function Global:Invoke-RdaBoundedAzCall
             }
             & { $ErrorActionPreference = 'Stop'; throw $Listed }
         }
+        if ($null -ne $Warned) { $null = $Warnings.Remove($Warned) }
         & { $ErrorActionPreference = 'Stop'; throw $Failure }
     }
 }
@@ -5016,6 +5044,8 @@ function Global:Test-RdaBoundedTimeout
 # pipeline (Ctrl+C or Stop(): a PipelineStoppedException anywhere in the chain,
 # https://learn.microsoft.com/en-us/dotnet/api/system.management.automation.pipelinestoppedexception)
 # is no network failure, whatever else the chain holds.
+# An exception with the mark RdaNetworkWarning is one that Invoke-RdaBoundedAzCall
+# made from a warning that reads as a network failure (Test-RdaNetworkWarningText).
 # Given an error record (what a catch block holds in $_), it reads the exception
 # the record holds; given anything that is no exception, it returns false.
 # It calls Get-RdaExceptionChain only (see the comment above that function).
@@ -5026,6 +5056,7 @@ function Global:Test-RdaNetworkFailure
     if ($Exception -isnot [System.Exception]) { return $false }
     $Chain = Get-RdaExceptionChain -Exception $Exception
     if (@($Chain | Where-Object { $_ -is [System.Management.Automation.PipelineStoppedException] }).Count -gt 0) { return $false }
+    if (@($Chain | Where-Object { $_ -is [System.Exception] -and $null -ne $_.Data -and $_.Data.Contains('RdaNetworkWarning') }).Count -gt 0) { return $true }
     foreach ($Ex in $Chain)
     {
         $Props = $Ex.PSObject.Properties
@@ -5108,6 +5139,21 @@ function Global:Test-RdaNetworkFailure
         if ([regex]::IsMatch([string]$Ex.Message, 'nodename nor servname|name or service not known|no such host is known|remote name could not be resolved|temporary failure in name resolution|network is unreachable|no route to host|connection (was )?reset|connection refused', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant')) { return $true }
     }
     return $false
+}
+
+# $true when the text of a warning says that the network did not carry a request:
+# the message of the exception a cmdlet caught, which is all a warning keeps of it.
+# The words are those of Linux, macOS and Windows for a failed name lookup or
+# connection (Test-RdaNetworkFailure reads the same ones), and .NET's for a request
+# that ran out of time or was cut off. A text with a Microsoft Entra code (AADSTS)
+# is an answer, so it never is one. On a system in another language the words of the
+# system are not found, and the warning is read as any other.
+function Global:Test-RdaNetworkWarningText
+{
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text) -or $Text.Contains('AADSTS')) { return $false }
+    if (Test-RdaNetworkFailure -Exception ([System.Exception]::new($Text))) { return $true }
+    return [regex]::IsMatch($Text, 'resource temporarily unavailable|(connection|operation) timed out|connection attempt failed|HttpClient\.Timeout|(task|operation) was canceled|error occurred while sending the request', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant')
 }
 
 # Asks Azure Resource Manager for its root page, without signing in, through
