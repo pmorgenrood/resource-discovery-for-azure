@@ -199,6 +199,7 @@ if ($SubscriptionIds.Count -eq 0)
             ConsumptionFailedSubs = @()
             MetricsFailedSubs     = @()
             CollectorFailures     = @()
+            ProxySignIn           = $false
         } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $StreamSummaryPath -Encoding utf8 -ErrorAction Stop
     }
     catch
@@ -304,6 +305,7 @@ catch
             ConsumptionFailedSubs = @()
             MetricsFailedSubs     = @()
             CollectorFailures     = @()
+            ProxySignIn           = $false
         } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $StreamSummaryPath -Encoding utf8 -ErrorAction Stop
     }
     catch
