@@ -2809,7 +2809,10 @@ function ExecuteInventoryProcessing()
     # Azure sends a second time ends the pull at once ($SeenMarkers). At the
     # usage API's page size (up to 1,000 rows a page) 10,000 pages is about 10
     # million rows for one subscription.
-    function GetResorceConsumption([int]$MaxPages = 10000)
+    # $MaxHeldRows: the most bare Marketplace usage rows held in memory for one
+    # subscription (at most one page more), about 11 KB each. Above it they are
+    # matched with the rows read so far, written, and holding starts again.
+    function GetResorceConsumption([int]$MaxPages = 10000, [int]$MaxHeldRows = 20000)
     {
         $DebugPreference = "SilentlyContinue"
         # A usage row leaves out the InstanceData parts Azure has no value for
@@ -3066,11 +3069,13 @@ function ExecuteInventoryProcessing()
             # How the Marketplace read ended (Get-MarketplaceConsumptionRows): a failed
             # read leaves this subscription's consumption incomplete, below. It is read
             # before the usage pages, so a bare usage row of the same usage can be left
-            # out, and written after them. A record without a meter id is written in the
-            # usage pages, in place of its bare usage row (New-MarketplaceMatcher).
+            # out, and written after them. A bare row that may be the usage of a record
+            # without a meter id is held ($MarketplaceHeld) until the last page is read, then
+            # all are matched at once (Resolve-MarketplaceHeldRow) and written.
             $MarketplaceRead = @{}
             $MarketplaceRows = @()
             $MarketplaceMatcher = $null
+            $MarketplaceHeld = [System.Collections.Generic.List[object]]::new()
             $MarketplaceWritten = 0
             # Whether the write of the Marketplace rows after the last page has begun: a
             # failure of that write does not write them a second time.
@@ -3253,17 +3258,12 @@ function ExecuteInventoryProcessing()
                         $UsageQuantity = $UsageDataExport[$Item].Quantity
                         $IsNegative = ($UsageQuantity -is [ValueType] -and $UsageQuantity -lt 0) -or ($UsageQuantity -is [string] -and $UsageQuantity.StartsWith('-'))
 
+                        $HeldRow = $null
                         if (($MarketplaceMatcher.UsageKeys.Count + $MarketplaceMatcher.WaitingGroups.Count) -gt 0 -and [string]::IsNullOrEmpty($UsageDataExport[$Item].MeterCategory))
                         {
                             $MarketplaceMatch = Select-MarketplaceMatch -Matcher $MarketplaceMatcher -ResourceId $UsageResource.resourceUri -MeterId $UsageDataExport[$Item].MeterId -Day (Get-ConsumptionUsageDay -Value $UsageDataExport[$Item].UsageStartTime) -Quantity $UsageDataExport[$Item].Quantity
-                            if ($null -ne $MarketplaceMatch.Row)
-                            {
-                                Complete-MarketplaceWaitingRow -Row $MarketplaceMatch.Row -UsageRow $UsageDataExport[$Item] -Location $UsageResource.location
-                                $NewUsageDataExport.Add($MarketplaceMatch.Row) | Out-Null
-                                $MarketplaceThisPage++
-                                if ($IsNegative) { $NegativeQuantityThisPage++ }
-                            }
-                            if (-not $MarketplaceMatch.Keep) { continue }
+                            $HeldRow = $MarketplaceMatch.Held
+                            if (-not $MarketplaceMatch.Keep -and $null -eq $HeldRow) { continue }
                         }
 
                         # The clock value as Get-UsageAggregates returned it, no time-zone conversion.
@@ -3271,8 +3271,9 @@ function ExecuteInventoryProcessing()
                         # A row is written as Azure gave it, but the usage of a row with a
                         # negative quantity, an empty MeterId or an empty ResourceId is not
                         # counted: it is counted here, to be named. The ResourceId is read before masking, which
-                        # writes a stand-in for an empty one.
-                        if ($IsNegative) { $NegativeQuantityThisPage++ }
+                        # writes a stand-in for an empty one. A held row is counted when it is
+                        # written; it has a MeterId and a ResourceId.
+                        if ($IsNegative -and $null -eq $HeldRow) { $NegativeQuantityThisPage++ }
                         if ([string]::IsNullOrEmpty([string]$UsageRecord.MeterId)) { $EmptyMeterIdThisPage++ }
                         if ([string]::IsNullOrEmpty([string]$UsageResource.resourceUri)) { $EmptyResourceIdThisPage++ }
                         $StartText = $UsageRecord.UsageStartTime
@@ -3328,6 +3329,18 @@ function ExecuteInventoryProcessing()
 
                         $InstanceObject = [pscustomobject]@{ 'Microsoft.Resources' = $AdditionalInfoInstance }
 
+                        # Masked and written after the last page, or left out for its record.
+                        if ($null -ne $HeldRow)
+                        {
+                            $HeldRow.UsageRow = [pscustomobject]@{ MeterId = $UsageRecord.MeterId; Quantity = $UsageRecord.Quantity; UsageStartTime = $UsageRecord.UsageStartTime; UsageEndTime = $UsageRecord.UsageEndTime }
+                            $HeldRow.Location = $UsageResource.location
+                            $HeldRow.BareRow = $UsageDataExport[$Item]
+                            $HeldRow.BareRow.InstanceData = ''
+                            $HeldRow.Instance = $InstanceObject
+                            $MarketplaceHeld.Add($HeldRow)
+                            continue
+                        }
+
                         if ($Obfuscate.IsPresent)
                         {
                             Protect-RdaUsageRow -Row $UsageDataExport[$Item] -InstanceObject $InstanceObject
@@ -3336,6 +3349,15 @@ function ExecuteInventoryProcessing()
                         $UsageDataExport[$Item].InstanceData = $InstanceObject | ConvertTo-Json -Compress
 
                         $NewUsageDataExport.Add($UsageDataExport[$Item]) | Out-Null
+                    }
+
+                    if ($MarketplaceHeld.Count -ge $MaxHeldRows)
+                    {
+                        $HeldResult = Resolve-MarketplaceHeldRow -Matcher $MarketplaceMatcher -Held $MarketplaceHeld
+                        $MarketplaceHeld.Clear()
+                        foreach ($HeldOne in $HeldResult.Rows) { $NewUsageDataExport.Add($HeldOne) | Out-Null }
+                        $MarketplaceThisPage += $HeldResult.Matched
+                        $NegativeQuantityThisPage += Get-NegativeQuantityCount -Rows $HeldResult.Rows
                     }
 
                     # No -NoTypeInformation: no #TYPE line is the default from PowerShell 6 on, and
@@ -3381,17 +3403,18 @@ function ExecuteInventoryProcessing()
                     }
                 } while ($MorePages)
 
+                $HeldResult = Resolve-MarketplaceHeldRow -Matcher $MarketplaceMatcher -Held $MarketplaceHeld
                 $MarketplaceLastRows = @(Get-MarketplaceRowsToWrite -Matcher $MarketplaceMatcher -Rows $MarketplaceRows)
+                $RowsAfterPages = @($HeldResult.Rows) + $MarketplaceLastRows
                 $MarketplaceWriteBegun = $true
-                $MarketplaceAfterPages = Export-MarketplaceConsumption -Rows $MarketplaceLastRows
-                $ConsumptionRecordsThisSub += $MarketplaceAfterPages
-                # The same test as for a row of the usage pages, above.
-                $NegativeQuantityThisSub += @($MarketplaceLastRows | Where-Object { ($_.Quantity -is [ValueType] -and $_.Quantity -lt 0) -or ($_.Quantity -is [string] -and $_.Quantity.StartsWith('-')) }).Count
+                $ConsumptionRecordsThisSub += Export-MarketplaceConsumption -Rows $RowsAfterPages
+                $MarketplaceWritten += $HeldResult.Matched + $MarketplaceLastRows.Count
+                $NegativeQuantityThisSub += Get-NegativeQuantityCount -Rows $RowsAfterPages
                 if ($MarketplaceRead['RecordsRead'] -gt 0)
                 {
                     # The window ends at the start of the day after its last day.
                     $MarketplaceUnmatched = Get-MarketplaceUnmatchedCount -Matcher $MarketplaceMatcher -Waiting $MarketplaceRead['Waiting'] -Rows $MarketplaceRows -Written $MarketplaceLastRows -LastDay $ReportedEndTime.AddDays(-1).ToString('yyyy-MM-dd', $InvariantCulture)
-                    Write-Log -Message (Get-MarketplaceUsageSummary -Name $sub.Name -Read $MarketplaceRead['RecordsRead'] -Written ($MarketplaceWritten + $MarketplaceAfterPages) -PlanCharges $MarketplaceRead['PlanCharges'] -Unmatched $MarketplaceUnmatched) -Severity 'Info'
+                    Write-Log -Message (Get-MarketplaceUsageSummary -Name $sub.Name -Read $MarketplaceRead['RecordsRead'] -Written $MarketplaceWritten -PlanCharges $MarketplaceRead['PlanCharges'] -Unmatched $MarketplaceUnmatched) -Severity 'Info'
                 }
             }
             catch
@@ -3400,16 +3423,17 @@ function ExecuteInventoryProcessing()
                 $StopError = $_
                 $StopReason = Hide-RdaProxySignIn -Text $StopError.Exception.Message
                 # The pages written leave out the bare rows that Marketplace records with a
-                # meter id cover, so those records are written also after a stop.
+                # meter id cover, and the held rows, so both are written also after a stop.
                 if (-not $MarketplaceWriteBegun -and $null -ne $MarketplaceMatcher)
                 {
                     try
                     {
+                        $HeldResult = Resolve-MarketplaceHeldRow -Matcher $MarketplaceMatcher -Held $MarketplaceHeld
                         $MarketplaceLastRows = @(Get-MarketplaceRowsToWrite -Matcher $MarketplaceMatcher -Rows $MarketplaceRows -Stopped)
-                        $MarketplaceAfterPages = Export-MarketplaceConsumption -Rows $MarketplaceLastRows
-                        $ConsumptionRecordsThisSub += $MarketplaceAfterPages
-                        $MarketplaceWritten += $MarketplaceAfterPages
-                        $NegativeQuantityThisSub += @($MarketplaceLastRows | Where-Object { ($_.Quantity -is [ValueType] -and $_.Quantity -lt 0) -or ($_.Quantity -is [string] -and $_.Quantity.StartsWith('-')) }).Count
+                        $RowsAfterPages = @($HeldResult.Rows) + $MarketplaceLastRows
+                        $ConsumptionRecordsThisSub += Export-MarketplaceConsumption -Rows $RowsAfterPages
+                        $MarketplaceWritten += $HeldResult.Matched + $MarketplaceLastRows.Count
+                        $NegativeQuantityThisSub += Get-NegativeQuantityCount -Rows $RowsAfterPages
                     }
                     catch
                     {

@@ -148,18 +148,26 @@ Describe 'Marketplace records without a meter id' {
             $Row | Add-Member -MemberType NoteProperty -Name UsageDay -Value $Day
             $Row
         }
+        $script:WrittenAtOnce = @()
         # What the file holds after bare usage rows of the amounts $Bare: 'bare <amount>',
         # 'waiting <amount>' or 'metered <amount>' for each row, in the order written.
         function script:Get-Written
         {
             param([object[]]$Metered, [object[]]$Waiting, [object[]]$Bare, [string]$MeterId = 'claude-consumption-units', [string]$Resource = $script:AccountId.ToLowerInvariant(), [string]$Day = '2026-11-21')
             $Matcher = New-MarketplaceMatcher -Rows $Metered -Waiting $Waiting
-            foreach ($Amount in $Bare)
-            {
-                $Match = Select-MarketplaceMatch -Matcher $Matcher -ResourceId $Resource -MeterId $MeterId -Day $Day -Quantity $Amount
-                if ($null -ne $Match.Row) { 'waiting ' + (Get-MarketplaceAmountText -Value $Match.Row.Quantity) }
-                if ($Match.Keep) { 'bare ' + (Get-MarketplaceAmountText -Value $Amount) }
-            }
+            $Held = @(foreach ($Amount in $Bare)
+                {
+                    $Match = Select-MarketplaceMatch -Matcher $Matcher -ResourceId $Resource -MeterId $MeterId -Day $Day -Quantity $Amount
+                    if ($Match.Keep) { $script:WrittenAtOnce += @('bare ' + (Get-MarketplaceAmountText -Value $Amount)) }
+                    if ($null -eq $Match.Held) { continue }
+                    $Match.Held.UsageRow = [pscustomobject]@{ MeterId = $MeterId; Quantity = $Amount; UsageStartTime = $null; UsageEndTime = $null }
+                    $Match.Held.BareRow = [pscustomobject]@{ InstanceData = ''; MeterCategory = ''; Quantity = $Amount }
+                    $Match.Held.Instance = [pscustomobject]@{}
+                    $Match.Held
+                })
+            $script:WrittenAtOnce
+            $script:WrittenAtOnce = @()
+            foreach ($Row in (Resolve-MarketplaceHeldRow -Matcher $Matcher -Held $Held).Rows) { $(if ($Row.MeterCategory) { 'waiting ' } else { 'bare ' }) + (Get-MarketplaceAmountText -Value $Row.Quantity) }
             foreach ($Row in (Get-MarketplaceRowsToWrite -Matcher $Matcher -Rows $Metered)) { 'metered ' + (Get-MarketplaceAmountText -Value $Row.Quantity) }
         }
     }

@@ -656,25 +656,103 @@ Describe 'Marketplace usage read: records without a meter id' {
         GetResorceConsumption
 
         (Get-FailedEntries).Count | Should -Be 0
-        Get-FileRows | Should -BeExactly 'Virtual Machines 1, SaaS 12.50, Virtual Machines 2'
+        Get-FileRows | Should -BeExactly 'Virtual Machines 1, Virtual Machines 2, SaaS 12.50'
         $Global:ConsumptionRecordCount | Should -Be 3
-        @(Get-Content -LiteralPath $Global:ConsumptionFileCsv)[2] | Should -BeExactly $script:SaasLine.Replace('{0}', '12.50')
+        @(Get-Content -LiteralPath $Global:ConsumptionFileCsv)[3] | Should -BeExactly $script:SaasLine.Replace('{0}', '12.50')
         $Rows = @(Import-Csv -LiteralPath $Global:ConsumptionFileCsv)
-        $Rows[1].UsageStartTime | Should -BeExactly $Rows[0].UsageStartTime
-        $Rows[1].UsageEndTime | Should -BeExactly $Rows[0].UsageEndTime
+        $Rows[2].UsageStartTime | Should -BeExactly $Rows[0].UsageStartTime
+        $Rows[2].UsageEndTime | Should -BeExactly $Rows[0].UsageEndTime
         Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Info' -and $Message -ceq 'Marketplace records found: 2...' }
         Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Info' -and $Message -ceq 'Marketplace usage of Alpha: 2 record(s) read, 1 written, 1 not written: 1 monthly plan charge(s), 0 with no matching usage row.' }
         Should -Invoke Write-Log -Times 0 -Exactly -ParameterFilter { $Severity -eq 'Warning' }
     }
 
-    It 'finds the bare row of a record on the last of three pages, and writes it on that page' {
+    It 'finds the bare row of a record on the last of three pages, and writes it after them' {
         $script:Pages = @(@(New-UsageRow 1 'Virtual Machines'), @(New-UsageRow 2 'Virtual Machines'), @((New-UsageRow 12.5), (New-UsageRow 3 'Virtual Machines')))
 
         GetResorceConsumption
 
         Should -Invoke Get-UsageAggregates -Times 3 -Exactly
-        Get-FileRows | Should -BeExactly 'Virtual Machines 1, Virtual Machines 2, SaaS 12.5, Virtual Machines 3'
+        Get-FileRows | Should -BeExactly 'Virtual Machines 1, Virtual Machines 2, Virtual Machines 3, SaaS 12.5'
         $Global:ConsumptionRecordCount | Should -Be 4
+    }
+
+    It 'takes the row of the meter the plan has on its other days when two rows differ only in their meter: <Case>' -ForEach @(
+        @{ Case = 'the other day has a record with no meter id'; OtherDay = 'waiting'; Day = '2026-11-22'; Meters = @('meter-x', 'claude-consumption-units'); Taken = 'claude-consumption-units'; Left = 'meter-x' }
+        @{ Case = 'the other day comes first'; OtherDay = 'waiting'; Day = '2026-11-20'; Meters = @('meter-x', 'claude-consumption-units'); Taken = 'claude-consumption-units'; Left = 'meter-x' }
+        @{ Case = 'the other day has a record with a meter id'; OtherDay = 'metered'; Day = '2026-11-22'; Meters = @('meter-x', 'claude-consumption-units'); Taken = 'claude-consumption-units'; Left = 'meter-x' }
+        @{ Case = 'the row of the plan is the first'; OtherDay = 'waiting'; Day = '2026-11-22'; Meters = @('claude-consumption-units', 'meter-x'); Taken = 'claude-consumption-units'; Left = 'meter-x' }
+        @{ Case = 'no other day of the plan: the first row'; OtherDay = 'none'; Day = ''; Meters = @('meter-x', 'claude-consumption-units'); Taken = 'meter-x'; Left = 'claude-consumption-units' }
+        @{ Case = 'another plan has the meter: the first row'; OtherDay = 'another'; Day = '2026-11-22'; Meters = @('meter-x', 'claude-consumption-units'); Taken = 'meter-x'; Left = 'claude-consumption-units' }
+        @{ Case = 'the plan has both meters: the first row'; OtherDay = 'both'; Day = '2026-11-22'; Meters = @('meter-x', 'claude-consumption-units'); Taken = 'meter-x'; Left = 'claude-consumption-units' }
+        @{ Case = 'the plan has two of three meters: the first row'; OtherDay = 'both'; Day = '2026-11-22'; Meters = @('meter-y', 'meter-x', 'claude-consumption-units'); Taken = 'meter-y'; Left = 'meter-x', 'claude-consumption-units' }
+        @{ Case = 'the plan has the meter on the same day only: the first row'; OtherDay = 'metered'; Day = '2026-11-21'; Meters = @('meter-x', 'claude-consumption-units'); Taken = 'meter-x'; Left = 'claude-consumption-units' }
+    ) {
+        $script:Records = @(New-NoMeterRecordJson '12.5')
+        $Rows = @(foreach ($Meter in $Meters) { $Row = New-UsageRow 12.5; $Row.Properties.MeterId = $Meter; $Row })
+        $Start = $Day + 'T00:00:00Z'
+        $End = $Day + 'T23:59:59Z'
+        $OtherRow = if ($Day) { New-UsageRow 8 -Day $Day }
+        switch ($OtherDay)
+        {
+            'waiting' { $script:Records += New-NoMeterRecordJson '8' -Start $Start -End $End }
+            'both'
+            {
+                $script:Records += New-NoMeterRecordJson '8' -Start $Start -End $End
+                $script:Records += New-NoMeterRecordJson '9' -Start $Start -End $End
+                $Row = New-UsageRow 9 -Day $Day
+                $Row.Properties.MeterId = 'meter-x'
+                $OtherRow = @($OtherRow, $Row)
+            }
+            'another' { $script:Records += (New-NoMeterRecordJson '8' -Start $Start -End $End).Replace('claude-ccu-anthropic-hosted-plan', 'another-plan') }
+            'metered'
+            {
+                $script:Records += (New-NoMeterRecordJson '8' -Start $Start -End $End).Replace('"consumedQuantity"', '"meterId":"claude-consumption-units","consumedQuantity"')
+            }
+        }
+        $script:Pages = @(, @($Rows + @($OtherRow | Where-Object { $null -ne $_ })))
+
+        GetResorceConsumption
+
+        (Get-FailedEntries).Count | Should -Be 0
+        $Written = @(Import-Csv -LiteralPath $Global:ConsumptionFileCsv | Where-Object { $_.Quantity -ceq '12.5' })
+        $Written.Count | Should -Be $Meters.Count
+        @($Written | Where-Object { $_.MeterCategory -ceq 'SaaS' }).MeterId | Should -BeExactly $Taken
+        @($Written | Where-Object { $_.MeterCategory -ceq '' }).MeterId | Should -BeExactly $Left
+        $Global:ConsumptionRecordCount | Should -Be ($Meters.Count + @($OtherRow | Where-Object { $null -ne $_ }).Count)
+    }
+
+    It 'matches with the rows read so far when it holds <Limit> row(s), and writes each usage once' -ForEach @(
+        @{ Limit = 1; File = 'Virtual Machines 1, SaaS 12.5, bare 12.5, Virtual Machines 2, bare 12.5, Virtual Machines 3' }
+        @{ Limit = 2; File = 'Virtual Machines 1, Virtual Machines 2, SaaS 12.5, bare 12.5, bare 12.5, Virtual Machines 3' }
+        @{ Limit = 100; File = 'Virtual Machines 1, Virtual Machines 2, Virtual Machines 3, SaaS 12.5, bare 12.5, bare 12.5' }
+    ) {
+        $script:Pages = @(1..3 | ForEach-Object { , @((New-UsageRow 12.5), (New-UsageRow $_ 'Virtual Machines')) })
+
+        GetResorceConsumption -MaxHeldRows $Limit
+
+        (Get-FailedEntries).Count | Should -Be 0
+        Get-FileRows | Should -BeExactly $File
+        $Global:ConsumptionRecordCount | Should -Be 6
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Message -ceq 'Marketplace usage of Alpha: 1 record(s) read, 1 written.' }
+    }
+
+    It 'writes a held row that no record takes as it writes every bare row: <Case>' -ForEach @(
+        @{ Case = 'plain'; Masked = $false }
+        @{ Case = 'masked'; Masked = $true }
+    ) {
+        function Get-ObfuscatedResourceId { param([string]$ResourceId) 'masked-{0}' -f $ResourceId.Length }
+        . ([scriptblock]::Create((@($script:ScriptAst.FindAll({ param($N) $N -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $N.Name -eq 'Protect-RdaUsageRow' }, $true)) | ForEach-Object { $_.Extent.Text }) -join "`n"))
+        $script:Obfuscate = [switch]$Masked
+        # The row of the day before has no record, so it is written with its page.
+        $script:Pages = @(, @((New-UsageRow 12.5), (New-UsageRow 12.5), (New-UsageRow 12.5 -Day '2026-11-20')))
+
+        GetResorceConsumption
+
+        Get-FileRows | Should -BeExactly 'bare 12.5, SaaS 12.5, bare 12.5'
+        $Lines = @(Get-Content -LiteralPath $Global:ConsumptionFileCsv)
+        $Lines[3] | Should -BeExactly $Lines[1].Replace('11/21/2026', '11/22/2026').Replace('11/20/2026', '11/21/2026')
+        if ($Masked) { $Lines -join "`n" | Should -Not -Match 'foundry-1|rg-ai' }
     }
 
     It 'uses each record once over the pages: a second bare row of its amount stays' {
@@ -725,7 +803,7 @@ Describe 'Marketplace usage read: records without a meter id' {
         GetResorceConsumption
 
         (Get-FailedEntries).Count | Should -Be 0
-        Get-FileRows | Should -BeExactly 'SaaS -2.5, SaaS 7, Virtual Machines -1'
+        Get-FileRows | Should -BeExactly 'Virtual Machines -1, SaaS -2.5, SaaS 7'
         Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Warning' -and $Message -like 'Consumption for Alpha: 2 written row(s) have a negative Quantity, 0 an empty MeterId and 0 an empty ResourceId.*' }
     }
 
@@ -782,19 +860,19 @@ Describe 'Marketplace usage read: records without a meter id' {
             [System.TimeZoneInfo]::ClearCachedData()
         }
 
-        Get-FileRows | Should -BeExactly 'SaaS 12.5, bare 12.5, Virtual Machines 1'
-        @(Get-Content -LiteralPath $Global:ConsumptionFileCsv)[1] | Should -BeExactly $script:SaasLine.Replace('{0}', '12.5')
+        Get-FileRows | Should -BeExactly 'bare 12.5, Virtual Machines 1, SaaS 12.5'
+        @(Get-Content -LiteralPath $Global:ConsumptionFileCsv)[3] | Should -BeExactly $script:SaasLine.Replace('{0}', '12.5')
         $Rows = @(Import-Csv -LiteralPath $Global:ConsumptionFileCsv)
-        $Rows[0].UsageStartTime | Should -BeExactly $Rows[2].UsageStartTime
-        $Rows[0].UsageEndTime | Should -BeExactly $Rows[2].UsageEndTime
-        $Rows[1].UsageStartTime | Should -BeExactly '11/20/2026 12:00:00 AM'
+        $Rows[2].UsageStartTime | Should -BeExactly $Rows[1].UsageStartTime
+        $Rows[2].UsageEndTime | Should -BeExactly $Rows[1].UsageEndTime
+        $Rows[0].UsageStartTime | Should -BeExactly '11/20/2026 12:00:00 AM'
     }
 
     It 'finds the bare row whose times are the local times of the host with no zone, in <Zone>: <Case>' -Skip:$IsWindows -ForEach @(
         foreach ($Zone in 'America/Los_Angeles', 'Asia/Kolkata', 'Pacific/Auckland', 'Etc/UTC')
         {
             @{ Zone = $Zone; Case = 'a record with a meter id'; Metered = $true; Expected = 'Virtual Machines 1, SaaS 12.5' }
-            @{ Zone = $Zone; Case = 'a record without one'; Metered = $false; Expected = 'SaaS 12.5, Virtual Machines 1' }
+            @{ Zone = $Zone; Case = 'a record without one'; Metered = $false; Expected = 'Virtual Machines 1, SaaS 12.5' }
         }
     ) {
         $script:Records = @(if ($Metered) { New-RecordJson $script:AccountId } else { New-NoMeterRecordJson '12.5' })
@@ -946,7 +1024,7 @@ Describe 'Marketplace usage read: records without a meter id' {
 
         GetResorceConsumption
 
-        Get-FileRows | Should -BeExactly 'SaaS 12.5, bare 3'
+        Get-FileRows | Should -BeExactly 'bare 3, SaaS 12.5'
         $Entries = Get-FailedEntries
         $Entries.Count | Should -Be 1
         $Entries[0].Complete | Should -BeFalse
@@ -1027,7 +1105,7 @@ Describe 'Marketplace usage read: records without a meter id' {
         $Rows = @(Import-Csv -LiteralPath $Global:ConsumptionFileCsv)
         $Rows.Count | Should -Be 1000
         @($Rows | Where-Object { $_.Quantity -ceq '12.5' }).Count | Should -Be 1
-        $Rows[998].MeterCategory | Should -BeExactly 'SaaS'
+        $Rows[999].MeterCategory | Should -BeExactly 'SaaS'
         Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Message -like 'Marketplace usage of Alpha: 2 record(s) read, 1 written, 1 not written: *' }
     }
 

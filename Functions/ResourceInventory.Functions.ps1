@@ -1639,7 +1639,7 @@ function Test-MarketplaceOfferUnsupported
 # RecordsRead, the number of records kept; PlanCharges, how many of them are
 # monthly plan charges (isRecurringCharge, no meter id), which have no usage; and
 # Waiting, the rows of the other records without a meter id, which are not
-# returned: they are written in place of their usage rows (New-MarketplaceMatcher).
+# returned: they are written for their usage rows (New-MarketplaceMatcher).
 # https://learn.microsoft.com/en-us/rest/api/consumption/marketplaces/list
 function Get-MarketplaceConsumptionRows
 {
@@ -1807,7 +1807,7 @@ function Get-MarketplaceAmountText
 # What the usage pages are matched against: the Marketplace rows with a meter id
 # ($Rows) and the rows of the records Azure sent without one ($Waiting).
 # A waiting row takes its meter id from a bare usage row (no MeterCategory) of the
-# same resource, UTC day and amount, and is written in its place; each waiting row
+# same resource, UTC day and amount, and is written for it; each waiting row
 # and each bare row is used once. Waiting rows with the same resource, day and
 # amount that differ in anything else that is written, such as the plan, are not
 # matched, as nothing tells which of them a bare row is.
@@ -1819,6 +1819,7 @@ function Get-MarketplaceAmountText
 #                  with a meter id: their usage is what the bare rows hold
 #   BareGroups     those groups that have a bare row that stays in the file
 #   LeftOutKeys    in the other groups, the usage keys that have a bare row that was left out
+#   PlanMeters     for each offer and plan, its meter ids and the usage days they are seen on
 function New-MarketplaceMatcher
 {
     param([object[]] $Rows, [object[]] $Waiting)
@@ -1831,6 +1832,7 @@ function New-MarketplaceMatcher
         KeptKeys      = [System.Collections.Generic.HashSet[string]]::new()
         BareGroups    = [System.Collections.Generic.HashSet[string]]::new()
         LeftOutKeys   = [System.Collections.Generic.HashSet[string]]::new()
+        PlanMeters    = @{}
     }
 
     foreach ($Row in $Waiting)
@@ -1854,6 +1856,7 @@ function New-MarketplaceMatcher
     {
         $UsageKey = Get-MarketplaceUsageKey -ResourceId $Row.RawResourceId -MeterId $Row.MeterId -Day $Row.UsageDay
         $null = $Matcher.UsageKeys.Add($UsageKey)
+        if ($Matcher.WaitingGroups.Count -gt 0) { Add-MarketplacePlanMeter -Matcher $Matcher -Row $Row }
         if (-not $Matcher.WaitingGroups.Contains((Get-MarketplaceUsageKey -ResourceId $Row.RawResourceId -Day $Row.UsageDay))) { continue }
         $Key = '{0}|{1}' -f $UsageKey, (Get-MarketplaceAmountText -Value $Row.Quantity)
         if (-not $Matcher.MeteredRows.ContainsKey($Key)) { $Matcher.MeteredRows[$Key] = [System.Collections.Generic.Queue[object]]::new() }
@@ -1863,8 +1866,11 @@ function New-MarketplaceMatcher
     return $Matcher
 }
 
-# What becomes of one bare usage row: Keep is $false when a Marketplace row with a
-# meter id covers it; Row is the waiting row to write in its place, else $null.
+# What becomes of one bare usage row. Keep: it is written with its page. Neither Keep nor
+# Held: a Marketplace row with a meter id covers it. Held: a waiting row may be written
+# for it, so the caller holds it until the last usage page is read; what the caller fills
+# in is UsageRow, Location, BareRow (the row as it is written if no waiting row takes it)
+# and Instance (the object of its InstanceData).
 # A row with a meter id covers every bare row of its resource, meter and day, except
 # in a group that also has records without a meter id: there it covers one bare row
 # of the same amount, so the bare row of a waiting record is not left out for it.
@@ -1884,7 +1890,7 @@ function Select-MarketplaceMatch
     if (-not $Matcher.WaitingGroups.Contains($Group))
     {
         if ($Covered) { $null = $Matcher.LeftOutKeys.Add($UsageKey) }
-        return [pscustomobject]@{ Keep = -not $Covered; Row = $null }
+        return [pscustomobject]@{ Keep = -not $Covered; Held = $null }
     }
 
     # The usage of this key is what its bare rows hold, whatever becomes of this one.
@@ -1894,19 +1900,95 @@ function Select-MarketplaceMatch
     if ($null -ne $Metered -and $Metered.Count -gt 0)
     {
         $Metered.Dequeue() | Add-Member -MemberType NoteProperty -Name BareRowLeftOut -Value $true
-        return [pscustomobject]@{ Keep = $false; Row = $null }
+        return [pscustomobject]@{ Keep = $false; Held = $null }
     }
-    $Waiting = $Matcher.WaitingRows['{0}|{1}' -f $Group, $Amount]
+    $Key = '{0}|{1}' -f $Group, $Amount
+    $Waiting = $Matcher.WaitingRows[$Key]
     if ($null -ne $Waiting -and $Waiting.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($MeterId))
     {
-        return [pscustomobject]@{ Keep = $false; Row = $Waiting.Dequeue() }
+        return [pscustomobject]@{ Keep = $false; Held = [pscustomobject]@{ Key = $Key; Group = $Group; MeterId = $MeterId; UsageRow = $null; Location = $null; BareRow = $null; Instance = $null; Row = $null } }
     }
     $null = $Matcher.BareGroups.Add($Group)
-    return [pscustomobject]@{ Keep = $true; Row = $null }
+    return [pscustomobject]@{ Keep = $true; Held = $null }
 }
 
-# Fills the waiting row $Row from $UsageRow, the bare usage row it is written in
-# place of: its meter id, its quantity and its times, so the file holds the values
+# Matches the held bare rows $Held (Select-MarketplaceMatch) with the waiting rows, all at
+# once, and returns what to write: Rows, in the order of $Held, each the waiting row for
+# its bare row or the bare row itself; and Matched, how many are waiting rows.
+# When Azure sent more bare rows of one resource, day and amount than there are waiting
+# rows, and they name different meters, the rows of the meter that the plan has on another
+# day of this bill are taken first, if only one of the meters is one; else the first rows.
+function Resolve-MarketplaceHeldRow
+{
+    param([Parameter(Mandatory)] [hashtable] $Matcher, [object[]] $Held)
+
+    $Groups = [ordered]@{}
+    foreach ($One in $Held)
+    {
+        if (-not $Groups.Contains($One.Key)) { $Groups[$One.Key] = [System.Collections.Generic.List[object]]::new() }
+        $Groups[$One.Key].Add($One)
+    }
+    # First the rows that leave no choice of a meter: they tell which meter a plan has.
+    $Turns = @($Groups.Keys | Where-Object { @($Groups[$_].MeterId | Select-Object -Unique).Count -eq 1 }) + @($Groups.Keys | Where-Object { @($Groups[$_].MeterId | Select-Object -Unique).Count -gt 1 })
+    $Matched = 0
+    foreach ($Key in $Turns)
+    {
+        $Waiting = $Matcher.WaitingRows[$Key]
+        $Candidates = @($Groups[$Key])
+        if ($Waiting.Count -eq 0) { continue }
+        $Plan = Get-MarketplacePlanText -Row $Waiting.Peek()
+        $Day = $Waiting.Peek().UsageDay
+        $Meters = @($Candidates.MeterId | Select-Object -Unique)
+        if ($Meters.Count -gt 1 -and $Candidates.Count -gt $Waiting.Count)
+        {
+            $Known = $Matcher.PlanMeters[$Plan]
+            $Fitting = @($Meters | Where-Object { $null -ne $Known -and $Known.ContainsKey($_) -and @($Known[$_] | Where-Object { $_ -cne $Day }).Count -gt 0 })
+            if ($Fitting.Count -eq 1) { $Candidates = @($Candidates | Where-Object { $_.MeterId -eq $Fitting[0] }) + @($Candidates | Where-Object { $_.MeterId -ne $Fitting[0] }) }
+        }
+        foreach ($One in $Candidates)
+        {
+            if ($Waiting.Count -eq 0) { break }
+            $One.Row = $Waiting.Dequeue()
+            Complete-MarketplaceWaitingRow -Row $One.Row -UsageRow $One.UsageRow -Location $One.Location
+            Add-MarketplacePlanMeter -Matcher $Matcher -Row $One.Row
+            $Matched++
+        }
+    }
+
+    $Rows = @(foreach ($One in $Held)
+        {
+            if ($null -ne $One.Row) { $One.Row; continue }
+            $null = $Matcher.BareGroups.Add($One.Group)
+            if ($Obfuscate.IsPresent) { Protect-RdaUsageRow -Row $One.BareRow -InstanceObject $One.Instance }
+            $One.BareRow.InstanceData = $One.Instance | ConvertTo-Json -Compress
+            $One.BareRow
+        })
+    return [pscustomobject]@{ Rows = $Rows; Matched = $Matched }
+}
+
+# The offer and plan of the Marketplace row $Row: its MeterName without the meter id at
+# its end.
+function Get-MarketplacePlanText
+{
+    param([Parameter(Mandatory)] $Row)
+
+    $Name = [string]$Row.MeterName
+    return $Name.Substring(0, [math]::Max(0, $Name.Length - ([string]$Row.MeterId).Length))
+}
+
+# Notes in PlanMeters that the plan of $Row has the meter of $Row on its usage day.
+function Add-MarketplacePlanMeter
+{
+    param([Parameter(Mandatory)] [hashtable] $Matcher, [Parameter(Mandatory)] $Row)
+
+    $Plan = Get-MarketplacePlanText -Row $Row
+    if (-not $Matcher.PlanMeters.ContainsKey($Plan)) { $Matcher.PlanMeters[$Plan] = @{} }
+    if (-not $Matcher.PlanMeters[$Plan].ContainsKey([string]$Row.MeterId)) { $Matcher.PlanMeters[$Plan][[string]$Row.MeterId] = [System.Collections.Generic.HashSet[string]]::new() }
+    $null = $Matcher.PlanMeters[$Plan][[string]$Row.MeterId].Add([string]$Row.UsageDay)
+}
+
+# Fills the waiting row $Row from $UsageRow, the bare usage row it is written for:
+# its meter id, its quantity and its times, so the file holds the values
 # Azure gave there; and its region ($Location) when the account gave none. Then
 # masks it in a -Obfuscate run.
 function Complete-MarketplaceWaitingRow
@@ -2016,6 +2098,15 @@ function Get-MarketplaceUsageSummary
     if ($Unmatched.NoRow -gt 0) { $Text += ' {0} of an earlier day with no usage row left for it, so that usage is not in the file.' -f $Unmatched.NoRow }
     if ($Unmatched.OtherRow -gt 0) { $Text += ' {0} of an earlier day for which Azure sent usage rows of the same resource, but none that can be matched: those rows stay in the file as they came.' -f $Unmatched.OtherRow }
     return $Text
+}
+
+# How many of the consumption rows $Rows have a negative Quantity, by the test for a row
+# of the usage pages.
+function Get-NegativeQuantityCount
+{
+    param([object[]] $Rows)
+
+    return @($Rows | Where-Object { ($_.Quantity -is [ValueType] -and $_.Quantity -lt 0) -or ($_.Quantity -is [string] -and $_.Quantity.StartsWith('-')) }).Count
 }
 
 function Export-MarketplaceConsumption

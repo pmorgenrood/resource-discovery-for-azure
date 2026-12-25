@@ -70,9 +70,15 @@ depends on its meter ID:
   the usage pages, RDA skips a bare usage row when such a record covers the same
   resource, meter and day (the UTC day the usage starts); a bare row of a day with
   no such record is kept.
-- **A record without a meter ID** is written in place of the bare usage row with the
-  same resource, day and quantity, with that row's meter ID, quantity and times. Each
-  record and each bare row is used once. A record that finds no such row is not
+- **A record without a meter ID** is written for the bare usage row with the
+  same resource, day and quantity, with that row's meter ID, quantity and times. RDA
+  holds such bare rows until the last usage page is read, and then writes each record,
+  or the bare row when no record takes it, after the other rows. Each
+  record and each bare row is used once. When there are more such rows than records and
+  they name different meters, a record takes the row of the meter its plan has on other
+  days of the window, if only one of the meters is one; else the first row. RDA holds at
+  most about 20,000 rows of a subscription at a time (one usage page more at most, about
+  11 KB each); above that it matches the rows read so far and writes them. A record that finds no such row is not
   written: its usage is in the file only when Azure sent a bare row of another quantity
   for it, which stays. So usage of the last day can stay
   without a category: the file can hold only part of that day, while the record has the
@@ -100,8 +106,9 @@ A pull can stop before its last page: a usage page that still fails after its
 retries, a page that can't be written to the file, the page limit, a next-page marker
 sent twice, a pull that Azure ended early (below), or an Azure context that is on
 another subscription when a page is due (the page is not asked for). Of the records with
-a meter ID, RDA then writes those whose bare rows the pages in the file leave out, so no
-usage that was read is lost, and none is there twice.
+a meter ID, RDA then writes those whose bare rows the pages in the file leave out, and it
+matches and writes the rows it holds, so no usage that was read is lost, and none is
+there twice.
 Such a pull reports the subscription's consumption INCOMPLETE, and the next run
 reads the subscription again whole (under `Run-AllSubscriptions.ps1`, up to its retry
 limit).
