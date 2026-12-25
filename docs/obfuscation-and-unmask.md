@@ -404,10 +404,12 @@ subscription at its root, as the outer ZIP of a multi-subscription run does, jus
 with the chosen dimensions un-masked. It has no `MainSummary.html` and no
 `RunSummary.log`.
 
-A zip in a folder is its report when it is named `ResourcesReport_*`, or when the
+A zip in a folder is a report when it is named `ResourcesReport_*`, or when the
 dictionary of its own run is beside it: a run with `-ReportName` writes
 `<ReportName>_<stamp>.zip` and `ObfuscationDictionary_<ReportName>_<stamp>.json`. A
-`*_revealed.zip` is never a report. So the folder `Protect-RdaReport.ps1` writes for a
+`*_revealed.zip` is never a report. A folder that holds several reports has each one
+revealed with the dictionary of its own name; one with no such dictionary is listed as
+`SKIP`. So the folder `Protect-RdaReport.ps1` writes for a
 report made with `-ReportName` is revealed with `./Reveal.ps1 -InventoryRoot <OutputDirectory>`.
 
 ```powershell

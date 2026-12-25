@@ -29,10 +29,11 @@
     Both modes reveal ONLY the dimensions you select (default: Subscription name
     + Resource Group); everything else stays masked. Pairing in all-mode is done
     WITHIN each folder, so it never crosses one subscription's tokens against
-    another's dictionary. A zip in a folder is its report when it is named
+    another's dictionary. A zip in a folder is a report when it is named
     ResourcesReport_* or the dictionary of its own run is beside it
     (ObfuscationDictionary_<zip name>.json), so a report written with -ReportName
-    is found too; a *_revealed.zip never is.
+    is found too; a *_revealed.zip never is. A folder that holds several reports
+    (runs into one -OutputDirectory) has each revealed with its own dictionary.
 
     HANDLE WITH CARE. The output contains the real values you chose to reveal.
     Share it only with the person who asked for the report. Dictionaries and any
@@ -311,48 +312,69 @@ $RevealTimeoutSeconds = [int][math]::Ceiling($FolderTimeoutMinutes * 60)
 $Queue = [System.Collections.Generic.Queue[object]]::new()
 foreach ($Folder in $Folders)
 {
-    $Dict = Get-ChildItem -LiteralPath $Folder.FullName -Filter 'ObfuscationDictionary_*.json' -File -ErrorAction SilentlyContinue |
-        Select-Object -First 1
+    $Dicts = @(Get-ChildItem -LiteralPath $Folder.FullName -Filter 'ObfuscationDictionary_*.json' -File -ErrorAction SilentlyContinue | Sort-Object Name)
+    $DictNames = @($Dicts | ForEach-Object { $_.Name })
 
-    # The obfuscated per-sub report: ResourcesReport_*.zip, or a zip of another name that has
+    # The obfuscated reports: ResourcesReport_*.zip, or a zip of another name that has
     # the dictionary of its own run beside it (-ReportName writes <name>_<stamp>.zip and
     # ObfuscationDictionary_<name>_<stamp>.json), excluding any *_revealed.zip left by a prior run.
-    $DictNames = @(Get-ChildItem -LiteralPath $Folder.FullName -Filter 'ObfuscationDictionary_*.json' -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
-    $Zip = Get-ChildItem -LiteralPath $Folder.FullName -Filter '*.zip' -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -notlike '*_revealed.zip' -and ($_.Name -like 'ResourcesReport_*' -or $DictNames -contains ('ObfuscationDictionary_' + [System.IO.Path]::GetFileNameWithoutExtension($_.Name) + '.json')) } |
-        Select-Object -First 1
+    # A folder holds more than one after several runs into the same -OutputDirectory.
+    $Zips = @(Get-ChildItem -LiteralPath $Folder.FullName -Filter '*.zip' -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notlike '*_revealed.zip' -and ($_.Name -like 'ResourcesReport_*' -or $DictNames -contains ('ObfuscationDictionary_' + [System.IO.Path]::GetFileNameWithoutExtension($_.Name) + '.json')) } |
+            Sort-Object Name)
 
-    if ($null -eq $Dict -or $null -eq $Zip)
+    if ($Dicts.Count -eq 0 -or $Zips.Count -eq 0)
     {
-        $Reason = if ($null -eq $Zip) { 'no obfuscated report zip in folder' } else { 'no obfuscation dictionary in folder' }
+        $Reason = if ($Zips.Count -eq 0) { 'no obfuscated report zip in folder' } else { 'no obfuscation dictionary in folder' }
         $SkippedItems += [pscustomobject]@{ Folder = $Folder.Name; Reason = $Reason }
         continue
     }
 
-    $PairedCount++
+    # Each report goes with the dictionary of its own name. A dictionary no report has by
+    # its name is taken only when one report alone has none: with more, which one it belongs
+    # to is not known, and a report revealed with another run's dictionary keeps its tokens.
+    $OwnNames = @($Zips | ForEach-Object { 'ObfuscationDictionary_' + [System.IO.Path]::GetFileNameWithoutExtension($_.Name) + '.json' })
+    $SpareDicts = @($Dicts | Where-Object { $OwnNames -notcontains $_.Name })
+    $NoOwnCount = @($OwnNames | Where-Object { $DictNames -notcontains $_ }).Count
 
-    # Write the revealed copy straight into staging under the ORIGINAL zip name
-    # so each report in the consolidated outer zip has the name the
-    # multi-subscription run gave it.
-    $OutPath = Join-Path $StagingDirectory $Zip.Name
-
-    if ($Resume -and (Test-Path -LiteralPath $OutPath))
+    foreach ($Zip in $Zips)
     {
-        # Already revealed on a prior run: its zip is sitting in staging. Skip so
-        # a resumed run does not redo completed work (and can advance past a
-        # folder that previously stalled the batch).
-        $ResumedCount++
-        continue
-    }
+        # A folder with one report is named alone in the messages, as its report is clear.
+        $Label = if ($Zips.Count -gt 1) { '{0} ({1})' -f $Folder.Name, $Zip.Name } else { $Folder.Name }
+        $OwnName = 'ObfuscationDictionary_' + [System.IO.Path]::GetFileNameWithoutExtension($Zip.Name) + '.json'
+        $Dict = $Dicts | Where-Object { $_.Name -eq $OwnName } | Select-Object -First 1
+        if ($null -eq $Dict -and $NoOwnCount -eq 1 -and $SpareDicts.Count -eq 1) { $Dict = $SpareDicts[0] }
+        if ($null -eq $Dict)
+        {
+            $SkippedItems += [pscustomobject]@{ Folder = $Label; Reason = ('no obfuscation dictionary of its own (put {0} beside it, or use -InputZip with -DictionaryPath)' -f $OwnName) }
+            continue
+        }
 
-    if (Test-Path -LiteralPath $OutPath)
-    {
-        # Defensive: per-run stamps are unique so this is not expected, but never
-        # silently overwrite one subscription's output with another's.
-        $OutPath = Join-Path $StagingDirectory ($Folder.Name + '_' + $Zip.Name)
-    }
+        $PairedCount++
 
-    $Queue.Enqueue([pscustomobject]@{ Folder = $Folder.Name; Zip = $Zip.FullName; Dict = $Dict.FullName; OutPath = $OutPath })
+        # Write the revealed copy straight into staging under the ORIGINAL zip name
+        # so each report in the consolidated outer zip has the name the
+        # multi-subscription run gave it.
+        $OutPath = Join-Path $StagingDirectory $Zip.Name
+
+        if ($Resume -and (Test-Path -LiteralPath $OutPath))
+        {
+            # Already revealed on a prior run: its zip is sitting in staging. Skip so
+            # a resumed run does not redo completed work (and can advance past a
+            # folder that previously stalled the batch).
+            $ResumedCount++
+            continue
+        }
+
+        if (Test-Path -LiteralPath $OutPath)
+        {
+            # Defensive: per-run stamps are unique so this is not expected, but never
+            # silently overwrite one subscription's output with another's.
+            $OutPath = Join-Path $StagingDirectory ($Folder.Name + '_' + $Zip.Name)
+        }
+
+        $Queue.Enqueue([pscustomobject]@{ Folder = $Label; Zip = $Zip.FullName; Dict = $Dict.FullName; OutPath = $OutPath })
+    }
 }
 
 # Bounded job pool. Keep up to -ParallelStreams reveals in flight, each its own

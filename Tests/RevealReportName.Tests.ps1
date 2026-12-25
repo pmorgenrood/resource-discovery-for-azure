@@ -168,4 +168,50 @@ Describe 'Reveal finds a report written with -ReportName by the dictionary of it
         @($Got.Keys) | Should -Be @('ResourcesReport_Test.zip')
         $Got['ResourcesReport_Test.zip']['Inventory_Test.json'] | Should -Match 'rg-alpha'
     }
+
+    It 'all subscriptions: every report of a folder is revealed, each with its own dictionary' {
+        $Root = Join-Path $TestDrive 'several'
+        $Sub = Join-Path $Root 'sub-a'
+        # Runs into one -OutputDirectory: two default names and one -ReportName.
+        Write-ReportFolder -Folder $Sub -Word 'first' -ZipName 'ResourcesReport_20261121125000.zip'
+        Write-ReportFolder -Folder $Sub -Word 'second' -ZipName 'ResourcesReport_20261122125000.zip'
+        Write-ReportFolder -Folder $Sub -Word 'third' -ZipName 'CompanyName_20261123125000.zip'
+        $Out = Join-Path $TestDrive 'several.zip'
+        $R = Invoke-RevealChild @('-InventoryRoot', $Root, '-All', '-ParallelStreams', '3', '-OutputZip', $Out)
+        $R.ExitCode | Should -Be 0 -Because $R.Output
+        $R.Output | Should -Match 'Paired \(zip \+ dictionary\)        : 3'
+        $R.Output | Should -Not -Match 'SKIP:'
+        $Got = Get-OuterZipContent -Path $Out
+        @($Got.Keys) | Should -Be @('CompanyName_20261123125000.zip', 'ResourcesReport_20261121125000.zip', 'ResourcesReport_20261122125000.zip')
+        $Got['ResourcesReport_20261121125000.zip']['Inventory_Test.json'] | Should -Match 'rg-first'
+        $Got['ResourcesReport_20261122125000.zip']['Inventory_Test.json'] | Should -Match 'rg-second'
+        $Got['CompanyName_20261123125000.zip']['Inventory_Test.json'] | Should -Match 'rg-third'
+    }
+
+    It 'all subscriptions: a report with no dictionary of its own beside one that has it is skipped by name, not revealed with the other''s' {
+        $Root = Join-Path $TestDrive 'several_one_plain'
+        $Sub = Join-Path $Root 'sub-a'
+        Write-ReportFolder -Folder $Sub -Word 'real' -ZipName 'ResourcesReport_20261122125000.zip'
+        Write-RevealZip -Path (Join-Path $Sub 'ResourcesReport_20261121125000.zip') -Marker 'plain'
+        $Out = Join-Path $TestDrive 'several_one_plain.zip'
+        $R = Invoke-RevealChild @('-InventoryRoot', $Root, '-All', '-OutputZip', $Out)
+        $R.ExitCode | Should -Be 0 -Because $R.Output
+        $R.Output | Should -Match ([regex]::Escape('SKIP: sub-a (ResourcesReport_20261121125000.zip) - no obfuscation dictionary of its own (put ObfuscationDictionary_ResourcesReport_20261121125000.json beside it, or use -InputZip with -DictionaryPath)'))
+        $Got = Get-OuterZipContent -Path $Out
+        @($Got.Keys) | Should -Be @('ResourcesReport_20261122125000.zip')
+        $Got['ResourcesReport_20261122125000.zip']['Inventory_Test.json'] | Should -Match 'rg-real'
+    }
+
+    It 'all subscriptions: with two reports and one dictionary of another name, none is guessed' {
+        $Root = Join-Path $TestDrive 'several_unknown'
+        $Sub = Join-Path $Root 'sub-a'
+        New-Item -ItemType Directory -Path $Sub -Force | Out-Null
+        foreach ($Name in 'ResourcesReport_A.zip', 'ResourcesReport_B.zip') { Write-RevealZip -Path (Join-Path $Sub $Name) -Marker $Name }
+        Write-RevealDictionary -Path (Join-Path $Sub 'ObfuscationDictionary_Other.json') -Word 'other'
+        $Out = Join-Path $TestDrive 'several_unknown.zip'
+        $R = Invoke-RevealChild @('-InventoryRoot', $Root, '-All', '-OutputZip', $Out)
+        $R.ExitCode | Should -Be 1 -Because $R.Output
+        @([regex]::Matches($R.Output, 'SKIP: sub-a \(ResourcesReport_[AB]\.zip\) - no obfuscation dictionary of its own')).Count | Should -Be 2
+        Test-Path -LiteralPath $Out | Should -BeFalse
+    }
 }
