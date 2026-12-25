@@ -44,7 +44,7 @@ Describe 'What a -Obfuscate run of the wrapper prints and logs' -Skip:$IsWindows
         # One run of the wrapper in its own case folder: its lines, its text files and its names file.
         function script:Invoke-Case
         {
-            param([string]$Case, [string[]]$Arguments, [int]$Streams = 1, [string[]]$NetDownIds = @())
+            param([string]$Case, [string[]]$Arguments, [int]$Streams = 1, [string[]]$NetDownIds = @(), [string[]]$WarnIds = @())
             $CaseHome = Join-Path $script:TestBase $Case
             New-Item -ItemType Directory -Path $CaseHome -Force | Out-Null
             $File = Join-Path $CaseHome 'scenario.json'
@@ -52,6 +52,7 @@ Describe 'What a -Obfuscate run of the wrapper prints and logs' -Skip:$IsWindows
                 Tenant        = $script:Tenant
                 Subscriptions = @([pscustomobject]@{ Id = $script:Retail; Name = 'Contoso Retail' }, [pscustomobject]@{ Id = $script:Payroll; Name = 'fabrikam-payroll' })
                 NetDownIds    = @($NetDownIds)
+                WarnIds       = @($WarnIds)
             } | ConvertTo-Json -Depth 4
             Set-Content -LiteralPath $File -Value ([string]$ScenarioJson) -Encoding utf8
             foreach ($Old in 'called.txt') { Remove-Item -LiteralPath (Join-Path $CaseHome $Old) -ErrorAction Ignore }
@@ -115,6 +116,19 @@ Describe 'What a -Obfuscate run of the wrapper prints and logs' -Skip:$IsWindows
         $Kept.Count | Should -BeGreaterThan 20
         if ($Streams -gt 1) { @($Shown | Where-Object { $_ -match '^\[stream-\d\] processing ' }).Count | Should -Be 2 -Because 'each stream line is shown once' }
         $Shown[$From..($From + $Kept.Count - 1)] | Should -Be $Kept
+    }
+
+    It 'keeps each warning of a stream in the transcript, once, with tokens' {
+        $Run = script:Invoke-Case -Case 'warned' -Streams 2 -Arguments @('-Obfuscate') -WarnIds $script:Retail, $script:Payroll
+        $Run.ExitCode | Should -Be 0 -Because $Run.Why
+        script:Get-RealText -Run $Run | Should -BeNullOrEmpty
+        $Rows = @(Import-Csv -LiteralPath $Run.Names[0].FullName)
+        $Kept = @(Get-Content -LiteralPath @($Run.Files | Where-Object Name -Like 'RunAllSubscriptions_transcript_*.txt')[0].FullName)
+        foreach ($Id in $script:Retail, $script:Payroll)
+        {
+            $Token = @($Rows | Where-Object { $_.Id -eq $Id -and $_.Kind -eq 'Subscription' })[0].Token -replace '^.*_', ''
+            foreach ($N in 'first', 'second') { @($Kept -ceq ('WARNING: stand-in: the {0} warning for {1}' -f $N, $Token)).Count | Should -Be 1 -Because $Run.Why }
+        }
     }
 
     It 'says once at the end how many lines the run could not mask, those of its streams too' {

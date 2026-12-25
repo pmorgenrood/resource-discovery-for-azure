@@ -35,7 +35,7 @@ BeforeAll {
     # One run in its own case folder: errors in the first and the second subscription, none in the third.
     function script:Invoke-Case
     {
-        param([string]$Case, [string[]]$Arguments = @(), [int]$Streams = 1, [string[]]$KillOnceIds = @())
+        param([string]$Case, [string[]]$Arguments = @(), [int]$Streams = 1, [string[]]$KillOnceIds = @(), [string]$DirectText = '')
         $CaseHome = Join-Path $script:TestBase $Case
         New-Item -ItemType Directory -Path $CaseHome -Force | Out-Null
         $File = Join-Path $CaseHome 'scenario.json'
@@ -51,7 +51,7 @@ BeforeAll {
             KillOnceIds     = @($KillOnceIds)
         } | ConvertTo-Json -Depth 5
         Set-Content -LiteralPath $File -Value ([string]$ScenarioJson) -Encoding utf8
-        $Run = Invoke-RdaWrapperProcess -Tool $script:Tool -CaseHome $CaseHome -Scenario $File -Tenant $script:Tenant -Streams $Streams -TimeoutSeconds 240 -ExtraArguments $Arguments
+        $Run = if ($DirectText) { Invoke-RdaWholeDirectRun -Tool $script:Tool -CaseHome $CaseHome -Scenario $File -ArgumentText $DirectText -TimeoutSeconds 240 } else { Invoke-RdaWrapperProcess -Tool $script:Tool -CaseHome $CaseHome -Scenario $File -Tenant $script:Tenant -Streams $Streams -TimeoutSeconds 240 -ExtraArguments $Arguments }
         $Root = Join-Path $CaseHome 'InventoryReports'
         $Run | Add-Member -NotePropertyName Root -NotePropertyValue $Root
         $Run | Add-Member -NotePropertyName StateFile -NotePropertyValue ([string]@(Get-ChildItem -LiteralPath $Root -Filter '.resume-state-*.json' -File -Force | Where-Object { $_.Name -notlike '*stream*' } | ForEach-Object FullName)[0])
@@ -59,7 +59,7 @@ BeforeAll {
         return $Run
     }
 
-    # Each line that holds a real value: of the screen, of every text file, and of every text in a report zip.
+    # Each line that holds a real value: of the screen, of every text file, and of every text in a report zip. The file names too.
     function script:Get-RealText
     {
         param([object]$Run)
@@ -68,6 +68,7 @@ BeforeAll {
         $Sources.Add(@{ Name = 'screen'; Lines = @($Run.Text) + $Run.Error })
         foreach ($File in @(Get-ChildItem -LiteralPath $Run.Root -Recurse -File -Force))
         {
+            if ($File.Name -notlike '.*') { $Sources.Add(@{ Name = 'file name'; Lines = @($File.FullName.Substring($Run.Root.Length)) }) }
             if ($File.Extension -in '.txt', '.log' -and $File.Name -notlike '.*') { $Sources.Add(@{ Name = $File.Name; Lines = @(Get-Content -LiteralPath $File.FullName) }) }
             if ($File.Extension -ne '.zip') { continue }
             $Zip = [System.IO.Compression.ZipFile]::OpenRead($File.FullName)
@@ -157,6 +158,25 @@ Describe 'A text a -Obfuscate run keeps for later' -Skip:$IsWindows {
         $Line.Count | Should -Be 1 -Because $Older.Why
         $Line[0] | Should -Match 'last reason: the reason is in the logs of the run that failed\.'
         script:Get-RealText -Run $Older | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'A direct -Obfuscate run of one subscription with a collector that fails' -Skip:$IsWindows {
+
+    It 'names the machine and its group by the tokens of its report' {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $Run = script:Invoke-Case -Case 'direct' -DirectText "-TenantID $($script:Tenant) -SubscriptionID $($script:Alder) -Obfuscate"
+        $Run.ExitCode | Should -Be 5 -Because $Run.Why
+        script:Get-RealText -Run $Run | Should -BeNullOrEmpty
+        $Text = [string[]]$Run.Text -join "`n"
+        $Text | Should -Match 'Machine ((?:prod|nonprod)_[0-9a-f-]{36}) is busy, and so is its group ((?:prod|nonprod)_[0-9a-f-]{36})'
+        $null = $Text -match 'Machine ((?:prod|nonprod)_[0-9a-f-]{36}) is busy, and so is its group ((?:prod|nonprod)_[0-9a-f-]{36})'
+        $Machine = $Matches[1]; $Group = $Matches[2]
+        $Rows = @(Get-ChildItem -LiteralPath $Run.Root -Filter 'PrivateNames_*.csv' -File | ForEach-Object { Import-Csv -LiteralPath $_.FullName })
+        @($Rows | Where-Object Token -EQ $Machine)[0].Name | Should -Be 'kestrel-a-01'
+        @($Rows | Where-Object Token -EQ $Group)[0].Name | Should -Be 'rg-heron-a'
+        $Dictionary = Get-Content -LiteralPath @(Get-ChildItem -LiteralPath $Run.Root -Recurse -Filter 'ObfuscationDictionary_*.json' -File)[0].FullName -Raw
+        foreach ($Token in $Machine, $Group) { $Dictionary.Contains($Token) | Should -BeTrue -Because $Token }
     }
 }
 

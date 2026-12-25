@@ -843,8 +843,9 @@ Describe 'The print commands of a masked run' {
         finally
         {
             $script:RdaMaskedScreen = $null
-            foreach ($Name in 'Write-Host', 'Write-Warning', 'Write-Verbose', 'Write-Debug', 'Write-Error', 'Write-Progress', 'Read-Host', 'Get-Error', 'Start-Transcript', 'Stop-Transcript') { Remove-Item -LiteralPath ('Function:script:' + $Name) -ErrorAction SilentlyContinue }
+            foreach ($Name in 'Write-Host', 'Write-Warning', 'Write-Verbose', 'Write-Debug', 'Write-Error', 'Write-Progress', 'Read-Host', 'Get-Error', 'Start-Transcript', 'Stop-Transcript') { Remove-Item -LiteralPath ('Function:' + $Name) -ErrorAction SilentlyContinue }
         }
+        (Get-Command -Name 'Write-Host').CommandType | Should -Be 'Cmdlet'
     }
 }
 

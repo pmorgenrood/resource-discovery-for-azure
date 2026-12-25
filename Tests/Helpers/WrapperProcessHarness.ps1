@@ -35,6 +35,8 @@
 #               PID goes to <home>/stuck-<id>.pid), then collect as usual
 #   SummaryBlockedIds  put a folder where the stream's summary goes, so the
 #               stream worker cannot write it
+#   WarnIds     write two warnings that name the subscription, then collect as
+#               usual
 # and, for the stand-in Azure: UpFrontNetDown (true) makes every up-front role
 # check meet network loss after the network wait gave up, UsageCheckNetDown
 # (true) does the same to every up-front usage check, TokenNetDown (true) to the
@@ -137,6 +139,7 @@ if (@($Scenario.SummaryBlockedIds) -contains $SubscriptionID -and $StreamSummary
 {
     New-Item -ItemType Directory -Path (Join-Path $StreamSummaryPath 'blocked') -Force | Out-Null
 }
+if (@($Scenario.WarnIds) -contains $SubscriptionID) { foreach ($N in 'first', 'second') { Write-Warning ('stand-in: the {0} warning for {1}' -f $N, $SubscriptionID) } }
 if (@($Scenario.NetDownIds) -contains $SubscriptionID)
 {
     if ($Scenario.StuckCall)

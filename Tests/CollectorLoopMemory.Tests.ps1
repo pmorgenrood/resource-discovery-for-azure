@@ -62,6 +62,7 @@ BeforeAll {
             'function Write-RdaProgress { }'
             'function Get-RdaErrorFacts { '''' }'
             'function Hide-RdaProxySignIn { param($Text) $Text }'
+            'function Protect-RdaText { param([string]$Text) $Text }'
             'function Add-TestCollection { $CollectedAfter.Add($ModName) }'
             $script:Loop.Replace('[System.GC]::Collect()', 'Add-TestCollection')
             '$script:CollectorFailuresThisRun = @()'
