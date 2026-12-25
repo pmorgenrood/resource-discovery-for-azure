@@ -135,7 +135,16 @@ $TokenTextPattern = (@(
         '(?-i:\beyJ(0eXAiOiJKV1Qi|hbGciOi|raWQiOi)[A-Za-z0-9_-]{10,})'
         '-----BEGIN [A-Z ]*PRIVATE KEY-----'                                               # a private key
         '["'']?(?:\b|_)(access|refresh|id|session|security)[_-]?token["'']?\s*[:=]'            # a token as a field or name=value, any spelling (AWS_SESSION_TOKEN, SessionToken, X-Amz-Security-Token too)
-        '[?&]sig=[A-Za-z0-9%+/=]{20,}'                                                     # a signed storage URL (SAS)
+        '(?:[?&]|\\u0026|%26|&amp;)sig(?:=|%3D)[A-Za-z0-9%+/=]{20,}'                        # a signed storage URL (SAS), also as JSON, a URL or HTML writes it
+        '(?-i:(?<![A-Za-z0-9._-])[01]\.A[A-Za-z0-9_-]{40,})'                                 # a Microsoft Entra refresh token on its own (shape from memory)
+        # A key in base64 on its own (a 32-byte service key is 44 characters): 40 or more with a capital, a small
+        # letter and a digit, ended by '='. A hash in base64 is taken for one too; that is the safe side.
+        '(?-i:(?<![A-Za-z0-9+/_=-])(?=[A-Za-z+/_-]*[0-9])(?=[a-z0-9+/_-]*[A-Z])(?=[A-Z0-9+/_-]*[a-z])[A-Za-z0-9+/_-]{40,}={1,2}(?![A-Za-z0-9+/_=-]))'
+        '(?-i:(?<![A-Za-z0-9])[A-Za-z0-9]{52}JQQJ99[A-Za-z0-9]{26}(?![A-Za-z0-9]))'         # an Azure key with the common key mark (shape from memory)
+        '(?-i:(?<![A-Za-z0-9+/])MII[A-Za-z0-9+/]{60,})'                                      # a certificate or a PFX in base64
+        '\b(password|pwd)\s*=\s*[^\s;"''*]{1,7};'                                          # a short password in a connection string
+        # A variable whose name ends in a secret word, given a quoted text ($sp_pass = '...').
+        '\$(?:\w+:)?\w*(?:pass|passwd|passcode|passphrase|pw|pwd|secret|token|cred|key|pat)\s*=\s*(?:''[^''\r\n]{6,}''|"[^"\r\n]{6,}")'
         '\b(AccountKey|SharedAccessKey|SharedAccessSignature)\s*=\s*\S{8,}'                # a storage or bus connection string key
         '["'']?(?:\b|_|(?-i:(?<=[a-z])(?=[A-Z])))(client[_-]?secret|secret|access[_-]?key|secret[_-]?key|storage[_-]?key|account[_-]?key|api[_-]?key|password|pwd|pat)["'']?\s*[:=]\s*["'']?[^\s"'',;]{8,}' # a secret as a field or name=value
         # The same, with a quoted value that may hold spaces (a passphrase): 'red fox runs freely'.

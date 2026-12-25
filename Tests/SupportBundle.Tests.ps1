@@ -683,6 +683,46 @@ Describe 'New-RdaSupportBundle.ps1' {
             $Result.Listed | Should -Be (7 + $Names.Count)
         }
 
+        It 'does not copy a log that holds <What>' -ForEach @(
+            @{ What = 'a signed URL in JSON'; Text = ('{"uri":"https://x.blob.core.windows.net/c?sv=1\u0026sig=' + ('Ab1' * 12) + '"}') }
+            @{ What = 'a signed URL inside another URL'; Text = ('https://y.example/?u=https%3A%2F%2Fx.blob.core.windows.net%2Fc%3Fsv%3D1%26sig%3D' + ('Ab1' * 12)) }
+            @{ What = 'a signed URL in HTML'; Text = ('<a href="https://x.blob.core.windows.net/c?sv=1&amp;sig=' + ('Ab1' * 12) + '">') }
+            @{ What = 'a refresh token on its own'; Text = ("work $ `$x`n1." + 'AXkA' + ('Ab1_' * 20)) }
+            @{ What = 'a refresh token of the older form'; Text = ("`$rt = '0." + 'ARoA' + ('Ab1-' * 20) + "'") }
+            @{ What = 'a 32-byte key in base64 on its own'; Text = ("work $ `$x`n" + ('Ab1+' * 10) + 'Ab1=') }
+            @{ What = 'a 40-byte key in base64 in a table'; Text = ('primary   ' + ('Ab1/' * 13) + 'Ab==' + '   Full') }
+            @{ What = 'an Azure key with the common key mark'; Text = ("work $ `$x`n" + ('Ab12' * 13) + 'JQQ' + 'J99' + ('Cd34' * 6) + 'Ef') }
+            @{ What = 'a PFX in base64'; Text = ("work $ `$x`nMII" + ('Ab1/' * 30)) }
+            @{ What = 'a short password in a connection string'; Text = 'Server=tcp:x.example;User ID=adm;Password=Abc1' + '234;Encrypt=True' }
+            @{ What = 'a variable that names a password'; Text = ("work $ `$sp_" + "pass = 'Abc1" + "234'") }
+            @{ What = 'a variable that names a key'; Text = ("work $ `$my" + "Key = `"Abc1" + "234`"") }
+        ) {
+            $Root = New-StoppedRunRoot $script:TestRoot
+            New-TestFile (Join-Path $Root (Get-LogName 'form')) ("run line`n" + $Text + "`n")
+            $Result = Invoke-Bundle -InventoryRoot $Root -OutputPath (New-OutputFolder)
+            $Result.Withheld | Should -Be 1
+            Get-ZipEntryNames $Result.Path | Should -Not -Contain ('logs/' + (Get-LogName 'form'))
+        }
+
+        It 'copies a log whose lines only look a little like a key' {
+            $Root = New-StoppedRunRoot $script:TestRoot
+            $Text = @(
+                'GET https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/Rg1/providers/Microsoft.Compute/virtualMachines/Vm1?api-version=2024-07-01'
+                'Report folder: /work/InventoryReports/ResourcesReport202612022200000001a2b/Inventory_ResourcesReport_202612022200000001a2b.json'
+                'SHA-256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+                'Run id 00000000000000000000000000000001; version 1.0.0; ratio 0.5; 1.Attempt'
+                'VM ProductionWebServerEastUs2Number01InTheGroupForTheShop = running'
+                'password=;pwd=***;'
+                '$Path = "C:\InventoryReports"'
+                'sig=short and &sig= none'
+                ''
+            ) -join "`n"
+            New-TestFile (Join-Path $Root 'RunAllSubscriptions_transcript_2026-12-02_22-00-00.txt') $Text
+            $Result = Invoke-Bundle -InventoryRoot $Root -OutputPath (New-OutputFolder)
+            $Result.Withheld | Should -Be 0
+            Get-ZipEntryText $Result.Path 'logs/RunAllSubscriptions_transcript_2026-12-02_22-00-00.txt' | Should -BeExactly $Text
+        }
+
         It 'does not copy a log whose text holds a token, a private key or a signed URL, and says so' {
             $Root = New-StoppedRunRoot $script:TestRoot
             New-TestFile (Join-Path $Root (Get-LogName 'jwt')) ("line one`nBearer $($script:FakeJwt)`n")
@@ -1542,6 +1582,14 @@ Describe 'New-RdaSupportBundle.ps1 last zip check' {
         # Longer runs for the two rules whose time would grow with the square of the run.
         $Lines += ('Cookie:x' * 24000)
         $Lines += ('eyJabc' * 48000)
+        # The same for the rules of a key on its own, a variable and a connection string.
+        $Lines += ('Ab1/' * 40000)
+        $Lines += ('Ab1.' * 40000)
+        $Lines += ('$pass ' * 20000)
+        $Lines += ('$' + ('pass' * 30000))
+        $Lines += ('password=a ' * 20000)
+        $Lines += ('&sig=' * 20000)
+        $Lines += ('0.A' * 40000)
         $Regex = [regex]::new($TokenTextPattern, $IgnoreCase)
         foreach ($L in $Lines)
         {
