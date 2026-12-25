@@ -211,3 +211,79 @@ Describe 'A name with no row of its own, or a part of the row''s own id, is a to
         ($Back | ConvertTo-Json -Depth 5) | Should -BeExactly ($Plain | ConvertTo-Json -Depth 5)
     }
 }
+
+Describe 'A tag name that holds a resource id is one token in a masked report, and every other tag name stays' {
+    BeforeAll {
+        # Such a name as Azure's portal writes one, of a resource with these names.
+        function New-LinkName([string]$Start, [string]$Name) { return ($Start + "$($script:Guid)/resourceGroups/rg-hush/providers/Microsoft.Web/serverfarms/" + $Name) }
+        function New-TaggedRow([string]$Machine, $Tags)
+        {
+            return @{ ID = "/subscriptions/$($script:Guid)/resourcegroups/rg-a/providers/microsoft.hybridcompute/machines/$Machine"; Name = $Machine; Subscription = 'sub-placeholder'; ResourceGroup = 'rg-a'; Tags = @(foreach ($Tag in $Tags) { [pscustomobject]@{ Name = $Tag[0]; Value = $Tag[1] } }) }
+        }
+    }
+
+    BeforeEach { Initialize-MaskedRun -Records (New-Estate) }
+
+    It 'masks the name <Start>...' -ForEach @(@{ Start = 'hidden-link:/subscriptions/' }, @{ Start = 'Hidden-Related:/SUBSCRIPTIONS/' }, @{ Start = '/subscriptions/' }) {
+        $Name = New-LinkName $Start 'plan-hush'
+        $Row = New-TaggedRow 'arc-a' @(, @($Name, 'Resource'))
+        Protect-RdaCollectorRow -Rows @($Row) -Collector 'ARCServers'
+        $Row.Tags[0].Name | Should -Match $script:Token
+        $Global:FreeTextDictionary[$Name] | Should -BeExactly $Row.Tags[0].Name
+        $Row.Tags[0].Value | Should -BeExactly $Global:TagValueDictionary['Resource'] -Because 'the value has its own tag token'
+        ($Row | ConvertTo-Json -Depth 5) | Should -Not -Match ('hush|' + $script:Guid)
+    }
+
+    It 'leaves the name <Name> as it is, and masks its value' -ForEach @(@{ Name = 'owner-jane' }, @{ Name = 'Environment' }, @{ Name = 'subscriptions' }, @{ Name = 'hidden-title' }, @{ Name = 'link:/subscriptions/' }, @{ Name = 'a/b' }) {
+        $Row = New-TaggedRow 'arc-a' @(, @($Name, 'team-blue'))
+        Protect-RdaCollectorRow -Rows @($Row) -Collector 'ARCServers'
+        $Row.Tags[0].Name | Should -BeExactly $Name
+        $Row.Tags[0].Value | Should -Match $script:Token
+        $Global:FreeTextDictionary.Count | Should -Be 0
+    }
+
+    It 'keeps two such tags of one resource two, in their order, also one with no value, and gives one name on two resources one token' {
+        $One = New-LinkName 'hidden-link:/subscriptions/' 'plan-hush-1'
+        $Two = New-LinkName 'hidden-link:/subscriptions/' 'plan-hush-2'
+        $First = New-TaggedRow 'arc-a' @(@('before', 'x1'), @($Two, 'Resource'), @($One, ''), @('last', 'x2'))
+        $Second = New-TaggedRow 'arc-b' @(, @($One, 'Resource'))
+        Protect-RdaCollectorRow -Rows @($First, $Second) -Collector 'ARCServers'
+        $First.Tags.Count | Should -Be 4
+        @($First.Tags.Name) | Should -Be @('before', $Global:FreeTextDictionary[$Two], $Global:FreeTextDictionary[$One], 'last')
+        $First.Tags[1].Name | Should -Not -Be $First.Tags[2].Name
+        $First.Tags[2].Value | Should -BeExactly '' -Because 'an empty value stays empty'
+        $Second.Tags[0].Name | Should -BeExactly $First.Tags[2].Name
+    }
+
+    It 'is given back by Reveal -All and -Fields FreeText, and a report masked with such a name and a vendor in it is revealed as it is' {
+        $Name = New-LinkName 'hidden-link:/subscriptions/' 'plan-hush'
+        $Row = New-TaggedRow 'arc-a' @(, @($Name, 'Resource'))
+        Protect-RdaCollectorRow -Rows @($Row) -Collector 'ARCServers'
+        $Work = Join-Path $TestDrive 'tag-reveal'
+        $null = New-Item -ItemType Directory -Path $Work -Force
+        $List = Join-Path $Work 'ObfuscationDictionary_1.json'
+        Get-RdaObfuscationDictionary | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $List -Encoding utf8
+        # The second row is as a report without these two tokens holds it.
+        $Older = New-TaggedRow 'arc-b' @(, @($Name, $Global:TagValueDictionary['Resource']))
+        $Older.DeviceVendor = 'sample edge works'
+        $Read = {
+            param([string]$Case, [hashtable]$Choice)
+            $Dir = Join-Path $Work $Case
+            $null = New-Item -ItemType Directory -Path (Join-Path $Dir 'in') -Force
+            [ordered]@{ ARCServers = @($Row, $Older) } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $Dir 'in/Inventory_1.json') -Encoding utf8
+            Compress-Archive -LiteralPath (Join-Path $Dir 'in/Inventory_1.json') -DestinationPath (Join-Path $Dir 'ResourcesReport_1.zip')
+            $null = Invoke-RdaReveal -InputZip (Join-Path $Dir 'ResourcesReport_1.zip') -DictionaryPath $List -OutputZip (Join-Path $Dir 'out.zip') @Choice 6> $null
+            Expand-Archive -LiteralPath (Join-Path $Dir 'out.zip') -DestinationPath (Join-Path $Dir 'out')
+            return (Get-Content -LiteralPath (Join-Path $Dir 'out/Inventory_1.json') -Raw | ConvertFrom-Json).ARCServers
+        }
+        $All = & $Read 'all' @{ All = $true }
+        $All[0].Tags[0].Name | Should -BeExactly $Name
+        $All[0].Tags[0].Value | Should -BeExactly 'Resource'
+        $All[1].Tags[0].Name | Should -BeExactly $Name
+        $All[1].Tags[0].Value | Should -BeExactly 'Resource'
+        $All[1].DeviceVendor | Should -BeExactly 'sample edge works'
+        $Text = & $Read 'text' @{ Fields = 'FreeText' }
+        $Text[0].Tags[0].Name | Should -BeExactly $Name
+        $Text[0].Tags[0].Value | Should -BeExactly $Row.Tags[0].Value -Because 'the tag value is not in the choice'
+    }
+}

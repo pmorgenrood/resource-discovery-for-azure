@@ -990,8 +990,8 @@ Describe "Obfuscation Injectivity" {
 #      case-sensitive tag scrub bug were reintroduced into ResourceInventory.ps1:
 #      the malformed-row scrub must clear BOTH the 'tags' and 'Tags' key
 #      variants (case-insensitive), the structured-tag obfuscation must be
-#      guarded by ContainsKey('Tags') and reassign only $tag.Value, and
-#      $tag.Name must never be reassigned (key kept verbatim).
+#      guarded by ContainsKey('Tags') and reassign $tag.Value, and $tag.Name
+#      only where the key holds a resource id (every other key kept verbatim).
 # ============================================================
 Describe "Tag Tokenization — keys kept, values masked, mixed-case regression" {
     BeforeAll {
@@ -1133,8 +1133,10 @@ Describe "Tag Tokenization — keys kept, values masked, mixed-case regression" 
             $script:RiSource | Should -Match '\$tag\.Value = \$Global:TagValueDictionary' -Because "the tag VALUE is what gets tokenized"
         }
 
-        It "never reassigns a tag KEY (`$tag.Name), so keys are kept verbatim" {
-            $script:RiSource | Should -Not -Match '\$tag\.Name\s*=[^=]' -Because "tag KEYS must be preserved verbatim; reassigning `$tag.Name would rewrite a key"
+        It "never reassigns a tag KEY (`$tag.Name) but for a key that holds a resource id, so keys are kept verbatim" {
+            $Lines = @($script:RiSource -split '\r?\n' | Where-Object { $_ -match '\$tag\.Name\s*=[^=]' })
+            $Lines.Count | Should -Be 1 -Because "tag KEYS must be preserved verbatim; reassigning `$tag.Name would rewrite a key"
+            $Lines[0].Contains('[string]$Tag.Name -match ''/subscriptions/[^/]'')') | Should -BeTrue -Because "only a key that holds a resource id is rewritten"
         }
     }
 }

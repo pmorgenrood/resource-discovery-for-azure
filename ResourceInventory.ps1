@@ -634,7 +634,8 @@ function Add-RdaObfuscationToken
 # Subscription and ResourceGroup become the tokens of its real id (an id the
 # token loop did not mask gets its masked ARM path; a row with no id gets the
 # masked stand-in path of New-ObfuscatedRowIdWithoutId, typed by $Collector, the
-# collector's name and its inventory section), and each tag value its tag token.
+# collector's name and its inventory section), and each tag value its tag token. A tag
+# name stays, but for one that holds a resource id: that becomes a free-text token.
 # Only the fields a row has are set: setting a key a hashtable lacks adds it, and a
 # masked row has the fields of its plain row (some collectors write no Name).
 # Rows are hashtables, as the collectors write them; they are changed in place. Run by
@@ -709,6 +710,8 @@ function Protect-RdaCollectorRow
         {
             foreach ($Tag in $resourceItem.Tags)
             {
+                # Azure's portal links two resources by such a name: hidden-link:/subscriptions/...
+                if ($null -ne $Tag -and [string]$Tag.Name -match '/subscriptions/[^/]') { $Tag.Name = Protect-FreeTextValue ([string]$Tag.Name) }
                 if ($null -ne $Tag -and -not [string]::IsNullOrEmpty([string]$Tag.Value))
                 {
                     $RealTagValue = [string]$Tag.Value

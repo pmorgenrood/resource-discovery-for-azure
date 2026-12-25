@@ -3088,6 +3088,26 @@ Describe 'Protect-RdaReport.ps1 masks what a plain report holds only in part as 
         foreach ($Section in @($Masked.Keys | Where-Object { $_ -ne 'Version' })) { foreach ($Row in @($Masked[$Section])) { foreach ($Field in 'Name', 'ResourceGroup', 'Subscription') { [string]$Row[$Field] | Should -Not -Be $Name }; [string]$Row['ID'] | Should -Not -Match ('/' + $Name + '\z') } }
     }
 
+    It 'masks a report with a tag name that holds a resource id, as a token the dictionary gives back, and keeps the other tag names' {
+        $PlainInventory = ConvertFrom-RdaJsonText -Text (@((script:Read-Zip $script:PlainRun.ZipPath).GetEnumerator() | Where-Object { $_.Key -like 'Inventory_*' })[0].Value)
+        $Id = [string]$PlainInventory['VirtualMachines'][0]['ID']
+        $LinkName = 'hidden-link:' + $Id
+        $AddTags = {
+            param($T)
+            $Inv = ConvertFrom-RdaJsonText -Text $T -OrderedRoot
+            @($Inv['VirtualMachines'])[0]['Tags'] = @([ordered]@{ Name = 'owner'; Value = 'team-hush' }, [ordered]@{ Name = $LinkName; Value = 'Resource' })
+            ConvertTo-Json -InputObject ([pscustomobject]$Inv) -Depth 99 -Compress
+        }
+        $M = & $script:Masked (& $script:Change @{ 'Inventory_*.json' = $AddTags })
+        $Vm = @((ConvertFrom-RdaJsonText -Text (@($M.Members.GetEnumerator() | Where-Object { $_.Key -like 'Inventory_*' })[0].Value))['VirtualMachines'])[0]
+        @($Vm['Tags']).Count | Should -Be 2
+        $Vm['Tags'][0]['Name'] | Should -BeExactly 'owner'
+        $Vm['Tags'][1]['Name'] | Should -MatchExactly (Get-RdaTokenPattern)
+        $M.Dict.FreeTextMap[$Vm['Tags'][1]['Name']] | Should -BeExactly $LinkName
+        $M.Dict.TagMap[$Vm['Tags'][1]['Value']] | Should -BeExactly 'Resource'
+        foreach ($Member in $M.Members.Keys) { $M.Members[$Member] | Should -Not -Match ([regex]::Escape($Id)) -Because $Member }
+    }
+
     It 'masks a report with a VM named <Case> in its inventory, metrics and bill, and gives it a new token' -ForEach @(
         @{ Case = 'obfuscated'; Name = 'obfuscated' }
         @{ Case = 'like a token'; Name = 'prod_11111111-1111-1111-1111-111111111111' }

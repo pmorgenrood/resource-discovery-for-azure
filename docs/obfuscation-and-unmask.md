@@ -38,7 +38,9 @@ they appear in the report:
 Resource tags are **not dropped**. Instead:
 
 - The tag **key** (e.g. `environment`, `costCenter`, `owner`) is kept
-  **verbatim** — keys are low-risk and are what makes tag-based grouping useful.
+  **verbatim** — keys are low-risk and are what makes tag-based grouping useful —
+  but for a key that holds a resource id (`hidden-link:/subscriptions/...`), which
+  is replaced whole with a free-text token (`-Fields FreeText` or `-All` gives it back).
 - The tag **value** (which frequently carries owner emails, cost-centre codes,
   and free-text PII) is replaced with a deterministic `prod_`/`nonprod_` token,
   exactly like the other identifier classes.
