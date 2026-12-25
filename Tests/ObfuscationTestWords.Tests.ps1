@@ -26,7 +26,7 @@ BeforeAll {
     $script:RiPath = Join-Path $Root 'ResourceInventory.ps1'
     $script:FnPath = Join-Path $Root 'Functions/ResourceInventory.Functions.ps1'
     $Ast = [System.Management.Automation.Language.Parser]::ParseFile($script:RiPath, [ref]$null, [ref]$null)
-    foreach ($Name in 'Get-ObfuscationPrefix', 'New-ObfuscatedNameToken', 'Get-ObfuscationSubscriptionIndex', 'Test-RdaTenantScopeIdMaskable', 'Get-ObfuscatedResourceId', 'Test-ObfuscatedIdShape', 'New-ObfuscatedRowIdWithoutId', 'Add-RdaObfuscationToken', 'Protect-RdaCollectorRow')
+    foreach ($Name in 'Get-ObfuscationPrefix', 'New-ObfuscatedNameToken', 'Get-ObfuscationSubscriptionIndex', 'Test-RdaIdPathMaskable', 'Get-ObfuscatedResourceId', 'Test-ObfuscatedIdShape', 'New-ObfuscatedRowIdWithoutId', 'Add-RdaObfuscationToken', 'Protect-RdaCollectorRow')
     {
         $Fn = @($Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $N.Name -eq $Name }, $false))
         if ($Fn.Count -ne 1) { throw "Function $Name was not found in ResourceInventory.ps1." }

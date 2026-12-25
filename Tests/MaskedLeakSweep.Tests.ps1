@@ -26,6 +26,8 @@ BeforeAll {
     . (Join-Path $PSScriptRoot 'Helpers/SyntheticReportZip.ps1')
     . (Join-Path $script:RepoRoot 'Functions/Common.Functions.ps1')
     . (Join-Path $script:RepoRoot 'Functions/OfflineObfuscation.Functions.ps1')
+    # Get-RdaRealValueSet asks the run's own rule for the shape of an id.
+    foreach ($Block in (Get-RdaLiveMaskFunction -RepoRoot $script:RepoRoot)) { . $Block }
 
     $script:Run = New-RdaSyntheticReportZip -RepoRoot $script:RepoRoot -TestsRoot $PSScriptRoot
     if ($script:Run.Exit -ne 0 -or [string]::IsNullOrEmpty($script:Run.ZipPath) -or [string]::IsNullOrEmpty($script:Run.DictionaryPath))

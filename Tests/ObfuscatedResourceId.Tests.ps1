@@ -13,7 +13,7 @@
 BeforeAll {
     $Script = Join-Path (Split-Path $PSScriptRoot -Parent) 'ResourceInventory.ps1'
     $Ast = [System.Management.Automation.Language.Parser]::ParseFile($Script, [ref]$null, [ref]$null)
-    foreach ($Name in @('Get-ObfuscationPrefix', 'New-ObfuscatedNameToken', 'Get-ObfuscationSubscriptionIndex', 'Test-RdaTenantScopeIdMaskable', 'Get-ObfuscatedResourceId', 'Add-RdaObfuscationToken', 'Get-RdaObfuscationDictionary'))
+    foreach ($Name in @('Get-ObfuscationPrefix', 'New-ObfuscatedNameToken', 'Get-ObfuscationSubscriptionIndex', 'Test-RdaIdPathMaskable', 'Get-ObfuscatedResourceId', 'Add-RdaObfuscationToken', 'Get-RdaObfuscationDictionary'))
     {
         $Fn = @($Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $N.Name -eq $Name }, $false))
         if ($Fn.Count -ne 1) { throw "$Name was not found in ResourceInventory.ps1." }
@@ -186,6 +186,43 @@ Describe 'Get-ObfuscatedResourceId' {
     ) {
         $Masked = Get-ObfuscatedResourceId -ResourceId $Id
         $Masked | Should -Match ('^' + $script:Token + '$')
+    }
+
+    It 'gives an id that does not read as a resource id one flat token, the same each time and in any letter case, with no real part: <Label>' -ForEach @(
+        @{ Label = 'an empty namespace'; Tail = '/resourcegroups/rg-demo/providers//microsoft.keyvault/vaults/kv-demo' }
+        @{ Label = 'an empty part before the providers'; Tail = '/resourcegroups/rg-demo//providers/microsoft.keyvault/vaults/kv-demo' }
+        @{ Label = 'a double slash after the subscription'; Tail = '//resourcegroups/rg-demo/providers/microsoft.keyvault/vaults/kv-demo' }
+        @{ Label = 'an empty group and one part more'; Tail = '/resourcegroups//rg-demo/providers/microsoft.keyvault/vaults/kv-demo' }
+        @{ Label = 'an empty name with more after it'; Tail = '/resourcegroups/rg-demo/providers/microsoft.keyvault/vaults//kv-demo/secrets/s-a' }
+        @{ Label = 'a slash at the end'; Tail = '/resourcegroups/rg-demo/providers/microsoft.keyvault/vaults/kv-demo/' }
+        @{ Label = 'an odd count of parts'; Tail = '/resourcegroups/rg-demo/providers/microsoft.keyvault/vaults/kv-demo/kvdemo2' }
+        @{ Label = 'a type with no name'; Tail = '/resourcegroups/rg-demo/providers/microsoft.keyvault/vaults' }
+        @{ Label = 'no namespace'; Tail = '/resourcegroups/rg-demo/providers/vaults/kv-demo' }
+        @{ Label = 'a namespace with no dot'; Tail = '/resourcegroups/rg-demo/providers/kvdemo/vaults/x-1' }
+        @{ Label = 'no group name'; Tail = '/resourcegroups/providers/microsoft.keyvault/vaults/kv-demo' }
+        @{ Label = 'a type that is no word'; Tail = '/resourcegroups/rg-demo/providers/microsoft.keyvault/kv-demo/vaults' }
+        @{ Label = 'no word for the group'; Tail = '/rg-demo/x' }
+        @{ Label = 'a double slash at the start'; Head = '/'; Tail = '/resourcegroups/rg-demo/providers/microsoft.keyvault/vaults/kv-demo' }
+        @{ Label = 'no first slash'; Bare = $true; Tail = '/resourcegroups/rg-demo/providers/microsoft.keyvault/vaults/kv-demo' }
+    ) {
+        $Id = $Head + "/subscriptions/$script:Sub" + $Tail
+        if ($Bare) { $Id = $Id.Substring(1) }
+        $Masked = Get-ObfuscatedResourceId -ResourceId $Id
+        $Masked | Should -Match ('^' + $script:Token + '$')
+        Get-ObfuscatedResourceId -ResourceId $Id | Should -BeExactly $Masked
+        Get-ObfuscatedResourceId -ResourceId $Id.ToUpperInvariant() | Should -BeExactly $Masked -Because 'ids are read ignoring case'
+        $Global:ResourceIdDictionary[$Id] | Should -BeExactly $Masked -Because 'the dictionary gives it back'
+        Get-ObfuscatedResourceId -ResourceId ($Id + 'x') | Should -Not -BeExactly $Masked
+    }
+
+    It 'keeps the path of an id of a subscription, of a group, of a resource with no group and of a namespace that starts with a digit: <Tail>' -ForEach @(
+        @{ Tail = ''; Shape = '' }
+        @{ Tail = '/resourceGroups/rg-demo'; Shape = '/resourceGroups/{0}' }
+        @{ Tail = '/resourceGroups/providers/providers/microsoft.keyvault/vaults/providers'; Shape = '/resourceGroups/{0}/providers/microsoft.keyvault/vaults/{0}' }
+        @{ Tail = '/providers/microsoft.insights/components/ai-demo'; Shape = '/providers/microsoft.insights/components/{0}' }
+        @{ Tail = '/resourcegroups/rg-demo/providers/84codes.CloudAMQP/servers/x-1'; Shape = '/resourcegroups/{0}/providers/84codes.CloudAMQP/servers/{0}' }
+    ) {
+        Get-ObfuscatedResourceId -ResourceId "/subscriptions/$script:Sub$Tail" | Should -MatchExactly (('^/subscriptions/{0}' + $Shape + '$') -f $script:Token)
     }
 
     It 'returns ''obfuscated'' for an empty id and one token for an id that is not subscription-scoped' {
@@ -508,6 +545,21 @@ Describe 'The seed is checked when it is read' {
         $Flat = New-Tok
         Invoke-SeededRun -SeedMaps @{ ResourceIdMap = @{ $Flat = '/providers/Microsoft.Capacity/reservationOrders' } } -Rows @()
         $Global:ResourceIdDictionary['/providers/Microsoft.Capacity/reservationOrders'] | Should -BeExactly $Flat
+    }
+
+    It 'masks an id with an empty part again when the seed holds a path for it, and the next two seeded runs keep its flat token' {
+        $Odd = "/subscriptions/$script:Sub/resourcegroups/rg-demo/providers//microsoft.keyvault/vaults/kv-demo"
+        $Old = "/subscriptions/$(New-Tok)/resourcegroups/$(New-Tok)/providers//$(New-Tok)/vaults/kv-demo"
+        Invoke-SeededRun -SeedMaps @{ ResourceIdMap = @{ $Old = $Odd } } -Rows @()
+        $Global:ResourceIdDictionary.ContainsKey($Odd) | Should -BeFalse
+        Invoke-SeededRun -SeedMaps @{ ResourceIdMap = @{ $Old = $Odd } } -Rows @((New-Res $Odd))
+        $Flat = $Global:ResourceIdDictionary[$Odd]
+        $Flat | Should -Match ('^' + $script:Token + '$')
+        foreach ($Run in 1, 2)
+        {
+            Invoke-SeededRun -SeedMaps (Get-RunDictionaryMaps) -Rows @((New-Res $Odd))
+            $Global:ResourceIdDictionary[$Odd] | Should -BeExactly $Flat -Because "seeded run $Run"
+        }
     }
 
     It 'does not keep a seeded flat value that is not a flat token (plain text)' {

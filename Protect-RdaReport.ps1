@@ -647,8 +647,6 @@ try
                 {
                     Stop-RdaOfflineMask ("{0}: consumption row {1} has an id, location or meter its InstanceData does not have. Nothing was written." -f $ReportZip.Name, $RowIndex)
                 }
-                # The id masking keeps an id's provider and type words: they must be Azure's.
-                if (-not (Test-RdaIdPathWord ([string]$UsageRow.ResourceId))) { Stop-RdaOfflineMask ("{0}: consumption row {1} has an id whose provider or type is not as Azure writes one. Nothing was written." -f $ReportZip.Name, $RowIndex) }
                 # One cell that cannot be read makes the whole file unusable: the quantity a number
                 # with a dot (as PowerShell writes one), the times as the run writes them
                 # ('M/d/yyyy h:mm:ss tt', invariant) or in ISO form.

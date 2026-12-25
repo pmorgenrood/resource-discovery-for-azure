@@ -386,6 +386,18 @@ Describe 'The masked-field check, the real values and the exempt words' {
         finally { $Global:ResourceIdDictionary = $null; $Global:ResourceNameDictionary = $null }
     }
 
+    It 'takes no type or namespace for a real name in an id that does not read as a resource id: <Tail>' -ForEach @(
+        @{ Tail = 'resourcegroups/rg-far-01/providers//microsoft.compute/virtualmachines/vm-far-01' }
+        @{ Tail = 'resourcegroups/rg-far-01//providers/microsoft.compute/virtualmachines/vm-far-01' }
+        @{ Tail = 'resourcegroups/rg-far-01/providers/microsoft.compute/virtualmachines/vm-far-01/' }
+        @{ Tail = 'resourcegroups/providers/microsoft.compute/virtualmachines/vm-far-01/rg-far-01' }
+    ) {
+        $Id = "/subscriptions/33333333-3333-3333-3333-333333333333/$Tail"
+        $Set = Get-RdaRealValueSet -ExtraValue $Id
+        foreach ($V in $Id, '33333333-3333-3333-3333-333333333333', 'rg-far-01', 'vm-far-01') { @($Set) -contains $V | Should -BeTrue -Because $V }
+        foreach ($V in 'virtualmachines', 'microsoft.compute', 'resourcegroups', '') { @($Set) -contains $V | Should -BeFalse -Because "'$V' is Azure's" }
+    }
+
     It 'takes the word VirtualMachines as a real value from <Source> when it is <Case>, beside an id of that Defender plan' -ForEach @(
         foreach ($Source in 'the ids of the run', 'a value of the report')
         {
@@ -565,16 +577,16 @@ Describe 'Names and types are kept as a run writes them' {
         # Provider and type words are kept by the id masking: only words in Azure's form.
         Get-RdaUnknownInventoryShape -Rows @{ VirtualMachines = @(@{ ID = '/subscriptions/s/resourcegroups/g/providers/contoso-secret-01/virtualmachines/vm-a' }) } -Shape $script:Shape | Should -Match 'not an Azure resource id'
         Get-RdaUnknownInventoryShape -Rows @{ VirtualMachines = @(@{ ID = '/subscriptions/s/resourcegroups/g/providers/microsoft.compute/contoso-secret/vm-a' }) } -Shape $script:Shape | Should -Match 'not an Azure resource id'
-        Test-RdaIdPathWord '/subscriptions/s/resourcegroups/g/providers/Microsoft.Compute/virtualMachines/vm-a/providers/Microsoft.Insights/diagnosticSettings/d-1' | Should -BeTrue
-        Test-RdaIdPathWord '/subscriptions/s/resourcegroups/g/providers/microsoft.compute/virtualmachines/vm-a/providers/contoso_secret/x/y' | Should -BeFalse
-        Test-RdaIdPathWord '/providers/microsoft.capacity/reservationorders/r-1/reservations/r-2' | Should -BeTrue
-        # The words the id masking keeps, counted as it counts them: from index 3, each odd segment.
-        Test-RdaIdPathWord '/subscriptions/s/resourcegroups/g/real-word/providers/microsoft.compute/t/n' | Should -BeFalse
-        Test-RdaIdPathWord '/subscriptions/s/real-word/x' | Should -BeFalse
-        Test-RdaIdPathWord '/subscriptions/s/resourcegroups/g/providers/microsoft.compute/virtualmachines/vm-a/contoso-secret' | Should -BeFalse
+        Test-RdaIdPathMaskable -ResourceId '/subscriptions/s/resourcegroups/g/providers/Microsoft.Compute/virtualMachines/vm-a/providers/Microsoft.Insights/diagnosticSettings/d-1' | Should -BeTrue
+        Test-RdaIdPathMaskable -ResourceId '/subscriptions/s/resourcegroups/g/providers/microsoft.compute/virtualmachines/vm-a/providers/contoso_secret/x/y' | Should -BeFalse
+        Test-RdaIdPathMaskable -ResourceId '/providers/microsoft.capacity/reservationorders/r-1/reservations/r-2' | Should -BeTrue
+        # A word the id masking would keep, or a part too many, that a real name can be.
+        Test-RdaIdPathMaskable -ResourceId '/subscriptions/s/resourcegroups/g/real-word/providers/microsoft.compute/t/n' | Should -BeFalse
+        Test-RdaIdPathMaskable -ResourceId '/subscriptions/s/real-word/x' | Should -BeFalse
+        Test-RdaIdPathMaskable -ResourceId '/subscriptions/s/resourcegroups/g/providers/microsoft.compute/virtualmachines/vm-a/contoso-secret' | Should -BeFalse
         # A group named providers, and a namespace that starts with a digit, are Azure's.
-        Test-RdaIdPathWord '/subscriptions/s/resourcegroups/providers/providers/microsoft.compute/virtualmachines/v' | Should -BeTrue
-        Test-RdaIdPathWord '/subscriptions/s/resourcegroups/g/providers/84codes.CloudAMQP/servers/x' | Should -BeTrue
+        Test-RdaIdPathMaskable -ResourceId '/subscriptions/s/resourcegroups/providers/providers/microsoft.compute/virtualmachines/v' | Should -BeTrue
+        Test-RdaIdPathMaskable -ResourceId '/subscriptions/s/resourcegroups/g/providers/84codes.CloudAMQP/servers/x' | Should -BeTrue
         # A key twice, in any case, is refused, not merged.
         { ConvertFrom-RdaJsonText -Text '{"VirtualMachines":[{"Name":"a","name":"b"}]}' } | Should -Throw '*key twice*'
         { ConvertFrom-RdaJsonText -Text '{"VirtualMachines":[],"virtualmachines":[]}' -OrderedRoot } | Should -Throw '*key twice*'
@@ -1954,6 +1966,34 @@ Describe 'Protect-RdaReport.ps1 on the synthetic estate' {
         }
     }
 
+    It 'masks a usage row''s id that does not read as a resource id (<Case>) as one token, the same in each of its rows, in live and offline alike, and Reveal gives it back' -ForEach @(
+        @{ Case = 'an empty part'; Category = 'Key Vault'; Count = 2 }
+        @{ Case = 'a slash at the end'; Category = 'Logic Apps'; Count = 1 }
+        @{ Case = 'an odd count of parts'; Category = 'Event Hubs'; Count = 1 }
+        @{ Case = 'a double slash at the start'; Category = 'Load Balancer'; Count = 1 }
+    ) {
+        $Rows = { param([string]$Zip) $M = script:Read-Zip $Zip; @($M[@($M.Keys | Where-Object { $_ -like 'Consumption_*.csv' })[0]] | ConvertFrom-Csv | Where-Object { $_.MeterCategory -eq $Category }) }
+        $Plain = @(& $Rows $script:PlainRun.ZipPath)
+        $Plain.Count | Should -Be $Count
+        foreach ($Pair in @(@($script:LiveRun.ZipPath, $script:LiveRun.DictionaryPath), @($script:MaskedZip, $script:MaskedDict)))
+        {
+            $Row = @(& $Rows $Pair[0])
+            $Row.Count | Should -Be $Count -Because $Pair[0]
+            $Row[0].ResourceId | Should -Match (Get-RdaTokenPattern) -Because $Pair[0]
+            foreach ($R in $Row)
+            {
+                $R.ResourceId | Should -BeExactly $Row[0].ResourceId
+                ($R.InstanceData | ConvertFrom-Json).'Microsoft.Resources'.resourceUri | Should -BeExactly $R.ResourceId
+            }
+            ((script:Read-Zip $Pair[0]).Values -join "`n") -match 'demo-odd|demoodd' | Should -BeFalse -Because $Pair[0]
+            $Revealed = Join-Path $script:Work ([guid]::NewGuid().ToString('N') + '.zip')
+            & $script:Pwsh -NoProfile -NonInteractive -File (Join-Path $script:RepoRoot 'Reveal.ps1') -InputZip $Pair[0] -DictionaryPath $Pair[1] -All -OutputZip $Revealed *> $null
+            $Back = @(& $Rows $Revealed)
+            $Back.ResourceId | Should -BeExactly $Plain.ResourceId
+            @($Back | ForEach-Object { ($_.InstanceData | ConvertFrom-Json).'Microsoft.Resources'.resourceUri }) | Should -BeExactly $Plain.ResourceId
+        }
+    }
+
     It 'masks the topic named $system in a usage row, in ResourceId and InstanceData, in live and offline alike, and Reveal gives it back' {
         $Rows = { param([string]$Zip) $M = script:Read-Zip $Zip; @($M[@($M.Keys | Where-Object { $_ -like 'Consumption_*.csv' })[0]] | ConvertFrom-Csv | Where-Object { $_.MeterCategory -eq 'Service Bus' }) }
         $Tok = (Get-RdaTokenPattern).TrimStart('^').TrimEnd('$')
@@ -3161,7 +3201,7 @@ Describe 'Protect-RdaReport.ps1 masks what a plain report holds only in part as 
         $V = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'Version.json') -Raw | ConvertFrom-Json
         $Ver = [regex]::Escape(('{0}.{1}.{2}' -f $V.MajorVersion, $V.MinorVersion, $V.BuildVersion))
         $OtherVer = '{0}.{1}.{2}' -f $V.MajorVersion, $V.MinorVersion, (1 + [int]$V.BuildVersion)
-        foreach ($Change in @(@{ 'Inventory_*.json' = { param($T) $T -replace (',"Version":"' + $Ver + '"'), '' }.GetNewClosure() }, @{ 'Diagnostics_*.log' = { param($T) $T -replace ('Tool version    : ' + $Ver), ('Tool version    : ' + $OtherVer) }.GetNewClosure() }, @{ 'Diagnostics_*.log' = { param($T) $T -replace '(?m)^Metrics auth-skipped subscriptions: 0', ('Metrics auth-skipped subscriptions: 1' + "`n" + '  [sub contoso-secret-01] auth') } }, @{ 'Consumption_*.csv' = { param($T) $T -replace '/providers/microsoft\.compute/virtualmachines/vm-demo', '/providers/contoso-secret-01/virtualmachines/vm-demo' } }, @{ 'Inventory_*.json' = { param($T) $T -replace ('"Version":"' + $Ver + '"'), '"Version":"contoso-secret-01"' }.GetNewClosure() }, @{ 'Inventory_*.json' = { param($T) $T -replace ('"Version":"' + $Ver + '"'), '"Version":3' }.GetNewClosure() }, @{ 'Diagnostics_*.log' = { param($T) $T -replace ('Tool version    : ' + $Ver), 'Tool version    : contoso-secret-01' }.GetNewClosure() }))
+        foreach ($Change in @(@{ 'Inventory_*.json' = { param($T) $T -replace (',"Version":"' + $Ver + '"'), '' }.GetNewClosure() }, @{ 'Diagnostics_*.log' = { param($T) $T -replace ('Tool version    : ' + $Ver), ('Tool version    : ' + $OtherVer) }.GetNewClosure() }, @{ 'Diagnostics_*.log' = { param($T) $T -replace '(?m)^Metrics auth-skipped subscriptions: 0', ('Metrics auth-skipped subscriptions: 1' + "`n" + '  [sub contoso-secret-01] auth') } }, @{ 'Inventory_*.json' = { param($T) $T -replace ('"Version":"' + $Ver + '"'), '"Version":"contoso-secret-01"' }.GetNewClosure() }, @{ 'Inventory_*.json' = { param($T) $T -replace ('"Version":"' + $Ver + '"'), '"Version":3' }.GetNewClosure() }, @{ 'Diagnostics_*.log' = { param($T) $T -replace ('Tool version    : ' + $Ver), 'Tool version    : contoso-secret-01' }.GetNewClosure() }))
         {
             # Each change must change the report, or the case tests nothing.
             $Like = @($Change.Keys)[0]
@@ -3174,6 +3214,16 @@ Describe 'Protect-RdaReport.ps1 masks what a plain report holds only in part as 
             ($Run.Text -join "`n") | Should -Not -Match 'contoso-secret'
             Test-Path -LiteralPath $Out | Should -BeFalse
         }
+    }
+
+    It 'masks a usage row whose id has a namespace that is not as Azure writes one as one token, as a run does' {
+        $Odd = @{ 'Consumption_*.csv' = { param($T) $T -replace '/providers/microsoft\.compute/virtualmachines/vm-demo', '/providers/contoso-secret-01/virtualmachines/vm-demo' } }
+        $Out = Join-Path $script:Work ([guid]::NewGuid().ToString('N'))
+        $Run = script:Invoke-Protect -Path (& $script:Change $Odd) -Out $Out
+        $Run.ExitCode | Should -Be 0 -Because ($Run.Text -join "`n")
+        $Members = script:Read-Zip @(Get-ChildItem -LiteralPath $Out -Recurse -File -Filter 'ResourcesReport_*.zip')[0].FullName
+        ($Members.Values -join "`n") | Should -Not -Match 'contoso-secret|vm-demo'
+        @($Members[@($Members.Keys | Where-Object { $_ -like 'Consumption_*.csv' })[0]] | ConvertFrom-Csv | Where-Object { $_.MeterCategory -eq 'Virtual Machines' }).ResourceId | Should -Match (Get-RdaTokenPattern)
     }
 
     It 'refuses a metrics file whose list is not a Metrics list as a run writes it' {

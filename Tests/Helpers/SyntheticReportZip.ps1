@@ -344,6 +344,12 @@ $Global:StandInUsage = @(
     @{ Uri = "$Base/Microsoft.Network/frontdoors/fd-demo"; Category = 'Azure Front Door Service' }
     @{ Uri = "/subscriptions/$SubId/resourceGroups/$NodeRg/providers/Microsoft.Compute/disks/osdisk-aks-gone"; Category = 'Storage' }
     @{ Uri = "/subscriptions/$SubId/providers/Microsoft.Insights/components/insights-gone"; Category = 'Application Insights' }
+    # Ids that do not read as a resource id; the first in two rows.
+    @{ Uri = "$Base//Microsoft.KeyVault/vaults/kv-demo-odd"; Category = 'Key Vault' }
+    @{ Uri = "$Base//Microsoft.KeyVault/vaults/kv-demo-odd"; Category = 'Key Vault' }
+    @{ Uri = "$Base/Microsoft.Logic/workflows/logic-demo-odd/"; Category = 'Logic Apps' }
+    @{ Uri = "$Base/Microsoft.EventHub/namespaces/eh-demo-odd/ehdemoodd"; Category = 'Event Hubs' }
+    @{ Uri = "/$Base/Microsoft.Network/loadBalancers/lb-demo-odd"; Category = 'Load Balancer' }
     @{ Uri = "$Base/Microsoft.ServiceBus/namespaces/sb-demo-gone/topics/`$system"; Category = 'Service Bus' }
 ) | ForEach-Object {
     [pscustomobject]@{

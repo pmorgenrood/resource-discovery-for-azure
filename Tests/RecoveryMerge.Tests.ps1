@@ -604,10 +604,17 @@ Describe 'Merge-RecoveryData masking guards (stop before anything is written)' {
         @{ Case = 'a path that kept a parent $System'; Real = '/subscriptions/{0}/resourceGroups/rg-app/providers/Microsoft.ServiceBus/namespaces/$System/topics/t-a'; Masked = '/subscriptions/{1}/resourceGroups/{1}/providers/Microsoft.ServiceBus/namespaces/$System/topics/{1}' }
         @{ Case = 'a masked path of a resource named $system'; Real = '/subscriptions/{0}/resourceGroups/rg-app/providers/Microsoft.ServiceBus/namespaces/$system'; Masked = '/subscriptions/{1}/resourceGroups/{1}/providers/Microsoft.ServiceBus/namespaces/{1}' }
         @{ Case = 'a flat id of a tenant-scope resource named $system'; Real = '/providers/Microsoft.Capacity/reservationOrders/$system'; Masked = '{1}' }
+        @{ Case = 'a path of an id with an empty part'; Real = '/subscriptions/{0}/resourceGroups/rg-app/providers//Microsoft.KeyVault/vaults/kv-a'; Masked = '/subscriptions/{1}/resourceGroups/{1}/providers//{1}/vaults/kv-a' }
+        @{ Case = 'a flat id of an id with an empty part'; Real = '/subscriptions/{0}/resourceGroups/rg-app/providers//Microsoft.KeyVault/vaults/kv-a'; Masked = '{1}' }
+        @{ Case = 'a path of an id with a slash at its end'; Real = '/subscriptions/{0}/resourceGroups/rg-app/providers/Microsoft.KeyVault/vaults/kv-a/'; Masked = '/subscriptions/{1}/resourceGroups/{1}/providers/Microsoft.KeyVault/vaults/{1}/' }
+        @{ Case = 'a flat id of an id with an odd count of parts'; Real = '/subscriptions/{0}/resourceGroups/rg-app/providers/Microsoft.KeyVault/vaults/kv-a/kvb'; Masked = '{1}' }
+        @{ Case = 'a flat id of a tenant-scope type with no name'; Real = '/providers/Microsoft.Capacity/reservationOrders'; Masked = '{1}' }
+        @{ Case = 'a masked path with an empty group'; Real = '/subscriptions/{0}/resourceGroups//providers/Microsoft.Web/sites/app-a'; Masked = '/subscriptions/{1}/resourceGroups//providers/Microsoft.Web/sites/{1}' }
+        @{ Case = 'a flat id of a subscription'; Real = '/subscriptions/{0}'; Masked = '{1}' }
         @{ Case = 'a masked tenant-scope path'; Real = '/providers/Microsoft.Capacity/reservationOrders/ro-a'; Masked = '/providers/Microsoft.Capacity/reservationOrders/{1}' }
     ) {
         $Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path (Split-Path $PSScriptRoot -Parent) 'ResourceInventory.ps1'), [ref]$null, [ref]$null)
-        foreach ($Name in 'Test-RdaTenantScopeIdMaskable', 'Test-ObfuscatedIdShape')
+        foreach ($Name in 'Test-RdaIdPathMaskable', 'Test-ObfuscatedIdShape')
         {
             $Fn = @($Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $N.Name -eq $Name }, $false))
             $Fn.Count | Should -Be 1
@@ -616,7 +623,7 @@ Describe 'Merge-RecoveryData masking guards (stop before anything is written)' {
         $RealId = $Real -f $script:DocsGuid
         $MaskedId = $Masked -f $script:DocsGuid, ('prod_' + $script:DocsGuid)
         # The seed check's own two branches.
-        $Dropped = if ($RealId -notmatch '(?i)^/subscriptions/[^/]' -and -not (Test-RdaTenantScopeIdMaskable -ResourceId $RealId)) { $MaskedId -cnotmatch '^(prod|nonprod)_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' }
+        $Dropped = if (-not (Test-RdaIdPathMaskable -ResourceId $RealId)) { $MaskedId -cnotmatch '^(prod|nonprod)_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' }
         else { -not (Test-ObfuscatedIdShape -RealId $RealId -MaskedId $MaskedId) }
 
         Test-RecoverySeedDropped -ResourceIdMap ([pscustomobject]@{ $MaskedId = $RealId }) | Should -Be $Dropped

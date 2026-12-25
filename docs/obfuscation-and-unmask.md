@@ -150,6 +150,10 @@ obfuscation.
   resource that is not in the inventory is masked the same way, reusing the
   inventory's tokens where they exist; any new segment token is stored in the
   dictionary (a name token is keyed by the real id up to that segment).
+- A value that does not read as a resource ID from its first part to its last
+  (an empty part, a slash at its end, a part too many or too few) gets one token
+  for the whole of it, `prod_<guid>`, the same each time in the run, since a real
+  name can stand where a type is read. The `ResourceIdMap` gives it back.
 - **Tag values** are looked up by the real value, so the same value always
   yields the same token across every resource that carries it.
 

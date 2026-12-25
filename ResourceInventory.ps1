@@ -245,22 +245,25 @@ function Get-ObfuscationSubscriptionIndex
     return $Global:ObfuscationSubscriptionIndex
 }
 
-# Whether Get-ObfuscatedResourceId keeps $ResourceId as a tenant-scope path
-# ('/providers/<namespace>/<type>/<name>...': each type has a name, no
-# segment is empty); any other '/providers/...' value gets one
-# flat token. The seed check asks the same, so it treats a seeded value the
-# way this run would write it.
-# Why the shape is kept: a tenant-scope id has no subscription, so its masked
-# id has none either and keeps the path of the real one. Changing this shape
-# is an output change.
-function Test-RdaTenantScopeIdMaskable
+# Whether $ResourceId reads as a resource id from its first part to its last:
+# '/subscriptions/<id>', a group ('/resourcegroups/<name>', the name may be
+# empty), then for each provider its namespace and its pairs of a type and a
+# name ('/providers/<namespace>/<type>/<name>...'); or the '/providers/...' part
+# alone (a reservation order, a management group), with at least one pair. A
+# namespace has a dot, and a type is letters and digits, as Azure writes both.
+# Get-ObfuscatedResourceId keeps the path of such an id. In any other value (an
+# empty part, a slash at the end, a part too many or too few) a real name can
+# stand where a type is read, so it gets one flat token for the whole of it. The
+# seed check and the offline mask ask the same.
+# shortcut: a type word is taken by its form, not from a list, so a name of
+# letters and digits alone in a type's place is kept. Upgrade to a list of
+# Azure's types if a report ever holds such an id.
+function Test-RdaIdPathMaskable
 {
     param([string]$ResourceId)
-    if ([string]::IsNullOrEmpty($ResourceId)) { return $false }
-    $Parts = $ResourceId.Split('/')
-    if ($Parts.Count -lt 5 -or ($Parts.Count % 2) -ne 1 -or $Parts[0] -ne '' -or $Parts[1] -ine 'providers') { return $false }
-    foreach ($Part in $Parts[1..($Parts.Count - 1)]) { if ([string]::IsNullOrEmpty($Part)) { return $false } }
-    return $true
+    $Pairs = '(?:/(?!providers/)[A-Za-z][A-Za-z0-9]*/[^/]+)'
+    $Namespace = '/providers/[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)+'
+    return $ResourceId -match ('^(?:/subscriptions/[^/]+(?:/resourcegroups/[^/]*)?(?:{0}{1}*)*|(?:{0}{1}+)+)\z' -f $Namespace, $Pairs)
 }
 
 # The masked form of a resource id. Every name segment is replaced (the
@@ -271,7 +274,9 @@ function Test-RdaTenantScopeIdMaskable
 # child's id holds its parent's masked name and ids join across the inventory,
 # metrics and consumption files. A segment with no token yet gets one, recorded
 # in the run's dictionaries (a name keyed by the real id up to that segment), so
-# the obfuscation dictionary can reverse every segment. A caller that masks many
+# the obfuscation dictionary can reverse every segment. A value that does not
+# read as a resource id (Test-RdaIdPathMaskable) gets one flat token, recorded
+# under the whole of it, so it has the same token each time. A caller that masks many
 # ids passes the index from Get-ObfuscationSubscriptionIndex once as
 # $SubscriptionIndex; without it the function gets the index itself.
 function Get-ObfuscatedResourceId
@@ -279,26 +284,17 @@ function Get-ObfuscatedResourceId
     param([string]$ResourceId, [hashtable]$SubscriptionIndex)
 
     if ([string]::IsNullOrEmpty($ResourceId)) { return 'obfuscated' }
+    if (-not (Test-RdaIdPathMaskable -ResourceId $ResourceId))
+    {
+        if (-not $ResourceIdDictionary.ContainsKey($ResourceId) -or [string]::IsNullOrEmpty($ResourceIdDictionary[$ResourceId])) { $ResourceIdDictionary[$ResourceId] = (Get-ObfuscationPrefix $ResourceId) + [guid]::NewGuid().ToString() }
+        return $ResourceIdDictionary[$ResourceId]
+    }
     $Parts = $ResourceId.Split('/')
     $Masked = [System.Collections.Generic.List[string]]::new()
     $Masked.Add('')
-    # A tenant-scope id with no subscription (a reservation order, a
-    # management group): '/providers/<namespace>/<type>/<name>...'. It keeps
-    # its own path, every name segment masked as below, but only when every
-    # name segment can be a token: each type has a name, and no segment is
-    # empty. Any other '/providers/...' value gets one flat token.
-    # Why the shape is kept: the real id has no subscription, so its masked id
-    # has none either and keeps the path of the real one. Changing this shape
-    # is an output change.
-    $IsTenantScope = Test-RdaTenantScopeIdMaskable -ResourceId $ResourceId
-    if ($IsTenantScope)
-    {
-        $i = 1
-    }
-    elseif ($Parts.Count -lt 3 -or $Parts[0] -ne '' -or $Parts[1] -ine 'subscriptions' -or [string]::IsNullOrEmpty($Parts[2]))
-    {
-        return (Get-ObfuscationPrefix $ResourceId) + [guid]::NewGuid().ToString()
-    }
+    # A tenant-scope id has no subscription, so its masked id has none either and
+    # keeps the path of the real one. Changing this shape is an output change.
+    if ($Parts[1] -ieq 'providers') { $i = 1 }
     else
     {
         if ($null -eq $SubscriptionIndex) { $SubscriptionIndex = Get-ObfuscationSubscriptionIndex }
@@ -319,7 +315,6 @@ function Get-ObfuscatedResourceId
     {
         $Segment = $Parts[$i]
         $Masked.Add($Segment)
-        if ($i + 1 -ge $Parts.Count) { break }
         $Next = $Parts[$i + 1]
         # An empty group stays empty (the branch below), as the shape check reads it.
         if ($i -eq 3 -and $Segment -ieq 'resourcegroups' -and $Next -ne '')
@@ -330,7 +325,7 @@ function Get-ObfuscatedResourceId
         }
         elseif ($Segment -ieq 'providers' -or [string]::IsNullOrEmpty($Next))
         {
-            # A provider namespace or an empty segment.
+            # A provider namespace or an empty group.
             $Masked.Add($Next)
         }
         else
@@ -350,14 +345,15 @@ function Get-ObfuscatedResourceId
 # 'subscriptions', 'resourcegroups', 'providers', namespace and type segments
 # as in the real id (ignoring case). A seeded id from an older dictionary
 # (which masked only the last name, so a parent's real name was left) or a
-# flat seeded token fails, and the run masks the real id again.
+# flat seeded token fails, and the run masks the real id again. So does any
+# path for a real id that gets a flat token (Test-RdaIdPathMaskable).
 function Test-ObfuscatedIdShape
 {
     param([string]$RealId, [string]$MaskedId)
-    if ([string]::IsNullOrEmpty($RealId) -or [string]::IsNullOrEmpty($MaskedId)) { return $false }
+    if (-not (Test-RdaIdPathMaskable -ResourceId $RealId) -or [string]::IsNullOrEmpty($MaskedId)) { return $false }
     $R = $RealId.Split('/')
     $M = $MaskedId.Split('/')
-    if ($R.Count -ne $M.Count -or $R.Count -lt 3 -or $R[0] -ne '' -or $M[0] -ne '') { return $false }
+    if ($R.Count -ne $M.Count -or $M[0] -ne '') { return $false }
     # The tokens each slot takes: a subscription token has no hint, a resource
     # group token at most the older 'mc_' one, a name token at most the
     # databricks_/aks_/vmss_ hint. So the metric step's old sub_/rg_ tokens,
@@ -371,12 +367,10 @@ function Test-ObfuscatedIdShape
         if ($M[1] -ine 'subscriptions' -or $M[2] -cnotmatch $SubToken) { return $false }
         $i = 3
     }
-    elseif ($R[1] -ieq 'providers') { $i = 1 }
-    else { return $false }
+    else { $i = 1 }
     while ($i -lt $R.Count)
     {
         if ($M[$i] -ine $R[$i]) { return $false }
-        if ($i + 1 -ge $R.Count) { break }
         $Next = $R[$i + 1]
         if ($R[$i] -ieq 'providers' -or [string]::IsNullOrEmpty($Next))
         {
@@ -559,12 +553,12 @@ function Add-RdaObfuscationToken
         }
         $ObfuscatedResourceGroup = $RgLookup[$RealRG]
 
-        # A seeded id is kept when it has the right shape, or when the real
-        # id is not an ARM path and the seed check kept its flat token.
+        # A seeded id is kept when it has the right shape, or when the real id
+        # does not read as a resource id and the seed check kept its flat token.
         $SeedKept = $false
         if ($ResourceIdDictionary.ContainsKey($resourceItem.ID))
         {
-            $SeedKept = (Test-ObfuscatedIdShape -RealId $resourceItem.ID -MaskedId $ResourceIdDictionary[$resourceItem.ID]) -or ([string]$resourceItem.ID -notmatch '(?i)^/subscriptions/[^/]' -and -not (Test-RdaTenantScopeIdMaskable -ResourceId $resourceItem.ID))
+            $SeedKept = (Test-ObfuscatedIdShape -RealId $resourceItem.ID -MaskedId $ResourceIdDictionary[$resourceItem.ID]) -or -not (Test-RdaIdPathMaskable -ResourceId $resourceItem.ID)
         }
         if ($SeedKept)
         {
@@ -2104,11 +2098,12 @@ Function RunInventorySetup()
             foreach ($SeedRealId in @($ResourceIdDictionary.Keys))
             {
                 $SeedMasked = $ResourceIdDictionary[$SeedRealId]
-                # A real id that is not an ARM path has one flat token (not
-                # changed here); a seeded flat token of that form is kept as
-                # it is, so it stays the same across seeded runs. Any other
-                # value (empty, plain text) is not kept.
-                if ($SeedRealId -notmatch '(?i)^/subscriptions/[^/]' -and -not (Test-RdaTenantScopeIdMaskable -ResourceId $SeedRealId))
+                # A real id that does not read as a resource id has one flat
+                # token (not changed here); a seeded flat token of that form is
+                # kept as it is, so it stays the same across seeded runs. Any
+                # other value (empty, plain text, a path that an older version
+                # wrote for it) is not kept.
+                if (-not (Test-RdaIdPathMaskable -ResourceId $SeedRealId))
                 {
                     if ([string]$SeedMasked -cnotmatch ('^(prod|nonprod)_' + $SeedGuid + '$'))
                     {

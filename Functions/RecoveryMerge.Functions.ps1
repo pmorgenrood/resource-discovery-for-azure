@@ -148,8 +148,9 @@ function Get-RdaConsumptionCsvSummary([string]$Path, [int]$TimeCap = 10000)
 # that kept the name '$system' as written. A recovery run with such a dictionary
 # shares no id with it, whatever it is given. The rule is
 # the one of the seed check in ResourceInventory.ps1 (Test-ObfuscatedIdShape for a
-# real id that is an ARM path; for any other real id a flat token is kept), which is
-# not loaded here; Tests/RecoveryMerge.Tests.ps1 holds the two to the same answers.
+# real id that reads as a resource id, Test-RdaIdPathMaskable; for any other only a
+# flat token is kept), which is not loaded here; Tests/RecoveryMerge.Tests.ps1 holds
+# the two to the same answers.
 function Test-RecoverySeedDropped
 {
     param($ResourceIdMap)
@@ -157,8 +158,9 @@ function Test-RecoverySeedDropped
     $Entries = @(if ($null -ne $ResourceIdMap) { $ResourceIdMap.PSObject.Properties | Where-Object { $_.Name } })
     foreach ($Entry in $Entries)
     {
-        if ($Entry.Name.StartsWith('/', [System.StringComparison]::Ordinal) -and $Entry.Name -notmatch '(?i)/\$system(/|$)') { return $false }
-        $IsArmPath = [string]$Entry.Value -match '(?i)^/(subscriptions/[^/]|providers/[^/]+/[^/]+/[^/])'
+        # The pattern of Test-RdaIdPathMaskable.
+        $IsArmPath = [string]$Entry.Value -match '^(?:/subscriptions/[^/]+(?:/resourcegroups/[^/]*)?(?:/providers/[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)+(?:/(?!providers/)[A-Za-z][A-Za-z0-9]*/[^/]+)*)*|(?:/providers/[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)+(?:/(?!providers/)[A-Za-z][A-Za-z0-9]*/[^/]+)+)+)\z'
+        if ($IsArmPath -and $Entry.Name.StartsWith('/', [System.StringComparison]::Ordinal) -and $Entry.Name -notmatch '(?i)/\$system(/|$)') { return $false }
         if (-not $IsArmPath -and $Entry.Name -cmatch '^(prod|nonprod)_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { return $false }
     }
     return ($Entries.Count -gt 0)

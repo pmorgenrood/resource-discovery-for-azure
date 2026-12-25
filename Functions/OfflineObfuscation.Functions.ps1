@@ -114,7 +114,7 @@ function Get-RdaLiveMaskFunction
     param([Parameter(Mandatory = $true)][string]$RepoRoot)
 
     $Wanted = [ordered]@{
-        'ResourceInventory.ps1' = @('Get-ObfuscationPrefix', 'New-ObfuscatedNameToken', 'Get-ObfuscationSubscriptionIndex', 'Test-RdaTenantScopeIdMaskable', 'Get-ObfuscatedResourceId', 'Test-ObfuscatedIdShape', 'New-ObfuscatedRowIdWithoutId', 'Add-RdaObfuscationToken', 'Protect-RdaCollectorRow', 'Protect-RdaUsageRow', 'Get-RdaObfuscationDictionary')
+        'ResourceInventory.ps1' = @('Get-ObfuscationPrefix', 'New-ObfuscatedNameToken', 'Get-ObfuscationSubscriptionIndex', 'Test-RdaIdPathMaskable', 'Get-ObfuscatedResourceId', 'Test-ObfuscatedIdShape', 'New-ObfuscatedRowIdWithoutId', 'Add-RdaObfuscationToken', 'Protect-RdaCollectorRow', 'Protect-RdaUsageRow', 'Get-RdaObfuscationDictionary')
         'Extension/Metrics.ps1' = @('Protect-RdaMetricRecord')
     }
     $Blocks = [System.Collections.Generic.List[scriptblock]]::new()
@@ -439,10 +439,14 @@ function Test-RdaReportMasked
 # https://learn.microsoft.com/en-us/rest/api/defenderforcloud/pricings/list), and a masked id
 # of a VM or a storage account holds the same word as its type. A resource of that name is
 # still returned from its own id, and so is each name of an id that goes on after the plan.
+# In an id that does not read as one (Test-RdaIdPathMaskable) no part has a sure place, and a
+# type word taken for a name would stop the mask of a sound report: of its parts after the
+# subscription, those that no type or namespace can be are returned.
 function Get-RdaIdNamePart
 {
     param([string[]]$Parts)
 
+    if (-not (Test-RdaIdPathMaskable -ResourceId ($Parts -join '/'))) { return @($Parts | Select-Object -Skip 3 | Where-Object { $_ -notmatch '^(?:[A-Za-z][A-Za-z0-9]*|[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)+)?\z' }) }
     $Providers = -1
     for ($i = 3; $i -lt $Parts.Count; $i++)
     {
@@ -1963,9 +1967,8 @@ function Get-RdaUnknownInventoryShape
             # text, but keeps a row whose lower-cased text does not parse as Azure gave it
             # (ConvertFrom-AzGraphPage), so the id's case is not checked.
             $RowId = [string]$Row['ID']
-            # Whole type and name pairs to its end: an odd segment after a name would be kept
-            # as a type word by the id masking (Get-ObfuscatedResourceId).
-            if ([string]::IsNullOrEmpty($RowId) -or ($RowId -notmatch '^/subscriptions/[^/]+/resourcegroups/[^/]+/providers/[^/]+(?:/[^/]+/[^/]+)+\z' -or -not (Test-RdaIdPathWord $RowId))) { return ('an id in the {0} section that is not an Azure resource id as a run writes it' -f $Section) }
+            # Whole type and name pairs to its end: a run masks any other id as one flat token.
+            if ([string]::IsNullOrEmpty($RowId) -or ($RowId -notmatch '^/subscriptions/[^/]+/resourcegroups/[^/]+/providers/[^/]+(?:/[^/]+/[^/]+)+\z' -or -not (Test-RdaIdPathMaskable -ResourceId $RowId))) { return ('an id in the {0} section that is not an Azure resource id as a run writes it' -f $Section) }
             foreach ($K in @($Row.Keys))
             {
                 if (-not $Fields.Contains($K)) { return ('a field the {0} collector does not write' -f $Section) }
@@ -2042,7 +2045,7 @@ function Test-RdaMetricRecordShape
     foreach ($K in @($Record.Keys)) { if (-not $Shape.MetricFields.Contains([string]$K)) { return $false } }
     # A record is asked for a pulled resource: its id is that resource's ARM id (in the
     # pull's case), which the masked id keeps the shape of.
-    if ([string]$Record['ID'] -notmatch '^/subscriptions/[^/]+/resourcegroups/[^/]+/providers/[^/]+(?:/[^/]+/[^/]+)+\z' -or -not (Test-RdaIdPathWord ([string]$Record['ID']))) { return $false }
+    if ([string]$Record['ID'] -notmatch '^/subscriptions/[^/]+/resourcegroups/[^/]+/providers/[^/]+(?:/[^/]+/[^/]+)+\z' -or -not (Test-RdaIdPathMaskable -ResourceId ([string]$Record['ID']))) { return $false }
     $IsNumber = { param($V) $V -is [long] -or $V -is [double] }
     foreach ($K in $Shape.MetricFields)
     {
@@ -2234,35 +2237,6 @@ function Publish-RdaOfflineOutput
         try { Move-Item -LiteralPath $Item.FullName -Destination $To -ErrorAction Stop }
         catch { [void]$Published.Remove($Dest); throw }
     }
-}
-
-# True when every segment the id masking keeps as written (Get-ObfuscatedResourceId: from
-# index 3, each odd segment, and the segment after 'providers') is in the form Azure writes
-# such words: a namespace (microsoft.compute, 84codes.cloudamqp) after 'providers', a type
-# word (virtualmachines) elsewhere. Names are masked and not looked at; an id that is not
-# '/subscriptions/<id>/...' is masked whole (a flat token) and keeps nothing.
-# shortcut: these words are Azure's, copied unmasked as a run copies them, like a Size. A
-# letters-and-digits word that is a real name passes here; the leak scan still finds it when
-# it is a report value it looks for (5 characters or more, and 12 or more or holding a digit,
-# and not equal to or inside a value of a field no run masks), not otherwise (a group 'rg1' or 'finance' as a type word). Not refused outright: a
-# real name may equal an Azure type word (a group 'servers'). Upgrade to a list of Azure's
-# types if a report ever holds such a word.
-function Test-RdaIdPathWord([string]$Id)
-{
-    $Parts = $Id.Split('/')
-    if ($Parts.Count -lt 3 -or $Parts[0] -ne '' -or $Parts[1] -ine 'subscriptions' -or [string]::IsNullOrEmpty($Parts[2])) { return $true }
-    for ($I = 3; $I -lt $Parts.Count; $I += 2)
-    {
-        $Segment = $Parts[$I]
-        if ($Segment -notmatch '^[A-Za-z][A-Za-z0-9]*\z') { return $false }
-        if ($I + 1 -ge $Parts.Count) { break }
-        $Next = $Parts[$I + 1]
-        if ($I -ne 3 -or $Segment -ine 'resourcegroups')
-        {
-            if ($Segment -ieq 'providers' -and $Next -notmatch '^[A-Za-z0-9]+(\.[A-Za-z0-9]+)+\z') { return $false }
-        }
-    }
-    return $true
 }
 
 # The path where $Path really is: each part that is a link or junction followed (its target
