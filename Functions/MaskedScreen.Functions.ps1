@@ -43,34 +43,57 @@ namespace RdaMaskedScreen
             public string Kind;
             public string Name;
             public string Id;
-            public int Offset;
+            // Masked only where a name stands: a word of the tool, a region, one or two signs, digits.
+            public bool Plain;
             // The other subscriptions or resources that have this name too.
             public List<Known> Others;
+            public Known Next;
         }
 
-        // Known names: single words, and names with other signs in them by their first word.
+        // Known names. Each is found at any place of a line, whatever stands around it: from a
+        // place on, the line's signs are added to a hash one by one, and where a name of that
+        // length exists the hash is looked up.
         private sealed class NameTable
         {
-            public readonly Dictionary<string, Known> Words = new Dictionary<string, Known>(StringComparer.OrdinalIgnoreCase);
-            public readonly Dictionary<string, List<Known>> Phrases = new Dictionary<string, List<Known>>(StringComparer.OrdinalIgnoreCase);
+            public readonly Dictionary<string, Known> ByName = new Dictionary<string, Known>(StringComparer.OrdinalIgnoreCase);
+            private readonly Dictionary<ulong, Known> byHash = new Dictionary<ulong, Known>();
+            private readonly bool[] starts = new bool[65536];
+            private bool[] lengths = new bool[64];
 
-            public void Add(string name, string token, string kind, string id)
+            public int Longest { get; private set; }
+
+            public static ulong Hash(ulong hash, char sign) { return (hash ^ char.ToUpperInvariant(sign)) * 1099511628211UL; }
+
+            private static int Start(string text, int at) { return (char.ToUpperInvariant(text[at]) * 31 + char.ToUpperInvariant(text[at + 1])) & 65535; }
+
+            // Whether a name can start here.
+            public bool Starts(string text, int at) { return at + 1 < text.Length && starts[Start(text, at)]; }
+
+            public void Add(string name, string token, string kind, string id, bool plain)
             {
                 if (string.IsNullOrWhiteSpace(name)) { return; }
-                Known known = new Known { Token = token, Kind = kind, Name = name, Id = id };
+                Known known = new Known { Token = token, Kind = kind, Name = name, Id = id, Plain = plain };
                 Known same;
-                if (OneWord.IsMatch(name)) { if (Words.TryGetValue(name, out same)) { Join(same, known); } else { Words[name] = known; } return; }
-                Match first = Word.Match(name);
-                if (!first.Success) { return; }
-                string key = first.Value.TrimEnd('.', '-');
-                known.Offset = first.Index;
-                List<Known> list;
-                if (!Phrases.TryGetValue(key, out list)) { list = new List<Known>(); Phrases[key] = list; }
-                foreach (Known have in list) { if (have.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) { Join(have, known); return; } }
-                // The longest name first, so 'Contoso Retail EU' is not read as 'Contoso Retail'.
-                int at = 0;
-                while (at < list.Count && list[at].Name.Length >= name.Length) { at++; }
-                list.Insert(at, known);
+                if (ByName.TryGetValue(name, out same)) { Join(same, known); return; }
+                ByName[name] = known;
+                if (plain || name.Length < 2) { return; }
+                ulong hash = 0;
+                foreach (char sign in name) { hash = Hash(hash, sign); }
+                if (byHash.TryGetValue(hash, out same)) { known.Next = same; }
+                byHash[hash] = known;
+                starts[Start(name, 0)] = true;
+                if (name.Length >= lengths.Length) { Array.Resize(ref lengths, name.Length * 2); }
+                lengths[name.Length] = true;
+                if (name.Length > Longest) { Longest = name.Length; }
+            }
+
+            // The name of this length that stands here, or null.
+            public Known At(string text, int at, int length, ulong hash)
+            {
+                Known known;
+                if (length > Longest || !lengths[length] || !byHash.TryGetValue(hash, out known)) { return null; }
+                while (known != null && (known.Name.Length != length || string.Compare(text, at, known.Name, 0, length, StringComparison.OrdinalIgnoreCase) != 0)) { known = known.Next; }
+                return known;
             }
 
             private static void Join(Known first, Known known)
@@ -88,27 +111,221 @@ namespace RdaMaskedScreen
             }
         }
 
+        private sealed class Span
+        {
+            public int Start;
+            public int End;
+            // What is printed in its place. Null: the name's token (Name), or the text as it is.
+            public string Token;
+            public Known Name;
+            // The real id, when the span is a whole one.
+            public string Id;
+        }
+
+        // One text on its way through the filter. Text is what the line says: '%2F' and '\/' are
+        // '/', '\u00e9' is its letter. Spans are the parts of it that are done. View is Text with
+        // a sign that no pattern takes for a letter in each place of a span, so a later step sees
+        // where one stands and cannot cut it. What is printed is the line as it came, with the
+        // token of each span in its place.
+        private sealed class Work
+        {
+            private const char First = '\uE000', Rest = '\uE001', Odd = '\uE002', Soft = '\uE003';
+            private readonly string raw;
+            private readonly List<Span> spans = new List<Span>();
+            private readonly char[] shown;
+            private readonly int[] owner;
+            // Where each sign of Text starts in the line as it came. Null when the two are the same.
+            private int[] places;
+            private string view;
+
+            public readonly string Text;
+
+            public Work(string line)
+            {
+                raw = line;
+                string text = line;
+                bool[] soft = null;
+                // An answer in an answer is escaped twice.
+                for (int level = 0; level < 3 && Decode(ref text, ref places, ref soft); level++) { }
+                Text = text;
+                shown = text.ToCharArray();
+                owner = new int[shown.Length];
+                for (int i = 0; i < shown.Length; i++)
+                {
+                    if (soft != null && soft[i]) { shown[i] = Soft; }
+                    else if (shown[i] >= First && shown[i] <= '\uF8FF') { shown[i] = Odd; }
+                }
+            }
+
+            public string View { get { if (view == null) { view = new string(shown); } return view; } }
+
+            public bool Free(int at) { return owner[at] == 0; }
+
+            // The span that is exactly this part of the text, or null.
+            public Span Exact(int start, int end)
+            {
+                if (start >= end || owner[start] == 0) { return null; }
+                Span span = spans[owner[start] - 1];
+                return span.Start == start && span.End == end ? span : null;
+            }
+
+            public bool AllFree(int start, int end)
+            {
+                for (int i = start; i < end; i++) { if (owner[i] != 0) { return false; } }
+                return true;
+            }
+
+            // Whether a whole word of this part is done.
+            public bool HasWord(int start, int end)
+            {
+                for (int i = start; i < end; i++)
+                {
+                    if (owner[i] == 0) { continue; }
+                    Span span = spans[owner[i] - 1];
+                    if ((span.Start <= start || Text[span.Start - 1] == ' ') && (span.End >= end || Text[span.End] == ' ')) { return true; }
+                    i = span.End - 1;
+                }
+                return false;
+            }
+
+            // This part is done. Spans in it are given up for the new one.
+            public Span Cover(int start, int end, string token)
+            {
+                if (owner[start] != 0) { start = Math.Min(start, spans[owner[start] - 1].Start); }
+                if (owner[end - 1] != 0) { end = Math.Max(end, spans[owner[end - 1] - 1].End); }
+                Span span = new Span { Start = start, End = end, Token = token };
+                spans.Add(span);
+                for (int i = start; i < end; i++) { owner[i] = spans.Count; shown[i] = i == start ? First : Rest; }
+                view = null;
+                return span;
+            }
+
+            // This part stays as it is.
+            public void Keep(int start, int end) { if (start < end) { Cover(start, end, null); } }
+
+            // A fixed word of a path (letters and dots) stays as it is, but for a name of the run
+            // that stands there. Anything else is left to the later steps.
+            public void KeepWord(int start, int end)
+            {
+                if (start >= end || Exact(start, end) != null) { return; }
+                for (int i = start; i < end; i++) { if (!(char.IsLetter(Text[i]) || Text[i] == '.')) { return; } }
+                Keep(start, end);
+            }
+
+            private int Place(int at) { return places == null ? at : places[at]; }
+
+            public string Write(ScreenV1 screen)
+            {
+                if (spans.Count == 0) { return raw; }
+                StringBuilder done = null;
+                int from = 0;
+                for (int i = 0; i < owner.Length; i++)
+                {
+                    if (owner[i] == 0) { continue; }
+                    Span span = spans[owner[i] - 1];
+                    i = span.End - 1;
+                    string token = span.Token ?? (span.Name == null ? null : screen.Named(span.Name, Text, span.End));
+                    if (token == null) { continue; }
+                    if (done == null) { done = new StringBuilder(raw.Length + 64); }
+                    done.Append(raw, from, Place(span.Start) - from).Append(token);
+                    from = Place(span.End);
+                }
+                return done == null ? raw : done.Append(raw, from, raw.Length - from).ToString();
+            }
+
+            private static int Hex(char c)
+            {
+                if (c >= '0' && c <= '9') { return c - '0'; }
+                c = (char)(c | 32);
+                return c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+            }
+
+            private static int Byte(string text, int at)
+            {
+                if (at + 2 >= text.Length || text[at] != '%') { return -1; }
+                int high = Hex(text[at + 1]), low = Hex(text[at + 2]);
+                return high < 0 || low < 0 ? -1 : high * 16 + low;
+            }
+
+            // One round of percent signs and JSON escapes. '\n' and its like stay: in a Windows path
+            // they are the start of a name.
+            private static bool Decode(ref string text, ref int[] places, ref bool[] soft)
+            {
+                if (text.IndexOf('%') < 0 && text.IndexOf('\\') < 0) { return false; }
+                StringBuilder done = new StringBuilder(text.Length);
+                int[] now = new int[text.Length + 1];
+                bool[] softNow = new bool[text.Length + 1];
+                bool changed = false;
+                int i = 0;
+                while (i < text.Length)
+                {
+                    int size = 1, first = done.Length;
+                    char c = text[i];
+                    if (c == '%')
+                    {
+                        int value = Byte(text, i);
+                        if (value >= 0 && value < 128) { done.Append((char)value); size = 3; }
+                        else if (value >= 194 && value < 245)
+                        {
+                            int more = value < 224 ? 1 : value < 240 ? 2 : 3, sign = value & (more == 1 ? 31 : more == 2 ? 15 : 7);
+                            for (int n = 1; n <= more; n++)
+                            {
+                                int next = Byte(text, i + 3 * n);
+                                if (next < 128 || next > 191) { sign = -1; break; }
+                                sign = sign * 64 + (next & 63);
+                            }
+                            if (sign >= 128 && sign <= 0x10FFFF && (sign < 0xD800 || sign > 0xDFFF)) { done.Append(char.ConvertFromUtf32(sign)); size = 3 * (more + 1); }
+                        }
+                    }
+                    else if (c == '\\' && i + 1 < text.Length)
+                    {
+                        char next = text[i + 1];
+                        if (next == '/' || next == '"' || next == '\\') { done.Append(next); size = 2; }
+                        else if (next == 'u' && i + 5 < text.Length)
+                        {
+                            int value = 0;
+                            for (int n = 2; n < 6 && value >= 0; n++) { int digit = Hex(text[i + n]); value = digit < 0 ? -1 : value * 16 + digit; }
+                            if (value >= 0) { done.Append((char)value); size = 6; }
+                        }
+                    }
+                    if (done.Length == first) { done.Append(c); softNow[first] = soft != null && soft[i]; }
+                    else { changed = true; softNow[first] = c == '%' && char.IsWhiteSpace(done[first]); }
+                    for (int n = first; n < done.Length; n++) { now[n] = places == null ? i : places[i]; }
+                    i += size;
+                }
+                if (!changed) { return false; }
+                now[done.Length] = places == null ? text.Length : places[text.Length];
+                text = done.ToString();
+                places = now;
+                soft = softNow;
+                return true;
+            }
+        }
+
         private const string Guid36 = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
         private const string TokenStart = "(?:prod|nonprod|tenant|id|name|user|host)_(?:mc_|databricks_|aks_|vmss_)?";
 
         private static Regex Make(string pattern) { return new Regex(pattern, RegexOptions.CultureInvariant, TimeSpan.FromSeconds(10)); }
 
+        // A sign of a part that is done (Work.View).
+        private const string Done = @"\uE000\uE001";
+
         private static readonly Regex Word = Make(@"\w[\w.\-]*");
         private static readonly Regex OneWord = Make(@"^\w(?:[\w.\-]*\w)?$");
         private static readonly Regex Token = Make("^" + TokenStart + Guid36 + "$");
+        private static readonly Regex TokenBefore = Make("(?<![0-9a-zA-Z])" + TokenStart + "$");
         private static readonly Regex BareId = Make("^" + Guid36 + "$");
-        private static readonly Regex AzureId = Make(@"(?i)/subscriptions/[^\s'""<>|,;?&#\\]+");
-        private static readonly Regex TypePath = Make(@"(?i)\bmicrosoft\.[\w.]+(?:/[^\s'""<>|,;()?&#\\/]+)+");
+        // Not 'Microsoft.Resources/subscriptions/read', which is an action.
+        private static readonly Regex AzureId = Make(@"(?i)(?<!\bmicrosoft\.resources)/subscriptions/[^\s'""<>|,;?&#\\]+");
+        private static readonly Regex TypePath = Make(@"(?i)\bmicrosoft\.[\w.]{1,100}(?:/[^\s'""<>|,;()?&#\\/]+)+");
         private static readonly Regex Verb = Make(@"(?i)/(?:read|write|delete|action)$");
-        private static readonly Regex AnyId = Make(@"(?<![0-9a-zA-Z-])(?<!(?<![0-9a-zA-Z])" + TokenStart + ")" + Guid36 + @"(?![0-9a-zA-Z-])");
         private static readonly Regex RequestId = Make(@"(?i)(?:request|correlation|trace|tracking|activity|operation)[ _-]?ids?['"":= ]*$");
-        private static readonly Regex LogTag = Make(@"\[([0-9a-f]{8})\]");
-        private static readonly Regex AzTenant = Make(@"(?i)(\b[a-z]+-Az[a-z]+\b[^'""\r\n|;]*?\s-Tenant(?:Id)?\s+)(?!['""]?[<$])(?:'[^'\r\n]+'|""[^""\r\n]+""|[^\s'"",;)]+)");
-        private static readonly Regex AzSubscription = Make(@"(?i)(\b[a-z]+-Az[a-z]+\b[^'""\r\n|;]*?\s-Subscription(?:Id)?\s+)(?!['""]?[<$])(?:'[^'\r\n]+'|""[^""\r\n]+""|[^\s'"",;)]+)");
-        private static readonly Regex Mail = Make(@"[\w.+%#\-]+@[\w\-]+(?:\.[\w\-]+)*\.[A-Za-z]{2,}(?![\w\-])");
-        private static readonly Regex Host = Make(@"(?<![\w.@\-/\\])(?!(?i:system|microsoft|az)\.)\w[\w\-]*(?:\.[\w\-]+)*\.(?:com|net|org|io|cn|us|de|eu|uk|fr|nl|ch|biz|info|cloud|local|internal|corp|lan|example)(?![\w\-]|\.\w)");
-        private static readonly Regex UrlHost = Make(@"(?i)(?<=\bhttps?://)[\w\-]+(?:\.[\w\-]+)+");
-        private static readonly Regex Quoted = Make(@"(?i)(\b(?:group|resource|account|server|vault|database|workspace|disk|pool|cluster|machine|registry|namespace|plan|site|policy|assignment|user|named|name)(?: |""\s*:\s*))(['""])([^'""\r\n]{1,260})\2");
+        private static readonly Regex AzTenant = Make(@"(?i)\b[a-z]{1,40}-Az[a-z]+\b[^'""\r\n|;]{0,200}?\s-Tenant(?:Id)?\s+(?!['""]?[<$])('[^'\r\n]+'|""[^""\r\n]+""|[^\s'"",;)]+)");
+        private static readonly Regex AzSubscription = Make(@"(?i)\b[a-z]{1,40}-Az[a-z]+\b[^'""\r\n|;]{0,200}?\s-Subscription(?:Id)?\s+(?!['""]?[<$])('[^'\r\n]+'|""[^""\r\n]+""|[^\s'"",;)]+)");
+        private static readonly Regex Mail = Make(@"(?<![\w.+%#\-" + Done + @"])[\w.+%#\-" + Done + @"]+@(?:[\w\-" + Done + @"]+(?:\.[\w\-" + Done + @"]+)*\.[A-Za-z]{2,}(?![\w\-" + Done + @"])|[\w\-.]*[" + Done + @"]+)");
+        private static readonly Regex Host = Make(@"(?<![\w.@\-/\\" + Done + @"])(?!(?i:system|microsoft|az)\.)[\w" + Done + @"][\w\-" + Done + @"]*(?:\.[\w\-" + Done + @"]+)*\.(?:com|net|org|io|cn|us|de|eu|uk|fr|nl|ch|biz|info|cloud|local|internal|corp|lan|example)(?![\w\-" + Done + @"]|\.[\w" + Done + @"])");
+        private static readonly Regex UrlHost = Make(@"(?i)(?<=\b(?:https?|sb|amqps)://)[\w\-" + Done + @"]+(?:\.[\w\-" + Done + @"]+)+");
+        private static readonly Regex Quoted = Make(@"(?i)\b(?:group|resource|account|server|vault|database|workspace|disk|pool|cluster|machine|registry|namespace|plan|site|policy|assignment|user|named|name)(?: |""\s{0,20}:\s{0,20})(['""])([^'""\r\n]{1,260})\1");
         private static readonly Regex OwnFile = Make(@"(?i)\.(?:ps1|psd1|psm1|json|csv|log|txt|zip|html|md)$");
         private static readonly Regex IdAfter = Make(@"\G \((?:" + TokenStart + ")?(" + Guid36 + ")");
         private static readonly Regex SubscriptionBefore = Make(@"(?i)\bsubscriptions?:? $");
@@ -117,7 +334,24 @@ namespace RdaMaskedScreen
         private static readonly Regex ForAfter = Make("^:");
         private static readonly Regex ListBefore = Make(@"(?:^\s+(?:- )?|^- |: |\] |, | - |\()$");
         private static readonly Regex ListAfter = Make(@"^(?: - | \(|,|\)|\s*$)");
-        private static readonly Regex HexOnly = Make(@"^[0-9a-fA-F._\-]+$");
+
+        // Azure's regions, as they are written in an id, and its wider places. They say where
+        // something runs and name nothing of the customer's, so they stay readable.
+        // https://learn.microsoft.com/azure/reliability/regions-list
+        private static readonly HashSet<string> Regions = new HashSet<string>((
+            "australiacentral australiacentral2 australiaeast australiasoutheast austriaeast belgiumcentral brazilsouth brazilsoutheast brazilus canadacentral canadaeast "
+            + "centralindia centralus centraluseuap centralusstage chilecentral denmarkeast eastasia eastasiastage eastus eastus2 eastus2euap eastus2stage eastusstage eastusstg "
+            + "francecentral francesouth germanycentral germanynorth germanynortheast germanywestcentral indiasouthcentral indonesiacentral israelcentral israelnorthwest italynorth "
+            + "japaneast japanwest jioindiacentral jioindiawest koreacentral koreasouth malaysiasouth malaysiawest mexicocentral newzealandnorth northcentralus northcentralusstage "
+            + "northeurope norwayeast norwaywest polandcentral qatarcentral saudiarabiaeast southafricanorth southafricawest southcentralus southcentralusstage southcentralusstg "
+            + "southeastasia southeastasia3 southeastasiastage southindia spaincentral swedencentral swedensouth switzerlandnorth switzerlandwest taiwannorth taiwannorthwest "
+            + "uaecentral uaenorth uksouth ukwest westcentralus westeurope westindia westus westus2 westus2stage westus3 westusstage "
+            + "chinaeast chinaeast2 chinaeast3 chinanorth chinanorth2 chinanorth3 usgovarizona usgovtexas usgovvirginia usgoviowa usdodcentral usdodeast "
+            + "global asia asiapacific australia brazil canada europe france germany india indonesia israel italy japan korea malaysia mexico newzealand norway poland qatar singapore "
+            + "southafrica spain sweden switzerland taiwan uae uk unitedstates unitedstateseuap").Split(' '), StringComparer.OrdinalIgnoreCase);
+
+        // What stands after one of these in an Azure path is one of Azure's own words: a region, a size, a counter.
+        private static readonly HashSet<string> FixedAfter = new HashSet<string>(new string[] { "locations", "vmSizes", "virtualMachineSizes", "skus", "usages", "quotas", "metricDefinitions", "eventtypes", "eventcategories", "publishers", "artifactTypes" }, StringComparer.OrdinalIgnoreCase);
 
         private readonly object gate = new object();
         private readonly HashSet<string> toolWords = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -131,7 +365,8 @@ namespace RdaMaskedScreen
         // Real id -> its token: the tenant, the subscriptions, and each other id once it was seen.
         private readonly Dictionary<string, string> ids = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, string> subscriptions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, string> tags = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        // The same tenant and subscription ids by their first 8 signs, as a number.
+        private readonly Dictionary<uint, List<string>> idStarts = new Dictionary<uint, List<string>>();
         // Any other real value -> the token it got when it was first seen.
         private readonly Dictionary<string, string> others = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         // The id parts of tokens already given, and Azure's own numbers of a request: they stay.
@@ -164,8 +399,10 @@ namespace RdaMaskedScreen
                 // A path given from the current folder ('out') is also a plain word.
                 if (!Path.IsPathRooted(path ?? "")) { continue; }
                 string kept = WithoutHome((path ?? "").TrimEnd('/', '\\'));
-                if (kept.Length > 1) { keepPaths.Add(kept); }
+                if (kept.Length > 1) { keepPaths.Add(kept.StartsWith("\\\\", StringComparison.Ordinal) ? kept.Substring(1) : kept); }
             }
+            // The longest first: a folder inside another one.
+            keepPaths.Sort(delegate(string a, string b) { return b.Length.CompareTo(a.Length); });
             foreach (string word in words) { toolWords.Add(word); }
             foreach (string host in hosts) { toolHosts.Add(host); }
             foreach (string type in types)
@@ -181,6 +418,26 @@ namespace RdaMaskedScreen
         // How many of them the run has told the person about (Write-RdaMaskFaultCount).
         public int FailedTold { get; set; }
 
+        // Whether another process tells them: the run that started this stream.
+        public bool HandsOver { get; set; }
+
+        // Whether a row of the names file could not be written, here or in a stream.
+        public bool Unsaved { get { lock (gate) { return unsavedElsewhere || (namesPath != null && waiting.Count > 0); } } }
+
+        public bool UnsavedTold { get; set; }
+
+        private bool unsavedElsewhere;
+
+        // What a stream hands over at its end.
+        public void Take(int failed, bool unsaved)
+        {
+            lock (gate)
+            {
+                if (failed > 0) { Failed += failed; }
+                if (unsaved) { unsavedElsewhere = true; }
+            }
+        }
+
         public string NamesPath { get { return namesPath; } }
 
         // Whether a token was given that no names file holds yet.
@@ -193,6 +450,7 @@ namespace RdaMaskedScreen
             lock (gate)
             {
                 ids[id] = token;
+                KnowId(id);
                 stay.Add(IdPart(token));
                 Row(token, "Tenant", "", id);
             }
@@ -201,7 +459,19 @@ namespace RdaMaskedScreen
         // A subscription's id before its name is known. Its lines start with the first signs of the id.
         public void AddId(string id)
         {
-            lock (gate) { if (id.Length >= 8 && !ids.ContainsKey(id)) { tags[id.Substring(0, 8)] = IdPart(Other(id, "id", "Other id")).Substring(0, 8); } }
+            lock (gate) { if (!ids.ContainsKey(id)) { KnowId(id); Other(id, "id", "Other id"); } }
+        }
+
+        private void KnowId(string id)
+        {
+            if (!BareId.IsMatch(id)) { return; }
+            // Also when a line showed it before as the number of a request.
+            stay.Remove(id);
+            uint start = Convert.ToUInt32(id.Substring(0, 8), 16);
+            List<string> list;
+            if (!idStarts.TryGetValue(start, out list)) { list = new List<string>(); idStarts[start] = list; }
+            foreach (string have in list) { if (have.Equals(id, StringComparison.OrdinalIgnoreCase)) { return; } }
+            list.Add(id);
         }
 
         public void AddSubscription(string id, string name, string token)
@@ -209,11 +479,11 @@ namespace RdaMaskedScreen
             lock (gate)
             {
                 ids[id] = token;
-                if (id.Length >= 8) { tags[id.Substring(0, 8)] = IdPart(token).Substring(0, 8); }
+                KnowId(id);
                 stay.Add(IdPart(token));
                 subscriptions[id] = token;
-                names.Add(name, token, "Subscription", id);
-                if (!BareId.IsMatch(id)) { names.Add(id, token, "Subscription", id); }
+                names.Add(name, token, "Subscription", id, IsPlain(name));
+                if (!BareId.IsMatch(id)) { names.Add(id, token, "Subscription", id, IsPlain(id)); }
                 Row(token, "Subscription", name, id);
             }
         }
@@ -247,13 +517,13 @@ namespace RdaMaskedScreen
                 foreach (System.Collections.DictionaryEntry entry in groups)
                 {
                     string name = Convert.ToString(entry.Key), groupId;
-                    if (name != "__none__") { groupsNow[name] = Convert.ToString(entry.Value); table.Add(name, groupsNow[name], "Resource group", groupIds.TryGetValue(name, out groupId) ? groupId : ""); }
+                    if (name != "__none__") { groupsNow[name] = Convert.ToString(entry.Value); table.Add(name, groupsNow[name], "Resource group", groupIds.TryGetValue(name, out groupId) ? groupId : "", IsPlain(name)); }
                 }
                 foreach (KeyValuePair<string, string> entry in byId)
                 {
                     int cut = entry.Key.TrimEnd('/').LastIndexOf('/');
                     string name = entry.Key.Substring(cut + 1);
-                    if (!string.IsNullOrEmpty(entry.Value) && !typeWords.Contains(name)) { table.Add(name, entry.Value, "Resource", entry.Key); }
+                    if (!string.IsNullOrEmpty(entry.Value) && !typeWords.Contains(name)) { table.Add(name, entry.Value, "Resource", entry.Key, IsPlain(name)); }
                 }
                 resources = table;
                 groupTokens = groupsNow;
@@ -318,11 +588,11 @@ namespace RdaMaskedScreen
                 if (kind == "Tenant" || kind == "Subscription")
                 {
                     if (!ids.ContainsKey(id)) { ids[id] = token; }
+                    KnowId(id);
                     if (kind == "Subscription" && ids[id] == token)
                     {
-                        if (id.Length >= 8) { tags[id.Substring(0, 8)] = IdPart(token).Substring(0, 8); }
                         subscriptions[id] = token;
-                        names.Add(name, token, kind, id);
+                        names.Add(name, token, kind, id, IsPlain(name));
                     }
                 }
                 else if (kind == "Other id") { if (!others.ContainsKey(id)) { others[id] = token; } }
@@ -416,8 +686,10 @@ namespace RdaMaskedScreen
             Match id = IdAfter.Match(text, end);
             if (id.Success)
             {
-                if (id.Groups[1].Value == IdPart(known.Token)) { return Use(known); }
-                foreach (Known other in known.Others) { if (id.Groups[1].Value == IdPart(other.Token)) { return Use(other); } }
+                string value = id.Groups[1].Value, token;
+                if (ids.TryGetValue(value, out token)) { value = IdPart(token); }
+                if (value == IdPart(known.Token)) { return Use(known); }
+                foreach (Known other in known.Others) { if (value == IdPart(other.Token)) { return Use(other); } }
             }
             return Other(known.Name, "name", "Name", "");
         }
@@ -499,68 +771,53 @@ namespace RdaMaskedScreen
             return done == null ? text : done.Append(text, from, text.Length - from).ToString();
         }
 
+        // First what the run knows, whatever stands around it; then the patterns, which find what
+        // no list holds and end where a known value stands.
         private string Mask(string text)
         {
-            text = WithoutHome(text);
-            // The tool's own folders stay as they are: a printed command must find them.
-            int at = -1; string kept = null;
-            foreach (string path in keepPaths)
-            {
-                int found = text.IndexOf(path, ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
-                if (found >= 0 && (at < 0 || found < at || (found == at && path.Length > kept.Length))) { at = found; kept = path; }
-            }
-            if (at < 0) { return MaskPart(text); }
-            return MaskPart(text.Substring(0, at)) + text.Substring(at, kept.Length) + Mask(text.Substring(at + kept.Length));
-        }
-
-        private string MaskPart(string text)
-        {
-            if (text.Length == 0) { return text; }
+            Work work = new Work(WithoutHome(text));
+            KeepOwnPaths(work);
+            int[] idEnds = Ids(work);
+            KnownNames(work, idEnds);
+            KnownIds(work, idEnds);
+            text = work.Text;
             if (text.IndexOf("-Az", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 // A command of the Az module knows no token.
-                text = AzTenant.Replace(text, "$1<your tenant id>");
-                text = AzSubscription.Replace(text, "$1<your subscription id>");
+                if (text.IndexOf(" -Tenant", StringComparison.OrdinalIgnoreCase) >= 0) { foreach (Match m in AzTenant.Matches(work.View)) { work.Cover(m.Groups[1].Index, m.Groups[1].Index + m.Groups[1].Length, "<your tenant id>"); } }
+                if (text.IndexOf(" -Subscription", StringComparison.OrdinalIgnoreCase) >= 0) { foreach (Match m in AzSubscription.Matches(work.View)) { work.Cover(m.Groups[1].Index, m.Groups[1].Index + m.Groups[1].Length, "<your subscription id>"); } }
             }
             if (text.IndexOf('/') >= 0)
             {
-                text = AzureId.Replace(text, delegate(Match m) { return MaskAzureId(m.Value); });
-                text = TypePath.Replace(text, delegate(Match m) { return MaskTypePath(m.Value); });
+                foreach (Match m in AzureId.Matches(work.View)) { MaskAzureId(work, m.Index, m.Index + m.Length); }
+                foreach (Match m in TypePath.Matches(work.View)) { MaskTypePath(work, m.Index, m.Index + m.Length); }
             }
-            if (text.IndexOf('-') >= 0)
+            if (idEnds != null) { OtherIds(work, idEnds); }
+            if (text.IndexOf('@') >= 0)
             {
-                string whole = text;
-                text = AnyId.Replace(text, delegate(Match m)
+                foreach (Match m in Mail.Matches(work.View))
                 {
-                    if (stay.Contains(m.Value)) { return m.Value; }
-                    int from = Math.Max(0, m.Index - 48);
-                    // Azure's number of a request names nothing of the customer's, and support asks for it.
-                    if (RequestId.IsMatch(whole.Substring(from, m.Index - from))) { stay.Add(m.Value); return m.Value; }
-                    return IdPart(Other(m.Value, "id", "Other id"));
-                });
+                    if (work.Exact(m.Index, m.Index + m.Length) == null) { work.Cover(m.Index, m.Index + m.Length, Other(text.Substring(m.Index, m.Length), "user", "User")); }
+                }
             }
-            if (text.IndexOf('[') >= 0)
-            {
-                text = LogTag.Replace(text, delegate(Match m) { string tag; return tags.TryGetValue(m.Groups[1].Value, out tag) ? "[" + tag + "]" : m.Value; });
-            }
-            if (text.IndexOf('@') >= 0) { text = Mail.Replace(text, delegate(Match m) { return Other(m.Value, "user", "User"); }); }
             if (text.IndexOf('.') >= 0)
             {
-                text = UrlHost.Replace(text, delegate(Match m) { return MaskHost(m.Value); });
-                text = Host.Replace(text, delegate(Match m) { return MaskHost(m.Value); });
+                foreach (Match m in UrlHost.Matches(work.View)) { MaskHost(work, m.Index, m.Index + m.Length); }
+                foreach (Match m in Host.Matches(work.View)) { MaskHost(work, m.Index, m.Index + m.Length); }
             }
-            text = MaskWords(text);
+            PlainNames(work);
             if (text.IndexOf('\'') >= 0 || text.IndexOf('"') >= 0)
             {
                 // A name in quotes right after what it is, which no list holds.
-                text = Quoted.Replace(text, delegate(Match m)
+                foreach (Match m in Quoted.Matches(work.View))
                 {
-                    string value = m.Groups[3].Value;
-                    if (value.IndexOf('/') >= 0 || Leave(value) || OnlyToolWords(value) || OwnFile.IsMatch(value) || HasToken(value)) { return m.Value; }
-                    return m.Groups[1].Value + m.Groups[2].Value + Other(value, "name", "Name") + m.Groups[2].Value;
-                });
+                    int start = m.Groups[2].Index, end = start + m.Groups[2].Length;
+                    string value = text.Substring(start, end - start);
+                    if (value.IndexOf('/') >= 0 || Leave(value) || OnlyToolWords(value) || IsRegion(value) || OwnFile.IsMatch(value) || work.HasWord(start, end)) { continue; }
+                    work.Cover(start, end, Other(value, "name", "Name"));
+                }
             }
-            return text;
+            return work.Write(this);
         }
 
         private static bool Leave(string value)
@@ -569,141 +826,382 @@ namespace RdaMaskedScreen
                 || value.StartsWith("Az.", StringComparison.Ordinal) || value.Equals("default", StringComparison.OrdinalIgnoreCase) || value == LeftOut || value == "obfuscated";
         }
 
-        private bool HasToken(string value)
-        {
-            foreach (string part in value.Split(' ')) { if (Token.IsMatch(part) || BareId.IsMatch(part)) { return true; } }
-            return false;
-        }
-
         private bool OnlyToolWords(string value)
         {
             foreach (Match m in Word.Matches(value)) { if (!toolWords.Contains(m.Value)) { return false; } }
             return true;
         }
 
-        private string MaskAzureId(string id)
+        private static bool IsRegion(string value) { return Regions.Contains(value.Replace(" ", "")); }
+
+        // The tool's own folders stay as they are: a printed command must find them. A folder is
+        // meant only where a path starts and its name ends: '/data' is not the start of '/databases'.
+        private void KeepOwnPaths(Work work)
         {
-            string body = id.TrimEnd('.', ':');
-            while (body.EndsWith(")", StringComparison.Ordinal) && body.Split('(').Length < body.Split(')').Length) { body = body.Substring(0, body.Length - 1).TrimEnd('.', ':'); }
-            string[] real = body.Split('/');
-            string[] masked = body.Split('/');
-            for (int i = 2; i < real.Length; i += 2)
+            string text = work.Text;
+            foreach (string path in keepPaths)
             {
-                string value = real[i];
-                if (value.Length == 0 || Leave(value)) { continue; }
-                if (i == 2) { masked[i] = BareId.IsMatch(value) ? (stay.Contains(value) ? value : Other(value, "id", "Other id")) : Other(value, "name", "Name"); continue; }
-                if (real[i - 1].Equals("providers", StringComparison.OrdinalIgnoreCase)) { continue; }
-                string token;
-                string path = string.Join("/", real, 0, i + 1);
-                if (real[i - 1].Equals("resourcegroups", StringComparison.OrdinalIgnoreCase) && groupTokens.TryGetValue(value, out token)) { Row(token, "Resource group", value, path); masked[i] = token; }
-                else if (resourceTokens != null && resourceTokens.TryGetValue(path, out token) && !string.IsNullOrEmpty(token)) { Row(token, "Resource", value, path); masked[i] = token; }
-                else { masked[i] = Other(value, "name", "Name", path); }
+                int at = 0;
+                while ((at = text.IndexOf(path, at, ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)) >= 0)
+                {
+                    int end = at + path.Length;
+                    char before = at > 0 ? text[at - 1] : ' ', after = end < text.Length ? text[end] : ' ';
+                    bool starts = !(char.IsLetterOrDigit(before) || before == '_' || before == '-' || before == '.' || before == ')' || before == '~');
+                    bool ends = !(char.IsLetterOrDigit(after) || after == '_' || after == '-' || (after == '.' && end + 1 < text.Length && char.IsLetterOrDigit(text[end + 1])));
+                    if (starts && ends && work.AllFree(at, end)) { work.Keep(at, end); }
+                    at = end;
+                }
             }
-            return string.Join("/", masked) + id.Substring(body.Length);
+        }
+
+        // For each place of the text: the end of the id that covers it, below zero but for the
+        // first sign of the id. Null when the text holds none.
+        private static int[] Ids(Work work)
+        {
+            string text = work.Text;
+            int[] ends = null;
+            for (int dash = text.IndexOf('-', 0); dash >= 0; dash = text.IndexOf('-', dash + 1))
+            {
+                int start = dash - 8;
+                if (start < 0 || start + 36 > text.Length || text[dash + 5] != '-' || text[dash + 10] != '-' || text[dash + 15] != '-' || !BareId.IsMatch(text.Substring(start, 36))) { continue; }
+                if (ends == null) { ends = new int[text.Length]; }
+                ends[start] = start + 36;
+                for (int i = start + 1; i < start + 36; i++) { ends[i] = -start - 36; }
+                dash = start + 35;
+                if (dash >= text.Length) { break; }
+            }
+            return ends;
+        }
+
+        // Every name a list holds, at any place; the longest one that starts there.
+        private void KnownNames(Work work, int[] idEnds)
+        {
+            string text = work.Text;
+            NameTable[] tables = new NameTable[] { names, resources };
+            List<Known> found = new List<Known>();
+            for (int at = 0; at < text.Length; at++)
+            {
+                if (!work.Free(at)) { continue; }
+                int most = 0;
+                foreach (NameTable table in tables) { if (table.Starts(text, at)) { most = Math.Max(most, table.Longest); } }
+                if (most == 0) { continue; }
+                found.Clear();
+                ulong hash = 0;
+                for (int length = 1; length <= most && at + length <= text.Length && work.Free(at + length - 1); length++)
+                {
+                    hash = NameTable.Hash(hash, text[at + length - 1]);
+                    foreach (NameTable table in tables)
+                    {
+                        Known known = table.At(text, at, length, hash);
+                        if (known != null) { found.Add(known); break; }
+                    }
+                }
+                for (int i = found.Count - 1; i >= 0; i--)
+                {
+                    int end = at + found[i].Name.Length;
+                    if (InId(idEnds, at, end) || !Stands(text, at, ref end) || InType(text, at, end) || InRegion(text, at, end)) { continue; }
+                    // A word that only starts with the name is the name of something else.
+                    if (end > at + found[i].Name.Length) { work.Cover(at, end, Other(text.Substring(at, end - at), "name", "Name")); }
+                    else { work.Cover(at, end, null).Name = found[i]; }
+                    at = end - 1;
+                    break;
+                }
+            }
+        }
+
+        // Whether this part cuts an id, or lies in one: 'cafe' is no name there.
+        private static bool InId(int[] idEnds, int start, int end)
+        {
+            if (idEnds == null) { return false; }
+            return idEnds[start] < 0 || (idEnds[start] > 0 && idEnds[start] > end) || (idEnds[end - 1] != 0 && Math.Abs(idEnds[end - 1]) > end);
+        }
+
+        // Whether a known name that is found here is the name. Next to a space, a dash, a dot or
+        // another such sign it is ('dc1' in 'dc1-nic'). Glued to letters or digits it is when it is
+        // long enough to be no part of another word: five signs or more, with a digit or a sign in
+        // it ('shop01' in 'xshop01y', not 'retail' in 'Retailer'). When letters or digits follow it
+        // at once, the end moves behind them.
+        private bool Stands(string text, int start, ref int end)
+        {
+            bool left = start > 0 && Joined(text[start - 1], text[start]) && !(start > 1 && text[start - 2] == '\\' && "nrtbf".IndexOf(text[start - 1]) >= 0);
+            bool right = end < text.Length && Joined(text[end - 1], text[end]);
+            if (!left && !right) { return true; }
+            bool oneWord = true, digit = false;
+            for (int i = start; i < end && oneWord; i++) { oneWord = char.IsLetterOrDigit(text[i]); digit |= char.IsDigit(text[i]); }
+            if (end - start < 5 || (oneWord && !digit)) { return false; }
+            int first = start, last = end;
+            if (left) { while (first > 0 && start - first < 64 && char.IsLetterOrDigit(text[first - 1])) { first--; } }
+            if (right) { while (last < text.Length && char.IsLetterOrDigit(text[last])) { last++; } }
+            if (oneWord && last - first < 64)
+            {
+                string word = text.Substring(first, last - first);
+                if (toolWords.Contains(word) || typeWords.Contains(word) || Regions.Contains(word)) { return false; }
+            }
+            end = last;
+            return true;
+        }
+
+        // Whether this word is part of the name of a provider or a type of Azure: 'cdn' in
+        // 'Microsoft.Cdn/profiles', 'profiles' too.
+        private static bool InType(string text, int start, int end)
+        {
+            for (int i = start; i < end; i++) { if (!char.IsLetter(text[i]) && text[i] != '.') { return false; } }
+            int from = start;
+            while (from > 0 && start - from < 256 && (char.IsLetterOrDigit(text[from - 1]) || "./-_".IndexOf(text[from - 1]) >= 0)) { from--; }
+            int type = text.LastIndexOf("microsoft.", start, start - from + 1, StringComparison.OrdinalIgnoreCase);
+            if (type < 0 || type + 10 > start) { return false; }
+            // <provider>/<type>/<name>/<type>/<name>
+            int parts = 0;
+            for (int i = type; i < start; i++) { if (text[i] == '/') { parts++; } }
+            return parts == 0 || (parts % 2 == 1 && text[start - 1] == '/' && (end == text.Length || !(char.IsLetterOrDigit(text[end]) || text[end] == '-' || text[end] == '_')));
+        }
+
+        // Whether this word is part of the name of a region: 'Europe' in 'West Europe'.
+        private static bool InRegion(string text, int start, int end)
+        {
+            for (int i = start; i < end; i++) { if (!char.IsLetterOrDigit(text[i])) { return false; } }
+            for (int before = 0, from = start; before < 4; before++)
+            {
+                for (int after = 0, to = end; before + after < 4; after++)
+                {
+                    if (before + after > 0 && Regions.Contains(text.Substring(from, to - from).Replace(" ", ""))) { return true; }
+                    if (to + 1 >= text.Length || text[to] != ' ' || !char.IsLetterOrDigit(text[to + 1])) { break; }
+                    for (to++; to < text.Length && to - end < 40 && char.IsLetterOrDigit(text[to]); to++) { }
+                }
+                if (from < 2 || text[from - 1] != ' ' || !char.IsLetterOrDigit(text[from - 2])) { return false; }
+                for (from--; from > 0 && start - from < 40 && char.IsLetterOrDigit(text[from - 1]); from--) { }
+            }
+            return false;
+        }
+
+        // Whether two signs are of one word. Chinese and its like are written without spaces.
+        private static bool Joined(char left, char right) { return left < '\u2E80' && right < '\u2E80' && char.IsLetterOrDigit(left) && char.IsLetterOrDigit(right); }
+
+        // Every tenant and subscription id: in any letter case, with and without dashes, next to any
+        // sign, and also when only its first signs are there: more than 8, or the 8 in brackets at
+        // the start of a log line. Its token is written the same way. An id that is part of a token
+        // stays.
+        private void KnownIds(Work work, int[] idEnds)
+        {
+            string text = work.Text;
+            uint window = 0;
+            int run = 0;
+            for (int i = 0; i < text.Length; i++)
+            {
+                if (idEnds != null && idEnds[i] > 0 && work.AllFree(i, idEnds[i]))
+                {
+                    string id = text.Substring(i, 36), token = IsListed(id) ? TokenOf(id) : null;
+                    if (token != null) { work.Cover(i, i + 36, IdPart(token)).Id = id; }
+                    else if (stay.Contains(id)) { work.Keep(TokenStarts(text, i), i + 36); }
+                    else if (TokenStarts(text, i) < i) { work.Keep(TokenStarts(text, i), i + 36); }
+                    i = idEnds[i] - 1;
+                    run = 0;
+                    continue;
+                }
+                int digit = work.Free(i) ? Digit(text[i]) : -1;
+                if (digit < 0) { run = 0; continue; }
+                window = (window << 4) | (uint)digit;
+                if (++run < 8) { continue; }
+                List<string> list;
+                if (!idStarts.TryGetValue(window, out list)) { continue; }
+                int start = i - 7, end = i + 1;
+                string best = null;
+                // The one that has most of its signs here; of two, the one that came last.
+                foreach (string id in list) { int to = Same(text, start, id, work); if (to >= end) { end = to; best = id; } }
+                string known = best == null ? null : TokenOf(best);
+                if (known == null || OnlyDigits(text, start, end) || (end - start == 8 && !(start > 0 && text[start - 1] == '[' && end < text.Length && text[end] == ']'))) { continue; }
+                Span span = work.Cover(start, end, Shaped(text, start, end, IdPart(known)));
+                if (end - start == 36) { span.Id = best; }
+                i = end - 1;
+                run = 0;
+            }
+        }
+
+        private bool IsListed(string id)
+        {
+            List<string> list;
+            if (!idStarts.TryGetValue(Convert.ToUInt32(id.Substring(0, 8), 16), out list)) { return false; }
+            foreach (string have in list) { if (have.Equals(id, StringComparison.OrdinalIgnoreCase)) { return true; } }
+            return false;
+        }
+
+        // Where the token starts whose id part starts here, or here when it is no token.
+        private static int TokenStarts(string text, int id)
+        {
+            if (id == 0 || text[id - 1] != '_') { return id; }
+            int from = Math.Max(0, id - 24);
+            Match start = TokenBefore.Match(text.Substring(from, id - from));
+            return start.Success ? from + start.Index : id;
+        }
+
+        private static int Digit(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
+
+        // How far the text says this id from here on.
+        private static int Same(string text, int at, string id, Work work)
+        {
+            int from = 0;
+            while (from < id.Length && at < text.Length && work.Free(at))
+            {
+                if (char.ToLowerInvariant(text[at]) == char.ToLowerInvariant(id[from])) { at++; from++; }
+                else if (id[from] == '-' && Digit(text[at]) >= 0 && char.ToLowerInvariant(text[at]) == char.ToLowerInvariant(id[from + 1])) { from++; }
+                else { break; }
+            }
+            return at > 0 && text[at - 1] == '-' ? at - 1 : at;
+        }
+
+        // A number, such as a date: not the start of an id when more digits stand next to it.
+        private static bool OnlyDigits(string text, int start, int end)
+        {
+            for (int i = start; i < end; i++) { if (!char.IsDigit(text[i])) { return false; } }
+            return (start > 0 && char.IsDigit(text[start - 1])) || (end < text.Length && char.IsDigit(text[end]));
+        }
+
+        // The id part of a token, with as many signs and with dashes where the text has them.
+        private static string Shaped(string text, int start, int end, string id)
+        {
+            StringBuilder shaped = new StringBuilder(end - start);
+            int from = 0;
+            for (int i = start; i < end; i++)
+            {
+                if (text[i] == '-') { shaped.Append('-'); if (from < id.Length && id[from] == '-') { from++; } continue; }
+                while (from < id.Length && id[from] == '-') { from++; }
+                if (from < id.Length) { shaped.Append(id[from++]); }
+            }
+            return shaped.ToString();
+        }
+
+        // An id that no list holds, where one can stand alone.
+        private void OtherIds(Work work, int[] idEnds)
+        {
+            string text = work.Text;
+            for (int i = 0; i < text.Length; i++)
+            {
+                if (idEnds[i] <= 0) { continue; }
+                int end = idEnds[i];
+                if (work.AllFree(i, end) && !(i > 0 && (text[i - 1] == '-' || IsPlainSign(text[i - 1]))) && !(end < text.Length && (text[end] == '-' || IsPlainSign(text[end]))))
+                {
+                    string id = text.Substring(i, 36);
+                    int from = Math.Max(0, i - 48);
+                    // Azure's number of a request names nothing of the customer's, and support asks for it.
+                    if (stay.Contains(id) || RequestId.IsMatch(text.Substring(from, i - from))) { stay.Add(id); work.Keep(i, end); }
+                    else { string token = Other(id, "id", "Other id"); work.Cover(i, end, IdPart(token)); }
+                }
+                i = end - 1;
+            }
+        }
+
+        private static bool IsPlainSign(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
+
+        // The end of a path without the signs of the sentence around it.
+        private static int BodyEnd(string view, int start, int end)
+        {
+            int open = 0, close = 0;
+            for (int i = start; i < end; i++) { if (view[i] == '(') { open++; } else if (view[i] == ')') { close++; } }
+            while (end > start)
+            {
+                char last = view[end - 1];
+                if (last == '.' || last == ':') { end--; }
+                else if (last == ')' && close > open) { end--; close--; }
+                else { break; }
+            }
+            return end;
+        }
+
+        private void MaskAzureId(Work work, int start, int end)
+        {
+            string text = work.Text, view = work.View;
+            end = BodyEnd(view, start, end);
+            string before = "";
+            for (int number = 0, from = start; from <= end; number++)
+            {
+                int to = from < end ? view.IndexOf('/', from, end - from) : -1;
+                if (to < 0) { to = end; }
+                string value = text.Substring(from, to - from);
+                // Azure's longest id has far fewer parts.
+                if (number == 40) { if (from < end) { work.Cover(from, end, Other(text.Substring(from, end - from), "name", "Name")); } return; }
+                if (number > 0 && (number % 2 == 1 || before.Equals("providers", StringComparison.OrdinalIgnoreCase))) { work.KeepWord(from, to); }
+                else if (number > 0 && value.Length > 0 && !Leave(value)) { MaskIdPart(work, start, number, from, to, value, before); }
+                before = value;
+                from = to + 1;
+            }
+        }
+
+        private void MaskIdPart(Work work, int idStart, int number, int from, int to, string value, string before)
+        {
+            Span exact = work.Exact(from, to);
+            string token;
+            if (number == 2)
+            {
+                if (exact != null) { if (exact.Id != null) { exact.Token = TokenOf(exact.Id); } }
+                else if (BareId.IsMatch(value)) { if (stay.Contains(value)) { work.Keep(from, to); } else { work.Cover(from, to, Other(value, "id", "Other id")); } }
+                else { work.Cover(from, to, Other(value, "name", "Name")); }
+                return;
+            }
+            if (FixedAfter.Contains(before) && (IsRegion(value) || work.AllFree(from, to))) { work.Keep(from, to); return; }
+            string path = work.Text.Substring(idStart, to - idStart);
+            if (before.Equals("resourcegroups", StringComparison.OrdinalIgnoreCase) && groupTokens.TryGetValue(value, out token)) { Row(token, "Resource group", value, path); }
+            else if (resourceTokens != null && resourceTokens.TryGetValue(path, out token) && !string.IsNullOrEmpty(token)) { Row(token, "Resource", value, path); }
+            else { token = Other(value, "name", "Name", path); }
+            work.Cover(from, to, token);
         }
 
         // 'Microsoft.Compute/disks/<name>'. The tool's own type paths and an action
         // ('Microsoft.Compute/disks/read') hold no name.
-        private string MaskTypePath(string path)
+        private void MaskTypePath(Work work, int start, int end)
         {
-            string body = path.TrimEnd('.', ':');
-            if (toolTypes.Contains(body) || Verb.IsMatch(body)) { return path; }
-            string[] parts = body.Split('/');
-            for (int i = 2; i < parts.Length; i += 2)
+            string text = work.Text, view = work.View;
+            while (end > start && (view[end - 1] == '.' || view[end - 1] == ':')) { end--; }
+            string body = text.Substring(start, end - start);
+            bool noName = toolTypes.Contains(body) || Verb.IsMatch(body);
+            string before = "";
+            for (int number = 0, from = start; from <= end; number++)
             {
+                int to = from < end ? view.IndexOf('/', from, end - from) : -1;
+                if (to < 0) { to = end; }
+                string value = text.Substring(from, to - from);
+                if (number == 40) { if (from < end) { work.Cover(from, end, Other(text.Substring(from, end - from), "name", "Name")); } return; }
                 Known known;
-                if (Leave(parts[i]) || typeWords.Contains(parts[i]) || stay.Contains(parts[i])) { continue; }
-                parts[i] = resources.Words.TryGetValue(parts[i], out known) ? Named(known, path, path.Length) : Other(parts[i], BareId.IsMatch(parts[i]) ? "id" : "name", BareId.IsMatch(parts[i]) ? "Other id" : "Name");
+                Span exact = work.Exact(from, to);
+                if (value.Length == 0) { }
+                else if (noName || number < 2 || number % 2 == 1 || Leave(value) || typeWords.Contains(value) || stay.Contains(value)) { work.KeepWord(from, to); }
+                else if (FixedAfter.Contains(before) && (IsRegion(value) || work.AllFree(from, to))) { work.Keep(from, to); }
+                else if (exact != null && exact.Id != null) { exact.Token = TokenOf(exact.Id); }
+                else if (resources.ByName.TryGetValue(value, out known)) { work.Cover(from, to, null).Name = known; }
+                else if (exact == null) { work.Cover(from, to, Other(value, BareId.IsMatch(value) ? "id" : "name", BareId.IsMatch(value) ? "Other id" : "Name")); }
+                before = value;
+                from = to + 1;
             }
-            return string.Join("/", parts) + path.Substring(body.Length);
         }
 
-        private string MaskHost(string host)
+        private void MaskHost(Work work, int start, int end)
         {
-            Known known;
-            if (toolHosts.Contains(host) || host.EndsWith(".metrics.monitor.azure.com", StringComparison.OrdinalIgnoreCase)) { return host; }
-            if (resources.Words.TryGetValue(host, out known) || names.Words.TryGetValue(host, out known)) { return Named(known, host, host.Length); }
-            return Other(host, "host", "Host");
+            if (work.Exact(start, end) != null) { return; }
+            string host = work.Text.Substring(start, end - start);
+            if (toolHosts.Contains(host) || host.EndsWith(".metrics.monitor.azure.com", StringComparison.OrdinalIgnoreCase)) { work.Keep(start, end); return; }
+            work.Cover(start, end, Other(host, "host", "Host"));
         }
 
-        private string MaskWords(string text)
+        // A known name that is also a plain word, where a name stands.
+        private void PlainNames(Work work)
         {
-            StringBuilder done = null;
-            int at = 0;
-            foreach (Match m in Word.Matches(text))
+            string text = work.Text;
+            foreach (Match m in Word.Matches(work.View))
             {
-                if (m.Index < at) { continue; }
                 string word = m.Value.TrimEnd('.', '-');
-                if (word.Length == 0 || Token.IsMatch(word) || BareId.IsMatch(word)) { continue; }
-                int start = m.Index, length = word.Length;
-                Known known = Phrase(text, word, at, ref start, ref length);
-                if (known == null && (names.Words.TryGetValue(word, out known) || resources.Words.TryGetValue(word, out known)) && !NamePlace(text, start, start + length, word)) { known = null; }
-                if (known != null)
-                {
-                    if (done == null) { done = new StringBuilder(text.Length + 64); }
-                    done.Append(text, at, start - at).Append(Named(known, text, start + length));
-                    at = start + length;
-                    continue;
-                }
-                // A known name inside a longer word: the name of a child, or a machine's full name.
-                int from = 0;
-                while (from < word.Length)
-                {
-                    int size = 0;
-                    known = Inside(word, from, ref size);
-                    if (known != null)
-                    {
-                        if (done == null) { done = new StringBuilder(text.Length + 64); }
-                        done.Append(text, at, m.Index + from - at).Append(Named(known, text, m.Index + from + size));
-                        at = m.Index + from + size;
-                        from += size;
-                    }
-                    int next = word.IndexOfAny(Separators, from);
-                    if (next < 0) { break; }
-                    from = next + 1;
-                }
-            }
-            return done == null ? text : done.Append(text, at, text.Length - at).ToString();
-        }
-
-        private static readonly char[] Separators = new char[] { '-', '_', '.' };
-
-        private Known Phrase(string text, string word, int at, ref int start, ref int length)
-        {
-            Known best = null;
-            foreach (NameTable table in new NameTable[] { names, resources })
-            {
-                List<Known> list;
-                if (!table.Phrases.TryGetValue(word, out list)) { continue; }
-                foreach (Known known in list)
-                {
-                    int from = start - known.Offset, end = from + known.Name.Length;
-                    if (from < at || end > text.Length || (best != null && best.Name.Length >= known.Name.Length)) { continue; }
-                    if (string.Compare(text, from, known.Name, 0, known.Name.Length, StringComparison.OrdinalIgnoreCase) != 0) { continue; }
-                    if (end < text.Length && char.IsLetterOrDigit(text[end]) && char.IsLetterOrDigit(text[end - 1])) { continue; }
-                    best = known;
-                    break;
-                }
-            }
-            if (best != null) { start -= best.Offset; length = best.Name.Length; }
-            return best;
-        }
-
-        private Known Inside(string word, int from, ref int size)
-        {
-            // From the longest part to the shortest: 'vm-pay-01' before 'vm-pay'.
-            for (int end = word.Length; end - from >= 4; end = word.LastIndexOfAny(Separators, end - 1))
-            {
-                if (from == 0 && end == word.Length) { continue; }
-                string part = word.Substring(from, end - from);
                 Known known;
-                if ((names.Words.TryGetValue(part, out known) || resources.Words.TryGetValue(part, out known)) && !IsPlain(part) && !HexOnly.IsMatch(part)) { size = part.Length; return known; }
+                if (word.Length == 0 || !((names.ByName.TryGetValue(word, out known) && known.Plain) || (resources.ByName.TryGetValue(word, out known) && known.Plain))) { continue; }
+                if (NamePlace(text, m.Index, m.Index + word.Length, word)) { work.Cover(m.Index, m.Index + word.Length, null).Name = known; }
             }
-            return null;
         }
 
-        // A name that is also a word of the tool's own lines, or too short to stand out.
-        private bool IsPlain(string name) { return name.Length <= 2 || toolWords.Contains(name) || !HasLetter(name); }
+        // A name that is also a word of the tool's own lines or a region, or too short to stand
+        // out, or a number.
+        private bool IsPlain(string name)
+        {
+            if (string.IsNullOrEmpty(name) || name.Length < 2 || toolWords.Contains(name) || typeWords.Contains(name) || IsRegion(name)) { return true; }
+            foreach (char c in name) { if (c > '\u007F') { return false; } }
+            return name.Length == 2 || (!HasLetter(name) && OneWord.IsMatch(name));
+        }
 
         private static bool HasLetter(string name)
         {
@@ -713,28 +1211,26 @@ namespace RdaMaskedScreen
 
         // Whether a name that is a plain word stands where a name stands. Elsewhere the word is
         // the tool's, and the line would say something else with a token in its place.
-        private bool NamePlace(string text, int start, int end, string name)
+        private static bool NamePlace(string text, int start, int end, string name)
         {
-            if (!IsPlain(name)) { return true; }
+            if (IdAfter.IsMatch(text, end)) { return true; }
+            bool region = IsRegion(name);
             char before = start > 0 ? text[start - 1] : '\0', after = end < text.Length ? text[end] : '\0';
-            if ((before == '\'' || before == '"') && before == after) { return true; }
+            if (!region && (before == '\'' || before == '"') && before == after) { return true; }
             if (before == '/' || before == '\\')
             {
                 // Inside a path, not a word pair such as 'start/stop'.
-                int first = start; int last = end;
-                while (first > 0 && !char.IsWhiteSpace(text[first - 1])) { first--; }
-                while (last < text.Length && !char.IsWhiteSpace(text[last])) { last++; }
-                int slashes = 0;
-                for (int i = first; i < last; i++) { if (text[i] == '/' || text[i] == '\\') { slashes++; } }
-                return slashes > 1;
+                int slashes = 1;
+                for (int i = start - 2; i >= 0 && start - i < 2048 && slashes < 2 && !char.IsWhiteSpace(text[i]); i--) { if (text[i] == '/' || text[i] == '\\') { slashes++; } }
+                for (int i = end; i < text.Length && i - end < 2048 && slashes < 2 && !char.IsWhiteSpace(text[i]); i++) { if (text[i] == '/' || text[i] == '\\') { slashes++; } }
+                return !region && slashes > 1;
             }
-            if (IdAfter.IsMatch(text, end)) { return true; }
             string next = text.Substring(end, Math.Min(64, text.Length - end));
             if (!HasLetter(name)) { return false; }
             int back = Math.Max(0, start - 48);
             string behind = text.Substring(back, start - back);
             if (back > 0) { behind = "." + behind; }
-            return (SubscriptionBefore.IsMatch(behind) && SubscriptionAfter.IsMatch(next)) || (ForBefore.IsMatch(behind) && ForAfter.IsMatch(next)) || (ListBefore.IsMatch(behind) && ListAfter.IsMatch(next));
+            return (SubscriptionBefore.IsMatch(behind) && SubscriptionAfter.IsMatch(next)) || (!region && ((ForBefore.IsMatch(behind) && ForAfter.IsMatch(next)) || (ListBefore.IsMatch(behind) && ListAfter.IsMatch(next))));
         }
 
         // ---- The transcripts ------------------------------------------------------
@@ -915,15 +1411,44 @@ function Global:Get-RdaScreenLine
     return $Screen.Line($Text)
 }
 
-# Says how many lines the filter failed on, once for each: at the end of the run,
-# before its transcript closes. Nothing when there are none.
+# Says how many lines the filter failed on, once for each, and once when real names
+# could not be saved: at the end of the run, before its transcript closes. Nothing
+# when there are none. A stream says nothing: the run that started it counts them.
 function Global:Write-RdaMaskFaultCount
 {
     $Screen = Get-RdaMaskedScreen
-    if ($null -eq $Screen -or $Screen.Failed -le $Screen.FailedTold) { return }
-    $Count = $Screen.Failed - $Screen.FailedTold
-    $Screen.FailedTold = $Screen.Failed
-    Write-Host ('WARNING: {0} line(s) of this run could not be masked and are left out of the screen and the logs.' -f $Count) -ForegroundColor Yellow
+    if ($null -eq $Screen -or $Screen.HandsOver) { return }
+    if ($Screen.Failed -gt $Screen.FailedTold)
+    {
+        $Count = $Screen.Failed - $Screen.FailedTold
+        $Screen.FailedTold = $Screen.Failed
+        Write-Host ('WARNING: {0} line(s) of this run could not be masked and are left out of the screen and the logs.' -f $Count) -ForegroundColor Yellow
+    }
+    if ($Screen.Unsaved -and -not $Screen.UnsavedTold)
+    {
+        $Screen.UnsavedTold = $true
+        Write-Host ('WARNING: some tokens of this run lead back to no name: their real names could not be written to {0}.' -f $Screen.NamesPath) -ForegroundColor Yellow
+    }
+}
+
+# What a stream's summary says of its own masked screen, for the count above: how
+# many lines it left out, and whether real names could not be saved. $null in a run
+# without -Obfuscate.
+function Get-RdaMaskTotal
+{
+    $Screen = Get-RdaMaskedScreen
+    if ($null -eq $Screen) { return }
+    return [pscustomobject]@{ LeftOut = $Screen.Failed; Unsaved = $Screen.Unsaved }
+}
+
+# Adds what a stream's summary says there to this run's count.
+function Add-RdaStreamMaskTotal
+{
+    param([AllowNull()][object]$Summary)
+    $Screen = Get-RdaMaskedScreen
+    $Total = if ($null -ne $Screen -and $null -ne $Summary -and $null -ne $Summary.PSObject.Properties['Masked']) { $Summary.Masked } else { $null }
+    if ($null -eq $Total -or $null -eq $Total.PSObject.Properties['LeftOut'] -or $null -eq $Total.PSObject.Properties['Unsaved']) { return }
+    $Screen.Take($(if ($Total.LeftOut -is [long] -or $Total.LeftOut -is [int]) { [int][math]::Min(1000000, $Total.LeftOut) } else { 0 }), ($Total.Unsaved -eq $true))
 }
 
 # Puts the run's print commands in the scope of the running script, where they
@@ -1093,13 +1618,13 @@ function Enable-RdaMaskedCommand
             # The end of the run's own transcript is the end of the run.
             if ($Screen.Transcripts -eq 1)
             {
-                Write-RdaMaskFaultCount
                 # A run that stopped before it knew its run id has shown tokens no file holds yet.
                 if ($Screen.RowsWaiting -and [string]::IsNullOrEmpty($Screen.NamesPath))
                 {
                     try { $null = Open-RdaPrivateName -InventoryRoot (Split-Path -Path $Screen.TranscriptPath -Parent) }
                     catch { Write-Verbose ('The names file could not be made: {0}' -f $_.Exception.Message) }
                 }
+                Write-RdaMaskFaultCount
             }
             return ('Transcript stopped, output file is {0}' -f $Screen.Protect($Screen.CloseTranscript()))
         }

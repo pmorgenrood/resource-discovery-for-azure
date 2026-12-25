@@ -1760,7 +1760,7 @@ function Get-MarketplaceConsumptionRows
         $Outcome['Read'] = 'Failed'
         $Outcome['Message'] = [string]$Failure.Exception.Message
         $Outcome['Facts'] = Get-RdaErrorFacts $Failure
-        Write-Log -Message ("Marketplace consumption: could not read Marketplace usage for {0}, so Claude and other Marketplace models are missing from its consumption: {1}" -f $SubscriptionName, $Failure.Exception.Message) -Severity 'Warning'
+        Write-Log -Message ("Marketplace consumption: could not read Marketplace usage for '{0}', so Claude and other Marketplace models are missing from its consumption: {1}" -f $SubscriptionName, $Failure.Exception.Message) -Severity 'Warning'
         return , [System.Collections.Generic.List[object]]::new()
     }
 

@@ -159,6 +159,8 @@ if ($Obfuscate)
     try
     {
         Start-RdaMaskedScreen -ToolFolder $PSScriptRoot -KeepPath $InventoryRoot
+        # The parent says once, for the whole run, what the streams could not mask or save.
+        $script:RdaMaskedScreen.HandsOver = $true
         if (-not [string]::IsNullOrEmpty($PrivateNamesPath)) { $script:RdaMaskedScreen.OpenNames($PrivateNamesPath) }
         else
         {
@@ -844,6 +846,8 @@ $Summary = [pscustomobject]@{
     MetricsFailedSubs      = @($MetricsFailedSubs)
     CollectorFailures      = @($CollectorFailures)
     ProxySignIn            = Test-NetworkStopProxySignIn
+    # What the masked screen of a -Obfuscate stream left out, for the parent's count.
+    Masked                 = if ($Obfuscate) { Get-RdaMaskTotal } else { $null }
 }
 try
 {
@@ -861,7 +865,5 @@ catch
 # -Resume the state file can list completions of earlier slices too.
 $SucceededInSlice = @($Completed | Where-Object { $SubscriptionIds -contains $_ }).Count
 Write-Stream ("complete: {0}/{1} succeeded, {2} failed" -f $SucceededInSlice, $PairCount, $FailedSubs.Count) 'Green'
-# The lines of this stream that a -Obfuscate run could not mask, if any.
-Write-RdaMaskFaultCount
 # Not a plain exit: a given-up Azure call can keep this process open (see Exit-RdaProcess).
 Exit-RdaProcess -Code 0

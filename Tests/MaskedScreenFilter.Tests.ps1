@@ -259,7 +259,7 @@ Describe 'A line the filter fails on' {
 
     It 'comes out as the fixed text, never as the line, and is counted' {
         # The same type with a fault planted for one word.
-        $Source = $script:MaskedScreenTypeSource.Replace('namespace RdaMaskedScreen', 'namespace RdaMaskedScreenFault').Replace('text = WithoutHome(text);', 'if (text.Contains("PLANTED")) { throw new InvalidOperationException(text); } text = WithoutHome(text);')
+        $Source = $script:MaskedScreenTypeSource.Replace('namespace RdaMaskedScreen', 'namespace RdaMaskedScreenFault').Replace('Work work = new Work(WithoutHome(text));', 'if (text.Contains("PLANTED")) { throw new InvalidOperationException(text); } Work work = new Work(WithoutHome(text));')
         if (-not ('RdaMaskedScreenFault.ScreenV1' -as [type])) { Add-Type -TypeDefinition $Source }
         $Broken = [RdaMaskedScreenFault.ScreenV1]::new('/home/ola', [string[]]@(), [string[]]@(), [string[]]@(), [string[]]@())
         $File = Join-Path $script:Base 'fault.txt'
@@ -344,6 +344,23 @@ Describe 'The names file' {
         @($Rows | Where-Object Id -eq '77777777-1111-2222-3333-444444444444').Count | Should -Be 1
         # A resource that no line named has no row.
         @($Rows | Where-Object Name -eq 'rg-payroll').Count | Should -Be 0
+    }
+
+    It 'says once at the end when real names could not be written to it, in a stream too' {
+        $Names = Open-RdaPrivateName -InventoryRoot $script:Root -RunId $script:RunId
+        @(Write-RdaMaskFaultCount 6>&1).Count | Should -Be 0
+        Remove-Item -LiteralPath $Names.Path
+        $null = Protect-RdaText -Text 'mail anna.berg@contoso.example'
+        $Total = Get-RdaMaskTotal
+        $Total.Unsaved | Should -BeTrue
+        $Want = 'WARNING: some tokens of this run lead back to no name: their real names could not be written to {0}.' -f $Names.Path
+        @(Write-RdaMaskFaultCount 6>&1 | ForEach-Object { [string]$_ }) | Should -Be @($Want)
+        @(Write-RdaMaskFaultCount 6>&1).Count | Should -Be 0
+        # The run that started a stream says it for the stream.
+        $Global:RdaMaskedScreen = script:New-Screen
+        $null = Open-RdaPrivateName -InventoryRoot $script:Root -RunId $script:RunId
+        Add-RdaStreamMaskTotal -Summary ([pscustomobject]@{ Masked = $Total })
+        @(Write-RdaMaskFaultCount 6>&1 | ForEach-Object { [string]$_ }) | Should -Be @($Want)
     }
 
     It 'takes the rights of others off a file that was made with them, before it writes a name' -Skip:$IsWindows {
@@ -679,6 +696,27 @@ Describe 'The print commands of a masked run' {
             @(Write-RdaMaskFaultCount 6>&1).Count | Should -Be 0
         }
         finally { $script:RdaMaskedScreen = $null }
+    }
+
+    It 'counts the lines of the streams with its own, and a stream says nothing itself' {
+        try
+        {
+            $script:RdaMaskedScreen = script:New-Screen
+            $script:RdaMaskedScreen.HandsOver = $true
+            foreach ($Line in 1..3) { $null = $script:RdaMaskedScreen.Fault() }
+            @(Write-RdaMaskFaultCount 6>&1).Count | Should -Be 0
+            # As the stream's summary file gives it to the run that started the stream.
+            $Summary = [pscustomobject]@{ Masked = Get-RdaMaskTotal } | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+            $script:RdaMaskedScreen = script:New-Screen
+            $null = $script:RdaMaskedScreen.Fault()
+            Add-RdaStreamMaskTotal -Summary $Summary
+            Add-RdaStreamMaskTotal -Summary $Summary
+            # A summary without it, or with something else in its place, adds nothing.
+            foreach ($Other in $null, [pscustomobject]@{ Id = 1 }, [pscustomobject]@{ Masked = $null }, [pscustomobject]@{ Masked = [pscustomobject]@{ LeftOut = 'x'; Unsaved = 'x' } }) { Add-RdaStreamMaskTotal -Summary $Other }
+            @(Write-RdaMaskFaultCount 6>&1 | ForEach-Object { [string]$_ }) | Should -Be @('WARNING: 7 line(s) of this run could not be masked and are left out of the screen and the logs.')
+        }
+        finally { $script:RdaMaskedScreen = $null }
+        Get-RdaMaskTotal | Should -BeNullOrEmpty
     }
 
     It 'relays the output of a stream and the warnings of a cmdlet through the same commands' {

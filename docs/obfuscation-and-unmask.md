@@ -301,6 +301,10 @@ id: on the screen, in the wrapper's and the per-subscription transcripts, in
   are: Azure support asks for them.
 - Text the run does not know as a name (a word of your own inside a message of
   Azure) stays as Azure wrote it. Read a log before you send it.
+- A name of one or two letters, of digits only, or that is a common word of the
+  run's own lines (`prod`, `test`, `data`) is masked where a name stands (in
+  quotes, in an Azure id, before its id), not inside a sentence.
+- Azure's region names and IP addresses stay as they are.
 
 The run writes the real values to `InventoryReports/PrivateNames_<run key>.csv`,
 with the columns `Token`, `Kind`, `Name` and `Id`. To see which subscription a
@@ -326,7 +330,8 @@ Import-Csv -LiteralPath './InventoryReports/PrivateNames_<run key>.csv' |
   too. It says so.
 - A line the run cannot mask is left out, on the screen and in the logs, with a
   fixed text in its place; the run goes on and gives the number of such lines at
-  its end.
+  its end. It also says there when real names could not be written to the
+  `PrivateNames` file.
 - What the run cannot mask: the sign-in dialogue of the Az module, the lines of
   `-Debug` that Azure's own modules print, a transcript you started yourself
   before the run, and an error that ends a run started inside your own PowerShell

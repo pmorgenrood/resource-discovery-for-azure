@@ -3700,6 +3700,7 @@ else
 
                     # All of the stream's values are added together, after
                     # they are all read.
+                    if ($Obfuscate) { Add-RdaStreamMaskTotal -Summary $StreamSummary }
                     $SubResourceCounts += @($Read.ResourceCounts)
                     $StreamSummaryCompletedIds += @($Read.ResourceCounts | ForEach-Object { [string]$_.Id })
                     foreach ($f in @($Read.Failed))

@@ -169,7 +169,7 @@ Describe 'Marketplace usage read: limits on each GET' {
         $Clock.Elapsed.TotalSeconds | Should -BeLessThan 15
         @($Rows).Count | Should -Be 0
         Should -Invoke Wait-RdaNetworkRecovery -ParameterFilter { Test-RdaBoundedTimeout -Exception $Exception }
-        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Warning' -and $Message -like '*could not read Marketplace usage for Test*did not answer within 1 s*' }
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Warning' -and $Message -like '*could not read Marketplace usage for ''Test''*did not answer within 1 s*' }
     }
 
     It 'sends the Marketplace, account and deployment GETs through the time limit' {
@@ -696,7 +696,7 @@ Describe 'Marketplace usage read: consumption complete or not' {
         $Entries.Count | Should -Be 1
         $Entries[0].Message | Should -BeLike "Marketplace usage could not be read: stand-in: the row could not be built (this subscription's consumption is INCOMPLETE)"
         Should -Invoke Get-UsageAggregates -Times 1 -Exactly
-        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Warning' -and $Message -like '*could not read Marketplace usage for Alpha*' }
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Warning' -and $Message -like '*could not read Marketplace usage for ''Alpha''*' }
     }
 
     It 'marks the consumption incomplete when the Marketplace read itself stops' {

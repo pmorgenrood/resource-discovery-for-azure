@@ -117,6 +117,24 @@ Describe 'What a -Obfuscate run of the wrapper prints and logs' -Skip:$IsWindows
         $Shown[$From..($From + $Kept.Count - 1)] | Should -Be $Kept
     }
 
+    It 'says once at the end how many lines the run could not mask, those of its streams too' {
+        $Filter = Join-Path (Split-Path $script:Tool.Wrapper -Parent) 'Functions/MaskedScreen.Functions.ps1'
+        $Real = [System.IO.File]::ReadAllText($Filter)
+        # A filter that fails on the line each stream prints for its subscription.
+        $Broken = $Real.Replace('try { return Mask(text); }', 'try { if (text.Contains("] processing ")) { throw new InvalidOperationException(); } return Mask(text); }')
+        $Broken | Should -Not -BeExactly $Real
+        try
+        {
+            [System.IO.File]::WriteAllText($Filter, $Broken)
+            $Run = script:Invoke-Case -Case 'left-out' -Streams 2 -Arguments @('-Obfuscate')
+        }
+        finally { [System.IO.File]::WriteAllText($Filter, $Real) }
+        $Run.ExitCode | Should -Be 0 -Because $Run.Why
+        @([string[]]$Run.Text | Where-Object { $_ -match 'a line could not be masked and is left out' }).Count | Should -Be 2 -Because $Run.Why
+        @([string[]]$Run.Text | Where-Object { $_ -match 'could not be masked and are left out' }) | Should -Be @('WARNING: 2 line(s) of this run could not be masked and are left out of the screen and the logs.')
+        script:Get-RealText -Run $Run | Should -BeNullOrEmpty
+    }
+
     It 'keeps the exit code, and says how to find the name of a subscription that is not complete (<Streams> stream(s))' -ForEach @(@{ Streams = 1 }, @{ Streams = 2 }) {
         $Plain = script:Invoke-Case -Case ('down-plain-' + $Streams) -Streams $Streams -NetDownIds $script:Payroll -Arguments @()
         $Masked = script:Invoke-Case -Case ('down-masked-' + $Streams) -Streams $Streams -NetDownIds $script:Payroll -Arguments @('-Obfuscate')
