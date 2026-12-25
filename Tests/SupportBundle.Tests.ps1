@@ -760,7 +760,7 @@ Describe 'New-RdaSupportBundle.ps1' {
             $Names | Should -Contain 'logs/RunAllSubscriptions_transcript_2026-12-02_22-00-00.txt'
         }
 
-        It 'does not copy a log, resume file or RunSummary.log that holds a GitHub, GitLab or AWS key, or a password in a URL' {
+        It 'does not copy a log, resume file or RunSummary.log that holds a GitHub, GitLab or AWS key' {
             $Root = New-StoppedRunRoot $script:TestRoot
             # Built at run time, so this file holds no token-shaped text itself.
             $Fakes = [ordered]@{
@@ -772,8 +772,6 @@ Describe 'New-RdaSupportBundle.ps1' {
                 'RunAllSubscriptions_failures_2026-12-02_22-00-01-000_5a5a.log'                              = ('g' + 'hr_' + ('e' * 36))
                 (Get-LogName 'glpat' 'ErrorLog')                                                             = ('gl' + 'pat-' + ('f' * 20))
                 (Get-LogName 'awsid')                                                                        = ('AK' + 'IA' + ('H' * 16))
-                'RunAllSubscriptions_failures_2026-12-02_22-00-02-000_6b6b.log'                              = ('cloned https://user:' + ('u' * 20) + '@example.com/x.git')
-                'RunAllSubscriptions_failures_2026-12-02_22-00-03-000_7c7c.log'                              = ('git remote https://:' + ('Vw3' * 18) + '@dev.azure.com/org/p/_git/r')
                 (Get-LogName 'cookie')                                                                       = ('Cookie: _gitlab' + '_session=' + ('0' * 32))
                 (Get-LogName 'setcookie' 'ErrorLog')                                                         = ('Set-Cookie: session=' + ('w' * 24) + '; HttpOnly')
                 (Get-LogName 'awsenv')                                                                       = ('export AWS_' + 'SESSION_TOKEN=' + ('1' * 40))
@@ -799,7 +797,6 @@ Describe 'New-RdaSupportBundle.ps1' {
                 (Get-LogName 'adocamel' 'ErrorLog')                                                          = ("work $ `$MyPat = '" + ('p' * 20) + "'")
                 (Get-LogName 'adonew')                                                                       = (('q' * 76) + 'AZ' + 'DO' + 'qqqq')
                 (Get-LogName 'adolegacy' 'ErrorLog')                                                         = ('r' * 52)
-                (Get-LogName 'adogit')                                                                       = ('git remote add origin https://' + ('Ab1' * 18) + '@dev.azure.com/org/p/_git/r')
                 (Get-LogName 'adologin' 'ErrorLog')                                                          = ("echo '" + ('x2' * 13) + "' | az devops login --organization https://dev.azure.com/org")
                 (Get-LogName 'keytable')                                                                     = ('key1    ' + ('T' * 86) + '== Full')
                 (Get-LogName 'keyjson' 'ErrorLog')                                                           = ('    "value": "' + ('U' * 86) + '=="')
@@ -919,6 +916,197 @@ Describe 'New-RdaSupportBundle.ps1' {
             Get-AllZipText $Result.Path | Should -Not -Match '(x{59}|a{36}|b{36}|c{36}|d{36}|e{36}|f{20}|H{16}|u{20}|(Vw3){18}|0{32}|w{24}|1{40}|2{40}|3{40}|4{24}|5{24}|6{24}|7{32}|8{34}|9{40}|j{40}|k{24}|l{40}|m{40}|n{24}|o{20}|p{20}|q{76}|r{52}|(Ab1){18}|(x2){13}|T{86}|U{86}|(Gg1){8}|(Ii2){8}|(Yy3){8}|(Zz4){8}|(Gi5){8}|(Iy6){8}|(Yz7){8}|(Zg8){8}|(Gy9){8}|(Iz0){8}|(Yg1){8}|(Zi2){8}|(Gz3){8}|(Iy4){8}|(Zy5){8}|(Gi6){8}|(Iz7){8}|(Yg8){8}|(Zg9){8}|(Gy0){8}|(Iy1){8}|(Yz2){8}|(Gq1){8}|(Iq2){8}|(Yq3){8}|(Zq4){8}|(ab12){9}|(cd34){9}|(Gq5){8}|(Iq6){8}|(Yq7){8}|(Zq8){8}|(Gq9){8}|(Iq0){8}|(Yr1){8}|(Zr2){8}|(Gr3){8}|(Ir4){8}|(Yr5){8}|(Zr6){8}|(Gr7){8}|(Ir8){8}|(Yr9){8}|(Zs1){8}|(Gs2){8}|(Is3){8}|(Ys4){8}|(Zs5){8}|(Gs6){8}|(Is7){8}|(Ys8){8}|(Zs9){8}|(Gt1){8}|(It2){8}|(Yt3){8}|(Zt4){8}|(Gt5){8}|(It6){8}|(Yt7){8}|(Zt8){8}|(Gt9){8}|(It0){8}|(Yu1){8}|(Zu2){8}|(Gu3){8}|(Iu4){8}|(Zv1){8}|(Gv2){8}|(Iv3){8}|(Yv4){8}|(Zv5){8}|(Gv6){8}|(Iv7){8}|(Yv8){8}|(Zv9){8}|(Gw1){8}|(Iw2){8}|(Yw3){8}|(Zw4){8}|(Gw5){8}|(Iw6){8}|(Yw7){8}|(Zw8){8}|(Gw9){8}|(Ix1){8}|(Yx2){8}|(Zx3){8}|(Gx4){8}|(Ix5){8}|(Yx6){8}|(Zx7){8}|(Gx8){8}|(Ix9){8}|(Yy1){8}|(Zy2){8}|(Gy3){8}|(Iy4){8}|Qz7!|(0a1b2c3d){4}|runs freely|over hills|by lake|(Zy9){8}|(Gz1){8}|(Iz2){8}|runs 1!|over 2 hills|(Yz3){8})'
             $Manifest = @((Get-ZipEntryText $Result.Path 'manifest.csv') | ConvertFrom-Csv)
             foreach ($K in $Fakes.Keys) { ($Manifest | Where-Object { $_.Path -ceq $K }).Action | Should -BeLike '*not copied*token or key*' -Because $K }
+        }
+
+        It 'replaces the user and password of a web address by *** and copies the log: <What>' -ForEach @(
+            @{ What = 'a short password'; Text = ('proxy http://made-user:sho' + 'rt@proxy.example.test:8080/ failed'); Want = 'proxy http://***@proxy.example.test:8080/ failed'; Count = 1 }
+            @{ What = 'a user only'; Text = 'proxy http://made-user@proxy.example.test:8080/ failed'; Want = 'proxy http://***@proxy.example.test:8080/ failed'; Count = 1 }
+            @{ What = 'a long password as .NET writes it'; Text = ("The proxy tunnel request to proxy 'http://made-user:q1%40x7" + "%2Fz3@proxy.example.test:8080/' failed with status code '407'."); Want = "The proxy tunnel request to proxy 'http://***@proxy.example.test:8080/' failed with status code '407'."; Count = 1 }
+            @{ What = 'an @ in the password'; Text = ('HTTPS_PROXY is http://made-user:p@ss' + 'word1@proxy.example.test'); Want = 'HTTPS_PROXY is http://***@proxy.example.test'; Count = 1 }
+            @{ What = 'two in one line'; Text = ('http://a:b' + 'c1@one.example.test, then http://d:e' + 'f2@two.example.test'); Want = 'http://***@one.example.test, then http://***@two.example.test'; Count = 2 }
+            @{ What = 'a letter that is no ASCII letter'; Text = ('http://made-user:' + [char]0x00E0 + [char]0x00E9 + 'x@proxy.example.test ' + [char]0x00E9); Want = ('http://***@proxy.example.test ' + [char]0x00E9); Count = 1 }
+            @{ What = 'a git address with a password'; Text = ('cloned https://user:' + ('u' * 20) + '@example.com/x.git'); Want = 'cloned https://***@example.com/x.git'; Count = 1 }
+            @{ What = 'a git address with no user'; Text = ('git remote https://:' + ('Vw3' * 18) + '@dev.azure.com/org/p/_git/r'); Want = 'git remote https://***@dev.azure.com/org/p/_git/r'; Count = 1 }
+            @{ What = 'a git address with a token alone'; Text = ('git remote add origin https://' + ('Ab1' * 18) + '@dev.azure.com/org/p/_git/r'); Want = 'git remote add origin https://***@dev.azure.com/org/p/_git/r'; Count = 1 }
+        ) {
+            $Root = New-StoppedRunRoot $script:TestRoot
+            $File = Join-Path $Root (Get-LogName 'proxy')
+            New-TestFile $File ("first line`r`n" + $Text + "`nlast line")
+            $Result = Invoke-Bundle -InventoryRoot $Root -OutputPath (New-OutputFolder)
+            $Result.Withheld | Should -Be 0
+            Get-ZipEntryText $Result.Path ('logs/' + (Get-LogName 'proxy')) | Should -BeExactly ("first line`r`n" + $Want + "`nlast line")
+            $Row = @((Get-ZipEntryText $Result.Path 'manifest.csv') | ConvertFrom-Csv) | Where-Object { $_.Path -ceq (Get-LogName 'proxy') }
+            $Row.Action | Should -BeExactly ('copied, the user and password of {0} web address(es) replaced by ***' -f $Count)
+            # The size and the SHA-256 stay those of the file on disk.
+            $Row.Sha256 | Should -Be (Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash.ToLowerInvariant()
+            $Row.Bytes | Should -Be ([string](Get-Item -LiteralPath $File).Length)
+        }
+
+        It 'replaces them in a resume file and in both kinds of RunSummary.log too' {
+            $Root = New-StoppedRunRoot $script:TestRoot
+            $Secret = 'sho' + 'rt'
+            $Text = '{"Reason":"proxy http://made-user:' + $Secret + '@proxy.example.test:8080/ failed"}'
+            $Want = '{"Reason":"proxy http://***@proxy.example.test:8080/ failed"}'
+            New-TestFile (Join-Path $Root '.resume-state-a3a8ee437933.json') $Text
+            New-TestFile (Join-Path $Root '.rda-bundle-0123abcd-ab12/RunSummary.log') $Text
+            $Stream = [System.IO.File]::Open((Join-Path $Root 'AllSubscriptions_ResourcesReport_2026-12-01_10-00-00.zip'), [System.IO.FileMode]::CreateNew)
+            $Archive = [System.IO.Compression.ZipArchive]::new($Stream, [System.IO.Compression.ZipArchiveMode]::Create)
+            $Writer = [System.IO.StreamWriter]::new($Archive.CreateEntry('RunSummary.log').Open())
+            try { $Writer.Write($Text) } finally { $Writer.Dispose() }
+            $Archive.Dispose(); $Stream.Dispose()
+            $Result = Invoke-Bundle -InventoryRoot $Root -OutputPath (New-OutputFolder)
+            $Result.Withheld | Should -Be 0
+            foreach ($Name in 'resume/.resume-state-a3a8ee437933.json', 'run-summary/.rda-bundle-0123abcd-ab12.RunSummary.log', 'run-summary/AllSubscriptions_ResourcesReport_2026-12-01_10-00-00.zip.RunSummary.log')
+            {
+                Get-ZipEntryText $Result.Path $Name | Should -BeExactly $Want -Because $Name
+            }
+            Get-AllZipText $Result.Path | Should -Not -Match "made-user|:$Secret@"
+            $Row = @((Get-ZipEntryText $Result.Path 'manifest.csv') | ConvertFrom-Csv) | Where-Object { $_.Path -like 'AllSubscriptions_*' }
+            $Row.Action | Should -BeExactly 'listed, not copied; its RunSummary.log copied, the user and password of 1 web address(es) replaced by ***'
+        }
+
+        It 'replaces one that a 1 MB block of the file ends in, wherever the block ends' {
+            $Root = New-StoppedRunRoot $script:TestRoot
+            $Address = 'http://made-user:sho' + 'rt@proxy.example.test:8080/'
+            # The block ends in '://', in the user, in the password and just before the @.
+            $Cuts = @(5, 6, 10, 18, ($Address.IndexOf([char]'@')))
+            foreach ($Cut in $Cuts)
+            {
+                New-TestFile (Join-Path $Root (Get-LogName ('block' + $Cut))) (('x' * (1MB - $Cut - 1)) + ' ' + $Address + " end`n")
+                # The same with no space before the address in the whole block.
+                New-TestFile (Join-Path $Root (Get-LogName ('glued' + $Cut))) (('x' * (1MB - $Cut)) + $Address + " end`n")
+            }
+            $Result = Invoke-Bundle -InventoryRoot $Root -OutputPath (New-OutputFolder)
+            $Result.Withheld | Should -Be 0
+            foreach ($Cut in $Cuts)
+            {
+                foreach ($Kind in 'block', 'glued')
+                {
+                    $Text = Get-ZipEntryText $Result.Path ('logs/' + (Get-LogName ($Kind + $Cut)))
+                    $Text.EndsWith("http://***@proxy.example.test:8080/ end`n", [System.StringComparison]::Ordinal) | Should -BeTrue -Because ('{0} {1}' -f $Kind, $Cut)
+                    $Text.Contains('made-user', [System.StringComparison]::Ordinal) | Should -BeFalse
+                }
+            }
+        }
+
+        It 'leaves an @ outside the sign-in part of an address as it is' {
+            $Root = New-StoppedRunRoot $script:TestRoot
+            $Text = @(
+                'someone@example.test signed in'
+                '/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg/providers/Microsoft.Web/sites/a@b'
+                'GET https://management.azure.com/subscriptions/x/providers/Microsoft.Web/sites/a@b?x=c@d'
+                'GET https://example.test?user=a@b and https://example.test#a@b'
+                'proxy http://***@proxy.example.test:8080/ failed'
+            ) -join "`n"
+            New-TestFile (Join-Path $Root (Get-LogName 'plain')) $Text
+            $Result = Invoke-Bundle -InventoryRoot $Root -OutputPath (New-OutputFolder)
+            Get-ZipEntryText $Result.Path ('logs/' + (Get-LogName 'plain')) | Should -BeExactly $Text
+            $Row = @((Get-ZipEntryText $Result.Path 'manifest.csv') | ConvertFrom-Csv) | Where-Object { $_.Path -ceq (Get-LogName 'plain') }
+            $Row.Action | Should -BeExactly 'copied'
+        }
+
+        It 'does not copy a log whose address holds a password that cannot be told apart, or that holds the replaced password once more' {
+            $Root = New-StoppedRunRoot $script:TestRoot
+            $Secret = 'Rk4%40' + 'moon77'
+            $Files = [ordered]@{
+                (Get-LogName 'quote')   = ("a`nproxy http://made-user:it'" + "s1@proxy.example.test")
+                (Get-LogName 'again')   = ("proxy http://made-user:$Secret@proxy.example.test`nretry`nsign-in used $Secret")
+                (Get-LogName 'decoded') = ("proxy http://made-user:$Secret@proxy.example.test`nsign-in used " + $Secret.Replace('%40', '@'))
+                # Every other rule still holds after the address is replaced.
+                (Get-LogName 'other')   = ("proxy http://made-user:$Secret@proxy.example.test Bearer $($script:FakeJwt)")
+            }
+            foreach ($K in $Files.Keys) { New-TestFile (Join-Path $Root $K) $Files[$K] }
+            $Result = Invoke-Bundle -InventoryRoot $Root -OutputPath (New-OutputFolder)
+            $Result.Withheld | Should -Be 4
+            Get-AllZipText $Result.Path | Should -Not -Match 'moon77|proxy\.example\.test'
+            $Manifest = @((Get-ZipEntryText $Result.Path 'manifest.csv') | ConvertFrom-Csv)
+            $Lines = @{ quote = 2; again = 3; decoded = 2; other = 1 }
+            foreach ($Tag in $Lines.Keys)
+            {
+                $Why = if ($Tag -eq 'quote') { 'a web address in it holds a user or password that could not be replaced whole' } else { 'its text looks like a token or key' }
+                ($Manifest | Where-Object { $_.Path -ceq (Get-LogName $Tag) }).Action | Should -BeExactly ('not copied ({0}, first in line {1})' -f $Why, $Lines[$Tag])
+            }
+        }
+
+        It 'does not copy a log whose address holds a password with an @ and then <What>' -ForEach @(
+            @{ What = 'a #'; Rest = 'tovik#hurna' }
+            @{ What = 'a /'; Rest = 'tovik/hurna' }
+            @{ What = 'a ?'; Rest = 'tovik?hurna' }
+            @{ What = 'a quote'; Rest = "tovik'hurna" }
+            @{ What = 'a double quote'; Rest = 'tovik"hurna' }
+            @{ What = 'a <'; Rest = 'tovik<hurna' }
+            @{ What = 'a space'; Rest = 'tovik hurna' }
+            @{ What = 'a dot and a /'; Rest = 'tovik.x/hurna' }
+            @{ What = 'a line break'; Rest = "tovik.x`nhurna" }
+            @{ What = 'the end of the text'; Rest = 'tovik'; End = '' }
+            @{ What = 'a second address in the line'; Rest = 'tovik/hurna'; End = '@proxy.example.test and http://d:ef2@two.example.test' }
+        ) {
+            $Tail = if ($null -eq $End) { '@proxy.example.test:8080/ failed' } else { $End }
+            foreach ($Password in ('lon' + 'gmoon77'), 'p')
+            {
+                $Root = New-StoppedRunRoot $script:TestRoot
+                $Text = 'proxy http://made-user:' + $Password + '@' + $Rest + $Tail
+                New-TestFile (Join-Path $Root (Get-LogName 'open')) ("first line`n" + $Text + "`nlast line")
+                $Stream = [System.IO.File]::Open((Join-Path $Root 'AllSubscriptions_ResourcesReport_2026-12-01_10-00-00.zip'), [System.IO.FileMode]::CreateNew)
+                $Archive = [System.IO.Compression.ZipArchive]::new($Stream, [System.IO.Compression.ZipArchiveMode]::Create)
+                $Writer = [System.IO.StreamWriter]::new($Archive.CreateEntry('RunSummary.log').Open())
+                try { $Writer.Write("first line`n" + $Text + "`nlast line") } finally { $Writer.Dispose() }
+                $Archive.Dispose(); $Stream.Dispose()
+                $Result = Invoke-Bundle -InventoryRoot $Root -OutputPath (New-OutputFolder)
+                $Result.Withheld | Should -Be 2
+                Get-AllZipText $Result.Path | Should -Not -Match 'tovik|hurna|gmoon'
+                $Why = 'not copied (a web address in it holds a user or password that could not be replaced whole, first in line {0})' -f $(if ($What -eq 'a line break') { 3 } else { 2 })
+                $Manifest = @((Get-ZipEntryText $Result.Path 'manifest.csv') | ConvertFrom-Csv)
+                ($Manifest | Where-Object { $_.Path -ceq (Get-LogName 'open') }).Action | Should -BeExactly $Why
+                ($Manifest | Where-Object { $_.Path -like 'AllSubscriptions_*' }).Action | Should -BeExactly ('listed, not copied; its RunSummary.log ' + $Why)
+            }
+        }
+
+        It 'does not copy a log where the rest of a password stands on the next line, or after a *** the log holds itself' {
+            $Root = New-StoppedRunRoot $script:TestRoot
+            New-TestFile (Join-Path $Root (Get-LogName 'wrap')) ('proxy http://made-user:lon' + "gm`n      oon77@proxy.example.test:8080/ failed")
+            New-TestFile (Join-Path $Root (Get-LogName 'stars')) ('proxy http://***@made-user:lon' + 'gmoon77@proxy.example.test:8080/ failed')
+            $Result = Invoke-Bundle -InventoryRoot $Root -OutputPath (New-OutputFolder)
+            $Result.Withheld | Should -Be 2
+            Get-AllZipText $Result.Path | Should -Not -Match 'longm|oon77'
+        }
+
+        It 'does not copy a log whose token or key is cut in two by the ***' {
+            $Root = New-StoppedRunRoot $script:TestRoot
+            New-TestFile (Join-Path $Root (Get-LogName 'cut')) ('bus sb://bus.example.test;Shared' + 'AccessKey=ab@tovik.hurna77 failed')
+            $Result = Invoke-Bundle -InventoryRoot $Root -OutputPath (New-OutputFolder)
+            $Result.Withheld | Should -Be 1
+            Get-AllZipText $Result.Path | Should -Not -Match 'hurna77'
+            $Row = @((Get-ZipEntryText $Result.Path 'manifest.csv') | ConvertFrom-Csv) | Where-Object { $_.Path -ceq (Get-LogName 'cut') }
+            $Row.Action | Should -BeExactly 'not copied (its text looks like a token or key, first in line 1)'
+        }
+
+        It 'does not copy a log that holds the replaced password once more <What>' -ForEach @(
+            @{ What = 'and it is short'; SignIn = 'made-user:Kx' + '9vQ'; Again = 'password Kx' + '9vQ refused' }
+            @{ What = 'in small letters of the escape'; SignIn = 'made-user:lon' + 'g%2Fmoon'; Again = 'used lon' + 'g%2fmoon' }
+            @{ What = 'in capitals'; SignIn = 'made-user:lon' + 'gmoon'; Again = 'USED LON' + 'GMOON' }
+            @{ What = 'without the escape of JSON'; SignIn = 'made-user:lon' + 'g\u0026moon'; Again = 'used lon' + 'g&moon' }
+            @{ What = 'without the escape of HTML'; SignIn = 'made-user:lon' + 'g&amp;moon'; Again = 'used lon' + 'g&moon' }
+            @{ What = 'with the escape of JSON'; SignIn = 'made-user:lon' + 'g&moon'; Again = 'used lon' + 'g\u0026moon' }
+            @{ What = 'in base64 with its user'; SignIn = 'made-user:lon' + 'gmoon'; Again = 'sent ' + [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes('made-user:lon' + 'gmoon')) }
+            @{ What = 'as a token given as the user'; SignIn = ('Ab1' * 8) + ':x'; Again = 'token is ' + ('Ab1' * 8) }
+        ) {
+            $Root = New-StoppedRunRoot $script:TestRoot
+            New-TestFile (Join-Path $Root (Get-LogName 'more')) ('proxy http://' + $SignIn + "@proxy.example.test:8080/ failed`n" + $Again)
+            $Result = Invoke-Bundle -InventoryRoot $Root -OutputPath (New-OutputFolder)
+            $Result.Withheld | Should -Be 1
+            $Row = @((Get-ZipEntryText $Result.Path 'manifest.csv') | ConvertFrom-Csv) | Where-Object { $_.Path -ceq (Get-LogName 'more') }
+            $Row.Action | Should -BeExactly 'not copied (its text looks like a token or key, first in line 2)'
+        }
+
+        It 'copies a log with a replaced address whatever stands after its host' {
+            $Root = New-StoppedRunRoot $script:TestRoot
+            $Lines = @('192.0.2.7:8080', '[2001:db8::7]:8080/', 'localhost:8080', 'proxy:8080/x?y#z', 'proxy.example.test.', 'proxy.example.test: refused', "proxy.example.test' said no", '(proxy.example.test), next', 'proxy.example.test\n', 'proxy.example.test')
+            $Text = @($Lines | ForEach-Object { if ($_.StartsWith('(')) { '(http://made-user:p1@' + $_.Substring(1) } else { 'http://made-user:p1@' + $_ } }) -join "`n"
+            New-TestFile (Join-Path $Root (Get-LogName 'hosts')) $Text
+            $Result = Invoke-Bundle -InventoryRoot $Root -OutputPath (New-OutputFolder)
+            $Result.Withheld | Should -Be 0
+            Get-ZipEntryText $Result.Path ('logs/' + (Get-LogName 'hosts')) | Should -BeExactly $Text.Replace('made-user:p1@', '***@')
         }
 
         It 'copies a transcript only up to the first command typed at the prompt after a stop' {
@@ -1442,9 +1630,28 @@ Describe 'New-RdaSupportBundle.ps1' {
             $Records = @(& $script:ScriptPath -InventoryRoot $Root -OutputPath (New-OutputFolder) 6>&1)
             $global:LASTEXITCODE | Should -Be 0
             $Said = @($Records | Where-Object { $_ -is [System.Management.Automation.InformationRecord] -and [string]$_.MessageData.ForegroundColor -eq 'Yellow' } | ForEach-Object { [string]$_.MessageData.Message })
-            $Said | Should -Contain ('    {0}, line 3' -f (Get-LogName 'falsehit'))
-            $Said | Should -Contain '    Look at that line: if it holds no key, send that file by hand. A file can hold more such lines.'
-            ($Said -join "`n") | Should -Not -Match 'monkey'
+            $Said | Should -Contain ('    {0}, line 3: its text looks like a token or key' -f (Get-LogName 'falsehit'))
+            $Said | Should -Contain '    Look at that line: if it holds no key and no password, send that file by hand. A file can hold more such lines.'
+            ($Said -join "`n") | Should -Not -Match 'monkey|more: manifest'
+        }
+
+        It 'says on the screen why each log was withheld, as manifest.csv does, and how many more there are than the ten it names' {
+            $Root = New-StoppedRunRoot $script:TestRoot
+            # First by name, so it is one of the ten.
+            New-TestFile (Join-Path $Root ('DebugLog_ResourcesReport_202612022200000001a2b_{0}.log' -f [guid]::Empty)) ("run line`nproxy http://tovik:pa@ss/wo@proxy.example:80`n")
+            foreach ($N in 1..11) { New-TestFile (Join-Path $Root (Get-LogName ('hit{0:d2}' -f $N))) ("run line`nrun line two`ntag env:monkey`n") }
+            $Records = @(& $script:ScriptPath -InventoryRoot $Root -OutputPath (New-OutputFolder) 6>&1)
+            $global:LASTEXITCODE | Should -Be 0
+            $Said = @($Records | Where-Object { $_ -is [System.Management.Automation.InformationRecord] } | ForEach-Object { [string]$_.MessageData.Message })
+            @($Said | Where-Object { $_ -match '^    \S+, line \d+: ' }).Count | Should -Be 10
+            $Said | Should -Contain '    and 2 more: manifest.csv names each with its line and reason'
+            $Manifest = @(Get-ZipEntryText ([string]$Records[-1]) 'manifest.csv' | ConvertFrom-Csv)
+            foreach ($Line in @($Said | Where-Object { $_ -match '^    \S+, line \d+: ' }))
+            {
+                $Name, $At, $Why = [regex]::Match($Line, '^    (\S+), line (\d+): (.*)$').Groups[1..3].Value
+                @($Manifest | Where-Object { $_.Path -ceq $Name })[0].Action | Should -BeExactly ('not copied ({0}, first in line {1})' -f $Why, $At)
+            }
+            ($Said -join "`n") | Should -Match 'line 2: a web address in it holds a user or password that could not be replaced whole'
         }
 
         It 'counts, in yellow, a log, a resume file and a report folder it did not take because of their names' {
@@ -1551,12 +1758,12 @@ Describe 'New-RdaSupportBundle.ps1 last zip check' {
         # The check and the patterns it reads, taken from the script itself (the script runs as a whole, so its
         # check cannot be reached with a bad entry from outside).
         $Ast = [System.Management.Automation.Language.Parser]::ParseFile($script:ScriptPath, [ref]$null, [ref]$null)
-        $Wanted = @('IgnoreCase', 'StrongSecretPattern', 'SecretPattern', 'TokenTextPattern', 'DataPattern', 'GuidPart', 'StampPart', 'TimePart', 'RootLogPattern', 'FolderLogPattern', 'ReportFolderPattern', 'NextNamePart', 'TenantPart', 'AsidePart', 'ResumePattern', 'SummaryZipPattern', 'BundleFolderPattern')
+        $Wanted = @('IgnoreCase', 'StrongSecretPattern', 'SecretPattern', 'OtherTokenPattern', 'OpenSignInPattern', 'CutSignInPattern', 'TokenTextPattern', 'DataPattern', 'GuidPart', 'StampPart', 'TimePart', 'RootLogPattern', 'FolderLogPattern', 'ReportFolderPattern', 'NextNamePart', 'TenantPart', 'AsidePart', 'ResumePattern', 'SummaryZipPattern', 'BundleFolderPattern')
         $Parts = @($Ast.EndBlock.Statements | Where-Object {
                 ($_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $_.Left.VariablePath.UserPath -in $Wanted) -or
-                ($_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in @('Test-RdaTokenText', 'Get-RdaBundleEntryProblem', 'ConvertTo-RdaEntryPart', 'Test-RdaInside', 'Test-RdaReportLog', 'Test-RdaSignInName'))
+                ($_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in @('Get-RdaPlainForm', 'Test-RdaTokenText', 'Get-RdaBundleEntryProblem', 'ConvertTo-RdaEntryPart', 'Test-RdaInside', 'Test-RdaReportLog', 'Test-RdaSignInName'))
             } | ForEach-Object { $_.Extent.Text })
-        if ($Parts.Count -ne 23) { throw "expected 17 patterns and 6 functions in the script, found $($Parts.Count)" }
+        if ($Parts.Count -ne 27) { throw "expected 20 patterns and 7 functions in the script, found $($Parts.Count)" }
         $script:ScriptAst = $Ast
         . ([scriptblock]::Create($Parts -join "`n"))
         $script:CheckZip = {
@@ -1629,6 +1836,11 @@ Describe 'New-RdaSupportBundle.ps1 last zip check' {
         $Lines += ('password=a ' * 20000)
         $Lines += ('&sig=' * 20000)
         $Lines += ('0.A' * 40000)
+        # The same for the rules of a web address.
+        $Lines += ('http://***@h.x/ ' * 8000)
+        $Lines += ('http://***@' + ('a.' * 40000) + 'x/')
+        $Lines += ('http://' * 16000)
+        $Lines += ('http://a:' * 16000)
         $Regex = [regex]::new($TokenTextPattern, $IgnoreCase)
         foreach ($L in $Lines)
         {
@@ -1647,7 +1859,7 @@ Describe 'New-RdaSupportBundle.ps1 last zip check' {
             'run-summary/x.txt', 'x', 'run-summary/AllSubscriptions_personal-backup.zip.RunSummary.log', 'x', 'run-summary/.rda-bundle-not-from-rda.RunSummary.log', 'x',
             'run-summary/AllSubscriptions_ResourcesReport_2026-12-01_10-00-00-1.zip.RunSummary.log', 'x', 'logs/RunAllSubscriptions_transcript_2026-12-01_10-00-00-101.txt', 'x', 'resume/.resume-state-0000000000dd.json.earlier-version-0', 'x', 'resume/.resume-state-0000000000dd.json.unreadable-20261202-220000-101', 'x', 'logs/not-a-report/Diagnostics_x.log', 'x', 'logs/ResourcesReport20261202220000000aaaa/Diagnostics_other.log', 'x',
             'logs/not-a-report/Diagnostics_ResourcesReport_20261202220000000aaaa.log', 'x', 'logs/ResourcesReport20261202220000000aaaa/Diagnostics_ResourcesReport_20261202220000000bbbb.log', 'x',
-            ('logs/' + (Get-LogName 'k')), ('DefaultEndpointsProtocol=https;AccountName=x;AccountKey=' + ('Q' * 24) + ';EndpointSuffix=core.windows.net'))
+            ('logs/' + (Get-LogName 'open')), ('proxy http://***@tovik/hurna@proxy.example.test:8080/'), ('logs/' + (Get-LogName 'k')), ('DefaultEndpointsProtocol=https;AccountName=x;AccountKey=' + ('Q' * 24) + ';EndpointSuffix=core.windows.net'))
         $Got = & $script:CheckZip $Bad
         foreach ($G in $Got) { $G.Problem | Should -Not -BeNullOrEmpty -Because $G.Name }
     }

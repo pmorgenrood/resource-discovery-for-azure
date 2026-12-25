@@ -53,7 +53,8 @@
     find(1) the script stops). A file whose name is
     not one the tool writes is listed by name, size and time, not opened. A log whose
     text looks like a sign-in token, a key or secret, a private key, a signed storage URL, a
-    cookie header, a GitHub, GitLab or AWS key or a password in a URL is not copied. Links in the inventory
+    cookie header or a GitHub, GitLab or AWS key is not copied. The user and password of a web address, such
+    as a proxy, are replaced by *** in the copy, and manifest.csv says so. Links in the inventory
     folder are never followed, and named
     pipes, sockets and devices found when the folder is read are never opened
     (one another process puts there while the bundle is written can make it wait). -OutputPath may be a
@@ -127,8 +128,8 @@ $IgnoreCase = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Sy
 $StrongSecretPattern = 'azcontext|azureprofile|azurermcontext|msal|bearer|cookie|api.?key|keyvault|keytab|secret|^\.env|\.env\z|\.pfx\z|\.p12\z|\.pem\z|\.key\z|id_rsa|id_ed25519|id_ecdsa|\.netrc|\.gitconfig\z|kubeconfig|publishsettings|\.ssh|\.aws|\.azure|\.gnupg|\.docker|\.kube|^\.git\z|^\.config\z|identityservice'
 $SecretPattern = $StrongSecretPattern + '|token|auth|keys?(?![a-z])|cred|pass|private|cert'
 # Checked on the text of every file before it is copied, and again on every copied zip entry after: a sign-in
-# token, a private key, a key or secret, a signed storage URL, a GitHub, GitLab or AWS key, or a password in a URL.
-$TokenTextPattern = (@(
+# token, a private key, a key or secret, a signed storage URL, or a GitHub, GitLab or AWS key.
+$OtherTokenPattern = (@(
         # Not glued after a letter or digit, so a long run of eyJ is checked in linear time.
         '(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.'                 # a JWT (Azure sign-in tokens)
         # A JWT header on its own line, for a token that Format-List wraps: {"typ":"JWT" / {"alg": / {"kid":.
@@ -163,7 +164,6 @@ $TokenTextPattern = (@(
         '(?-i:\b_gitlab_session\s*=\s*[^;\s]{8,})'                                          # a GitLab session cookie
         '(?-i:\b(AKIA|ASIA)[A-Z2-7]{16}\b)'                                                 # an AWS access key id
         '(?-i:\bdapi[0-9a-f]{32}(-[0-9])?\b)'                                                # an Azure Databricks token (shape from memory)
-        '://[^/\s:@]*:[^/\s@]{8,}@'                                                          # a password in a URL, also with no user name
         # A secret typed at the prompt: a wrapper transcript goes on recording the session after a Ctrl+C.
         '^(?!\s*VERBOSE: (Exporting|Importing|Loading|Removing) )(?>.*?\bConvertTo-SecureString\b).*-AsPlainText'                                   # a secret made a SecureString from text
         '(?:^|\s)-(Secret|ClientSecret|Password|CertificatePassword)\s+["'']'                # a secret given as a quoted argument
@@ -232,15 +232,29 @@ $TokenTextPattern = (@(
         # A storage account key as Get-AzStorageAccountKey or az storage account keys list print it: 64 bytes in base64.
         '(?-i:(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{86}==(?![A-Za-z0-9+/=]))'
         # Azure DevOps PATs (learn.microsoft.com, "Use personal access tokens", PAT format): 84 characters with AZDO
-        # at 77 to 80, and the older 52 lower-case base32 characters; in a git URL; piped into az devops login.
+        # at 77 to 80, and the older 52 lower-case base32 characters; piped into az devops login.
         '(?-i:\b[A-Za-z0-9]{76}AZDO[A-Za-z0-9]{4}\b)'
         '(?-i:(?<![A-Za-z0-9])[a-z2-7]{52}(?![A-Za-z0-9]))'
-        '://[^/\s:@]{52,}@'
         '\|\s*az\s+devops\s+login\b'
         # An Entra ID client secret, case-exact (the shape secret scanners such as gitleaks match, from memory:
         # Microsoft does not publish it): 3 characters, a digit, Q~, then 31 to 34 more.
         '(?-i:(?:^|[\\''"\x60\s>=:(,)])[a-zA-Z0-9_~.]{3}\dQ~[a-zA-Z0-9_~.-]{31,34}(?:$|[\\''"\x60\s<),]))'
     ) -join '|')
+# What is left of the sign-in of a web address when Hide-RdaUrlSignIn could not replace it whole. A password typed
+# with an @ and then / ? # a quote, < or a space in it ends for a URL at the first of these, so only its start
+# became ***.
+$OpenSignInPattern = (@(
+        # A password with a quote in it, also with no user name, and a long token alone.
+        '://[^/\s:@]*:[^/\s@]+@'
+        '://[^/\s:@]{52,}@'
+        # One more @ after ***@ in the line, other than the one of the next replaced address.
+        '://\*{3}@(?>[^@]*)(?<!://\*{3})@'
+        # No whole host after ***@: a name with a dot, a name with a port, or an IPv6 address.
+        '://\*{3}@(?!(?:(?:[\w-]+\.)+[\w-]+(?::[0-9]{1,5})?|[\w-]+:[0-9]{1,5}|\[[0-9a-f:.%]+\](?::[0-9]{1,5})?)[.:]?(?:$|[\s/?#\\''"<>,;)\]}&|%]))'
+    ) -join '|')
+# A line that ends inside such an address; the rest of the password can start the next line.
+$CutSignInPattern = '://(?:\*{3}@[^\s@]*|[^/\s:@]*:(?![0-9]{1,5}(?:[/?#]|$))[^/\s@]*)$'
+$TokenTextPattern = $OtherTokenPattern + '|' + $OpenSignInPattern
 # Never copied, whatever else the name says: the report data and its keys.
 $DataPattern = '^(Consumption|Inventory|Metrics|Full_|ObfuscationDictionary)|\.(zip|csv|html?|xlsx|parquet)\z'
 # \z, not $: in .NET $ also matches before a last line break, which a file name can end in.
@@ -396,18 +410,106 @@ function Get-RdaPromptOffset
     return -1
 }
 
-# The number of the first line of a stream's text that looks like a token or key ($TokenTextPattern), or 0 (none).
+# A text as it is, and as it reads after the escapes of JSON, HTML and a URL are undone, in this order.
+function Get-RdaPlainForm
+{
+    param([string]$Text)
+    $Text
+    if ($Text.IndexOfAny([char[]]@('\', '&', '%')) -lt 0) { return }
+    $Json = [regex]::Replace($Text, '\\(?:u([0-9A-Fa-f]{4})|(["\\/]))', { param($M) if ($M.Groups[1].Success) { [string][char][System.Convert]::ToInt32($M.Groups[1].Value, 16) } else { $M.Groups[2].Value } })
+    $Html = [System.Net.WebUtility]::HtmlDecode($Json)
+    $Json
+    $Html
+    [uri]::UnescapeDataString($Html)
+    [uri]::UnescapeDataString($Text)
+}
+
+# Copies $From to a new memory stream with the user and password of each web address (http://user:password@proxy)
+# replaced by ***, and returns { Stream; Count; Passwords }: how many addresses were changed, and what the caller
+# looks for in the rest of the text: each replaced password of 4 or more characters (a shorter one stands in any
+# text), a token given as the user, and user:password in base64, as an HTTP header holds it. The text is read as
+# Latin-1, one character per byte, so every other byte stays as it is. In an address the sign-in ends at the last @
+# before a space, a quote, <, >, /, ? or #; an @ later in the path is no sign-in.
+# https://datatracker.ietf.org/doc/html/rfc3986#section-3.2.1
+function Hide-RdaUrlSignIn
+{
+    param([System.IO.Stream]$From)
+    $Latin1 = [System.Text.Encoding]::Latin1
+    $Pattern = [regex]::new('(?<=://)(?!\*{3}@)[^\x00-\x20/?#''"<>]+(?=@)', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+    $To = [System.IO.MemoryStream]::new()
+    $Passwords = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $Count = 0
+    $Buffer = [byte[]]::new(1MB)
+    $Carry = [System.Text.StringBuilder]::new()
+    do
+    {
+        $Read = $From.Read($Buffer, 0, $Buffer.Length)
+        $Text = $Latin1.GetString($Buffer, 0, $Read)
+        # Only whole words are worked on: a block can end inside an address, so what stands after its last space or
+        # line break waits for the next block.
+        if ($Read -gt 0)
+        {
+            $Last = $Text.LastIndexOfAny([char[]]@("`n", "`r", ' ', "`t"))
+            if ($Last -lt 0) { $null = $Carry.Append($Text); continue }
+            $Part = $Carry.ToString() + $Text.Substring(0, $Last + 1)
+            $null = $Carry.Clear().Append($Text, $Last + 1, $Text.Length - $Last - 1)
+        }
+        else { $Part = $Carry.ToString() }
+        $Found = $Pattern.Matches($Part)
+        foreach ($M in $Found)
+        {
+            $Count++
+            $SignIn = [System.Text.Encoding]::UTF8.GetString($Latin1.GetBytes($M.Value))
+            $Colon = $SignIn.IndexOf([char]':')
+            $Shortest = if ($Colon -lt 0) { 8 } else { 4 }
+            foreach ($Form in (Get-RdaPlainForm $SignIn.Substring($Colon + 1))) { if ($Form.Length -ge $Shortest) { $null = $Passwords.Add($Form) } }
+            if ($Colon -ge 20) { $null = $Passwords.Add($SignIn.Substring(0, $Colon)) }
+            if ($Colon -ge 0) { $null = $Passwords.Add([System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes([uri]::UnescapeDataString($SignIn))).TrimEnd('=')) }
+        }
+        if ($Found.Count -gt 0) { $Part = $Pattern.Replace($Part, '***') }
+        $Bytes = $Latin1.GetBytes($Part)
+        $To.Write($Bytes, 0, $Bytes.Length)
+    } while ($Read -gt 0)
+    $To.Position = 0
+    return [pscustomobject]@{ Stream = $To; Count = $Count; Passwords = [string[]]@($Passwords) }
+}
+
+# The number of the first line of a stream's text that looks like a token or key ($TokenTextPattern) or holds one of
+# $Also in any letter case or escape, or 0 (none); $Why gets the reason. $Original is the same text before an address
+# was changed in it: a token or key found there counts too, since a *** can cut one in two.
 function Test-RdaTokenText
 {
-    param([System.IO.Stream]$Stream)
+    param([System.IO.Stream]$Stream, [string[]]$Also = @(), [System.IO.Stream]$Original, [ref]$Why)
+    if ($null -ne $Why) { $Why.Value = 'its text looks like a token or key' }
+    if ($null -ne $Original)
+    {
+        $Reader = [System.IO.StreamReader]::new($Original, [System.Text.Encoding]::UTF8, $true, 65536, $true)
+        try
+        {
+            [long]$Number = 0
+            while ($null -ne ($Line = $Reader.ReadLine())) { $Number++; if ([regex]::IsMatch($Line, $OtherTokenPattern, $IgnoreCase)) { return $Number } }
+        }
+        finally { $Reader.Dispose() }
+    }
     $Reader = [System.IO.StreamReader]::new($Stream, [System.Text.Encoding]::UTF8, $true, 65536, $true)
     try
     {
         [long]$Number = 0
+        $CutBefore = $false
         while ($null -ne ($Line = $Reader.ReadLine()))
         {
             $Number++
-            if ([regex]::IsMatch($Line, $TokenTextPattern, $IgnoreCase)) { return $Number }
+            if ([regex]::IsMatch($Line, $TokenTextPattern, $IgnoreCase) -or ($CutBefore -and [regex]::IsMatch($Line, '^\s*[^\s@]*(?<!://\*{3})@')))
+            {
+                if ($null -ne $Why -and -not [regex]::IsMatch($Line, $OtherTokenPattern, $IgnoreCase)) { $Why.Value = 'a web address in it holds a user or password that could not be replaced whole' }
+                return $Number
+            }
+            $CutBefore = [regex]::IsMatch($Line, $CutSignInPattern, $IgnoreCase)
+            if ($Also.Count -eq 0) { continue }
+            foreach ($Form in (Get-RdaPlainForm $Line))
+            {
+                foreach ($Known in $Also) { if ($Form.Contains($Known, [System.StringComparison]::OrdinalIgnoreCase)) { return $Number } }
+            }
         }
         return 0L
     }
@@ -761,9 +863,10 @@ $GetUniqueEntry = {
 }
 
 $Counts = [ordered]@{ Logs = 0; Resume = 0; RunSummary = 0; Listed = 0; NotRead = 0; Failed = 0; Withheld = 0 }
+$HiddenNote = ', the user and password of {0} web address(es) replaced by ***'
 $SummaryUnread = 0
 $SummaryNotCopied = 0
-# Each withheld file by name, with the line to look at: one false hit keeps a whole log out.
+# Each withheld file by name, with the line to look at and the reason: one false hit keeps a whole log out.
 $WithheldNames = [System.Collections.Generic.List[string]]::new()
 $Rows = [System.Collections.Generic.List[object]]::new()
 $ZipStream = $null; $Zip = $null; $Created = $false; $Done = $false
@@ -823,15 +926,23 @@ try
                     $null = $Source.Seek(0, [System.IO.SeekOrigin]::Begin)
                 }
                 $Held = 0
+                $Hidden = 0
+                $Why = ''
                 if ($Same -and $Copy)
                 {
                     # The file is read once, into memory (a log only up to the first typed command when it has one): the
                     # token check, the hash and the zip entry all come from that one read, so a line a live run adds
-                    # meanwhile is neither copied unchecked nor found by the last check of the zip.
+                    # meanwhile is neither copied unchecked nor found by the last check of the zip. The sign-in of a
+                    # web address is replaced first; the check reads the text that is copied, and the text before a
+                    # replacement.
                     $RunPart = [System.IO.MemoryStream]::new()
                     $Whole = Copy-RdaSourceStream -Source $Source -Destination $RunPart -Limit $Cut
                     $RunPart.Position = 0
-                    $Held = Test-RdaTokenText $RunPart
+                    $Clean = Hide-RdaUrlSignIn $RunPart
+                    $RunPart.Position = 0
+                    $Original = if ($Clean.Count -gt 0) { $RunPart } else { $null }
+                    $RunPart = $Clean.Stream; $Hidden = $Clean.Count
+                    $Held = Test-RdaTokenText $RunPart -Also $Clean.Passwords -Original $Original -Why ([ref]$Why)
                     $RunPart.Position = 0
                 }
             }
@@ -852,8 +963,8 @@ try
             {
                 if ($Held)
                 {
-                    $Row.Action = 'not copied (its text looks like a token or key, first in line {0})' -f $Held; $Counts.Withheld++
-                    $WithheldNames.Add(('{0}, line {1}' -f $Item.Rel, $Held))
+                    $Row.Action = 'not copied ({0}, first in line {1})' -f $Why, $Held; $Counts.Withheld++
+                    $WithheldNames.Add(('{0}, line {1}: {2}' -f $Item.Rel, $Held, $Why))
                     if ($IsSummaryFile) { $SummaryNotCopied++ }
                     $Rows.Add([pscustomobject]$Row)
                     continue
@@ -868,6 +979,7 @@ try
                     finally { $EntryStream.Dispose() }
                     $Row.Sha256 = $Read.Sha256; $Row.Bytes = [string]$Read.Bytes
                     $Row.Action = if ($Cut -ge 0) { 'copied up to the first command typed at the prompt ({0} of {1} bytes)' -f $Cut, $Whole.Bytes } else { 'copied' }
+                    if ($Hidden -gt 0) { $Row.Action += $HiddenNote -f $Hidden }
                     $Row.InBundleAs = $Entry
                     if ($Entry.StartsWith('logs/')) { $Counts.Logs++ } elseif ($Entry.StartsWith('resume/')) { $Counts.Resume++ } else { $Counts.RunSummary++ }
                 }
@@ -905,24 +1017,32 @@ try
                         if ($null -ne $SummaryEntry -and $SummaryEntry.Length -gt $MaxSummaryBytes) { $Row.Action = ('listed, not copied; its RunSummary.log is over {0} MB, not copied' -f ($MaxSummaryBytes / 1MB)); $SummaryNotCopied++ }
                         elseif ($null -ne $SummaryEntry)
                         {
+                            $Original = [System.IO.MemoryStream]::new()
                             $From = $SummaryEntry.Open()
-                            try { $SummaryHeld = Test-RdaTokenText $From } finally { $From.Dispose() }
+                            try { $From.CopyTo($Original) } finally { $From.Dispose() }
+                            $Original.Position = 0
+                            $Clean = Hide-RdaUrlSignIn $Original
+                            $Original.Position = 0
+                            if ($Clean.Count -eq 0) { $Original = $null }
+                            $RunPart = $Clean.Stream
+                            $Why = ''
+                            $SummaryHeld = Test-RdaTokenText $RunPart -Also $Clean.Passwords -Original $Original -Why ([ref]$Why)
+                            $RunPart.Position = 0
                             if ($SummaryHeld)
                             {
-                                $Row.Action = 'listed, not copied; its RunSummary.log not copied (its text looks like a token or key, first in line {0})' -f $SummaryHeld; $Counts.Withheld++; $SummaryNotCopied++
-                                $WithheldNames.Add(('RunSummary.log in {0}, line {1}' -f $Item.Rel, $SummaryHeld))
+                                $Row.Action = 'listed, not copied; its RunSummary.log not copied ({0}, first in line {1})' -f $Why, $SummaryHeld; $Counts.Withheld++; $SummaryNotCopied++
+                                $WithheldNames.Add(('RunSummary.log in {0}, line {1}: {2}' -f $Item.Rel, $SummaryHeld, $Why))
                             }
                             else
                             {
                                 $Entry = & $GetUniqueEntry $Item.Target
-                                $From = $SummaryEntry.Open()
                                 $SummaryStarted = $false
                                 $SummaryCopied = $false
                                 try
                                 {
                                     $EntryStream = $Zip.CreateEntry($Entry, [System.IO.Compression.CompressionLevel]::Optimal).Open()
                                     $SummaryStarted = $true
-                                    try { $null = Copy-RdaSourceStream -Source $From -Destination $EntryStream } finally { $EntryStream.Dispose() }
+                                    try { $RunPart.CopyTo($EntryStream) } finally { $EntryStream.Dispose() }
                                     $SummaryCopied = $true
                                 }
                                 catch
@@ -931,10 +1051,10 @@ try
                                     if ($SummaryStarted) { $Row.Action = 'listed, not copied; its RunSummary.log could not be read whole (the zip entry holds only part of it)'; $Row.InBundleAs = $Entry }
                                     else { $Row.Action = 'listed, not copied; its RunSummary.log could not be read' }
                                 }
-                                finally { $From.Dispose() }
                                 if ($SummaryCopied)
                                 {
                                     $Row.Action = 'listed, not copied; its RunSummary.log copied'; $Row.InBundleAs = $Entry
+                                    if ($Clean.Count -gt 0) { $Row.Action += $HiddenNote -f $Clean.Count }
                                     $Counts.RunSummary++
                                 }
                             }
@@ -982,7 +1102,8 @@ try
         'printed after a stop, see below), any file or folder whose name says it can hold'
         'a sign-in or a key (listed by name, a file also by size and time; never opened), and any log, resume file or RunSummary.log whose text'
         'looks like a token or key (known forms only; manifest.csv names the first such line, so a file kept out by'
-        'mistake can be looked at and sent by hand). Links were not followed; named pipes, sockets and devices found when the folder was read were not opened.'
+        'mistake can be looked at and sent by hand). The user and password of a web address, such as a proxy, are'
+        'replaced by *** in the copy (manifest.csv says so); a file where that cannot be done whole is kept out. Links were not followed; named pipes, sockets and devices found when the folder was read were not opened.'
         'A file whose name is not one the tool writes is listed by name, size and time, not opened.'
         'A wrapper transcript can go on recording the PowerShell session after a Ctrl+C, so commands typed'
         'later are in it too: a log is copied only up to the first command typed at the prompt (a line that'
@@ -1044,9 +1165,10 @@ Write-Host ("  Not read:               {0} (links, named pipes, sockets and devi
 if ($Counts.Failed -gt 0) { Write-Host ("  Could not be read:      {0} (files or folders; see manifest.csv)" -f $Counts.Failed) -ForegroundColor Yellow }
 if ($Counts.Withheld -gt 0)
 {
-    Write-Host ("  Withheld:               {0} (its text looks like a token or key; see manifest.csv)" -f $Counts.Withheld) -ForegroundColor Yellow
+    Write-Host ("  Withheld:               {0} (each for the reason below; see manifest.csv)" -f $Counts.Withheld) -ForegroundColor Yellow
     foreach ($WithheldName in ($WithheldNames | Select-Object -First 10)) { Write-Host ("    {0}" -f $WithheldName) -ForegroundColor Yellow }
-    Write-Host '    Look at that line: if it holds no key, send that file by hand. A file can hold more such lines.' -ForegroundColor Yellow
+    if ($WithheldNames.Count -gt 10) { Write-Host ("    and {0} more: manifest.csv names each with its line and reason" -f ($WithheldNames.Count - 10)) -ForegroundColor Yellow }
+    Write-Host '    Look at that line: if it holds no key and no password, send that file by hand. A file can hold more such lines.' -ForegroundColor Yellow
 }
 Write-Host 'PRIVATE: the logs are not masked, even for an -Obfuscate run. Send the zip over a private channel only.' -ForegroundColor Yellow
 Write-Output $RealZip
