@@ -15,7 +15,8 @@
 # clean-up closes a runspace pool while a call still runs in it, which waits for
 # that call, or breaks a call of another runspace that was handed the pool. These
 # tests prove that an ended call is freed at the next call, that a replaced pool is
-# closed once its last call has ended and not before, that a call in another
+# closed once its last call has ended and not before, that a pool whose opening
+# was given up is closed once that opening has ended, that a call in another
 # runspace keeps its pool, and that a running call holds nobody up.
 #
 # No Azure, no network. The slow calls are ForEach-Object with a script that
@@ -159,6 +160,46 @@ Describe 'A pool that was replaced' {
         $State = Get-RdaBoundedCallState
         [int]$State.Users[(Get-PoolNow).InstanceId] | Should -Be 0
         $State.Left.Count | Should -Be 0
+    }
+}
+
+Describe 'A pool whose opening was given up' {
+
+    BeforeAll {
+        # A module whose import waits for an event of the test, once one is set.
+        $script:SlowModule = Join-Path $TestDrive 'RdaTestSlowImport.psm1'
+        Set-Content -LiteralPath $script:SlowModule -Encoding utf8 -Value @(
+            '$Gate = [AppDomain]::CurrentDomain.GetData(''RdaTestImportGate'')'
+            'if ($null -ne $Gate) { $null = $Gate.Wait(20000) }'
+            'function Get-RdaTestSlowImport { 1 }'
+        )
+        Import-Module $script:SlowModule
+    }
+    BeforeEach {
+        $script:Gate = [System.Threading.ManualResetEventSlim]::new($false)
+        [AppDomain]::CurrentDomain.SetData('RdaTestImportGate', $script:Gate)
+    }
+    AfterEach {
+        $script:Gate.Set()
+        [AppDomain]::CurrentDomain.SetData('RdaTestImportGate', $null)
+    }
+    AfterAll { Remove-Module -Name 'RdaTestSlowImport' -ErrorAction SilentlyContinue }
+
+    It 'is left alone while it opens, and is closed at a later call once it has opened' {
+        $State = Get-RdaBoundedCallState
+        $Before = $State.Opening.Count
+        $Failure = $null
+        try { $null = Get-RdaBoundedCallPool -Command (Get-Command -Name 'Get-RdaTestSlowImport') -TimeoutSeconds 0.3 } catch { $Failure = $_ }
+        Test-RdaBoundedTimeout -Exception $Failure | Should -BeTrue
+        $State.Opening.Count | Should -Be ($Before + 1)
+        $Entry = $State.Opening[$State.Opening.Count - 1]
+        Invoke-FineCall | Should -Be 8
+        $State.Opening.Count | Should -Be ($Before + 1)
+        $script:Gate.Set()
+        Wait-Until { $Entry.Handle.IsCompleted } | Should -BeTrue
+        Invoke-FineCall | Should -Be 8
+        $State.Opening.Count | Should -Be $Before
+        Wait-Until { [string]$Entry.Pool.RunspacePoolStateInfo.State -eq 'Closed' } | Should -BeTrue
     }
 }
 

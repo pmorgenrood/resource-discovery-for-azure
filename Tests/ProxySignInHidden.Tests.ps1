@@ -227,6 +227,21 @@ Describe 'Hide-RdaProxySignInInError' {
         }
     }
 
+    It 'has cleaned each warning in the list of a cmdlet that ran in another runspace' {
+        $Said = [System.Collections.Generic.List[object]]::new()
+        $null = Invoke-RdaBoundedCommand -CommandName 'Write-Warning' -Parameters @{ Message = $script:Error407 } -TimeoutSeconds 60 -Warnings $Said
+        $Said.Count | Should -Be 1
+        [string]$Said[0] | Should -BeExactly $script:Clean407
+    }
+
+    It 'has cleaned each error in the list of a cmdlet that ran in another runspace' {
+        $Failed = [System.Collections.Generic.List[object]]::new()
+        $null = Invoke-RdaBoundedCommand -CommandName 'Write-Error' -Parameters @{ Message = $script:Error407 } -TimeoutSeconds 60 -Errors $Failed
+        $Failed.Count | Should -Be 1
+        [string]$Failed[0] | Should -BeExactly $script:Clean407
+        $Failed[0].Exception.Message | Should -BeExactly $script:Clean407
+    }
+
     It 'gives an exception with the clean text alone when the type makes its own text' {
         if (-not ('RdaTestOwnText' -as [type])) { Add-Type -TypeDefinition 'public class RdaTestOwnText : System.Exception { private readonly string own; public RdaTestOwnText(string text) { own = text; } public override string Message { get { return own; } } }' }
         $Clean = Hide-RdaProxySignInInError -ErrorObject ([RdaTestOwnText]::new($script:Error407))
