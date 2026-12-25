@@ -38,7 +38,7 @@ BeforeAll {
         param([object[]]$Rows = @(), [string]$SkipToken, [string]$Content)
         if (-not $PSBoundParameters.ContainsKey('Content'))
         {
-            $Body = [ordered]@{ totalRecords = $Rows.Count; count = $Rows.Count; data = @($Rows); facets = @(); resultTruncated = 'false' }
+            $Body = [ordered]@{ count = $Rows.Count; data = @($Rows); facets = @(); resultTruncated = 'false' }
             if ($SkipToken) { $Body['$skipToken'] = $SkipToken }
             $Content = $Body | ConvertTo-Json -Depth 10 -Compress
         }
@@ -339,5 +339,74 @@ Describe 'Invoke-AzGraphQuerySafe and an empty-string property key' {
         $Result = Invoke-AzGraphQuerySafe -Query 'resources' -SubscriptionId $script:Sub
         $Result.data[0].PSObject.Properties.Name | Should -Be @('a"', 'b')
         $Result.data[0].b | Should -BeExactly ''
+    }
+}
+
+Describe 'The number of rows Resource Graph counted, against the rows that were read' {
+
+    BeforeAll {
+        # Something for Mock to replace: the log function is in another file.
+        function script:Write-Log { param($Message, $Severity) }
+        # One answer for each entry of $Pages: @{ Rows = <how many>; Total = <totalRecords as JSON, or nothing> }.
+        # Each page but the last of its batch has a skip token.
+        function Invoke-CountedGraph
+        {
+            param([object[]]$Pages, [int]$BatchSize = 1000, [string[]]$Subscriptions = @($script:Sub))
+            $script:PagesLeft = [System.Collections.Generic.Queue[object]]::new()
+            foreach ($Page in $Pages) { $script:PagesLeft.Enqueue($Page) }
+            Mock -CommandName Invoke-AzRestMethod -MockWith {
+                $Page = $script:PagesLeft.Dequeue()
+                $Rows = [string]::Join(',', @(for ($i = 0; $i -lt $Page.Rows; $i++) { '{"id":"a"}' }))
+                $Total = if ($Page.Contains('Total')) { ',"totalRecords":{0}' -f $Page.Total } else { '' }
+                $Next = if ($Page.Contains('Next')) { ',"$skipToken":"{0}"' -f $script:PagesLeft.Count } else { '' }
+                [pscustomobject]@{ StatusCode = 200; Content = ('{{"data":[{0}],"resultTruncated":"false"{1}{2}}}' -f $Rows, $Total, $Next); Headers = @{} }
+            }
+            Invoke-AzGraphQuerySafe -Query 'resources' -SubscriptionId $Subscriptions -BatchSize $BatchSize
+        }
+    }
+
+    BeforeEach {
+        $script:Lines = [System.Collections.Generic.List[string]]::new()
+        Mock -CommandName Write-Log -MockWith { $script:Lines.Add(('{0}: {1}' -f $Severity, $Message)) }
+    }
+
+    It 'says so in one line, and hands back what was read: <Name>' -ForEach @(
+        @{ Name = 'one page with a row too few'; Pages = @(@{ Rows = 2; Total = 3 }); Read = 2; Counted = '3' }
+        @{ Name = 'one page with a row too many'; Pages = @(@{ Rows = 4; Total = 3 }); Read = 4; Counted = '3' }
+        @{ Name = 'two pages with rows too few'; Pages = @(@{ Rows = 3; Total = 6; Next = 1 }, @{ Rows = 1; Total = 6 }); Read = 4; Counted = '6' }
+        @{ Name = 'a count that moves, with rows fewer than its lowest'; Pages = @(@{ Rows = 3; Total = 8; Next = 1 }, @{ Rows = 1; Total = 6 }); Read = 4; Counted = '6 to 8' }
+        @{ Name = 'a count given as text'; Pages = @(@{ Rows = 1; Total = '"2"' }); Read = 1; Counted = '2' }
+    ) {
+        $Result = Invoke-CountedGraph -Pages $Pages
+        $Result.count | Should -Be $Read
+        @($script:Lines) | Should -Be @(('Warning: Resource Graph counted {0} row(s) for a query and {1} were read. Resources that were made or deleted during the read can be the reason; if not, the report can lack resources, so collect it again.' -f $Counted, $Read))
+    }
+
+    It 'says nothing: <Name>' -ForEach @(
+        @{ Name = 'every row was read'; Pages = @(@{ Rows = 3; Total = 5; Next = 1 }, @{ Rows = 2; Total = 5 }) }
+        @{ Name = 'a resource was made during the read and is counted later'; Pages = @(@{ Rows = 3; Total = 5; Next = 1 }, @{ Rows = 2; Total = 6 }) }
+        @{ Name = 'a resource was deleted during the read, after its page'; Pages = @(@{ Rows = 3; Total = 5; Next = 1 }, @{ Rows = 2; Total = 4 }) }
+        @{ Name = 'the answer gives no count'; Pages = @(@{ Rows = 2 }) }
+        @{ Name = 'the count is null'; Pages = @(@{ Rows = 2; Total = 'null' }) }
+        @{ Name = 'the count is no whole number'; Pages = @(@{ Rows = 2; Total = '2.5' }) }
+        @{ Name = 'the count is negative'; Pages = @(@{ Rows = 2; Total = '-1' }) }
+        @{ Name = 'no row and a count of 0'; Pages = @(@{ Rows = 0; Total = 0 }) }
+        @{ Name = 'only the first page gives a count'; Pages = @(@{ Rows = 3; Total = 5; Next = 1 }, @{ Rows = 1 }) }
+    ) {
+        $null = Invoke-CountedGraph -Pages $Pages
+        $script:Lines.Count | Should -Be 0
+    }
+
+    It 'holds the rows of each batch of subscriptions against its own count' {
+        $Two = @($script:Sub, '22345678-1234-1234-1234-123456789012')
+        $null = Invoke-CountedGraph -Subscriptions $Two -BatchSize 1 -Pages @(@{ Rows = 2; Total = 2 }, @{ Rows = 3; Total = 3 })
+        $script:Lines.Count | Should -Be 0
+        $null = Invoke-CountedGraph -Subscriptions $Two -BatchSize 1 -Pages @(@{ Rows = 2; Total = 3 }, @{ Rows = 3; Total = 2 })
+        $script:Lines.Count | Should -Be 2 -Because 'a row too few in one batch is not made up for by one too many in the other'
+    }
+
+    It 'goes on when the line cannot be written to the log' {
+        Mock -CommandName Write-Log -MockWith { throw 'stand-in: the disk is full' }
+        (Invoke-CountedGraph -Pages @(@{ Rows = 2; Total = 3 })).count | Should -Be 2
     }
 }

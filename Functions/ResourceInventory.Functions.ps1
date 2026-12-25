@@ -589,7 +589,10 @@ function ConvertFrom-AzGraphRowText
     return @(ConvertFrom-Json -InputObject $Json -NoEnumerate -Depth 1024 -ErrorAction Stop)
 }
 
-# Parse one Resource Graph answer: { Rows; SkipToken; Truncated }. The skip
+# Parse one Resource Graph answer: { Rows; SkipToken; Truncated; Total }. Total is
+# the answer's totalRecords ("Number of total records matching the query":
+# https://learn.microsoft.com/en-us/rest/api/azureresourcegraph/resourcegraph/resources/resources),
+# or -1 when it gives no whole number of 0 or more. The skip
 # token is read from the untouched text (it is case-sensitive). -Lowercase
 # lowercases the rows' text with invariant-culture rules before parsing, as
 # the az CLI path did to its output; a row whose lowercased text does not
@@ -613,6 +616,12 @@ function ConvertFrom-AzGraphPage
         if ($Root.TryGetProperty('resultTruncated', [ref]$Element))
         {
             $Truncated = ($Element.ValueKind -eq [System.Text.Json.JsonValueKind]::True) -or ($Element.ValueKind -eq [System.Text.Json.JsonValueKind]::String -and $Element.GetString() -ieq 'true')
+        }
+        $Total = [long]-1
+        if ($Root.TryGetProperty('totalRecords', [ref]$Element))
+        {
+            $TotalRead = [long]0
+            if ([long]::TryParse($Element.ToString(), [System.Globalization.NumberStyles]::None, [cultureinfo]::InvariantCulture, [ref]$TotalRead)) { $Total = $TotalRead }
         }
         if (-not $Root.TryGetProperty('data', [ref]$Element) -or $Element.ValueKind -ne [System.Text.Json.JsonValueKind]::Array) { throw 'the answer has no data array' }
         $RowTexts = @(foreach ($Row in $Element.EnumerateArray()) { $Row.GetRawText() })
@@ -642,7 +651,7 @@ function ConvertFrom-AzGraphPage
         $Rows = ConvertFrom-AzGraphRowText -Json $DataText
     }
 
-    return [pscustomobject]@{ Rows = $Rows; SkipToken = $SkipToken; Truncated = $Truncated }
+    return [pscustomobject]@{ Rows = $Rows; SkipToken = $SkipToken; Truncated = $Truncated; Total = $Total }
 }
 
 # Runs a Resource Graph query over the given subscriptions and returns every
@@ -661,6 +670,11 @@ function ConvertFrom-AzGraphPage
 # parsing, culture-invariantly (collectors compare against lowercase strings).
 # A parse error quotes at most the first 500 characters of the page, and none
 # of it with -HideRawOutput (the inventory passes it under -Obfuscate).
+# Every page says how many rows the whole query has. When every page of a batch
+# gave that number and the rows read are fewer than the lowest or more than the
+# highest of them, one warning says so. Nothing else changes: a resource made or
+# deleted while the pages are read moves the count too, so the difference does not
+# prove a lost row, and an equal number does not prove that none was lost.
 function Invoke-AzGraphQuerySafe
 {
     param(
@@ -688,6 +702,8 @@ function Invoke-AzGraphQuerySafe
     {
         $Batch = @($Ids[$Offset..([math]::Min($Offset + $BatchSize, $Ids.Count) - 1)])
         $Size = $PageSize
+        $ReadBefore = $All.Count
+        $Totals = [System.Collections.Generic.List[long]]::new()
         $Grew = $false
         $RefusedGrows = 0
         $Token = $null
@@ -741,6 +757,7 @@ function Invoke-AzGraphQuerySafe
                 throw ("Resource Graph returned output that could not be parsed as JSON: {0}`nQuery: {1}`nRaw output: {2}" -f $Reason, $Query, $RawNote)
             }
             foreach ($Row in $Parsed.Rows) { $All.Add($Row) }
+            $Totals.Add($Parsed.Total)
 
             if ([string]::IsNullOrEmpty($Parsed.SkipToken))
             {
@@ -750,6 +767,17 @@ function Invoke-AzGraphQuerySafe
             if (-not $UsedTokens.Add($Parsed.SkipToken)) { throw ("Resource Graph handed back a skip token it had already given; stopping instead of reading the same page forever.`nQuery: {0}" -f $Query) }
             $Token = $Parsed.SkipToken
             if ($PageNumber -eq $MaxPages) { throw ("Resource Graph answer is longer than {0} pages; stopping.`nQuery: {1}" -f $MaxPages, $Query) }
+        }
+
+        $Read = $All.Count - $ReadBefore
+        $Lowest = [System.Linq.Enumerable]::Min($Totals)
+        $Highest = [System.Linq.Enumerable]::Max($Totals)
+        if ($Lowest -ge 0 -and ($Read -lt $Lowest -or $Read -gt $Highest))
+        {
+            $Counted = if ($Lowest -eq $Highest) { [string]$Lowest } else { '{0} to {1}' -f $Lowest, $Highest }
+            # A log that cannot be written must not end the read (Stop above).
+            try { Write-Log -Message ('Resource Graph counted {0} row(s) for a query and {1} were read. Resources that were made or deleted during the read can be the reason; if not, the report can lack resources, so collect it again.' -f $Counted, $Read) -Severity 'Warning' }
+            catch { $null = $_ }
         }
     }
 

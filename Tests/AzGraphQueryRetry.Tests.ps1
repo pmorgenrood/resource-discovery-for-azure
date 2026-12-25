@@ -47,7 +47,7 @@ BeforeAll {
         param([object[]]$Rows = @(), [string]$SkipToken, [int]$Status = 200, [string]$Content, $Headers = @{})
         if (-not $PSBoundParameters.ContainsKey('Content'))
         {
-            $Body = [ordered]@{ totalRecords = $Rows.Count; count = $Rows.Count; data = @($Rows); facets = @(); resultTruncated = 'false' }
+            $Body = [ordered]@{ count = $Rows.Count; data = @($Rows); facets = @(); resultTruncated = 'false' }
             if ($SkipToken) { $Body['$skipToken'] = $SkipToken }
             $Content = $Body | ConvertTo-Json -Depth 10 -Compress
         }
