@@ -139,6 +139,10 @@ if ($InformationPreference -in 'Stop', 'Inquire') { $InformationPreference = 'Co
 # Those two values become 'Continue' here too; any other value stays. A caller
 # that runs this script with & keeps its own preference.
 if ($ProgressPreference -in 'Stop', 'Inquire') { $ProgressPreference = 'Continue' }
+# And without the strict mode of a session or a calling script: there an empty
+# list or a value that is not there is an error, which PowerShell otherwise reads
+# as nothing. The caller keeps its own setting.
+Set-StrictMode -Off
 
 Write-Debug ('Debugging Mode: On. ErrorActionPreference was set to "Continue", every error will be presented.')
 

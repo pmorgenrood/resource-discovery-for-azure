@@ -208,6 +208,10 @@ param (
 # (as with ResourceInventory.ps1); upgrade to setting the caller's value back
 # at each end of this script if a caller that dot-sources it needs its own.
 $ErrorActionPreference = 'Continue'
+# And without the strict mode of a session or a calling script: there an empty
+# list or a value that is not there is an error, which PowerShell otherwise reads
+# as nothing. The caller keeps its own setting.
+Set-StrictMode -Off
 # The same for a session whose $InformationPreference is 'Stop' or 'Inquire':
 # each line this script prints is an information record, so the first one
 # would end the script, or the session would ask before each line. Those two

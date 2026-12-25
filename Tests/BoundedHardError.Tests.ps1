@@ -1135,6 +1135,9 @@ $RunExit = 0
         & $Edit "`$Params = @{ Service = @('VMDisk') }" "`$Params = @{ Service = @(`$(if (`$env:RDA_TEST_CALLER_SERVICE) { `$env:RDA_TEST_CALLER_SERVICE } else { 'VMDisk' })) }"
         $Text = $script:HarnessText
         & $Edit "    `$RunExit = `$LASTEXITCODE`n" ("    `$RunExit = `$LASTEXITCODE`n    if (`$env:RDA_TEST_CALLER_SERVICE) { [Console]::Out.WriteLine('caller after the run: exit code ' + [string]`$RunExit) }`n")
+        # And strict mode, set by the caller right before it runs the script.
+        $Text = $script:HarnessText
+        & $Edit "Set-Location -LiteralPath `$Tree`n`$RunExit = 0" "if (`$env:RDA_TEST_CALLER_STRICT) { Set-StrictMode -Version Latest }`nSet-Location -LiteralPath `$Tree`n`$RunExit = 0"
         $script:Harness = Join-Path $HarnessDirectory 'InnerRunHarness.ps1'
         Set-Content -LiteralPath $script:Harness -Value $script:HarnessText -Encoding utf8
         $script:SubscriptionId = '12345678-1234-1234-1234-123456789012'
@@ -1276,6 +1279,16 @@ $RunExit = 0
         $Run.ExitCode | Should -Be $Control.ExitCode -Because $Run.Text
         $Run.Files | Should -Be $Control.Files -Because $Run.Text
         $Run.Text | Should -Not -Match 'ProgressPreference|NonInteractive mode' -Because 'no progress bar ends the script or asks'
+    }
+
+    It 'run with & by a caller with Set-StrictMode on, it ends as from a default session: the exit code, the files and no error on the screen' {
+        $Control = Invoke-Direct -Environment @{ RDA_TEST_RUN_JSON = (Get-Scenario) } -Bound 90
+        $Run = Invoke-Direct -Environment @{ RDA_TEST_RUN_JSON = (Get-Scenario); RDA_TEST_CALLER_STRICT = '1' } -Bound 90
+        $Run.Ended | Should -BeTrue -Because $Run.Text
+        $Run.ExitCode | Should -Be $Control.ExitCode -Because $Run.Text
+        $Run.Files | Should -Be $Control.Files -Because $Run.Text
+        @($Run.Text -split "`r?`n").Count | Should -Be @($Control.Text -split "`r?`n").Count -Because $Run.Text
+        $Run.Text | Should -Not -Match 'cannot be found on this object|has not been set' -Because 'the script sets strict mode off for itself'
     }
 
     It 'run with & by a caller whose $ProgressPreference is Stop, it runs as from a default session and the caller keeps its preference' {
