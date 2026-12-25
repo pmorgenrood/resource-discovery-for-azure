@@ -145,6 +145,39 @@ Describe 'Get-ObfuscatedResourceId' {
         ($Aks -split '/')[-1] | Should -Match '^(prod|nonprod)_aks_'
     }
 
+    It 'gives <Name> (<Type>) the word <Word>, in the token loop and in a masked id: <Case>' -ForEach @(
+        @{ Case = 'a node pool'; Type = 'virtualmachinescalesets'; Name = 'aks-shop-12345678-vmss'; Word = 'aks_' }
+        @{ Case = 'as billing writes it'; Type = 'virtualMachineScaleSets'; Name = 'AKS-Shop-12345678-VMSS'; Word = 'aks_' }
+        @{ Case = 'its instance'; Type = 'virtualmachinescalesets'; Name = 'aks-shop-12345678-vmss/virtualmachines/0'; Word = 'aks_' }
+        @{ Case = 'an instance that is a VM'; Type = 'virtualmachines'; Name = 'aks-shop-12345678-vmss_1a2b3c4d'; Word = 'aks_' }
+        @{ Case = 'an instance by its number'; Type = 'virtualmachines'; Name = 'aks-shop-12345678-vmss00000a'; Word = 'aks_' }
+        @{ Case = 'its disk'; Type = 'disks'; Name = 'aks-shop-12345678-vmss_aks-shop-12345678-vmss_0_osdisk_1_ab12'; Word = 'aks_' }
+        @{ Case = 'a set of your own'; Type = 'virtualmachinescalesets'; Name = 'aks-shop-vmss'; Word = 'vmss_' }
+        @{ Case = 'a set of your own with a short number'; Type = 'virtualmachinescalesets'; Name = 'aks-shop-12-vmss'; Word = 'vmss_' }
+        @{ Case = 'a set of your own that starts another way'; Type = 'virtualmachinescalesets'; Name = 'my-aks-shop-12345678-vmss'; Word = 'vmss_' }
+        @{ Case = 'a set of your own that ends another way'; Type = 'virtualmachinescalesets'; Name = 'aks-shop-12345678-vmss-old'; Word = 'vmss_' }
+        @{ Case = 'a pool name longer than Azure takes'; Type = 'virtualmachinescalesets'; Name = 'aks-shopshopshop1-12345678-vmss'; Word = 'vmss_' }
+        @{ Case = 'a VM of your own'; Type = 'virtualmachines'; Name = 'aks-shop-01'; Word = '' }
+    ) {
+        $Id = "$script:Base/microsoft.compute/$Type/$Name"
+        $Form = '^prod_' + $Word + '[0-9a-f]{8}-'
+        ((Get-ObfuscatedResourceId -ResourceId $Id) -split '/')[8] | Should -Match $Form
+        Reset-ObfuscationState
+        Add-RdaObfuscationToken -Rows @([pscustomobject]@{ ID = $Id; name = $Name; subscriptionId = $script:Sub; resourceGroup = 'rg-demo' })
+        $Global:ResourceNameDictionary[$Id] | Should -Match $Form
+        ($Global:ResourceIdDictionary[$Id] -split '/')[-1] | Should -BeExactly $Global:ResourceNameDictionary[$Id]
+    }
+
+    It 'keeps the token an older dictionary gave a node pool' {
+        $Id = "$script:Base/microsoft.compute/virtualmachinescalesets/aks-shop-12345678-vmss"
+        $Old = 'prod_vmss_' + [guid]::NewGuid().ToString()
+        $Global:ResourceIdDictionary[$Id] = '/subscriptions/{0}/resourcegroups/{1}/providers/microsoft.compute/virtualmachinescalesets/{2}' -f ('prod_' + [guid]::NewGuid()), ('prod_' + [guid]::NewGuid()), $Old
+        $Global:ResourceNameDictionary[$Id] = $Old
+        Add-RdaObfuscationToken -Rows @([pscustomobject]@{ ID = $Id; name = 'aks-shop-12345678-vmss'; subscriptionId = $script:Sub; resourceGroup = 'rg-demo' })
+        $Global:ResourceNameDictionary[$Id] | Should -BeExactly $Old
+        ((Get-ObfuscatedResourceId -ResourceId "$Id/virtualmachines/0") -split '/')[8] | Should -BeExactly $Old
+    }
+
     It 'gives the name $system a token, as every other name: <Label>' -ForEach @(
         @{ Label = 'a Service Bus topic'; Id = '/subscriptions/{0}/resourcegroups/rg-demo/providers/microsoft.servicebus/namespaces/sb-a/topics/$system'; Names = 3 }
         @{ Label = 'a Service Bus namespace'; Id = '/subscriptions/{0}/resourcegroups/rg-demo/providers/microsoft.servicebus/namespaces/$system'; Names = 2 }

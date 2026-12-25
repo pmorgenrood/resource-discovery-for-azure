@@ -235,13 +235,19 @@ function Get-RdaSortCulture
 }
 
 # A new token for the resource name $Name of resource $ResourceId, with the type
-# hint the report uses for Databricks, AKS-managed and scale set resources. This
-# defines the name token format; the per-resource loop of RunInventorySetup builds
+# hint the report uses for Databricks, AKS-managed and scale set resources. A node
+# pool of an AKS cluster is a scale set that Azure names aks-<pool>-<8 digits>-vmss;
+# the names of its VMs and disks start with that name. They get 'aks_' in any resource
+# group, because a node resource group need not start with 'MC_'. No other name with
+# 'aks' in it is taken for one. A pool name is 1 to 12 letters and digits:
+# https://learn.microsoft.com/azure/aks/create-node-pools
+# https://learn.microsoft.com/azure/aks/node-access
+# This defines the name token format; the per-resource loop of RunInventorySetup builds
 # the same token inline.
 function New-ObfuscatedNameToken
 {
     param([string]$ResourceId, [string]$Name)
-    $Hint = if ($ResourceId -match 'databricks') { 'databricks_' } elseif ($ResourceId -match '/resourcegroups/mc_') { 'aks_' } elseif ($ResourceId -match 'virtualmachinescalesets') { 'vmss_' } else { '' }
+    $Hint = if ($ResourceId -match 'databricks') { 'databricks_' } elseif ($ResourceId -match '/resourcegroups/mc_' -or $ResourceId -match '/providers/microsoft\.compute/(?:virtualmachinescalesets|virtualmachines|disks)/aks-[a-z][a-z0-9]{0,11}-[0-9]{8}-vmss(?:[0-9a-z]{6})?(?:[/_]|\z)') { 'aks_' } elseif ($ResourceId -match 'virtualmachinescalesets') { 'vmss_' } else { '' }
     return (Get-ObfuscationPrefix $Name) + $Hint + [guid]::NewGuid().ToString()
 }
 
@@ -542,7 +548,7 @@ function Add-RdaObfuscationToken
         # runs once per resource.
         $TokenId = [string]$resourceItem.id
         $TokenName = [string]$resourceItem.name
-        $Hint = if ($TokenId -match 'databricks') { 'databricks_' } elseif ($TokenId -match '/resourcegroups/mc_') { 'aks_' } elseif ($TokenId -match 'virtualmachinescalesets') { 'vmss_' } else { '' }
+        $Hint = if ($TokenId -match 'databricks') { 'databricks_' } elseif ($TokenId -match '/resourcegroups/mc_' -or $TokenId -match '/providers/microsoft\.compute/(?:virtualmachinescalesets|virtualmachines|disks)/aks-[a-z][a-z0-9]{0,11}-[0-9]{8}-vmss(?:[0-9a-z]{6})?(?:[/_]|\z)') { 'aks_' } elseif ($TokenId -match 'virtualmachinescalesets') { 'vmss_' } else { '' }
         $Prefix = if ($TokenName -match '(?<![^\W_])(dev|test|qa|tst|development|non-prod|uat|nonprod|np|stg|stag[iI]ng|sandbox|sbx|demo|perf)(?![^\W_])' -or $TokenName -match '(^|[-_])([dts])[-_]') { 'nonprod_' } else { 'prod_' }
         $ObfuscatedName = $Prefix + $Hint + [guid]::NewGuid().ToString()
 

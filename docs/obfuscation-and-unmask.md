@@ -124,7 +124,12 @@ To keep certain managed resources recognisable by type, the obfuscated
 |---|---|
 | `databricks` | `prod_databricks_<guid>` |
 | `/resourcegroups/mc_` (AKS managed RG) | `prod_aks_<guid>` |
+| a scale set, VM or disk named `aks-<pool>-<8 digits>-vmss...` (an AKS node pool, in any group) | `prod_aks_<guid>` |
 | `virtualmachinescalesets` | `prod_vmss_<guid>` |
+
+The first row that fits is used. A scale set of your own with `aks` in its name, but not in
+that form, gets `vmss_`. A run with `-ObfuscationDictionary` keeps the tokens that
+dictionary holds, so a node pool it has as `prod_vmss_<guid>` stays so.
 
 ---
 
