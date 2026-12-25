@@ -1415,6 +1415,8 @@ $StoredRunId = if ($StoredRun.RecordSource -eq 'stream') { [string]$StoredRun.Ru
 $RunRecord = New-ResumeRunRecord -Start $RunStart -StoredRun $StoredRun -StoredRunId $StoredRunId -StartedAt $RunStartTime -Settings $RunDataSettings -Window $ConsumptionWindow
 # The real names of a -Obfuscate run's tokens, in the file of this run's id: a run
 # that goes on after a stop goes on in the same file, with the same tokens.
+# The reasons that the unfinished run left on its retry list are shown again below.
+$HideStoredReason = [bool]$Obfuscate -and -not (Test-RdaPrivateName -InventoryRoot $InventoryRoot -RunId $StoredRunId)
 Start-RdaPrivateName -InventoryRoot $InventoryRoot -RunId $RunRecord.RunId
 # The record is written right before collection starts (Write-StartOfRunId) by
 # the first of the three ways the run collects.
@@ -1613,6 +1615,7 @@ $CompletedIds = @(Get-CompletedSubscriptionIds -Path $ResumeStateFile -Tenant $R
 # below preserve any existing failure history; -ResumeFailedOnly is what
 # uses it to filter the subscription list.
 $FailedAttempts = @(Get-FailedAttempts -Path $ResumeStateFile -Tenant $ResumeScope)
+if ($HideStoredReason) { Clear-RdaStoredReason -Entries $FailedAttempts }
 # Lines below name entries of it that the subscription list does not hold any more.
 Add-RdaMaskedSubscription -Subscriptions $FailedAttempts
 # The report zip each completed subscription recorded (New-CompletedReportRecord).
@@ -1743,7 +1746,7 @@ if ($Resume -or $ResumeFailedOnly)
             if ($null -ne $Obj.Completed) { $StrandedCompleted += @($Obj.Completed) }
             # An older file has no FailedAttempts list (read under strict mode too).
             # Its null entries ([null] is written for an empty list) are no failure.
-            if ($Obj.PSObject.Properties['FailedAttempts'] -and $null -ne $Obj.FailedAttempts) { $StrandedFailed += @($Obj.FailedAttempts | Where-Object { $null -ne $_ }) }
+            if ($Obj.PSObject.Properties['FailedAttempts'] -and $null -ne $Obj.FailedAttempts) { if ($HideStoredReason) { Clear-RdaStoredReason -Entries $Obj.FailedAttempts }; $StrandedFailed += @($Obj.FailedAttempts | Where-Object { $null -ne $_ }) }
             if ($Obj.PSObject.Properties['Reports'] -and $null -ne $Obj.Reports) { $StrandedReports += @($Obj.Reports) }
             # The ids this file holds records for: an early exit (Exit-Wrapper)
             # removes a folded file that is still on disk only once the resume
@@ -1834,7 +1837,7 @@ else
         {
             $Obj = $StreamText | ConvertFrom-Json -ErrorAction Stop
             if ($null -eq $Obj -or $Obj -isnot [System.Management.Automation.PSCustomObject] -or -not $Obj.PSObject.Properties['Completed']) { throw 'the file is empty or is not a per-stream resume state' }
-            if ($Obj.PSObject.Properties['FailedAttempts'] -and $null -ne $Obj.FailedAttempts) { $StaleFailed += @($Obj.FailedAttempts | Where-Object { $null -ne $_ }) }
+            if ($Obj.PSObject.Properties['FailedAttempts'] -and $null -ne $Obj.FailedAttempts) { if ($HideStoredReason) { Clear-RdaStoredReason -Entries $Obj.FailedAttempts }; $StaleFailed += @($Obj.FailedAttempts | Where-Object { $null -ne $_ }) }
         }
         catch
         {
@@ -3005,7 +3008,8 @@ if ($ParallelStreams -le 1)
             # count is taken back: an entry it had keeps its count, with its own
             # error and the sign-in's reason, and a new one is taken off again.
             # Unset while the check runs, so a Ctrl+C in it is still a Ctrl+C (the finally).
-            $FailureReason = Hide-RdaProxySignIn -Text $ErrRecord.Exception.Message
+            # Kept on the retry list and printed at the end: with tokens in a -Obfuscate run.
+            $FailureReason = Protect-RdaText -Text (Hide-RdaProxySignIn -Text $ErrRecord.Exception.Message)
             $SubscriptionHandled = $false
             $Loss = Get-RdaSignInLoss -Tenant $TenantID -State $SignInCheck
             $SubscriptionHandled = $true
@@ -3288,7 +3292,7 @@ else
                 # adds its reason to the sub's own error, names the sub under
                 # Sign-In Ran Out and takes its write-ahead count back; a Ctrl+C
                 # during the check is still a Ctrl+C.
-                $FailureReason = Hide-RdaProxySignIn -Text $ErrRecord.Exception.Message
+                $FailureReason = Protect-RdaText -Text (Hide-RdaProxySignIn -Text $ErrRecord.Exception.Message)
                 $SubscriptionHandled = $false
                 $Loss = Get-RdaSignInLoss -Tenant $TenantID -State $SignInCheck
                 $SubscriptionHandled = $true

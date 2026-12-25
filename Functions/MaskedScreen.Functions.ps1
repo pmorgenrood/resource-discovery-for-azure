@@ -380,6 +380,8 @@ namespace RdaMaskedScreen
         // The end of the run speaks of them when their own list is gone.
         private readonly Dictionary<string, string> earlierIds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, string> earlierNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        // The same names, to be found at any place of a line.
+        private readonly NameTable earlier = new NameTable();
 
         // The names file: one row for each token, on disk before the line that shows the token.
         private string namesPath;
@@ -629,6 +631,7 @@ namespace RdaMaskedScreen
             if (id.Length == 0) { return; }
             string have;
             earlierIds[id] = token;
+            if (!typeWords.Contains(name)) { earlier.Add(name, token, "Resource", id, IsPlain(name)); }
             earlierNames[name] = earlierNames.TryGetValue(name, out have) && !have.Equals(id, StringComparison.OrdinalIgnoreCase) ? "" : id;
         }
 
@@ -877,7 +880,7 @@ namespace RdaMaskedScreen
         private void KnownNames(Work work, int[] idEnds)
         {
             string text = work.Text;
-            NameTable[] tables = new NameTable[] { names, resources };
+            NameTable[] tables = new NameTable[] { names, resources, earlier };
             List<Known> found = new List<Known>();
             for (int at = 0; at < text.Length; at++)
             {
@@ -1189,7 +1192,7 @@ namespace RdaMaskedScreen
             {
                 string word = m.Value.TrimEnd('.', '-');
                 Known known;
-                if (word.Length == 0 || !((names.ByName.TryGetValue(word, out known) && known.Plain) || (resources.ByName.TryGetValue(word, out known) && known.Plain))) { continue; }
+                if (word.Length == 0 || !((names.ByName.TryGetValue(word, out known) && known.Plain) || (resources.ByName.TryGetValue(word, out known) && known.Plain) || (earlier.ByName.TryGetValue(word, out known) && known.Plain))) { continue; }
                 if (NamePlace(text, m.Index, m.Index + word.Length, word)) { work.Cover(m.Index, m.Index + word.Length, null).Name = known; }
             }
         }
@@ -1367,22 +1370,23 @@ function Start-RdaMaskedScreen
     Enable-RdaMaskedCommand
 }
 
-# The masked screen of this run, or $null in a run without -Obfuscate. Looked up
-# from the caller outwards, so every script of the run finds the one of the script
-# the person started.
-function Global:Get-RdaMaskedScreen
+# Whether a -Obfuscate run with this run id has written its names file: its records
+# hold their reasons with tokens then. Asked before the run opens the file itself.
+function Test-RdaPrivateName
 {
-    return (Get-Variable -Name 'RdaMaskedScreen' -ValueOnly -ErrorAction Ignore)
+    param([Parameter(Mandatory = $true)][string]$InventoryRoot, [AllowNull()][AllowEmptyString()][string]$RunId)
+    $Key = ([string]$RunId -replace '[^0-9a-fA-F]', '').ToLowerInvariant()
+    return ($Key.Length -ge 8 -and (Test-Path -LiteralPath (Join-Path $InventoryRoot ('PrivateNames_{0}.csv' -f $Key.Substring(0, 8))) -PathType Leaf))
 }
 
-# The text with tokens for its real names and ids; in a run without -Obfuscate
-# the text as it is. For text that goes to a file, not to the screen.
-function Global:Protect-RdaText
+# The retry-list entries ({ Reason }) that a -Obfuscate run without a names file
+# left behind: an earlier version of the tool kept each reason as Azure gave it,
+# and no list of this run holds the names in it. So a -Obfuscate run that goes on
+# with them says where the reason is instead.
+function Clear-RdaStoredReason
 {
-    param([AllowNull()][AllowEmptyString()][string]$Text)
-    $Screen = Get-RdaMaskedScreen
-    if ($null -eq $Screen) { return $Text }
-    return $Screen.Protect($Text)
+    param([AllowNull()][object[]]$Entries = @())
+    foreach ($Entry in @($Entries | Where-Object { $null -ne $_ -and $null -ne $_.PSObject.Properties['Reason'] -and -not [string]::IsNullOrEmpty([string]$_.Reason) })) { $Entry.Reason = 'the reason is in the logs of the run that failed' }
 }
 
 # The lines of a log file on their way to it, with tokens for their real names and

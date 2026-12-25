@@ -2785,7 +2785,9 @@ function ExecuteInventoryProcessing()
                     $CollectorFailure = [pscustomobject]@{
                         Id         = $SubscriptionID
                         Module     = $ModName
-                        Message    = ($CollectorIncomplete -join ' ')
+                        # Printed again at the end of the run, when the names of this
+                        # subscription's resources are gone from the masked screen's lists.
+                        Message    = Protect-RdaText -Text ($CollectorIncomplete -join ' ')
                         Facts      = $CollectorFacts
                         Incomplete = $true
                     }
@@ -2804,7 +2806,7 @@ function ExecuteInventoryProcessing()
                 $CollectorFailure = [pscustomobject]@{
                     Id      = $SubscriptionID
                     Module  = $ModName
-                    Message = (Hide-RdaProxySignIn -Text $_.Exception.Message)
+                    Message = Protect-RdaText -Text (Hide-RdaProxySignIn -Text $_.Exception.Message)
                     Facts   = (Get-RdaErrorFacts $_)
                 }
                 $Global:CollectorFailures += $CollectorFailure
@@ -3005,7 +3007,7 @@ function ExecuteInventoryProcessing()
             $Global:ConsumptionFailedSubs += [pscustomobject]@{
                 Name             = [string]$SubscriptionID
                 Id               = [string]$SubscriptionID
-                Message          = $NotListedMessage
+                Message          = Protect-RdaText -Text $NotListedMessage
                 Complete         = $false
                 PageAtFailure    = 0
                 RecordsCollected = 0
@@ -3118,7 +3120,7 @@ function ExecuteInventoryProcessing()
                 $Global:ConsumptionFailedSubs += [pscustomobject]@{
                     Name             = $sub.Name
                     Id               = $sub.Id
-                    Message          = $SkipMessage
+                    Message          = Protect-RdaText -Text $SkipMessage
                     Complete         = $false
                     PageAtFailure    = 0
                     RecordsCollected = 0
@@ -3610,7 +3612,7 @@ function ExecuteInventoryProcessing()
                 $Global:ConsumptionFailedSubs += [pscustomobject]@{
                     Name             = $sub.Name
                     Id               = $sub.Id
-                    Message          = $ConsumptionFailureMessage
+                    Message          = Protect-RdaText -Text $ConsumptionFailureMessage
                     Facts            = $ConsumptionFailureFacts
                     Complete         = $false
                     PageAtFailure    = $ConsumptionPageIndex

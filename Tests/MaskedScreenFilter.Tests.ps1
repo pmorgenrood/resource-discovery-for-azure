@@ -14,6 +14,7 @@
 
 BeforeAll {
     $script:RepoRoot = Split-Path $PSScriptRoot -Parent
+    . (Join-Path $script:RepoRoot 'Functions/Common.Functions.ps1')
     . (Join-Path $script:RepoRoot 'Functions/RunAllSubscriptions.Functions.ps1')
     . (Join-Path $script:RepoRoot 'Functions/MaskedScreen.Functions.ps1')
     Initialize-RdaMaskedScreenType
@@ -585,6 +586,7 @@ Describe 'The print commands of a masked run' {
         Set-Content -LiteralPath $script:Demo -Value @(
             'param($Tool, $Root, $Masked, $End)'
             '. (Join-Path $Tool "Functions/RunAllSubscriptions.Functions.ps1")'
+            '. (Join-Path $Tool "Functions/Common.Functions.ps1")'
             '. (Join-Path $Tool "Functions/MaskedScreen.Functions.ps1")'
             '$script:RdaMaskedScreen = $null'
             'if ($Masked -eq "yes") { Start-RdaMaskedScreen -ToolFolder $Tool -KeepPath $Root; Add-RdaMaskedSubscription -Subscriptions ([pscustomobject]@{ Id = "11111111-aaaa-bbbb-cccc-111111111111"; Name = "Contoso Retail" }) }'

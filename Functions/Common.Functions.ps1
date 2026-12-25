@@ -9,6 +9,24 @@
 # no top-level code.
 # =============================================================================
 
+# The masked screen of this run, or $null in a run without -Obfuscate. Looked up
+# from the caller outwards, so every script of the run finds the one of the script
+# the person started.
+function Global:Get-RdaMaskedScreen
+{
+    return (Get-Variable -Name 'RdaMaskedScreen' -ValueOnly -ErrorAction Ignore)
+}
+
+# The text with tokens for its real names and ids; in a run without -Obfuscate
+# the text as it is. For text that goes to a file, not to the screen.
+function Global:Protect-RdaText
+{
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    $Screen = Get-RdaMaskedScreen
+    if ($null -eq $Screen) { return $Text }
+    return $Screen.Protect($Text)
+}
+
 function Write-RdaProgress
 {
     <#
@@ -2832,7 +2850,7 @@ function Get-ConsumptionNotEndedEntries
     param([object[]]$Subscriptions, [string[]]$Ended, [object[]]$Entries, $StopError, [string]$ReportFolder)
     $Known = @(@($Ended) + @(@($Entries) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.Id }))
     if ($Known -contains '(auth)') { return }
-    $Reason = if ($null -ne $StopError) { (Hide-RdaProxySignIn -Text $StopError.Exception.Message) -replace '\s*[\r\n]+\s*', ' ' } else { 'the consumption phase ended before it' }
+    $Reason = if ($null -ne $StopError) { (Protect-RdaText -Text (Hide-RdaProxySignIn -Text $StopError.Exception.Message)) -replace '\s*[\r\n]+\s*', ' ' } else { 'the consumption phase ended before it' }
     foreach ($Sub in @(@($Subscriptions) | Where-Object { $null -ne $_ -and $Known -notcontains [string]$_.Id }))
     {
         [pscustomobject]@{
