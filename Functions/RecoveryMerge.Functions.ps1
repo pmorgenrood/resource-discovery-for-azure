@@ -266,14 +266,15 @@ function Merge-RecoveryData
         return ((Get-RdaMaskedInventorySign -Record $Records) -eq '')
     }
 
-    # -- The tokens of a parsed dictionary: the keys of all its maps.
+    # -- The tokens of a parsed dictionary: the keys of all its maps but those named.
     function Get-DictionaryToken
     {
-        param($Dictionary)
+        param($Dictionary, [string[]]$ExceptMap = @())
 
         $Tokens = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
         foreach ($MapProp in $Dictionary.PSObject.Properties)
         {
+            if ($ExceptMap -contains $MapProp.Name) { continue }
             # Only object-valued properties are token maps; skip scalar metadata
             # such as GeneratedAt.
             if ($MapProp.Value -is [System.Management.Automation.PSCustomObject])
@@ -461,10 +462,12 @@ function Merge-RecoveryData
             }
             else
             {
-                # Compared over all the maps instead: a seeded run writes the gap's name,
+                # Compared over the other maps instead: a seeded run writes the gap's name,
                 # tag and free-text tokens again. A gap with no token at all has nothing a
-                # recovery could give a second one.
-                $GapTokens = Get-DictionaryToken -Dictionary $GapDictCheck
+                # recovery could give a second one. A seeded run takes a subscription's token
+                # from the seeded ids only, so with no id its new token is no sign that the
+                # recovery was not seeded, and another run with the seed would not change it.
+                $GapTokens = Get-DictionaryToken -Dictionary $GapDictCheck -ExceptMap 'SubscriptionMap', 'SubscriptionNameMap'
                 if ($GapTokens.Count -gt 0 -and -not $GapTokens.Overlaps((Get-DictionaryToken -Dictionary $RecoveryDictCheck)))
                 {
                     Add-MergeWarning ("the recovery bundle's dictionary '{0}' and the gap bundle's dictionary '{1}' share no masked token, and at least one of them holds no resource id (its run found no resources). The recovery run was probably not seeded with the gap dictionary. The merge goes on, since no resource id can carry two tokens here, but a subscription, a resource group or a tag value can. To give each one token, re-run the recovery with -Obfuscate -ObfuscationDictionary '{2}' into a new folder (the default when -OutputDirectory is not set; a reused folder still holds the old files), then run this merge again with -RecoveryBundlePath pointing at it." -f $RecoveryDictionaryFile.Name, $GapDictionaryFile.Name, $GapDictionaryFile.FullName)

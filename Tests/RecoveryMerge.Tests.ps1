@@ -809,6 +809,19 @@ Describe 'Merge-RecoveryData masking guards (stop before anything is written)' {
         Test-Path -Path $Result.OutputZip | Should -BeTrue
     }
 
+    It 'gives no warning when a gap without resources holds only a subscription token, which a seeded run does not keep' {
+        $C = New-Case
+        $GapDict = [ordered]@{ GeneratedAt = '2026-01-01 00:00:00'; ResourceIdMap = [ordered]@{}; SubscriptionMap = [ordered]@{ 'prod_gapSub' = '/id/gap' }; SubscriptionNameMap = [ordered]@{ 'prod_gapSub' = 'Gap Sub' } }
+        $RecDict = [ordered]@{ GeneratedAt = '2026-01-02 00:00:00'; ResourceIdMap = [ordered]@{ 'prod_recNew' = '/id/new' }; SubscriptionMap = [ordered]@{ 'prod_recSub' = '/id/new' }; SubscriptionNameMap = [ordered]@{ 'prod_recSub' = 'Gap Sub' } }
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @() }) -Dictionary $GapDict
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) }) -Dictionary $RecDict
+
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue
+
+        @($Result.Warnings).Count | Should -Be 0
+        Test-Path -Path $Result.OutputZip | Should -BeTrue
+    }
+
     # No resource can carry two tokens then, so the merge goes on; a subscription or a tag value can.
     It 'warns and merges when the recovery was not seeded and <Case>' -ForEach @(
         @{ Case = 'the gap found no resources'; GapIds = [ordered]@{}; RecIds = [ordered]@{ 'prod_recNew' = '/id/new' } }

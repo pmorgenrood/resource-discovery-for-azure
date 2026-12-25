@@ -143,7 +143,7 @@ Behaviour:
   stop again.
   When one of the two runs found no resources, its `ResourceIdMap` is empty and
   no resource can carry two masked ids, so the merge goes on. It warns when the
-  two dictionaries share no masked token in any map: the recovery run was
+  two dictionaries share no masked token in any map but the subscription ones: the recovery run was
   probably not seeded, and a subscription, a resource group or a tag value can
   then carry two tokens in the merged bundle.
   When neither bundle has a dictionary, the merge also stops if either
