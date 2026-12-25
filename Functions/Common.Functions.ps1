@@ -1738,11 +1738,15 @@ function Global:Get-RdaRetryAfterSeconds
 # attempt fails (a token cache that cannot be used at all, for example D-Bus
 # not running over SSH, as the error text names), the call gives up after the
 # same 3 retries.
+# The refusal of a proxy that asks for a sign-in (HTTP 407) is 'Transient' too,
+# and its text is not read: it names the proxy's address, and a host, a user or a
+# port in it can read as one of the words.
 function Get-ConsumptionErrorKind
 {
     param([object]$Exception)
     $Status = Get-ConsumptionErrorStatusCode -Exception $Exception
     if ($null -ne $Status -and ($Status -eq 400 -or $Status -eq 401 -or $Status -eq 403 -or $Status -eq 404)) { return 'Permanent' }
+    if (Test-RdaProxySignIn -Exception $Exception) { return 'Transient' }
     $Chain = [System.Collections.Generic.List[object]]::new()
     $Pending = [System.Collections.Generic.Queue[object]]::new()
     $Pending.Enqueue($Exception)
@@ -2108,7 +2112,8 @@ function Get-ConsumptionCheckVerdict
     {
         $Status = Get-ConsumptionErrorStatusCode -Exception $Probe.Error
         $Message = [string]$Probe.Error.Message
-        $IsDenied = ($Status -eq 401 -or $Status -eq 403 -or $Message -match '(?i)authoriz|forbidden|\b403\b|does not have|not authorized|insufficient privileg|access is denied')
+        # The text of a proxy that asks for a sign-in names the proxy's address, which can hold one of the words.
+        $IsDenied = ($Status -eq 401 -or $Status -eq 403 -or (-not (Test-RdaProxySignIn -Exception $Probe.Error) -and $Message -match '(?i)authoriz|forbidden|\b403\b|does not have|not authorized|insufficient privileg|access is denied'))
         $Outcome = if ($IsDenied) { 'Denied' } else { 'Error' }
         $StatusText = if ($null -ne $Status) { ('HTTP {0}, ' -f $Status) } else { '' }
         return [pscustomobject]@{ Outcome = $Outcome; Passed = $false; Detail = ('query failed ({0}{1} attempt(s)): {2}' -f $StatusText, $Probe.Attempts, $Message) }

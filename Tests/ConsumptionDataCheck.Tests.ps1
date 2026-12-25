@@ -1265,6 +1265,18 @@ Describe 'Invoke-ConsumptionValueProbe and Get-ConsumptionCheckVerdict' {
         Should -Invoke Get-UsageAggregatesPage -Times 1 -Exactly
     }
 
+    It 'reads the refusal of a proxy as an error, not as a missing right, whatever its address holds: <Address>' -ForEach @(
+        @{ Address = 'http://proxy.example.test:403/' }
+        @{ Address = 'http://authorize.example.test:8080/' }
+        @{ Address = 'http://forbidden:made-pass@proxy.example.test:8080/' }
+    ) {
+        $Refusal = [System.Net.Http.HttpRequestException]::new(("The proxy tunnel request to proxy '{0}' failed with status code '407'." -f $Address))
+        $Probe = [pscustomobject]@{ PositiveFound = $false; RowsSeen = 0; PagesRead = 0; PageCapReached = $false; Attempts = 1; Error = $Refusal }
+        $Verdict = Get-ConsumptionCheckVerdict -Probe $Probe -ResourceCount 5
+        $Verdict.Outcome | Should -Be 'Error'
+        $Verdict.Passed | Should -BeFalse
+    }
+
     It 'passes when a transient failure is followed by success' {
         $script:Calls = 0
         Mock Get-UsageAggregatesPage {
@@ -1834,6 +1846,16 @@ Describe 'Get-ConsumptionErrorKind' {
     It 'treats a transfer cut off part-way (Error while copying content to a stream) as transient' {
         Get-ConsumptionErrorKind -Exception ([System.IO.IOException]::new('Error while copying content to a stream.')) | Should -Be 'Transient'
         Get-ConsumptionErrorKind -Exception ([System.Net.Http.HttpRequestException]::new('Error while copying content to a stream.', [System.IO.IOException]::new('Unable to read data from the transport connection.'))) | Should -Be 'Transient'
+    }
+
+    It 'treats the refusal of a proxy as transient, whatever its address holds: <Address>' -ForEach @(
+        @{ Address = 'http://proxy.example.test:404/' }
+        @{ Address = 'http://svc-401:made-pass@proxy.example.test:8080/' }
+        @{ Address = 'http://forbidden.example.test:8080/' }
+    ) {
+        $Refusal = [System.Net.Http.HttpRequestException]::new(("The proxy tunnel request to proxy '{0}' failed with status code '407'." -f $Address))
+        Get-ConsumptionErrorKind -Exception $Refusal | Should -Be 'Transient'
+        Get-ConsumptionErrorKind -Exception ([System.Exception]::new(('outside: ' + $Refusal.Message), $Refusal)) | Should -Be 'Transient'
     }
 
     It 'treats 400, 401, 403, 404, and a message without a status code that names one of them or access denied, as permanent' {
