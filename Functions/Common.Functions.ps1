@@ -3969,9 +3969,12 @@ function Global:Get-RdaVmSizeSkus
 # of this process, the ones of ForEach-Object -Parallel included, uses the same
 # pool; a RunspacePool runs many PowerShell instances at once.
 # shortcut: a given-up call keeps its runspace busy until its call ends; after 8
-# of them the pools are replaced (the old ones are left, not disposed, since
-# disposing waits for those calls). Upgrade to a child process per call if long
-# outages leave many runspaces behind.
+# of them the pools are replaced. An old pool is left as it is while a call still
+# runs in it, since closing it waits for those calls, and is closed once the last
+# one has ended (Clear-RdaEndedCall). Upgrade to a child process per call if long
+# outages leave many calls that never end.
+# Each call of this function counts one user of the pool it returns, until
+# Exit-RdaBoundedCallPool gives it back; a pool with a user is never closed.
 function Global:Get-RdaBoundedCallPool
 {
     param(
@@ -3987,8 +3990,10 @@ function Global:Get-RdaBoundedCallPool
     [System.Threading.Monitor]::Enter($State)
     try
     {
+        Clear-RdaEndedCall
         if ($State.Abandoned -ge 8)
         {
+            foreach ($Old in @($State.Pools.Values)) { $State.Retired.Add($Old) }
             $State.Pools = @{}
             $State.Abandoned = 0
         }
@@ -4030,6 +4035,7 @@ function Global:Get-RdaBoundedCallPool
                     # Left running and counted as a given-up call; no pool is kept. Another
                     # try would wait as long.
                     $State.Abandoned++
+                    $State.Opening.Add(@{ Pool = $Candidate; Handle = $Opening })
                     $Failure = [System.TimeoutException]::new(('The runspaces for the time-limited calls of {0} did not open within {1} s' -f $Key, $TimeoutSeconds.ToString([cultureinfo]::InvariantCulture)))
                     $Failure.Data['RdaBoundedTimeout'] = $true
                     $Failure.Data['RdaBoundedTimeoutSeconds'] = $TimeoutSeconds
@@ -4084,12 +4090,15 @@ function Global:Get-RdaBoundedCallPool
                 {
                     $null = $Look.BeginStop($null, $null)
                     $State.Abandoned++
+                    $State.Users[$Pool.InstanceId] = 1 + [int]$State.Users[$Pool.InstanceId]
+                    $State.Left.Add(@{ Shell = $Look; Pool = $Pool })
                     (Get-RdaAbandonedCallQueue -Kind Runspace).Enqueue($Look)
                 }
             }
             if ($null -ne $Pool) { $State.Pools[$Key] = $Pool }
         }
         if ($null -ne $Failure) { $ErrorActionPreference = 'Stop'; throw $Failure }
+        $State.Users[$State.Pools[$Key].InstanceId] = 1 + [int]$State.Users[$State.Pools[$Key].InstanceId]
         return $State.Pools[$Key]
     }
     finally
@@ -4098,8 +4107,69 @@ function Global:Get-RdaBoundedCallPool
     }
 }
 
+# Gives back a pool that Get-RdaBoundedCallPool returned, once the call that asked
+# for it has ended or could not be started. A given-up call keeps it until it ends.
+function Global:Exit-RdaBoundedCallPool
+{
+    param([AllowNull()][System.Management.Automation.Runspaces.RunspacePool]$Pool)
+    if ($null -eq $Pool) { return }
+    $State = Get-RdaBoundedCallState
+    [System.Threading.Monitor]::Enter($State)
+    try { $State.Users[$Pool.InstanceId] = [int]$State.Users[$Pool.InstanceId] - 1 } finally { [System.Threading.Monitor]::Exit($State) }
+}
+
+# Frees what the given-up calls that have ended since still hold: the output and
+# the parameters of each, and each replaced pool in which no call runs, with its
+# runspaces and the modules they loaded. It runs before each time-limited call.
+# A call that still runs is left alone, and so is its pool: closing a pool, and
+# Dispose() of a running call, wait for that call, which on a dead connection may
+# be never. A pool is closed with BeginClose, which does not wait
+# (https://learn.microsoft.com/en-us/dotnet/api/system.management.automation.runspaces.runspacepool.beginclose).
+# An ended call stays in the list of given-up calls, with its state
+# (Get-RdaStuckCallCount), and holds nothing else.
+function Global:Clear-RdaEndedCall
+{
+    $State = Get-RdaBoundedCallState
+    [System.Threading.Monitor]::Enter($State)
+    try
+    {
+        for ($I = $State.Left.Count - 1; $I -ge 0; $I--)
+        {
+            $Entry = $State.Left[$I]
+            if (@('Completed', 'Failed', 'Stopped') -notcontains [string]$Entry.Shell.InvocationStateInfo.State) { continue }
+            $State.Left.RemoveAt($I)
+            $State.Users[$Entry.Pool.InstanceId] = [int]$State.Users[$Entry.Pool.InstanceId] - 1
+            try { $Entry.Shell.Commands.Clear() } catch { $null = $_ }
+            try { $Entry.Shell.Dispose() } catch { $null = $_ }
+        }
+        # A pool whose opening was given up: closed once the opening has ended.
+        for ($I = $State.Opening.Count - 1; $I -ge 0; $I--)
+        {
+            if (-not $State.Opening[$I].Handle.IsCompleted) { continue }
+            $State.Retired.Add($State.Opening[$I].Pool)
+            $State.Opening.RemoveAt($I)
+        }
+        for ($I = $State.Retired.Count - 1; $I -ge 0; $I--)
+        {
+            $Old = $State.Retired[$I]
+            if ([int]$State.Users[$Old.InstanceId] -gt 0) { continue }
+            $State.Retired.RemoveAt($I)
+            $State.Users.Remove($Old.InstanceId)
+            try { $null = $Old.BeginClose($null, $null) } catch { $null = $_ }
+        }
+    }
+    finally
+    {
+        [System.Threading.Monitor]::Exit($State)
+    }
+}
+
 # The pools of this process and how many bounded calls were given up since they
-# were made: one hashtable { Pools; Abandoned }, kept in the AppDomain, made once
+# were made: one hashtable { Pools; Abandoned; Users; Left; Opening; Retired }: the
+# pools by module, the given-up calls since these pools were made, the calls each
+# pool has (by its InstanceId), the given-up calls not yet seen to have ended,
+# the pools whose opening was given up, and the replaced pools not yet closed
+# (Clear-RdaEndedCall). It is kept in the AppDomain, made once
 # under a lock that every runspace of the process shares (an interned string).
 # The lock is a string on purpose: each runspace has its own variables, and an
 # interned string is an object all of them can name before the hashtable
@@ -4111,14 +4181,23 @@ function Global:Get-RdaBoundedCallState
 {
     $Key = [string]::Intern('Rda.BoundedCallPools')
     $State = [AppDomain]::CurrentDomain.GetData($Key)
-    if ($null -ne $State) { return $State }
+    # A table without the later entries is that of an earlier version of the tool, run
+    # in the same session: a new one takes its place.
+    if ($null -ne $State -and $State.ContainsKey('Left')) { return $State }
     [System.Threading.Monitor]::Enter($Key)
     try
     {
         $State = [AppDomain]::CurrentDomain.GetData($Key)
-        if ($null -eq $State)
+        if ($null -eq $State -or -not $State.ContainsKey('Left'))
         {
-            $State = @{ Pools = @{}; Abandoned = 0 }
+            $State = @{
+                Pools     = @{}
+                Abandoned = 0
+                Users     = @{}
+                Left      = [System.Collections.Generic.List[object]]::new()
+                Opening   = [System.Collections.Generic.List[object]]::new()
+                Retired   = [System.Collections.Generic.List[object]]::new()
+            }
             [AppDomain]::CurrentDomain.SetData($Key, $State)
         }
         return $State
@@ -4406,9 +4485,14 @@ function Global:Invoke-RdaBoundedCommand
     }
 
     $Shell = [powershell]::Create()
+    $CallPool = $null
     # A pool that cannot be opened, or not within the call's limit, is thrown under Stop: the command is not run.
-    try { $Shell.RunspacePool = Get-RdaBoundedCallPool -Command $Command -TimeoutSeconds $TimeoutSeconds }
-    catch { $Shell.Dispose(); $ErrorActionPreference = 'Stop'; throw }
+    try
+    {
+        $CallPool = Get-RdaBoundedCallPool -Command $Command -TimeoutSeconds $TimeoutSeconds
+        $Shell.RunspacePool = $CallPool
+    }
+    catch { $Shell.Dispose(); Exit-RdaBoundedCallPool -Pool $CallPool; $ErrorActionPreference = 'Stop'; throw }
     $Packed = $null -ne $Warnings -or $null -ne $Errors
     if ($Packed)
     {
@@ -4435,7 +4519,7 @@ function Global:Invoke-RdaBoundedCommand
     }
     else
     {
-        try { $null = $Shell.AddCommand($Command).AddParameters($CallParameters) } catch { $ErrorActionPreference = 'Stop'; throw }
+        try { $null = $Shell.AddCommand($Command).AddParameters($CallParameters) } catch { $Shell.Dispose(); Exit-RdaBoundedCallPool -Pool $CallPool; $ErrorActionPreference = 'Stop'; throw }
     }
     # The call is started in the body of the try that gives it up: a call that has
     # started and not ended when this function leaves is given up in the finally
@@ -4468,9 +4552,11 @@ function Global:Invoke-RdaBoundedCommand
                 $null = $Shell.BeginStop($null, $null)
                 $State = Get-RdaBoundedCallState
                 [System.Threading.Monitor]::Enter($State)
-                try { $State.Abandoned++ } finally { [System.Threading.Monitor]::Exit($State) }
+                # The call keeps its pool until it has ended (Clear-RdaEndedCall).
+                try { $State.Abandoned++; $State.Left.Add(@{ Shell = $Shell; Pool = $CallPool }) } finally { [System.Threading.Monitor]::Exit($State) }
                 (Get-RdaAbandonedCallQueue -Kind Runspace).Enqueue($Shell)
             }
+            elseif (-not $Ended) { Exit-RdaBoundedCallPool -Pool $CallPool }
         }
     }
     catch { $ErrorActionPreference = 'Stop'; throw }
@@ -4526,6 +4612,7 @@ function Global:Invoke-RdaBoundedCommand
     finally
     {
         $Shell.Dispose()
+        Exit-RdaBoundedCallPool -Pool $CallPool
     }
     if ($null -ne $Failure) { & { $ErrorActionPreference = 'Stop'; throw $Failure } }
     return $Output
@@ -4722,7 +4809,10 @@ function Global:Switch-RdaProcessTenant
 # later ends by itself (its State is then Completed, Failed or Stopped), and
 # only those still running count (Get-RdaStuckCallCount); nothing removes it
 # from its list, which grows by one for each call given up (the count of 8 that
-# replaces the pools counts those too, even after they returned). Each list is
+# replaces the pools counts those too, even after they returned). Once it has
+# ended, what it held is freed: a call by Clear-RdaEndedCall, a thread job here,
+# when its list is asked for (each metrics phase does, and Dispose() of a job that
+# has ended waits for nothing). Its state can still be read. Each list is
 # made once, under a lock that every runspace of the process shares (an
 # interned string, for the reason given above Get-RdaBoundedCallState), so two
 # first calls given up at once do not make a list each.
@@ -4731,7 +4821,17 @@ function Global:Get-RdaAbandonedCallQueue
     param([ValidateSet('Runspace', 'ThreadJob')][string]$Kind = 'Runspace')
     $Key = [string]::Intern('Rda.Abandoned.' + $Kind)
     $Queue = [AppDomain]::CurrentDomain.GetData($Key)
-    if ($null -ne $Queue) { return , $Queue }
+    if ($null -ne $Queue)
+    {
+        if ($Kind -eq 'ThreadJob')
+        {
+            foreach ($Job in $Queue)
+            {
+                if ($Job -is [System.Management.Automation.Job] -and @('Completed', 'Failed', 'Stopped') -contains [string]$Job.State) { try { $Job.Dispose() } catch { $null = $_ } }
+            }
+        }
+        return , $Queue
+    }
     [System.Threading.Monitor]::Enter($Key)
     try
     {
