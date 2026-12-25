@@ -3686,8 +3686,9 @@ function ConvertTo-RdaMetricsEstimateResource
         foreach ($Entry in @($Row.Rows))
         {
             $Parts = @(([string]$Entry) -split '\|', 7)
-            $SkuParts = @($(if ($Parts.Count -eq 7) { $Parts[6] -split ';' } else { '', '', '' }))
-            if ($Parts.Count -lt 6 -or $SkuParts.Count -ne 3 -or $Parts[0] -notmatch '^[1-9]\d{0,17}$' -or $Parts[2] -notmatch '^[^/|]+(/[^/|]+)+$') { throw [System.IO.InvalidDataException]::new('the answer of Resource Graph is not as the query asks for it') }
+            $Sku = if ($Parts.Count -eq 7) { $Parts[6] } else { ';;' }
+            $SkuParts = @($Sku -split ';')
+            if ($Parts.Count -lt 6 -or $Sku -notmatch '^[^;|]*;[^;|]*;(HS_)?$' -or $Parts[0] -notmatch '^[1-9]\d{0,17}$' -or $Parts[2] -notmatch '^[^/|]+(/[^/|]+)+$') { throw [System.IO.InvalidDataException]::new('the answer of Resource Graph is not as the query asks for it') }
             $Name = if ($Parts[4] -eq '1') { 'master' } else { 'estimate{0}' -f $StandIns.Count }
             # An ARM id of the type: the provider, then each type part with a name.
             $TypeParts = @($Parts[2] -split '/')
