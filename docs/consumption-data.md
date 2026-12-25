@@ -82,8 +82,9 @@ depends on its meter ID:
   written: its usage is in the file only when Azure sent a bare row of another quantity
   for it, which stays. So usage of the last day can stay
   without a category: the file can hold only part of that day, while the record has the
-  whole day. The bare rows stay too when two records of the same resource, day and
-  quantity name different plans, as nothing tells which row is whose.
+  whole day. When two records of the same resource, day and
+  quantity name different plans, both are written if Azure sent as many bare rows, all of
+  one meter; else the bare rows stay, as nothing tells which row is whose.
 - **On a day when one resource has records of both kinds**, a record with a meter ID
   covers only a bare row of its own quantity. When it finds none, and the usage pages
   have another bare row of its resource, meter and day, the record is not written.

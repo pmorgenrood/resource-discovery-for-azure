@@ -969,27 +969,65 @@ Describe 'Marketplace usage read: records without a meter id' {
         Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Info' -and $Message -ceq 'Marketplace usage of Alpha: 1 record(s) read, 0 written, 1 not written: 0 monthly plan charge(s), 1 with no matching usage row.' }
     }
 
+    It 'writes two records that differ only in their plan when Azure sent as many usage rows, all of one meter' {
+        $script:Records = @((New-NoMeterRecordJson '12.5'), (New-NoMeterRecordJson '12.5').Replace('claude-ccu-anthropic-hosted-plan', 'another-plan'))
+        $script:Pages = @(@(New-UsageRow 12.5), @((New-UsageRow 1 'Virtual Machines'), (New-UsageRow 12.5)))
+
+        GetResorceConsumption
+
+        (Get-FailedEntries).Count | Should -Be 0
+        Get-FileRows | Should -BeExactly 'Virtual Machines 1, SaaS 12.5, SaaS 12.5'
+        $Rows = @(Import-Csv -LiteralPath $Global:ConsumptionFileCsv)
+        $Rows[1].MeterName | Should -BeExactly 'Claude in Microsoft Foundry (Anthropic hosted) - claude-ccu-anthropic-hosted-plan - claude-consumption-units'
+        $Rows[2].MeterName | Should -BeExactly 'Claude in Microsoft Foundry (Anthropic hosted) - another-plan - claude-consumption-units'
+        Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Message -ceq 'Marketplace usage of Alpha: 2 record(s) read, 2 written.' }
+    }
+
+    It 'leaves the usage rows of two records that differ only in their plan as they came when <Case>' -ForEach @(
+        @{ Case = 'the rows name two meters'; Meters = @('claude-consumption-units', 'meter-x'); Limit = 100; Stop = $false }
+        @{ Case = 'there is one row more'; Meters = @('claude-consumption-units', 'claude-consumption-units', 'claude-consumption-units'); Limit = 100; Stop = $false }
+        @{ Case = 'there is one row less'; Meters = @('claude-consumption-units'); Limit = 100; Stop = $false }
+        @{ Case = 'more rows than it holds, and one row more after them'; Meters = @('claude-consumption-units', 'claude-consumption-units', 'claude-consumption-units'); Limit = 2; Stop = $false }
+        @{ Case = 'the pull stops after them'; Meters = @('claude-consumption-units', 'claude-consumption-units'); Limit = 100; Stop = $true }
+    ) {
+        $script:Records = @((New-NoMeterRecordJson '12.5'), (New-NoMeterRecordJson '12.5').Replace('claude-ccu-anthropic-hosted-plan', 'another-plan'))
+        $script:Pages = @(foreach ($Meter in $Meters) { $Row = New-UsageRow 12.5; $Row.Properties.MeterId = $Meter; , @($Row) })
+        $script:Stop = $Stop
+        Mock Get-UsageAggregates {
+            if ($script:PageAt -ge $script:Pages.Count) { throw (New-TestStatusHttpException -Message 'stand-in: usage refused' -Status Forbidden) }
+            $Page = $script:Pages[$script:PageAt]
+            $script:PageAt++
+            [pscustomobject]@{ UsageAggregations = @($Page); ContinuationToken = $(if ($script:Stop -or $script:PageAt -lt $script:Pages.Count) { 'marker-{0}' -f $script:PageAt } else { $null }) }
+        }
+
+        GetResorceConsumption -MaxHeldRows $Limit
+
+        (Get-FailedEntries).Count | Should -Be ([int]$Stop)
+        Get-FileRows | Should -BeExactly (@($Meters | ForEach-Object { 'bare 12.5' }) -join ', ')
+        $Global:ConsumptionRecordCount | Should -Be $Meters.Count
+    }
+
     It 'says that the usage rows stay when two records differ only in their plan, and that a record of the last day is normal' {
         $script:Records = @(
             (New-NoMeterRecordJson '12.5')
             (New-NoMeterRecordJson '12.5').Replace('claude-ccu-anthropic-hosted-plan', 'another-plan')
             (New-NoMeterRecordJson '3' -Start '2026-11-30T00:00:00.0000000Z' -End '2026-11-30T23:59:59.0000000Z')
         )
-        $script:Pages = @(, @((New-UsageRow 12.5), (New-UsageRow 12.5)))
+        $script:Pages = @(, @((New-UsageRow 12.5), (New-UsageRow 12.5), (New-UsageRow 12.5)))
 
         GetResorceConsumption
 
-        Get-FileRows | Should -BeExactly 'bare 12.5, bare 12.5'
+        Get-FileRows | Should -BeExactly 'bare 12.5, bare 12.5, bare 12.5'
         Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Severity -eq 'Info' -and $Message -ceq 'Marketplace usage of Alpha: 3 record(s) read, 0 written, 3 not written: 0 monthly plan charge(s), 3 with no matching usage row. 1 of the last day: this is normal, as the usage rows can hold only part of that day, and a usage row Azure sent for such a record stays in the file as it came. 2 of an earlier day for which Azure sent usage rows of the same resource, but none that can be matched: those rows stay in the file as they came.' }
     }
 
     It 'says that the usage rows stay when every record waits for one of two plans, with no other record' {
         $script:Records = @((New-NoMeterRecordJson '12.5'), (New-NoMeterRecordJson '12.5').Replace('claude-ccu-anthropic-hosted-plan', 'another-plan'))
-        $script:Pages = @(, @((New-UsageRow 12.5), (New-UsageRow 12.5)))
+        $script:Pages = @(, @((New-UsageRow 12.5), (New-UsageRow 12.5), (New-UsageRow 12.5)))
 
         GetResorceConsumption
 
-        Get-FileRows | Should -BeExactly 'bare 12.5, bare 12.5'
+        Get-FileRows | Should -BeExactly 'bare 12.5, bare 12.5, bare 12.5'
         Should -Invoke Write-Log -Times 1 -Exactly -ParameterFilter { $Message -clike 'Marketplace usage of Alpha: 2 record(s) read, 0 written, 2 not written: * 2 of an earlier day for which Azure sent usage rows of the same resource, but none that can be matched: those rows stay in the file as they came.' }
     }
 

@@ -1809,10 +1809,12 @@ function Get-MarketplaceAmountText
 # A waiting row takes its meter id from a bare usage row (no MeterCategory) of the
 # same resource, UTC day and amount, and is written for it; each waiting row
 # and each bare row is used once. Waiting rows with the same resource, day and
-# amount that differ in anything else that is written, such as the plan, are not
-# matched, as nothing tells which of them a bare row is.
+# amount that differ in anything else that is written, such as the plan, are matched
+# only when the whole pull has as many bare rows for them, all of one meter: then each
+# is written once whichever row it takes. Else nothing tells which of them a bare row is.
 #   UsageKeys      the keys (Get-MarketplaceUsageKey) of the rows with a meter id
 #   WaitingRows    the waiting rows by resource, day and amount
+#   MixedKeys      the keys of WaitingRows whose rows differ, such as in their plan
 #   WaitingGroups  each resource and day that has a record without a meter id
 #   MeteredRows    in those groups, the rows with a meter id by key and amount
 #   KeptKeys       in those groups, the usage keys that have both a bare row and a row
@@ -1827,6 +1829,7 @@ function New-MarketplaceMatcher
     $Matcher = @{
         UsageKeys     = [System.Collections.Generic.HashSet[string]]::new()
         WaitingRows   = @{}
+        MixedKeys     = [System.Collections.Generic.HashSet[string]]::new()
         WaitingGroups = [System.Collections.Generic.HashSet[string]]::new()
         MeteredRows   = @{}
         KeptKeys      = [System.Collections.Generic.HashSet[string]]::new()
@@ -1849,7 +1852,7 @@ function New-MarketplaceMatcher
     foreach ($Key in @($Matcher.WaitingRows.Keys))
     {
         $Written = @($Matcher.WaitingRows[$Key] | ForEach-Object { $_ | Select-Object -Property * -ExcludeProperty Quantity, UsageStartTime, UsageEndTime, InstanceData, ResourceId, RawResourceId | ConvertTo-Json -Compress })
-        if (@($Written | Select-Object -Unique).Count -gt 1) { $Matcher.WaitingRows.Remove($Key) }
+        if (@($Written | Select-Object -Unique).Count -gt 1) { $null = $Matcher.MixedKeys.Add($Key) }
     }
 
     foreach ($Row in $Rows)
@@ -1918,10 +1921,13 @@ function Select-MarketplaceMatch
 # When Azure sent more bare rows of one resource, day and amount than there are waiting
 # rows, and they name different meters, the rows of the meter that the plan has on another
 # day of this bill are taken first, if only one of the meters is one; else the first rows.
+# -Partial: more bare rows may come (or were not read), so no count of them is final and
+# waiting rows that differ (MixedKeys) are not matched, not in a later call either.
 function Resolve-MarketplaceHeldRow
 {
-    param([Parameter(Mandatory)] [hashtable] $Matcher, [object[]] $Held)
+    param([Parameter(Mandatory)] [hashtable] $Matcher, [object[]] $Held, [switch] $Partial)
 
+    if ($Partial.IsPresent) { foreach ($Key in $Matcher.MixedKeys) { $Matcher.WaitingRows.Remove($Key) } }
     $Groups = [ordered]@{}
     foreach ($One in $Held)
     {
@@ -1935,10 +1941,11 @@ function Resolve-MarketplaceHeldRow
     {
         $Waiting = $Matcher.WaitingRows[$Key]
         $Candidates = @($Groups[$Key])
-        if ($Waiting.Count -eq 0) { continue }
+        if ($null -eq $Waiting -or $Waiting.Count -eq 0) { continue }
         $Plan = Get-MarketplacePlanText -Row $Waiting.Peek()
         $Day = $Waiting.Peek().UsageDay
         $Meters = @($Candidates.MeterId | Select-Object -Unique)
+        if ($Matcher.MixedKeys.Contains($Key) -and ($Meters.Count -gt 1 -or $Candidates.Count -ne $Waiting.Count)) { continue }
         if ($Meters.Count -gt 1 -and $Candidates.Count -gt $Waiting.Count)
         {
             $Known = $Matcher.PlanMeters[$Plan]

@@ -3353,7 +3353,7 @@ function ExecuteInventoryProcessing()
 
                     if ($MarketplaceHeld.Count -ge $MaxHeldRows)
                     {
-                        $HeldResult = Resolve-MarketplaceHeldRow -Matcher $MarketplaceMatcher -Held $MarketplaceHeld
+                        $HeldResult = Resolve-MarketplaceHeldRow -Matcher $MarketplaceMatcher -Held $MarketplaceHeld -Partial
                         $MarketplaceHeld.Clear()
                         foreach ($HeldOne in $HeldResult.Rows) { $NewUsageDataExport.Add($HeldOne) | Out-Null }
                         $MarketplaceThisPage += $HeldResult.Matched
@@ -3428,7 +3428,7 @@ function ExecuteInventoryProcessing()
                 {
                     try
                     {
-                        $HeldResult = Resolve-MarketplaceHeldRow -Matcher $MarketplaceMatcher -Held $MarketplaceHeld
+                        $HeldResult = Resolve-MarketplaceHeldRow -Matcher $MarketplaceMatcher -Held $MarketplaceHeld -Partial
                         $MarketplaceLastRows = @(Get-MarketplaceRowsToWrite -Matcher $MarketplaceMatcher -Rows $MarketplaceRows -Stopped)
                         $RowsAfterPages = @($HeldResult.Rows) + $MarketplaceLastRows
                         $ConsumptionRecordsThisSub += Export-MarketplaceConsumption -Rows $RowsAfterPages

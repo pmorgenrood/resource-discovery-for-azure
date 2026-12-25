@@ -209,9 +209,13 @@ Describe 'Marketplace records without a meter id' {
         (Get-Written -Waiting @((New-ListRow -Quantity 12.5), (New-ListRow -Quantity 12.5 -Resource '')) -Bare @(12.5) @With) -join ', ' | Should -BeExactly 'bare 12.5'
     }
 
-    It 'writes none of the records of one amount when they name different plans' {
+    It 'writes records of one amount that name different plans only when there are as many bare rows: <Case>' -ForEach @(
+        @{ Case = 'two rows'; Bare = @(5.5, 5.5, 7); Expected = 'waiting 5.5, waiting 5.5, waiting 7' }
+        @{ Case = 'one row'; Bare = @(5.5, 7); Expected = 'bare 5.5, waiting 7' }
+        @{ Case = 'three rows'; Bare = @(5.5, 5.5, 5.5, 7); Expected = 'bare 5.5, bare 5.5, bare 5.5, waiting 7' }
+    ) {
         $Waiting = @((New-ListRow -Quantity 5.5), (New-ListRow -Quantity 5.5 -Plan 'another-plan'), (New-ListRow -Quantity 7))
-        (Get-Written -Waiting $Waiting -Bare @(5.5, 5.5, 7)) -join ', ' | Should -BeExactly 'bare 5.5, bare 5.5, waiting 7'
+        (Get-Written -Waiting $Waiting -Bare $Bare) -join ', ' | Should -BeExactly $Expected
     }
 
     It 'keeps each usage once when a day has records with and without a meter id: <Case>' -ForEach @(
