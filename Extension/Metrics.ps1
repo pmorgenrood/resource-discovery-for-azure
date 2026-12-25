@@ -1702,13 +1702,17 @@ function Add-MetricRecord
                                 }
                                 $LastError = [string]$Failure.Exception.Message
                                 $Status = Get-BatchStatusCode -Exception $Failure.Exception
+                                # HTTP 407 comes from a proxy that asks for a sign-in, never from Azure: the
+                                # region gave no answer, and the network did not carry the request.
+                                $ProxyRefused = $Status -eq 407
+                                if ($ProxyRefused) { $Status = $null }
                                 if ($null -ne $Status) { [void]$RegionAnswered.TryAdd([string]$Unit.Region, 1) }
                                 $RetryAfter = Get-BatchRetryAfter -Exception $Failure.Exception
                                 $Kind = if ($Status -eq 401) { 'TokenRefused' }
                                 elseif ($Status -eq 403) { 'Refused' }
                                 elseif ($Status -in 400, 404) { 'BadRequest' }
                                 elseif ($Status -in 429, 529 -or $LastError -match '(?i)throttl|TooManyRequests|rate limit') { 'Throttled' }
-                                elseif ($NetworkWaitOn -and $null -eq $Status -and (Test-RdaNetworkFailure -Exception $Failure.Exception)) { 'NetworkLost' }
+                                elseif ($NetworkWaitOn -and $null -eq $Status -and ($ProxyRefused -or (Test-RdaNetworkFailure -Exception $Failure.Exception))) { 'NetworkLost' }
                                 else { 'Error' }
                                 if ($null -ne $Status) { $LastError = ('HTTP {0}: {1}' -f $Status, $LastError) }
                             }

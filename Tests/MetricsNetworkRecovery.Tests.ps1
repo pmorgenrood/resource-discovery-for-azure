@@ -20,14 +20,17 @@
 #     recorded as failed and the subscription is marked incomplete;
 #   - the wait for lost batch requests is given the batch endpoint of a region
 #     that answered earlier in the run, and none for a region that never did or
-#     once a batch endpoint stayed silent for a whole wait.
+#     once a batch endpoint stayed silent for a whole wait;
+#   - a proxy that asks for a sign-in (HTTP 407) is waited for, as no answer
+#     of Azure.
 #
 # The requests run inside ForEach-Object -Parallel and Start-ThreadJob
 # runspaces, which Pester mocks do not reach: Get-AzMetric is a stand-in module
 # first on PSModulePath, and the batch endpoint is a local HttpListener, as in
 # Tests/MetricsGrouping.Tests.ps1 and Tests/MetricsBatch.Tests.ps1. While the
 # file named by RDA_TEST_NET_DOWN exists, the stand-in throws a DNS failure, and
-# the batch endpoint is not running, so its port refuses the connection. The
+# the batch endpoint is not running, so its port refuses the connection.
+# The proxy of the batch path is a listener on 127.0.0.1 that answers 407. The
 # wait runs on the main thread, so it is a Pester mock: "Azure answers again"
 # removes the file and starts the endpoint.
 #
@@ -94,6 +97,8 @@ Export-ModuleMember -Function Get-AzMetric
                 if ($Request.Url.AbsolutePath -eq '/ping') { $Context.Response.Close(); continue }
                 $BodyText = [System.IO.StreamReader]::new($Request.InputStream).ReadToEnd()
                 Set-Content -LiteralPath (Join-Path $ListenerDir ('calls/{0}.json' -f [string]([guid]::NewGuid()))) -Value ([string]([ordered]@{ Path = $Request.Url.AbsolutePath } | ConvertTo-Json -Compress)) -Encoding utf8
+                # HTTP 407 while the file "refuse" is there, as a proxy on the way answers.
+                if (Test-Path -LiteralPath (Join-Path $ListenerDir 'refuse')) { $Context.Response.StatusCode = 407; $Context.Response.Close(); continue }
                 $Query = [System.Web.HttpUtility]::ParseQueryString($Request.Url.Query)
                 $Asked = ([string]$Query['aggregation']).ToLowerInvariant()
                 $Names = @(([string]$Query['metricnames']) -split ',' | ForEach-Object { [uri]::UnescapeDataString($_) })
@@ -148,7 +153,7 @@ Export-ModuleMember -Function Get-AzMetric
 
     function script:Invoke-MetricsRun
     {
-        param([string]$RunName, [switch]$Batch, [switch]$NetworkDownBefore)
+        param([string]$RunName, [switch]$Batch, [switch]$NetworkDownBefore, [string]$Endpoint = $script:Endpoint)
         $RunDir = Join-Path $TestDrive $RunName
         $CallDir = Join-Path $RunDir 'calls'
         New-Item -ItemType Directory -Path $CallDir -Force | Out-Null
@@ -166,7 +171,7 @@ Export-ModuleMember -Function Get-AzMetric
             FilePath                   = (Join-Path $RunDir 'Metrics_test')
             Obfuscate                  = $false
             UseBatchMetrics            = [bool]$Batch
-            MetricsBatchEndpointFormat = $script:Endpoint
+            MetricsBatchEndpointFormat = $Endpoint
         }
         try { $null = & (Join-Path (Split-Path $PSScriptRoot -Parent) 'Extension/Metrics.ps1') @Arguments *>&1 }
         finally { $Global:DebugLogFile = $script:OriginalDebugLogFile }
@@ -198,7 +203,7 @@ Describe 'A metric request the network did not carry' {
     }
 
     AfterEach {
-        Remove-Item -LiteralPath $script:DownFile -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $script:DownFile, (Join-Path $script:ListenerDir 'refuse') -ErrorAction SilentlyContinue
         Stop-RdaTestListener
     }
 
@@ -231,6 +236,75 @@ Describe 'A metric request the network did not carry' {
         $Run.Calls | Should -HaveCount 0 -Because $Run.DebugText
         $Run.Records | Should -HaveCount 4
         @($Run.Records | Where-Object { $_.MetricError }) | Should -HaveCount 0
+        $Run.FailedSubs | Should -HaveCount 0
+    }
+
+    It 'reads the status 407 on a getBatch request as no answer of Azure: it waits, sends the same request again, and the region has not answered' {
+        Remove-Variable -Name RdaMetricsBatchOffRegions -Scope Global -ErrorAction SilentlyContinue
+        $env:RDA_TEST_NET_REFUSE = Join-Path $script:ListenerDir 'refuse'
+        Set-Content -LiteralPath $env:RDA_TEST_NET_REFUSE -Value 'refuse'
+        Start-RdaTestListener
+        Mock Wait-RdaNetworkRecovery { Remove-Item -LiteralPath $env:RDA_TEST_NET_REFUSE; $true }
+        try { $Run = Invoke-MetricsRun -RunName 'batch-status-proxy' -Batch }
+        finally
+        {
+            $env:RDA_TEST_NET_REFUSE = $null
+            Remove-Variable -Name RdaMetricsBatchOffRegions -Scope Global -ErrorAction SilentlyContinue
+        }
+        Should -Invoke Wait-RdaNetworkRecovery -Times 1 -Exactly -Because $Run.DebugText
+        # The wait gets the batch endpoint only of a region that has answered.
+        Should -Invoke Wait-RdaNetworkRecovery -Times 1 -Exactly -ParameterFilter { $null -ne $Exception -and [string]$HostUri -ceq '' }
+        # No retry was used: one request refused, one answered.
+        $Run.Posts | Should -HaveCount 2 -Because $Run.DebugText
+        $Run.Calls | Should -HaveCount 0 -Because $Run.DebugText
+        @($Run.Records | Where-Object { -not $_.MetricError }) | Should -HaveCount 4
+        $Run.FailedSubs | Should -HaveCount 0
+    }
+
+    It 'waits once when a proxy refuses the tunnel to the batch endpoint, and uses the per-resource path when it refuses again' {
+        # The proxy refuses the tunnel, so the name of the batch endpoint is never looked up.
+        $Listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $Listener.Start()
+        $Proxy = Start-ThreadJob -ArgumentList $Listener -ScriptBlock {
+            param($Listener)
+            $Answer = [System.Text.Encoding]::ASCII.GetBytes("HTTP/1.1 407 Proxy Authentication Required`r`nProxy-Authenticate: Basic realm=`"p`"`r`nContent-Length: 0`r`n`r`n")
+            $Buffer = [byte[]]::new(8192)
+            while ($true)
+            {
+                try { $Peer = $Listener.AcceptTcpClient() } catch { return }
+                try
+                {
+                    $Stream = $Peer.GetStream()
+                    while ($Stream.Read($Buffer, 0, $Buffer.Length) -gt 0) { $Stream.Write($Answer, 0, $Answer.Length) }
+                }
+                catch { $null = $_ }
+                finally { $Peer.Dispose() }
+            }
+        }
+        $ProxyBefore = [System.Net.Http.HttpClient]::DefaultProxy
+        Remove-Variable -Name RdaMetricsBatchOffRegions -Scope Global -ErrorAction SilentlyContinue
+        Mock Wait-RdaNetworkRecovery { Remove-Item -LiteralPath $env:RDA_TEST_NET_DOWN -ErrorAction SilentlyContinue; $true }
+        try
+        {
+            [System.Net.Http.HttpClient]::DefaultProxy = [System.Net.WebProxy]::new(('http://127.0.0.1:{0}' -f $Listener.LocalEndpoint.Port))
+            $Run = Invoke-MetricsRun -RunName ('batch-tunnel-' + [guid]::NewGuid().ToString('N')) -Batch -Endpoint 'https://{0}.metrics.monitor.azure.com'
+            $Answered = $Global:RdaMetricsBatchOffRegions.Answered.ContainsKey('westeurope')
+        }
+        finally
+        {
+            [System.Net.Http.HttpClient]::DefaultProxy = $ProxyBefore
+            $Listener.Stop()
+            $Proxy | Wait-Job -Timeout 5 | Out-Null
+            $Proxy | Remove-Job -Force
+            Remove-Variable -Name RdaMetricsBatchOffRegions -Scope Global -ErrorAction SilentlyContinue
+        }
+        Should -Invoke Wait-RdaNetworkRecovery -Times 1 -Exactly -Because $Run.DebugText
+        Should -Invoke Wait-RdaNetworkRecovery -Times 1 -Exactly -ParameterFilter { Test-RdaProxySignIn -Exception $Exception }
+        # One request on each side of the wait, and none after the second refusal.
+        $Run.DebugText | Should -Match 'getBatch request\(s\) \(2 attempt\(s\)\)'
+        $Answered | Should -BeFalse
+        $Run.Calls | Should -HaveCount 1 -Because $Run.DebugText
+        @($Run.Records | Where-Object { -not $_.MetricError }) | Should -HaveCount 4
         $Run.FailedSubs | Should -HaveCount 0
     }
 
