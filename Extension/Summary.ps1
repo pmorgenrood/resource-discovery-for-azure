@@ -331,6 +331,21 @@ function Test-NameValuePair
     return (($Names -contains 'Name') -and ($Names -contains 'Value'))
 }
 
+# One value of a list, or a single object, as the text of its cell: a tag-style object
+# ({ Name; Value }, as in the Tags column) as Name=Value, any other object as its fields
+# (Size=S; Count=2). An object or a list inside another stands in brackets.
+function ConvertTo-ReportCellText
+{
+    param($Value, [switch]$Inner)
+    if ($null -eq $Value) { return '' }
+    if ($Value -is [array]) { $Text = @($Value | ForEach-Object { ConvertTo-ReportCellText -Value $_ -Inner }) -join ', ' }
+    elseif (Test-NameValuePair -Object $Value) { $Text = '{0}={1}' -f $Value.Name, (ConvertTo-ReportCellText -Value $Value.Value -Inner) }
+    elseif ($Value -is [System.Management.Automation.PSCustomObject]) { $Text = @($Value.PSObject.Properties | ForEach-Object { '{0}={1}' -f $_.Name, (ConvertTo-ReportCellText -Value $_.Value -Inner) }) -join '; ' }
+    else { return [string]$Value }
+    if ($Inner) { return '({0})' -f $Text }
+    return $Text
+}
+
 function New-ServiceTable
 {
     param(
@@ -393,8 +408,8 @@ function New-ServiceTable
     $Remaining = $ColCounts.GetEnumerator() | Sort-Object -Property @{ Expression = 'Value'; Descending = $true }, @{ Expression = 'Key'; Descending = $false } | ForEach-Object { $_.Key }
     $Columns += $Remaining
 
-    # Drop columns that hold only complex objects - they render as "@{...}",
-    # which is noise. A column with one value of any other kind is kept: a
+    # Drop columns that hold only complex objects: their fields in one cell are
+    # noise. A column with one value of any other kind is kept: a
     # list, a scalar, or a Name/Value pair (a list of one tag is a single
     # object in the JSON, and it renders as the list does).
     $ColumnsClean = @()
@@ -464,16 +479,7 @@ function New-ServiceTable
             {
                 # Render arrays joined, and a single object as an array of one.
                 # Truncate ID arrays for readability.
-                $Joined = ($Val | ForEach-Object {
-                        if ($null -eq $_) { return '' }
-                        if ($_ -is [string]) { return [string]$_ }
-                        # Tag-style objects ({ Name; Value }) - e.g. the Tags column -
-                        # render as key=value instead of an opaque placeholder. Any
-                        # other object falls back to its default string form (e.g.
-                        # "@{...}") rather than "(obj)".
-                        if (Test-NameValuePair -Object $_) { return ('{0}={1}' -f $_.Name, $_.Value) }
-                        [string]$_
-                    }) -join ', '
+                $Joined = ($Val | ForEach-Object { ConvertTo-ReportCellText -Value $_ }) -join ', '
                 $Joined = Get-ReportCellText -Text $Joined -ObfuscationStatus $ObfuscationStatus
                 [void]$Sb.AppendFormat('<td>{0}</td>', (ConvertTo-HtmlSafe $Joined))
             }

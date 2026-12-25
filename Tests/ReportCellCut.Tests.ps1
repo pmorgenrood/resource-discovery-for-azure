@@ -201,8 +201,25 @@ Describe 'Summary.ps1 shows a list of one object as it shows a longer list (<Kin
 
     It 'shows a single object without a Name and a Value as a list of such objects shows it' {
         $Html = Get-ReportHtml @{ Demo = @((New-Row 0 ([ordered]@{ Size = 'S' })), (New-Row 1 @([ordered]@{ Size = 'S' }, [ordered]@{ Size = 'M' }))) }
-        $Html.Contains('<td>@{Size=S}</td>') | Should -BeTrue
-        $Html.Contains('<td>@{Size=S}, @{Size=M}</td>') | Should -BeTrue
+        $Html.Contains('<td>Size=S</td>') | Should -BeTrue
+        $Html.Contains('<td>Size=S, Size=M</td>') | Should -BeTrue
+        $Html.Contains('@{') | Should -BeFalse
+    }
+
+    It 'shows an object beside a text by its fields, <Case>' -ForEach @(
+        @{ Case = 'one field'; Object = [ordered]@{ Size = 'S' }; Cell = 'Size=S' }
+        @{ Case = 'several fields'; Object = [ordered]@{ Size = 'S'; Count = 2; On = $true; None = $null }; Cell = 'Size=S; Count=2; On=True; None=' }
+        @{ Case = 'an object in a field'; Object = [ordered]@{ Size = 'S'; Disk = [ordered]@{ Kind = 'SSD'; GB = 5 } }; Cell = 'Size=S; Disk=(Kind=SSD; GB=5)' }
+        @{ Case = 'a list in a field'; Object = [ordered]@{ Zones = @('1', '2') }; Cell = 'Zones=(1, 2)' }
+        @{ Case = 'a pair whose value is an object'; Object = [ordered]@{ Name = 'disk'; Value = [ordered]@{ GB = 5 } }; Cell = 'disk=(GB=5)' }
+        @{ Case = 'no field'; Object = [ordered]@{}; Cell = '' }
+        @{ Case = 'characters of HTML'; Object = [ordered]@{ Size = '<b>&' }; Cell = 'Size=&lt;b&gt;&amp;' }
+    ) {
+        $Html = Get-ReportHtml @{ Demo = @((New-Row 0 $Object), (New-Row 1 'plain text')) }
+        $Html | Should -Match $script:Banner
+        $Html.Contains('<td>{0}</td>' -f $Cell) | Should -BeTrue
+        $Html.Contains('<td>plain text</td>') | Should -BeTrue
+        $Html.Contains('@{') | Should -BeFalse
     }
 
     It 'leaves out a column that holds only such objects' {
