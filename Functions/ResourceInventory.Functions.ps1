@@ -375,8 +375,8 @@ Function Global:Get-RdaDiagnosticSubLabel([string]$Id, [System.Collections.IDict
 # of it ends the page at once, without sending early.
 # 400/401/403/404 and any other non-2xx status fail at once. An answer too
 # large for one page (ResponsePayloadTooLarge) is asked for again with half
-# the page size, down to one row; the smaller size is returned so later
-# pages keep it.
+# the page size, down to one row; the size that was answered is returned, and
+# Invoke-AzGraphQuerySafe sets the size of the next page from it.
 function Invoke-AzGraphPage
 {
     param(
@@ -688,6 +688,8 @@ function Invoke-AzGraphQuerySafe
     {
         $Batch = @($Ids[$Offset..([math]::Min($Offset + $BatchSize, $Ids.Count) - 1)])
         $Size = $PageSize
+        $Grew = $false
+        $RefusedGrows = 0
         $Token = $null
         $UsedTokens = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
         for ($PageNumber = 1; $PageNumber -le $MaxPages; $PageNumber++)
@@ -697,7 +699,21 @@ function Invoke-AzGraphQuerySafe
             {
                 throw ("Resource Graph query failed: {0}`nQuery: {1}" -f $Page.Error, $Query)
             }
+
+            # A page that was too large halves the size. The large rows may all be
+            # in that one page, so the next page asks for twice the size again, up
+            # to the first size, when twice this answer stays under three quarters
+            # of the 16 MB an answer may have. Resource Graph takes a new size with
+            # a skip token: $top "Overrides the page size when $skipToken property
+            # is present."
+            # https://learn.microsoft.com/en-us/rest/api/azureresourcegraph/resourcegraph/resources/resources
+            # After 3 larger pages that were refused the size stays for the rest of
+            # the batch, so the asking for more ends. A refused larger page costs one
+            # request, and one more each time its half is refused too.
+            if ($Grew -and $Page.PageSize -lt $Size) { $RefusedGrows++ }
             $Size = $Page.PageSize
+            $Grew = $Size -lt $PageSize -and $RefusedGrows -lt 3 -and [System.Text.Encoding]::UTF8.GetByteCount([string]$Page.Content) * 2 -le 12MB
+            if ($Grew) { $Size = [math]::Min($Size * 2, $PageSize) }
 
             try { $Parsed = ConvertFrom-AzGraphPage -Content $Page.Content -Lowercase:$Lowercase }
             catch

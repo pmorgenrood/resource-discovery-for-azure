@@ -434,18 +434,88 @@ Describe 'Invoke-AzGraphQuerySafe retry behavior' {
 
     Context 'A response too large for one page (ResponsePayloadTooLarge)' {
 
-        It 'asks again with half the page size and keeps the smaller size for the next page' {
+        BeforeAll {
+            # A stand-in for a table of rows. A page is refused when it asks for
+            # more rows than $script:Fits gives for its first row, and an answer
+            # is at least $script:PageBytes long. The skip token is the offset
+            # of the next row. Every request is kept as offset/rows.
+            function Invoke-SizedGraph
+            {
+                param([int]$Total)
+                $script:Asked = [System.Collections.Generic.List[string]]::new()
+                $script:Total = $Total
+                Mock -CommandName Invoke-AzRestMethod -MockWith {
+                    $Options = ($Payload | ConvertFrom-Json).options
+                    $Top = [int]$Options.'$top'
+                    $At = if ($Options.PSObject.Properties['$skipToken']) { [int]$Options.'$skipToken' } else { 0 }
+                    $script:Asked.Add(('{0}/{1}' -f $At, $Top))
+                    if ($Top -gt (& $script:Fits $At)) { return (New-GraphError -Status 400 -Code 'BadRequest' -Message 'too big' -DetailCode 'ResponsePayloadTooLarge') }
+                    $End = [math]::Min($At + $Top, $script:Total)
+                    $Rows = [string]::Join(',', @(for ($i = $At; $i -lt $End; $i++) { '{{"n":{0}}}' -f $i }))
+                    $Next = if ($End -lt $script:Total) { ',"$skipToken":"{0}"' -f $End } else { '' }
+                    $Text = '{{"data":[{0}],"resultTruncated":"false"{1}}}' -f $Rows, $Next
+                    New-GraphResponse -Content $Text.PadRight([math]::Max($Text.Length, $script:PageBytes))
+                }
+                Invoke-AzGraphQuerySafe -Query 'resources' -SubscriptionId $script:Sub
+            }
+        }
+
+        It 'asks again with half the page size and keeps the smaller size while the answers stay large' {
+            $script:Fits = { 500 }
+            $script:PageBytes = 7MB
+
+            $Result = Invoke-SizedGraph -Total 1500
+            @($script:Asked) | Should -Be @('0/1000', '0/500', '500/500', '1000/500')
+            @($Result.data.n) | Should -Be @(0..1499)
+            Should -Invoke -CommandName Start-Sleep -Exactly -Times 0
+        }
+
+        It 'doubles the page size again, up to the first size, once the answers are small' {
+            # Only the first 250 rows are large.
+            $script:Fits = { param($At) if ($At -lt 250) { 250 } else { 1000 } }
+            $script:PageBytes = 0
+
+            $Result = Invoke-SizedGraph -Total 3500
+            @($script:Asked) | Should -Be @('0/1000', '0/500', '0/250', '250/500', '750/1000', '1750/1000', '2750/1000')
+            @($Result.data.n) | Should -Be @(0..3499) -Because 'every row is read once, in order'
+            Should -Invoke -CommandName Start-Sleep -Exactly -Times 0
+        }
+
+        It 'stops asking for more rows after 3 refused larger pages' {
+            $script:Fits = { 250 }
+            $script:PageBytes = 0
+
+            $Result = Invoke-SizedGraph -Total 2000
+            @($script:Asked) | Should -Be @('0/1000', '0/500', '0/250', '250/500', '250/250', '500/500', '500/250', '750/500', '750/250', '1000/250', '1250/250', '1500/250', '1750/250')
+            @($Result.data.n) | Should -Be @(0..1999) -Because 'every row is read once, in order'
+        }
+
+        It 'counts the length of an answer in bytes, not in characters' {
+            # 5 million characters of two bytes each: twice their bytes is over
+            # the length up to which a larger page is asked for, twice their
+            # characters is not.
             $script:Tops = [System.Collections.Generic.List[int]]::new()
             $script:Answers = [System.Collections.Generic.Queue[object]]::new()
             $script:Answers.Enqueue((New-GraphError -Status 400 -Code 'BadRequest' -Message 'too big' -DetailCode 'ResponsePayloadTooLarge'))
-            $script:Answers.Enqueue((New-GraphResponse -Rows @(@{ id = 'a' }) -SkipToken 'next'))
+            $script:Answers.Enqueue((New-GraphResponse -Content ('{"data":[{"id":"a","v":"' + [string]::new([char]0x00E9, 5000000) + '"}],"resultTruncated":"false","$skipToken":"next"}')))
             $script:Answers.Enqueue((New-GraphResponse -Rows @(@{ id = 'b' })))
             Mock -CommandName Invoke-AzRestMethod -MockWith { $script:Tops.Add([int](($Payload | ConvertFrom-Json).options.'$top')); $script:Answers.Dequeue() }
 
             $Result = Invoke-AzGraphQuerySafe -Query 'resources' -SubscriptionId $script:Sub
             @($Result.data.id) | Should -Be @('a', 'b')
             @($script:Tops) | Should -Be @(1000, 500, 500)
-            Should -Invoke -CommandName Start-Sleep -Exactly -Times 0
+        }
+
+        It 'never asks for more rows than the page size the caller gave' {
+            $script:Tops = [System.Collections.Generic.List[int]]::new()
+            $script:Answers = [System.Collections.Generic.Queue[object]]::new()
+            foreach ($N in 1..3) { $script:Answers.Enqueue((New-GraphResponse -Rows @(@{ n = $N }) -SkipToken ([string]$N))) }
+            $script:Answers.Enqueue((New-GraphResponse -Rows @(@{ n = 4 })))
+            Mock -CommandName Invoke-AzRestMethod -MockWith { $script:Tops.Add([int](($Payload | ConvertFrom-Json).options.'$top')); $script:Answers.Dequeue() }
+
+            $Result = Invoke-AzGraphQuerySafe -Query 'resources' -SubscriptionId $script:Sub -PageSize 200
+            @($Result.data.n) | Should -Be @(1, 2, 3, 4)
+            @($script:Tops) | Should -Be @(200, 200, 200, 200)
         }
 
         It 'halves down to one row, then fails loud instead of returning a partial page' {

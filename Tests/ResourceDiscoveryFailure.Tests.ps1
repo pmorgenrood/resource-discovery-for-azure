@@ -42,7 +42,8 @@ BeforeAll {
     # second page off, so it cannot be parsed. 'toolarge' answers a page of more
     # than 250 rows with ResponsePayloadTooLarge, as Resource Graph answers a
     # page over its size limit, so the first page is asked for with 1000, 500
-    # and 250 rows and the rest is read 250 rows a page. 'failing' fails the
+    # and 250 rows. Its answers are small, so each later page is asked for with
+    # 500 rows first, until 3 of those were refused. 'failing' fails the
     # second page with an error every time. The stand-in logs each page
     # request with its offset and its page size. The retry backoff and the
     # pause between pages do not wait, so the suite runs in seconds.
@@ -207,10 +208,10 @@ exit $Code
         return @($Inventory.PublicIP)
     }
 
-    # The page requests of a run whose first page is too large for one
-    # answer: the first page at half the size each time down to 250 rows, then
-    # the rest at 250 rows a page.
-    $script:HalvedPages = @('skip=0 first=1000', 'skip=0 first=500', 'skip=0 first=250', 'skip=250 first=250', 'skip=500 first=250', 'skip=750 first=250', 'skip=1000 first=250')
+    # The page requests of a run in which no page of more than 250 rows fits
+    # one answer: the first page at half the size each time down to 250 rows,
+    # then 3 refused tries at 500 rows, then the rest at 250 rows a page.
+    $script:HalvedPages = @('skip=0 first=1000', 'skip=0 first=500', 'skip=0 first=250', 'skip=250 first=500', 'skip=250 first=250', 'skip=500 first=500', 'skip=500 first=250', 'skip=750 first=500', 'skip=750 first=250', 'skip=1000 first=250')
 }
 
 AfterAll {
