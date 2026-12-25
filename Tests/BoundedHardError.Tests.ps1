@@ -536,7 +536,8 @@ function New-AzContextSnapshotPath
         $Deadline = (Get-Date).AddSeconds(60)
         while (-not $Written -and (Get-Date) -lt $Deadline)
         {
-            foreach ($StateFile in @(Get-ChildItem -LiteralPath $InventoryRoot -Force -File -Filter '.resume-state-*-stream-*.json'))
+            # The inventory folder of the run: this function is given the folder of the snapshot.
+            foreach ($StateFile in @(Get-ChildItem -LiteralPath $script:InventoryRoot -Force -File -Filter '.resume-state-*-stream-*.json'))
             {
                 try { if (@((Get-Content -LiteralPath $StateFile.FullName -Raw | ConvertFrom-Json).Completed) -contains $env:RDA_TEST_FIRST_STREAM_COLLECTS) { $Written = $true } }
                 catch { $null = $_ }
