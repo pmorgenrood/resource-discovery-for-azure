@@ -8,7 +8,8 @@
 # WHY THIS TEST EXISTS
 # --------------------
 # Some calls go to other hosts: a Logs query, a Microsoft Fabric call, a batch
-# metric request, a token check. The failure shape: only that host cannot be
+# metric request, a token check, the tenant lookup, a sign-in, a switch of the
+# Azure context. The failure shape: only that host cannot be
 # reached, the wait asks Azure Resource Manager alone, sees an answer at its first
 # check and ends; the call is made again into the same outage and its data is
 # reported as not collected, though the host came back a minute later. The
@@ -387,6 +388,8 @@ Describe 'Test-RdaAzureEndpoint -AnyAnswer' {
 Describe 'The calls that hand their host to the wait' {
 
     BeforeAll {
+        # Resolve-TenantId, the tenant lookup of Run-AllSubscriptions.ps1.
+        . (Join-Path (Split-Path $PSScriptRoot -Parent) 'Functions/RunAllSubscriptions.Functions.ps1')
         # Two functions inside ResourceInventory.ps1 ask for a token themselves.
         $Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path (Split-Path $PSScriptRoot -Parent) 'ResourceInventory.ps1'), [ref]$null, [ref]$null)
         foreach ($Name in 'Test-DataPlaneAuthReady', 'Get-AzPsTenantId')
@@ -395,6 +398,11 @@ Describe 'The calls that hand their host to the wait' {
             if ($Found.Count -ne 1) { throw ('{0} was found {1} times in ResourceInventory.ps1. Has it been renamed or removed?' -f $Name, $Found.Count) }
             . ([scriptblock]::Create($Found[0].Extent.Text))
         }
+        # The loop that switches the context to a subscription before its usage is read,
+        # as text: from its counters to its end.
+        $Loops = @($Ast.FindAll({ param($Node) $Node -is [System.Management.Automation.Language.ForStatementAst] -and $Node.Extent.Text.Contains("-CommandName 'Set-AzContext'") -and $Node.Extent.Text.StartsWith('for ($SwitchWaits = 0;', [System.StringComparison]::Ordinal) }, $true))
+        if ($Loops.Count -ne 1) { throw ('The switch loop of the usage phase was found {0} times in ResourceInventory.ps1. Has it been changed?' -f $Loops.Count) }
+        $script:SwitchLoop = [scriptblock]::Create('$SwitchTimeoutWaits = 0; $sub = [pscustomobject]@{ id = ''subscription-of-the-test'' }' + "`n" + $Loops[0].Extent.Text)
     }
 
     BeforeEach {
@@ -451,5 +459,63 @@ Describe 'The calls that hand their host to the wait' {
             Should -Invoke Wait-RdaNetworkRecovery -Times 1 -Exactly
             Should -Invoke Wait-RdaNetworkRecovery -Times 1 -Exactly -ParameterFilter { $PesterBoundParameters.ContainsKey('HostUri') -and $HostUri -ceq $script:Want }
         }
+
+        It 'the switch back to the tenant of the run hands it on' {
+            # No usable token for the context, one for the run's tenant.
+            $TenantID = 'tenant-of-the-test'
+            $script:RdaReconnectTried = $false
+            $UseManagedIdentity = [switch]$false
+            $null = $TenantID, $UseManagedIdentity
+            Mock Invoke-RdaBoundedCommand { throw [System.InvalidOperationException]::new('stand-in: refused') } -ParameterFilter { $CommandName -eq 'Get-AzAccessToken' }
+            Mock Get-AzPsTokenProbe { [pscustomobject]@{ Kind = 'Ok'; Text = ''; Failure = $null; ExpiresOn = $null } }
+            $null = Test-DataPlaneAuthReady -Phase 'Metrics'
+            Should -Invoke Wait-RdaNetworkRecovery -Times 1 -Exactly
+            Should -Invoke Wait-RdaNetworkRecovery -Times 1 -Exactly -ParameterFilter { $Activity -ceq 'a switch to the tenant' -and $HostUri -ceq $script:Want }
+        }
+
+        It 'the switch to a subscription before its usage is read hands it on' {
+            . $script:SwitchLoop
+            Should -Invoke Wait-RdaNetworkRecovery -Times 1 -Exactly
+            Should -Invoke Wait-RdaNetworkRecovery -Times 1 -Exactly -ParameterFilter { $Activity -ceq 'a switch to the subscription' -and $PesterBoundParameters.ContainsKey('HostUri') -and $HostUri -ceq $script:Want }
+        }
+
+        It 'the switch to a tenant at the sign-in hands it on' {
+            Switch-RdaProcessTenant -Tenant 'tenant-of-the-test' -SettleSeconds 0
+            Should -Invoke Wait-RdaNetworkRecovery -Times 1 -Exactly
+            Should -Invoke Wait-RdaNetworkRecovery -Times 1 -Exactly -ParameterFilter { $Activity -ceq 'a switch to the tenant' -and $HostUri -ceq $script:Want }
+        }
+    }
+
+    It 'the lookup of a tenant by its domain hands on the address it asks' {
+        Mock Write-Host { }
+        { Resolve-TenantId -Value 'domain.example.test' } | Should -Throw -ExpectedMessage 'Could not resolve tenant*'
+        Should -Invoke Invoke-RdaBoundedCommand -Times 1 -Exactly -ParameterFilter { ([string]$Parameters['Uri']).StartsWith('https://login.microsoftonline.com/', [System.StringComparison]::Ordinal) }
+        Should -Invoke Wait-RdaNetworkRecovery -Times 1 -Exactly
+        Should -Invoke Wait-RdaNetworkRecovery -Times 1 -Exactly -ParameterFilter { $Activity -ceq 'the tenant lookup' -and $HostUri -ceq 'https://login.microsoftonline.com/' }
+    }
+
+    It 'a sign-in that needs no person, <Kind>, hands on <Want>' -ForEach @(
+        @{ Kind = 'a service principal'; Parameters = @{ ServicePrincipal = $true; Tenant = 'tenant-of-the-test' }; Want = 'https://login.microsoftonline.com/' }
+        @{ Kind = 'a managed identity'; Parameters = @{ Identity = $true }; Want = '' }
+    ) {
+        # The context of an earlier sign-in, in another cloud, does not count: the sign-in names no cloud.
+        Mock Get-AzContext { [pscustomobject]@{ Environment = [pscustomobject]@{ ActiveDirectoryAuthority = 'https://login.microsoftonline.us/' } } }
+        $script:Want = $Want
+        { Invoke-RdaUnattendedSignIn -Parameters $Parameters } | Should -Throw
+        Should -Invoke Wait-RdaNetworkRecovery -Times 1 -Exactly
+        Should -Invoke Wait-RdaNetworkRecovery -Times 1 -Exactly -ParameterFilter { $PesterBoundParameters.ContainsKey('HostUri') -and $HostUri -ceq $script:Want }
+    }
+
+    It 'a token of a context signed in as <Type> hands on <Want>' -ForEach @(
+        @{ Type = 'ManagedService'; Want = '' }
+        @{ Type = 'ServicePrincipal'; Want = 'https://login.microsoftonline.com/' }
+        @{ Type = 'User'; Want = 'https://login.microsoftonline.com/' }
+    ) {
+        $script:TypeNow = $Type
+        $script:Want = $Want
+        Mock Get-AzContext { [pscustomobject]@{ Account = [pscustomobject]@{ Id = 'account-of-the-test'; Type = $script:TypeNow }; Environment = [pscustomobject]@{ ActiveDirectoryAuthority = 'https://login.microsoftonline.com/' } } }
+        (Get-AzPsTokenProbe -Tenant 'tenant-of-the-test').Kind | Should -Be 'Unanswered'
+        Should -Invoke Wait-RdaNetworkRecovery -Times 1 -Exactly
+        Should -Invoke Wait-RdaNetworkRecovery -Times 1 -Exactly -ParameterFilter { $PesterBoundParameters.ContainsKey('HostUri') -and $HostUri -ceq $script:Want }
     }
 }

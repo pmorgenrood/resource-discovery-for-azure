@@ -2790,12 +2790,17 @@ function Get-RdaSignInAddress
     return 'login.microsoftonline.com in the public cloud'
 }
 
-# The root address of that host, for the network wait of a token check (-HostUri of
+# The root address of that host, for the network wait of a token check or of a
+# switch of the context, which can need a new token (-HostUri of
 # Invoke-RdaBoundedAzCall): a token is asked of the sign-in address, not of Azure
 # Resource Manager. Empty when the context names no host: Get-RdaSignInAddress then
-# gives a sentence.
+# gives a sentence. Empty too for a managed identity: its tokens come from an
+# endpoint on the machine itself
+# (https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/how-to-use-vm-token).
 function Get-RdaSignInUri
 {
+    $Context = try { Get-AzContext -ErrorAction Stop } catch { $null }
+    if ($null -ne $Context -and $null -ne $Context.PSObject.Properties['Account'] -and $null -ne $Context.Account -and $null -ne $Context.Account.PSObject.Properties['Type'] -and [string]$Context.Account.Type -eq 'ManagedService') { return '' }
     $SignInHost = Get-RdaSignInAddress
     if ([System.Uri]::CheckHostName($SignInHost) -eq [System.UriHostNameType]::Unknown) { return '' }
     return ('https://{0}/' -f $SignInHost)
@@ -2827,7 +2832,8 @@ function Get-RdaSignInUnansweredLine
 # stays far under the limit; one still running after 10 minutes waits on an answer
 # that is not coming. The bounded call tries it at most twice
 # (Invoke-RdaBoundedAzCall), so a sign-in that never answers stops the run after
-# about 20 minutes (docs/network-resilience.md).
+# about 20 minutes, and after about 30 when the sign-in address does not answer the
+# wait between the two tries either (docs/network-resilience.md).
 function Get-RdaUnattendedSignInSeconds
 {
     return 600
@@ -2837,11 +2843,18 @@ function Get-RdaUnattendedSignInSeconds
 # with ServicePrincipal or Identity), with its time limit
 # (Get-RdaUnattendedSignInSeconds) and the network wait. It sets this process's
 # context, so it is not handed this runspace's context (-ChangesProcessContext).
+# A service principal asks the sign-in address of the public cloud, whatever the
+# context says: the sign-in names no -Environment, which is then AzureCloud
+# (ConnectAzureRmAccount.BeginProcessing,
+# https://github.com/Azure/azure-powershell/blob/main/src/Accounts/Accounts/Account/ConnectAzureRmAccount.cs).
+# A managed identity asks an endpoint on the machine itself, so the wait asks Azure
+# Resource Manager only.
 # Throws what the sign-in throws, and the time limit.
 function Invoke-RdaUnattendedSignIn
 {
     param([Parameter(Mandatory = $true)][hashtable]$Parameters, [string]$Activity = 'the sign-in')
-    $null = Invoke-RdaBoundedAzCall -CommandName 'Connect-AzAccount' -Parameters $Parameters -ChangesProcessContext -Activity $Activity -TimeoutSeconds (Get-RdaUnattendedSignInSeconds)
+    $SignInUri = if ($Parameters.ContainsKey('ServicePrincipal')) { 'https://login.microsoftonline.com/' } else { '' }
+    $null = Invoke-RdaBoundedAzCall -CommandName 'Connect-AzAccount' -Parameters $Parameters -ChangesProcessContext -Activity $Activity -TimeoutSeconds (Get-RdaUnattendedSignInSeconds) -HostUri $SignInUri
 }
 
 # A sign-in that runs out during a long run of Run-AllSubscriptions.ps1 (its
@@ -4641,7 +4654,7 @@ function Global:Switch-RdaProcessTenant
     )
     $Queue = Get-RdaAbandonedCallQueue -Kind Runspace
     $Before = $Queue.Count
-    try { $null = Invoke-RdaBoundedAzCall -CommandName 'Set-AzContext' -Parameters @{ Tenant = $Tenant; Scope = 'Process' } -ChangesProcessContext -Activity 'a switch to the tenant' }
+    try { $null = Invoke-RdaBoundedAzCall -CommandName 'Set-AzContext' -Parameters @{ Tenant = $Tenant; Scope = 'Process' } -ChangesProcessContext -Activity 'a switch to the tenant' -HostUri (Get-RdaSignInUri) }
     catch
     {
         Write-Log -Message ('Could not switch this process to tenant {0}: {1}' -f $Tenant, $_.Exception.Message) -Severity 'Warning'

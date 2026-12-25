@@ -414,7 +414,7 @@ function Resolve-TenantId
     try
     {
         $Limit = Get-RdaCallTimeoutSeconds -Kind Graph
-        $Config = Invoke-RdaBoundedAzCall -CommandName 'Invoke-RestMethod' -Parameters @{ Uri = $Url; Method = 'Get'; TimeoutSec = [int]$Limit } -TimeoutSeconds $Limit -Activity 'the tenant lookup'
+        $Config = Invoke-RdaBoundedAzCall -CommandName 'Invoke-RestMethod' -Parameters @{ Uri = $Url; Method = 'Get'; TimeoutSec = [int]$Limit } -TimeoutSeconds $Limit -Activity 'the tenant lookup' -HostUri 'https://login.microsoftonline.com/'
     }
     catch
     {

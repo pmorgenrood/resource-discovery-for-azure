@@ -2382,7 +2382,7 @@ function ExecuteInventoryProcessing()
                 # point this process back at it.
                 $script:RdaReconnectTried = $true
                 Write-Log -Message ("{0}: switching this process back to tenant {1} with the same sign-in." -f $Phase, $RunTenant) -Severity 'Info'
-                $null = Invoke-RdaBoundedAzCall -CommandName 'Set-AzContext' -Parameters @{ Tenant = $RunTenant; Scope = 'Process' } -ChangesProcessContext -Activity 'a switch to the tenant'
+                $null = Invoke-RdaBoundedAzCall -CommandName 'Set-AzContext' -Parameters @{ Tenant = $RunTenant; Scope = 'Process' } -ChangesProcessContext -Activity 'a switch to the tenant' -HostUri (Get-RdaSignInUri)
             }
             elseif ($RunTenantKind -eq 'Unanswered') { return (& $StopForNoAnswer) }
             elseif ($script:RdaUserSignInMade)
@@ -2965,7 +2965,8 @@ function ExecuteInventoryProcessing()
             # (Invoke-RdaBoundedCommand; -ChangesProcessContext, so it switches the context this
             # run reads), and a network failure waits for Azure and switches again, at most 5 times.
             # A switch that only ran out of its time limit (Test-RdaBoundedTimeout) waits so once:
-            # a slow answer does not prove the network was down.
+            # a slow answer does not prove the network was down. The switch can ask the sign-in
+            # address for a token first, so the wait asks that host too (-HostUri).
             $SwitchTimeoutWaits = 0
             for ($SwitchWaits = 0; $true; $SwitchWaits++)
             {
@@ -2982,7 +2983,7 @@ function ExecuteInventoryProcessing()
                     $ContextSwitchError = $_.Exception.Message
                     $ContextSwitchNetwork = Test-RdaNetworkFailure -Exception $_.Exception
                     $SwitchOwnTimeout = Test-RdaBoundedTimeout -Exception $_.Exception
-                    if (-not ($SwitchWaits -lt 5 -and -not ($SwitchOwnTimeout -and $SwitchTimeoutWaits -ge 1) -and $ContextSwitchNetwork -and (Wait-RdaNetworkRecovery -Activity 'a switch to the subscription' -Exception $_.Exception))) { break }
+                    if (-not ($SwitchWaits -lt 5 -and -not ($SwitchOwnTimeout -and $SwitchTimeoutWaits -ge 1) -and $ContextSwitchNetwork -and (Wait-RdaNetworkRecovery -Activity 'a switch to the subscription' -Exception $_.Exception -HostUri (Get-RdaSignInUri)))) { break }
                     if ($SwitchOwnTimeout) { $SwitchTimeoutWaits++ }
                 }
             }

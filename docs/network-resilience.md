@@ -109,7 +109,8 @@ identity sees, to fill its contexts (25 by default, `-MaxContextPopulation` of
 so a principal that sees very many subscriptions, or a slow managed identity
 endpoint, can take minutes and still sign in. One that has not answered after 10
 minutes is tried once more, so a sign-in that never answers stops a direct run
-after about 20 minutes.
+after about 20 minutes, or about 30 when the sign-in address of a service
+principal does not answer the health checks between the two tries either.
 
 A metric request that runs out of its time limit is sent once more, within its
 own retries, and a second time limit ends it; it does not start the network
@@ -154,8 +155,11 @@ After a network failure, the run pauses and checks whether Azure can be reached:
   sign-in, no token and no redirects, and a time limit of 15 seconds. It reads no
   data and changes nothing.
 - Some calls go to another host than Azure Resource Manager: the Logs query of the
-  AVD user counts, a Microsoft Fabric API call, a sign-in token check, and a batch
-  metric request of a region whose batch endpoint answered earlier in the run.
+  AVD user counts, a Microsoft Fabric API call, a sign-in token check, the tenant
+  lookup, a service principal sign-in, a switch to a tenant or a subscription (it
+  can need a new token), and a batch metric request of a region whose batch
+  endpoint answered earlier in the run. With a managed identity the tokens come from
+  the machine itself, so its checks ask Azure Resource Manager only.
   After such a call fails, each check asks Azure Resource Manager first and then
   the root page of that host, and the wait ends when both answer. That request
   has no token either, follows no redirect and takes the same proxy as the run's
