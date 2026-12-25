@@ -137,8 +137,57 @@ function Get-RdaPlannedStreamCount
     return [int][math]::Max($Streams, 1)
 }
 
+# The memory limit of the Linux control group this process runs in, in GB: the
+# limit of a container (Docker, Kubernetes) or of a service. 0 when there is none
+# or none can be read; the memory of the machine is then the only number.
+# /proc/meminfo in a container gives the memory of the whole machine.
+#  - Version 2: memory.max holds bytes, or "max" for no limit. The own group is the
+#    path of the line "0::<path>" of /proc/self/cgroup, and a limit on a group
+#    above it holds for it too, so each group up to the root is read and the
+#    smallest limit counts
+#    (https://docs.kernel.org/admin-guide/cgroup-v2.html).
+#  - Version 1: memory/memory.limit_in_bytes holds bytes, and with no limit a
+#    number near the largest whole number, read here as none
+#    (https://docs.kernel.org/admin-guide/cgroup-v1/memory.html).
+# A container can see the path of its machine there, with no such folder under its
+# own root: a file that is not there is passed over, and the root is always read.
+function Get-RdaContainerMemoryGB
+{
+    param([string]$Root = '/sys/fs/cgroup', [string]$OwnGroupFile = '/proc/self/cgroup')
+
+    $Groups = @{ 'memory.max' = '/'; 'memory/memory.limit_in_bytes' = '/' }
+    foreach ($Line in @(Get-Content -LiteralPath $OwnGroupFile -ErrorAction SilentlyContinue))
+    {
+        # <number>:<controllers>:<path>; the path can hold a colon.
+        $Parts = ([string]$Line).Split(':', 3)
+        if ($Parts.Count -ne 3) { continue }
+        if ($Parts[0] -eq '0' -and $Parts[1] -eq '') { $Groups['memory.max'] = $Parts[2] }
+        elseif ($Parts[1].Split(',') -contains 'memory') { $Groups['memory/memory.limit_in_bytes'] = $Parts[2] }
+    }
+    # A petabyte: no machine has it, and "no limit" of version 1 is far above it.
+    $Smallest = [long]1PB
+    foreach ($Name in $Groups.Keys)
+    {
+        $Base = Join-Path $Root (Split-Path -Path $Name -Parent)
+        $Names = @(([string]$Groups[$Name]).Split('/', [System.StringSplitOptions]::RemoveEmptyEntries))
+        if ($Names -contains '..') { $Names = @() }
+        for ($Depth = $Names.Count; $Depth -ge 0; $Depth--)
+        {
+            $Folder = $Base
+            for ($I = 0; $I -lt $Depth; $I++) { $Folder = Join-Path $Folder $Names[$I] }
+            $Text = "$(Get-Content -LiteralPath (Join-Path $Folder (Split-Path -Path $Name -Leaf)) -TotalCount 1 -ErrorAction SilentlyContinue)"
+            $Bytes = [long]0
+            if ([long]::TryParse($Text.Trim(), [System.Globalization.NumberStyles]::None, [cultureinfo]::InvariantCulture, [ref]$Bytes) -and $Bytes -gt 0 -and $Bytes -lt $Smallest) { $Smallest = $Bytes }
+        }
+    }
+    if ($Smallest -ge [long]1PB) { return 0.0 }
+    # Never 0, which means not known.
+    return [math]::Max([math]::Round([double]$Smallest / 1GB, 1), 0.1)
+}
+
 # Auto-tune parallelism to the current host. Detects logical CPU count and total
-# physical RAM, then recommends a ParallelStreams / ConcurrencyLimit pair using
+# physical RAM (in a container on Linux: its memory limit when that is lower), then
+# recommends a ParallelStreams / ConcurrencyLimit pair using
 # the same guidance documented on Run-AllSubscriptions.ps1's parameters:
 #   - Each stream is a separate pwsh process that needs up to about 2.3 GB, so
 #     RAM caps the stream count (Get-RdaPlannedStreamCount above).
@@ -181,6 +230,18 @@ function Get-RecommendedParallelism
     catch
     {
         $RamGB = 0.0
+    }
+
+    # In a container the limit counts when it is the smaller number. A limit that
+    # cannot be read changes nothing.
+    if ($IsLinux)
+    {
+        try
+        {
+            $LimitGB = [double](Get-RdaContainerMemoryGB)
+            if ($LimitGB -gt 0 -and ($RamGB -le 0 -or $LimitGB -lt $RamGB)) { $RamGB = $LimitGB }
+        }
+        catch { $null = $_ }
     }
 
     $Streams = Get-RdaPlannedStreamCount -VCpu $VCpu -RamGB $RamGB

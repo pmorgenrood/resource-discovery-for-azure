@@ -5,7 +5,7 @@
 # How many subscriptions Run-AllSubscriptions.ps1 processes at the same time
 # when -ParallelStreams is not given: Get-RdaPlannedStreamCount
 # (Functions/RunAllSubscriptions.Functions.ps1), from the CPU count and the
-# memory of the machine.
+# memory of the machine, or of the container when that has a lower limit.
 #
 # WHY THIS TEST EXISTS
 # --------------------
@@ -14,6 +14,9 @@
 # A plan that counts less than that per stream starts more streams than the
 # memory holds on a machine with many CPUs and little memory, and the operating
 # system then ends one of them. The README's stream table gives the same counts.
+# In a container the machine's memory is the wrong number: a small container on a
+# large machine would get the streams of the large machine. The limit is read
+# from made-up files here, laid out as Linux lays them out.
 #
 # No live Azure. Run with:
 #   Invoke-Pester ./Tests/StreamMemoryPlan.Tests.ps1 -Output Detailed
@@ -62,6 +65,82 @@ Describe 'How many streams a machine runs' {
         $Plan = Get-RecommendedParallelism
         $Plan.Streams | Should -Be 5
         Should -Invoke -CommandName Get-RdaPlannedStreamCount -Exactly -Times 1 -ParameterFilter { $VCpu -eq $Plan.VCpu -and $RamGB -eq $Plan.RamGB }
+    }
+}
+
+Describe 'The memory limit of a container' {
+
+    BeforeAll {
+        # Writes each file of $Files (path under the root, content) and gives the root.
+        function New-ControlTree([hashtable]$Files)
+        {
+            $script:TreeNumber++
+            $Root = Join-Path $TestDrive ('tree{0}' -f $script:TreeNumber)
+            foreach ($Path in $Files.Keys)
+            {
+                $File = Join-Path $Root $Path
+                $null = New-Item -ItemType Directory -Path (Split-Path $File -Parent) -Force
+                Set-Content -LiteralPath $File -Value $Files[$Path]
+            }
+            $null = New-Item -ItemType Directory -Path $Root -Force
+            return $Root
+        }
+        $script:TreeNumber = 0
+    }
+
+    It 'is read as <Want> GB from <Name>' -ForEach @(
+        @{ Name = 'a version 2 container'; Own = '0::/'; Files = @{ 'memory.max' = '4294967296' }; Want = 4 }
+        @{ Name = 'a version 2 container with no limit'; Own = '0::/'; Files = @{ 'memory.max' = 'max' }; Want = 0 }
+        @{ Name = 'a version 2 group below the root'; Own = '0::/a/b'; Files = @{ 'a/b/memory.max' = '6442450944' }; Want = 6 }
+        @{ Name = 'a limit on the group above the own one'; Own = '0::/a/b'; Files = @{ 'a/b/memory.max' = 'max'; 'a/memory.max' = '3221225472' }; Want = 3 }
+        @{ Name = 'the smallest of two limits, above the own one'; Own = '0::/a/b'; Files = @{ 'a/b/memory.max' = '8589934592'; 'a/memory.max' = '3221225472' }; Want = 3 }
+        @{ Name = 'the smallest of two limits, on the own one'; Own = '0::/a/b'; Files = @{ 'a/b/memory.max' = '3221225472'; 'a/memory.max' = '8589934592' }; Want = 3 }
+        @{ Name = 'a version 1 container'; Own = "5:cpu,cpuacct:/`n9:memory:/"; Files = @{ 'memory/memory.limit_in_bytes' = '5368709120' }; Want = 5 }
+        @{ Name = 'a version 1 container that sees the group path of its machine'; Own = '9:memory:/docker/abc'; Files = @{ 'memory/memory.limit_in_bytes' = '5368709120' }; Want = 5 }
+        @{ Name = 'a version 1 group below the root'; Own = '9:memory:/a/b'; Files = @{ 'memory/a/b/memory.limit_in_bytes' = '2147483648'; 'memory/memory.limit_in_bytes' = '9223372036854771712' }; Want = 2 }
+        @{ Name = 'a version 1 container with no limit'; Own = '9:memory:/'; Files = @{ 'memory/memory.limit_in_bytes' = '9223372036854771712' }; Want = 0 }
+        @{ Name = 'an own group that names no path'; Own = 'text'; Files = @{ 'memory.max' = '4294967296' }; Want = 4 }
+        @{ Name = 'a limit of 0'; Own = '0::/'; Files = @{ 'memory.max' = '0' }; Want = 0 }
+        @{ Name = 'a negative limit'; Own = '0::/'; Files = @{ 'memory.max' = '-1' }; Want = 0 }
+        @{ Name = 'a limit past the longest whole number'; Own = '0::/'; Files = @{ 'memory.max' = '99999999999999999999999999' }; Want = 0 }
+        @{ Name = 'a file with other text'; Own = '0::/'; Files = @{ 'memory.max' = 'four' }; Want = 0 }
+        @{ Name = 'an empty file'; Own = '0::/'; Files = @{ 'memory.max' = '' }; Want = 0 }
+        @{ Name = 'no file at all'; Own = '0::/a'; Files = @{ }; Want = 0 }
+        @{ Name = 'a path that leaves the root'; Own = '0::/../../up'; Files = @{ 'memory.max' = '4294967296' }; Want = 4 }
+    ) {
+        $Root = New-ControlTree -Files $Files
+        $OwnFile = Join-Path (New-ControlTree -Files @{ 'own' = $Own }) 'own'
+        Get-RdaContainerMemoryGB -Root $Root -OwnGroupFile $OwnFile | Should -Be $Want
+    }
+
+    It 'is read also when the file that names the own group is not there' {
+        $Root = New-ControlTree -Files @{ 'memory.max' = '4294967296' }
+        Get-RdaContainerMemoryGB -Root $Root -OwnGroupFile (Join-Path $Root 'not-there') | Should -Be 4
+    }
+
+    It 'gives a very small limit as more than 0, which would mean not known' {
+        $Root = New-ControlTree -Files @{ 'memory.max' = '10485760' }
+        Get-RdaContainerMemoryGB -Root $Root -OwnGroupFile (Join-Path $Root 'not-there') | Should -BeGreaterThan 0
+    }
+
+    It 'plans with <Want> of the machine and the container: <Name>' -Skip:(-not $IsLinux) -ForEach @(
+        @{ Name = 'a small container on a large machine'; Container = 0.5; Want = 'the container' }
+        @{ Name = 'a limit above the memory of the machine'; Container = 9999999; Want = 'the machine' }
+        @{ Name = 'no limit'; Container = 0; Want = 'the machine' }
+    ) {
+        $script:ContainerGB = $Container
+        Mock -CommandName Get-RdaContainerMemoryGB -MockWith { 0 }
+        $Machine = (Get-RecommendedParallelism).RamGB
+        $Machine | Should -BeGreaterThan 0.5
+        Mock -CommandName Get-RdaContainerMemoryGB -MockWith { $script:ContainerGB }
+        (Get-RecommendedParallelism).RamGB | Should -Be $(if ($Want -eq 'the container') { $Container } else { $Machine })
+    }
+
+    It 'leaves the plan as it is without a limit when the reading fails' -Skip:(-not $IsLinux) {
+        Mock -CommandName Get-RdaContainerMemoryGB -MockWith { 0 }
+        $Machine = (Get-RecommendedParallelism).RamGB
+        Mock -CommandName Get-RdaContainerMemoryGB -MockWith { throw 'stand-in' }
+        (Get-RecommendedParallelism).RamGB | Should -Be $Machine
     }
 }
 
