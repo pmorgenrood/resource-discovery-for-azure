@@ -2079,8 +2079,11 @@ function Get-StreamRecordMismatches
 # that carry a record, of the run id whose record started last. Returns
 # { HasRecord; RunId; Files; Conflict; Info }: Info as Read-ResumeRunInfo
 # returns it (Exists set) when the files of that run that carry a record all
-# carry the same one; Conflict lists those files when they do not. A file
-# without a record (written by a version that did not record one) gives none.
+# carry the same one; Conflict lists those files when they do not. Files from
+# before and after a run that continued it turned the metrics off carry the same
+# record but for MetricsOffSince: Info then has it, as the run has been without
+# metrics since. A file without a record (written by a version that did not
+# record one) gives none.
 function Read-StreamRunInfo
 {
     param(
@@ -2112,12 +2115,14 @@ function Read-StreamRunInfo
     if ($Recorded.Count -eq 0) { return $Result }
     $Result.RunId = [string]$Recorded[0].RunId
     $Result.Files = @($Run | ForEach-Object { $_.Name })
+    $MetricsOff = @($Recorded | Where-Object { $null -ne $_.Obj.PSObject.Properties['MetricsOffSince'] })
+    $OffTexts = @($MetricsOff | ForEach-Object { ConvertTo-Json -InputObject $_.Obj.MetricsOffSince -Compress } | Sort-Object -Unique)
     $Texts = @($Recorded | ForEach-Object {
             $One = [ordered]@{}
-            foreach ($Key in @(Get-ResumeRunInfoKeys)) { $P = $_.Obj.PSObject.Properties[$Key]; $One[$Key] = $(if ($null -eq $P) { $null } else { $P.Value }) }
+            foreach ($Key in @(Get-ResumeRunInfoKeys | Where-Object { $_ -ne 'MetricsOffSince' })) { $P = $_.Obj.PSObject.Properties[$Key]; $One[$Key] = $(if ($null -eq $P) { $null } else { $P.Value }) }
             ConvertTo-Json -InputObject $One -Depth 4 -Compress
         } | Sort-Object -Unique)
-    if ($Texts.Count -gt 1)
+    if ($Texts.Count -gt 1 -or $OffTexts.Count -gt 1)
     {
         # Info holds only the latest start time these files record, so the run
         # can judge its age before it stops for the conflict (Resolve-RunStart).
@@ -2127,7 +2132,7 @@ function Read-StreamRunInfo
         return $Result
     }
     $Info = [pscustomobject]@{ Present = $true; Exists = $true; StreamOnly = $false; ShapeProblem = $null; Legacy = $false; StartedAt = $null; StartedAtProblem = $null; Settings = $null; SettingsProblem = $null; Window = $null; WindowProblem = $null; Values = [ordered]@{} }
-    Set-ResumeRunInfoFields -Info $Info -State $Recorded[0].Obj
+    Set-ResumeRunInfoFields -Info $Info -State @($MetricsOff + $Recorded)[0].Obj
     $Result.Info = $Info
     $Result.HasRecord = $true
     return $Result

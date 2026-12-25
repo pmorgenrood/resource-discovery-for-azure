@@ -2805,6 +2805,33 @@ Describe 'The run record in every per-stream state file' -Skip:$IsWindows {
         script:Get-Collected $R | Should -Be (script:Get-Ids 'C', 'D')
     }
 
+    It 'per-stream files of one run from before and after its metrics were turned off are one run: without -SkipMetrics it stops (exit 1), with it it continues (exit 0); then a new run (exit 0)' {
+        # No resume state file. One stream file is of the run as it started, the other of a
+        # run that continued it with -SkipMetrics.
+        script:Invoke-InterruptedRun -Streams 2
+        $Started = script:Get-StateStartText
+        Remove-Item -LiteralPath $script:State -Force
+        $Files = @(script:Get-StreamFiles | Sort-Object Name)
+        $Obj = Get-Content -LiteralPath $Files[1].FullName -Raw | ConvertFrom-Json
+        $Obj | Add-Member -NotePropertyName MetricsOffSince -NotePropertyValue ([datetime]::UtcNow.AddMinutes(-1).ToString('o', [cultureinfo]::InvariantCulture))
+        $Obj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $Files[1].FullName -Encoding utf8
+        script:Clear-Calls
+        $R1 = script:Invoke-Wrapper -Streams 1
+        $R1.ExitCode | Should -Be 1 -Because ($R1.Text -join ' | ')
+        @($R1.Text | Where-Object { $_ -like '  -SkipMetrics: on in the unfinished run since *, when a run that continued it turned the metrics off; off in this run.*' }).Count | Should -Be 1 -Because ($R1.Text -join ' | ')
+        script:Get-Calls | Should -BeNullOrEmpty
+        $R2 = script:Invoke-Wrapper -Arguments '-SkipMetrics' -Streams 1
+        $R2.ExitCode | Should -Be 0 -Because ($R2.Text -join ' | ')
+        script:Get-StartLines $R2 | Should -Be @(('Continuing the run started {0} (2 of 4 subscriptions done). Settings: -SkipMetrics. Pass -Fresh to start over.' -f $Started))
+        script:Get-Collected $R2 | Should -Be (script:Get-Ids 'C', 'D')
+        @(script:Get-Calls | Where-Object { $_ -notlike '*|SkipMetrics=True|*' }) | Should -BeNullOrEmpty
+        @($R2.Text | Where-Object { $_ -like 'Metrics Turned Off:      2 subscription(s) - *' }).Count | Should -Be 1 -Because ($R2.Text -join ' | ')
+        script:Get-NewestBundleReportIds | Should -Be (script:Get-Ids 'A', 'B', 'C', 'D')
+        $R3 = script:Invoke-Wrapper -Streams 1
+        $R3.ExitCode | Should -Be 0
+        script:Get-StartLines $R3 | Should -Be @('Starting a new run.')
+    }
+
     It 'per-stream files of one run within the age limit that record different settings stop the run (exit 1, twice, naming them); -Fresh starts a new run (exit 0); then a new run (exit 0)' {
         script:Invoke-InterruptedRun -Streams 2
         Remove-Item -LiteralPath $script:State -Force
