@@ -12,6 +12,9 @@
 #   - When the workers die before reading their files and the run is then
 #     interrupted (Ctrl+C), the run deletes the files at once, before it stops
 #     the jobs; stopping a job whose worker has died takes about a minute.
+#   - The files are in the temporary folder of the user, never in the inventory
+#     folder, also when the run is killed while its workers hold them. The next
+#     run removes them, and any an earlier version left in the inventory folder.
 #   - At the start of a run, a snapshot is removed, with one line, only when
 #     the process on this machine that wrote it has ended. The snapshots of a
 #     run that is still going are kept however old they are, whatever its
@@ -222,7 +225,9 @@ exit 1
     {
         $script:CaseHome = Join-Path $script:TestBase ([guid]::NewGuid().ToString().Substring(0, 8))
         $script:Root = Join-Path $script:CaseHome 'InventoryReports'
-        New-Item -ItemType Directory -Path $script:Root -Force | Out-Null
+        # The temporary folder of its runs.
+        $script:CaseTemp = Join-Path $script:CaseHome 'temp'
+        New-Item -ItemType Directory -Path $script:Root, $script:CaseTemp -Force | Out-Null
     }
 
     # A scenario file for one tenant with two subscriptions.
@@ -267,6 +272,7 @@ exit 1
         $Info.RedirectStandardOutput = $true
         $Info.RedirectStandardError = $true
         $Info.Environment['HOME'] = $script:CaseHome
+        $Info.Environment['TMPDIR'] = $script:CaseTemp
         $Info.Environment['PSModulePath'] = $script:Modules
         $Info.Environment['POWERSHELL_TELEMETRY_OPTOUT'] = '1'
         $Info.Environment['PATH'] = $script:Bin + [IO.Path]::PathSeparator + $env:PATH
@@ -314,9 +320,10 @@ exit 1
         throw ('{0} workers did not reach Import-AzContext within {1} seconds.' -f $Count, $TimeoutSeconds)
     }
 
+    # In the temporary folder and in the inventory folder, where none may be.
     function script:Get-Snapshot
     {
-        @(Get-ChildItem -LiteralPath $script:Root -File -Force -Filter $script:SnapshotFilter -ErrorAction SilentlyContinue)
+        @(Get-ChildItem -LiteralPath $script:Root, $script:CaseTemp -File -Force -Filter $script:SnapshotFilter -ErrorAction SilentlyContinue)
     }
 
     # A snapshot name in the form the wrapper writes, written out here rather
@@ -370,8 +377,8 @@ exit 1
     # The lines the wrapper prints for the snapshots it removes and keeps.
     function script:Format-RemovedLine
     {
-        param([int]$Count)
-        'Removed {0} Az context snapshot file(s) that an earlier parallel run left in {1}; the process on this machine that wrote them has ended (each held an Azure token cache).' -f $Count, $script:Root
+        param([int]$Count, [string]$Folder = $script:Root)
+        'Removed {0} Az context snapshot file(s) that an earlier parallel run left in {1}; the process on this machine that wrote them has ended (each held an Azure token cache).' -f $Count, $Folder
     }
 
     function script:Format-KeptLine
@@ -529,6 +536,56 @@ Describe 'Az context snapshot names, owners and files' {
             Should -Be @(@(('{0}|OtherMachine|another-host' -f (Split-Path -Path $Foreign -Leaf)), ('{0}|Unreadable|' -f (Split-Path -Path $Old -Leaf))) | Sort-Object)
         foreach ($P in $Others) { Test-Path -LiteralPath $P | Should -BeTrue }
         (Remove-OrphanedAzContextSnapshot -InventoryRoot (Join-Path $script:Root 'missing')).Removed | Should -Be 0
+    }
+
+    It 'leaves another user''s snapshot in a shared folder alone and does not name it' -Skip:$IsWindows {
+        $Name = script:Get-OwnedSnapshotName -ProcessId (script:Get-EndedProcessId) -StartUtc ([datetime]::UtcNow.AddMinutes(-5))
+        $Theirs = script:New-LeftoverSnapshot -Name $Name
+        # A file this user cannot read, as another user's file with mode 600 is.
+        [System.IO.File]::SetUnixFileMode($Theirs, [System.IO.UnixFileMode]::None)
+        try { [System.IO.File]::OpenRead($Theirs).Dispose(); $Reads = $true } catch { $Reads = $false }
+        if ($Reads) { Set-ItResult -Skipped -Because 'this user (root) reads every file'; return }
+        $Result = Remove-OrphanedAzContextSnapshot -InventoryRoot $script:Root -OwnOnly
+        Test-Path -LiteralPath $Theirs | Should -BeTrue
+        '{0} {1} {2}' -f $Result.Removed, @($Result.Failed).Count, @($Result.Unknown).Count | Should -Be '0 0 0'
+        [System.IO.File]::SetUnixFileMode($Theirs, [System.IO.UnixFileMode]'UserRead, UserWrite')
+        (Remove-OrphanedAzContextSnapshot -InventoryRoot $script:Root -OwnOnly).Removed | Should -Be 1
+    }
+
+    It 'uses the temporary folder, and the inventory folder when there is none, it takes no file or a file there cannot be made private' -Skip:$IsWindows {
+        $Saved = $env:TMPDIR
+        try
+        {
+            $env:TMPDIR = $script:CaseTemp + '/'
+            Get-AzContextSnapshotFolder -InventoryRoot $script:Root -PrivateFiles $true | Should -Be $script:CaseTemp
+            Get-AzContextSnapshotFolder -InventoryRoot $script:Root -PrivateFiles $false | Should -Be $script:Root
+            Get-AzContextSnapshotFolder -InventoryRoot $script:Root | Should -Be $(if ($PSVersionTable.PSVersion -ge [version]'7.3') { $script:CaseTemp } else { $script:Root })
+            $env:TMPDIR = Join-Path $script:CaseHome 'missing'
+            Get-AzContextSnapshotFolder -InventoryRoot $script:Root -PrivateFiles $true | Should -Be $script:Root
+            @(Get-ChildItem -LiteralPath $script:CaseTemp -Force).Count | Should -Be 0 -Because 'the question leaves no file'
+            # A folder that takes no file: this user has no right to write in it.
+            [System.IO.File]::SetUnixFileMode($script:CaseTemp, [System.IO.UnixFileMode]'UserRead, UserExecute')
+            $env:TMPDIR = $script:CaseTemp
+            try { [System.IO.File]::WriteAllText((Join-Path $script:CaseTemp 'x'), 'x'); $Writes = $true } catch { $Writes = $false }
+            if (-not $Writes) { Get-AzContextSnapshotFolder -InventoryRoot $script:Root -PrivateFiles $true | Should -Be $script:Root }
+        }
+        finally
+        {
+            $env:TMPDIR = $Saved
+            [System.IO.File]::SetUnixFileMode($script:CaseTemp, [System.IO.UnixFileMode]'UserRead, UserWrite, UserExecute')
+        }
+    }
+
+    It 'removes and names what a killed run left in a folder whose name holds [ and ]' {
+        $Folder = Join-Path $script:Root 'temp [1]'
+        $null = New-Item -ItemType Directory -Path $Folder
+        $Ended = script:Get-EndedProcessId
+        $Gone = script:New-LeftoverSnapshot -Name (Join-Path 'temp [1]' (script:Get-OwnedSnapshotName -ProcessId $Ended -StartUtc ([datetime]::UtcNow.AddMinutes(-5))))
+        $Foreign = script:New-LeftoverSnapshot -Name (Join-Path 'temp [1]' (script:Get-OwnedSnapshotName -Machine 'another-host' -ProcessId $Ended -StartUtc ([datetime]::UtcNow.AddDays(-2))))
+        $Result = Remove-OrphanedAzContextSnapshot -InventoryRoot $Folder
+        $Result.Removed | Should -Be 1
+        Test-Path -LiteralPath $Gone | Should -BeFalse
+        @($Result.Unknown.Path) | Should -Be @($Foreign)
     }
 
     It 'counts a snapshot another process deleted first as deleted, and reports one that is still there' {
@@ -721,7 +778,7 @@ Describe 'The Az context snapshots of a parallel run' -Skip:$IsWindows {
         $Imported.Count | Should -Be 2
         foreach ($Read in $Imported)
         {
-            Split-Path -Path $Read.Path -Parent | Should -Be $script:Root
+            Split-Path -Path $Read.Path -Parent | Should -Be $script:CaseTemp -Because 'the inventory folder is the one people send'
             $Read.Mode | Should -Be '600' -Because 'the file holds a token cache and was written under umask 022'
             Split-Path -Path $Read.Path -Leaf | Should -Match ('^\.rda-stream-azcontext-{0}-{1}-\d{{8}}T\d{{9}}Z-[0-9a-f]{{32}}\.json$' -f [regex]::Escape([uri]::EscapeDataString([Environment]::MachineName)), $Result.ProcessId) -Because 'the name holds the machine and the wrapper process'
         }
@@ -855,10 +912,11 @@ Describe 'The Az context snapshots of a parallel run' -Skip:$IsWindows {
         foreach ($Worker in $LiveWorkers) { Stop-Process -Id $Worker -Force }
         script:Stop-Started -Hold
         @(script:Get-Snapshot).Count | Should -Be $LiveFiles.Count
+        @(Get-ChildItem -LiteralPath $script:Root -File -Force -Filter $script:SnapshotFilter) | Should -BeNullOrEmpty -Because 'a killed run leaves no sign-in in the folder people send'
         $Next = script:Invoke-Wrapper -Streams 1
         $Next.ExitCode | Should -Be 0
         @(script:Get-Snapshot).Count | Should -Be 0
-        @(script:Get-RemovedLine -Text $Next.Text) | Should -Be @(script:Format-RemovedLine -Count $LiveFiles.Count)
+        @(script:Get-RemovedLine -Text $Next.Text) | Should -Be @(script:Format-RemovedLine -Count $LiveFiles.Count -Folder $script:CaseTemp)
         script:Assert-CleanRun -Result (script:Invoke-Wrapper -Streams 2) -Because 'the next run'
         script:Assert-CleanRun -Result (script:Invoke-Wrapper -Streams 2) -Because 'the run after it'
     }
@@ -890,6 +948,32 @@ Describe 'The Az context snapshots of a parallel run' -Skip:$IsWindows {
         $After.ExitCode | Should -Be 0
         @(script:Get-RemovedLine -Text $After.Text) | Should -Be @(script:Format-RemovedLine -Count 2)
         @(script:Get-Snapshot).Count | Should -Be 0
+    }
+
+    It 'removes at the next start the snapshots of a killed run that had another temporary folder, which the run lock it left names' {
+        $Other = Join-Path $script:CaseHome 'other temp'
+        New-Item -ItemType Directory -Path $Other | Out-Null
+        # A run that took its lock and was killed.
+        $Kill = '. $env:RDA_TEST_FUNCTIONS; $null = Request-RunLock -Path (Get-RunLockPath -InventoryRoot $env:RDA_TEST_ROOT -Tenant $env:RDA_TEST_TENANT) -RunStartTime (Get-Date); [Console]::Out.WriteLine([System.Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().ToString(''o'')); [Console]::Out.Flush(); [System.Diagnostics.Process]::GetCurrentProcess().Kill()'
+        $Info = [System.Diagnostics.ProcessStartInfo]::new($script:Pwsh)
+        foreach ($Arg in '-NoProfile', '-NonInteractive', '-Command', $Kill) { $Info.ArgumentList.Add($Arg) }
+        $Info.UseShellExecute = $false
+        $Info.RedirectStandardOutput = $true
+        $Info.Environment['TMPDIR'] = $Other
+        $Info.Environment['RDA_TEST_FUNCTIONS'] = Join-Path $script:ToolRoot 'Functions/RunAllSubscriptions.Functions.ps1'
+        $Info.Environment['RDA_TEST_ROOT'] = $script:Root
+        $Info.Environment['RDA_TEST_TENANT'] = $script:Tenant
+        $Killed = [System.Diagnostics.Process]::Start($Info)
+        $script:Started.Add($Killed)
+        $StartUtc = [datetime]::Parse($Killed.StandardOutput.ReadToEnd().Trim(), $script:Utc, [System.Globalization.DateTimeStyles]::RoundtripKind)
+        $Killed.WaitForExit()
+        @(Get-ChildItem -LiteralPath $script:Root -Force -Filter '.run-lock-*.json').Count | Should -Be 1 -Because 'a killed run leaves its lock'
+        $Copy = Join-Path $Other (script:Get-OwnedSnapshotName -ProcessId $Killed.Id -StartUtc $StartUtc)
+        Set-Content -LiteralPath $Copy -Value '{"Contexts":{}}'
+
+        $Next = script:Invoke-Wrapper -Streams 2
+        Test-Path -LiteralPath $Copy | Should -BeFalse -Because ($Next.Text -join ' | ')
+        @(script:Get-RemovedLine -Text $Next.Text) | Should -Be @(script:Format-RemovedLine -Count 1 -Folder $Other)
     }
 
     It 'keeps and names a snapshot from another machine and one whose name does not say its owner, on every run' {
@@ -947,7 +1031,7 @@ Start-Sleep -Seconds 600
         @(script:Get-Snapshot).Count | Should -Be $FirstFiles.Count
         $Next = script:Invoke-Wrapper -Streams 1
         $Next.ExitCode | Should -Be 0
-        @(script:Get-RemovedLine -Text $Next.Text) | Should -Be @(script:Format-RemovedLine -Count $FirstFiles.Count)
+        @(script:Get-RemovedLine -Text $Next.Text) | Should -Be @(script:Format-RemovedLine -Count $FirstFiles.Count -Folder $script:CaseTemp)
         @(script:Get-Snapshot).Count | Should -Be 0
         script:Assert-CleanRun -Result (script:Invoke-Wrapper -Streams 2) -Because 'the run after it'
     }

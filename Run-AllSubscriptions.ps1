@@ -1212,22 +1212,26 @@ if ($Obfuscate) { Write-Host 'WARNING: -Obfuscate masks the report files only. T
 Invoke-PreFlightChecks -InventoryRoot $InventoryRoot
 
 # A parallel run that was killed (for example when its terminal window was
-# closed) leaves its Az context snapshots, each an Azure token cache, in the
-# inventory folder. Remove the ones whose run has ended on this machine; name
-# the ones this machine cannot judge.
-$OrphanedSnapshots = Remove-OrphanedAzContextSnapshot -InventoryRoot $InventoryRoot
-if ($OrphanedSnapshots.Removed -gt 0)
+# closed) leaves its Az context snapshots, each an Azure token cache, in its
+# temporary folder, and one of an earlier version in the inventory folder
+# (Get-AzContextSnapshotFolders). Remove the ones whose run has ended on this
+# machine; name the ones this machine cannot judge.
+foreach ($Folder in @(Get-AzContextSnapshotFolders -InventoryRoot $InventoryRoot))
 {
-    Write-Host ("Removed {0} Az context snapshot file(s) that an earlier parallel run left in {1}; the process on this machine that wrote them has ended (each held an Azure token cache)." -f $OrphanedSnapshots.Removed, $InventoryRoot) -ForegroundColor Yellow
-}
-foreach ($Failure in $OrphanedSnapshots.Failed)
-{
-    Write-Host ("WARNING: could not remove the Az context snapshot at {0}: {1}. It holds an Azure token cache; remove it with: {2}" -f $Failure.Path, $Failure.Message, (Get-RemoveFileCommand -Path $Failure.Path)) -ForegroundColor Yellow
-}
-foreach ($Kept in $OrphanedSnapshots.Unknown)
-{
-    $Why = if ($Kept.Reason -eq 'OtherMachine') { "it was written by a run on another machine ($($Kept.MachineName))" } else { 'its name does not say which run wrote it' }
-    Write-Host ("Kept the Az context snapshot {0}: {1}, so this run cannot tell whether it is still in use. It holds an Azure token cache; if no run is using it, remove it with: {2}" -f $Kept.Path, $Why, (Get-RemoveFileCommand -Path $Kept.Path)) -ForegroundColor Yellow
+    $OrphanedSnapshots = Remove-OrphanedAzContextSnapshot -InventoryRoot $Folder -OwnOnly:($Folder -ne $InventoryRoot)
+    if ($OrphanedSnapshots.Removed -gt 0)
+    {
+        Write-Host ("Removed {0} Az context snapshot file(s) that an earlier parallel run left in {1}; the process on this machine that wrote them has ended (each held an Azure token cache)." -f $OrphanedSnapshots.Removed, $Folder) -ForegroundColor Yellow
+    }
+    foreach ($Failure in $OrphanedSnapshots.Failed)
+    {
+        Write-Host ("WARNING: could not remove the Az context snapshot at {0}: {1}. It holds an Azure token cache; remove it with: {2}" -f $Failure.Path, $Failure.Message, (Get-RemoveFileCommand -Path $Failure.Path)) -ForegroundColor Yellow
+    }
+    foreach ($Kept in $OrphanedSnapshots.Unknown)
+    {
+        $Why = if ($Kept.Reason -eq 'OtherMachine') { "it was written by a run on another machine ($($Kept.MachineName))" } else { 'its name does not say which run wrote it' }
+        Write-Host ("Kept the Az context snapshot {0}: {1}, so this run cannot tell whether it is still in use. It holds an Azure token cache; if no run is using it, remove it with: {2}" -f $Kept.Path, $Why, (Get-RemoveFileCommand -Path $Kept.Path)) -ForegroundColor Yellow
+    }
 }
 
 
@@ -3355,7 +3359,7 @@ else
                 # This stream's Az context snapshot. It is written just before
                 # the job starts, below. The path is recorded now, so the
                 # `finally` also deletes a file whose write failed part-way.
-                $SnapshotPath = New-AzContextSnapshotPath -InventoryRoot $InventoryRoot
+                $SnapshotPath = New-AzContextSnapshotPath -InventoryRoot (Get-AzContextSnapshotFolder -InventoryRoot $InventoryRoot)
                 $AzContextSnapshots += $SnapshotPath
 
                 # Write the snapshot. The first is written by Save-AzContext;
@@ -3374,7 +3378,7 @@ else
                 if (-not $Snapshot.OwnerOnly -and $SnapshotsOwnerOnly)
                 {
                     $SnapshotsOwnerOnly = $false
-                    Write-Host ("WARNING: could not make the Az context snapshots in {0} readable by this user only. Each holds an Azure token cache until its stream has read it." -f $InventoryRoot) -ForegroundColor Yellow
+                    Write-Host ("WARNING: could not make the Az context snapshots in {0} readable by this user only. Each holds an Azure token cache until its stream has read it." -f (Split-Path -Parent $SnapshotPath)) -ForegroundColor Yellow
                 }
 
                 # The new run id, once, after the first snapshot is written and

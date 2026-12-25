@@ -5061,6 +5061,7 @@ function Read-RunLockOnce
         ProcessStartTicks   = $null
         InvocationId        = $null
         RunspaceId          = $null
+        SnapshotFolder      = $null
     }
     $Item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
     if ($null -eq $Item) { return $Lock }
@@ -5124,6 +5125,7 @@ function Read-RunLockOnce
     }
     if ($Values['InvocationId'] -is [string] -and -not [string]::IsNullOrWhiteSpace($Values['InvocationId'])) { $Lock.InvocationId = $Values['InvocationId'] }
     if ($Values['RunspaceId'] -is [int]) { $Lock.RunspaceId = $Values['RunspaceId'] }
+    if ($Values['SnapshotFolder'] -is [string] -and [System.IO.Path]::IsPathFullyQualified($Values['SnapshotFolder'])) { $Lock.SnapshotFolder = $Values['SnapshotFolder'] }
     # Linux only; a lock without them is described by its start time.
     if ($Values['BootId'] -is [string] -and $Values['BootId'] -match '^[0-9a-f-]{36}$') { $Lock.BootId = $Values['BootId'] }
     if ($Values['ProcessStartTicks'] -is [string] -and $Values['ProcessStartTicks'] -match '^[0-9]{1,20}$') { $Lock.ProcessStartTicks = $Values['ProcessStartTicks'] }
@@ -5406,7 +5408,9 @@ function New-RunLockRecord
 {
     param(
         [Parameter(Mandatory = $true)][datetime]$RunStartTime,
-        [Parameter(Mandatory = $true)][string]$InvocationId
+        [Parameter(Mandatory = $true)][string]$InvocationId,
+        # Where the run writes its sign-in copies (Get-AzContextSnapshotFolders).
+        [Parameter(Mandatory = $true)][string]$SnapshotFolder
     )
     $Self = [System.Diagnostics.Process]::GetCurrentProcess()
     try { $SelfStart = $Self.StartTime.ToUniversalTime() }
@@ -5419,6 +5423,7 @@ function New-RunLockRecord
         HeartbeatUtc        = [datetime]::UtcNow.ToString('o')
         InvocationId        = $InvocationId
         RunspaceId          = [System.Management.Automation.Runspaces.Runspace]::DefaultRunspace.Id
+        SnapshotFolder      = $SnapshotFolder
     }
     # Linux: which process this is, in a form a clock step does not move.
     $BootId = Get-RunLockBootId
@@ -5891,7 +5896,7 @@ function Request-RunLock
     )
     $Result = [pscustomobject]@{ Acquired = $false; Path = $Path; Record = $null; Text = $null; State = $null; Heartbeat = $null; Held = $null; Holder = $null; Problem = $null }
     $InvocationId = [guid]::NewGuid().ToString()
-    $State = New-RunLockState -Path $Path -Record (New-RunLockRecord -RunStartTime $RunStartTime -InvocationId $InvocationId)
+    $State = New-RunLockState -Path $Path -Record (New-RunLockRecord -RunStartTime $RunStartTime -InvocationId $InvocationId -SnapshotFolder (Get-AzContextSnapshotFolder -InventoryRoot (Split-Path -Parent $Path)))
     $null = (Get-RunLockRegistry).TryAdd($InvocationId, $State)
     try
     {
@@ -5918,7 +5923,7 @@ function Request-RunLockListed
     $Waited = $false
     for ($Attempt = 1; $Attempt -le $MaxAttempts; $Attempt++)
     {
-        $Record = New-RunLockRecord -RunStartTime $RunStartTime -InvocationId $InvocationId
+        $Record = New-RunLockRecord -RunStartTime $RunStartTime -InvocationId $InvocationId -SnapshotFolder (Get-AzContextSnapshotFolder -InventoryRoot (Split-Path -Parent $Path))
         $Text = $Record | ConvertTo-Json -Compress
         $Bytes = [System.Text.Encoding]::UTF8.GetBytes($Text)
         $Stream = $null
@@ -6562,8 +6567,10 @@ function Get-ConsumptionFailureView
 
 # ---- Az context snapshot for stream workers ---------------------------------
 # Each stream worker signs in by importing its own copy of the wrapper's Az
-# context, written by Save-AzContext to the inventory folder just before the
-# worker is started. The copy holds a full token cache, including a refresh
+# context, written by Save-AzContext to the temporary folder of the user just
+# before the worker is started, never to the inventory folder: a run that is
+# killed leaves its copies behind, and the inventory folder is the one people
+# send. The copy holds a full token cache, including a refresh
 # token that can get new access tokens after the ones in the file expire. A
 # worker reads its copy once, at start-up, and deletes it straight after; the
 # wrapper deletes any copy still there when the streams end. A copy's name
@@ -6577,7 +6584,43 @@ function Get-RemoveFileCommand
     return ("Remove-Item -LiteralPath '{0}' -Force" -f $Path.Replace("'", "''"))
 }
 
-# A path for a new snapshot in the inventory folder. The name holds the owner:
+# The folder of the snapshots: the temporary folder of this user, or the
+# inventory folder when no file can be made in a temporary folder. Also the
+# inventory folder where a file cannot be made private as it is created
+# (New-OwnerOnlyFile, before PowerShell 7.3 on Linux and macOS): the temporary
+# folder there can be /tmp, which other users read.
+# https://learn.microsoft.com/en-us/dotnet/api/system.io.path.gettemppath
+function Get-AzContextSnapshotFolder
+{
+    param(
+        [Parameter(Mandatory = $true)][string]$InventoryRoot,
+        [bool]$PrivateFiles = ($IsWindows -or $null -ne ('System.IO.UnixFileMode' -as [type]))
+    )
+    if (-not $PrivateFiles) { return $InventoryRoot }
+    $Temp = [System.IO.Path]::TrimEndingDirectorySeparator([System.IO.Path]::GetTempPath())
+    # An empty file that goes when it is closed shows whether the folder takes files.
+    try { ([System.IO.FileStream]::new((Join-Path $Temp ('.rda-write-probe-' + [guid]::NewGuid().ToString('N'))), [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 1, [System.IO.FileOptions]::DeleteOnClose)).Dispose() }
+    catch { return $InventoryRoot }
+    return $Temp
+}
+
+# The folders a run looks in at its start for the snapshots of a run that was
+# killed: the inventory folder, the one of its own snapshots, and the one each
+# run lock names. A killed run leaves its lock, and its temporary folder can be
+# another one than this run's (TMPDIR).
+function Get-AzContextSnapshotFolders
+{
+    param([Parameter(Mandatory = $true)][string]$InventoryRoot)
+    $Folders = @($InventoryRoot, (Get-AzContextSnapshotFolder -InventoryRoot $InventoryRoot))
+    foreach ($File in @(Get-ChildItem -LiteralPath $InventoryRoot -Filter '.run-lock-*.json' -File -Force -ErrorAction SilentlyContinue))
+    {
+        $Lock = Read-RunLockOnce -Path $File.FullName
+        if ($Lock.Valid -and $Lock.SnapshotFolder -and (Test-RunLockThisMachine -Name $Lock.MachineName)) { $Folders += $Lock.SnapshotFolder }
+    }
+    return @($Folders | Select-Object -Unique)
+}
+
+# A path for a new snapshot in the folder given. The name holds the owner:
 # this machine's name (escaped so it is a valid file name), this process's id
 # and start time (UTC), and a random id.
 function New-AzContextSnapshotPath
@@ -6809,8 +6852,9 @@ function Remove-AzContextSnapshot
     return $Failed
 }
 
-# Look at the Az context snapshots in the inventory folder at the start of a
-# run. A run that is killed (for example when its terminal window is closed)
+# Look at the Az context snapshots in a folder at the start of a run: the
+# temporary folder, and the inventory folder, where earlier versions wrote them.
+# A run that is killed (for example when its terminal window is closed)
 # never reaches its own cleanup, and its copies stay. A copy is deleted only
 # when its name shows it was written by a process on this machine that has
 # ended; the copies of a process that is still running, this one included,
@@ -6818,15 +6862,23 @@ function Remove-AzContextSnapshot
 # copy is deleted by its own run's cleanup, or by a later run once that
 # process has ended. A copy from another machine or with a name in another
 # form is never deleted here: it is returned in Unknown so the caller can
-# name it. Returns { Removed, Failed, Unknown }; Unknown entries are
+# name it. With -OwnOnly, for a folder that several users share, a copy this
+# user cannot read is left alone and not returned: it is another user's.
+# Returns { Removed, Failed, Unknown }; Unknown entries are
 # { Path, Reason, MachineName }.
 function Remove-OrphanedAzContextSnapshot
 {
-    param([Parameter(Mandatory = $true)][string]$InventoryRoot)
+    param([Parameter(Mandatory = $true)][string]$InventoryRoot, [switch]$OwnOnly)
     $Orphaned = @()
     $Unknown = @()
-    foreach ($File in @(Get-ChildItem -Path $InventoryRoot -Filter '.rda-stream-azcontext-*.json' -File -Force -ErrorAction SilentlyContinue))
+    foreach ($File in @(Get-ChildItem -LiteralPath $InventoryRoot -Filter '.rda-stream-azcontext-*.json' -File -Force -ErrorAction SilentlyContinue))
     {
+        if ($OwnOnly)
+        {
+            try { ([System.IO.File]::Open($File.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]'ReadWrite, Delete')).Dispose() }
+            catch [System.UnauthorizedAccessException] { continue }
+            catch { Write-Verbose ('{0} could not be opened: {1}' -f $File.FullName, $_.Exception.Message) }
+        }
         $Owner = ConvertFrom-AzContextSnapshotName -Name $File.Name
         $State = Get-AzContextSnapshotOwnerState -Owner $Owner
         switch ($State)

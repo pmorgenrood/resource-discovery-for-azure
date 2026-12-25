@@ -1864,8 +1864,11 @@ function Get-UsageAggregates
         $Run = Invoke-CarryOverRun -Subs @($script:SubA, $script:SubB) -Streams 2 -SnapshotPartialFail
         $Run.ExitCode | Should -Be 1 -Because $Run.Console
         $Run.Console | Should -Match ([regex]::Escape('ERROR: could not snapshot Az context for stream workers: stand-in: the disk is full')) -Because $Run.Console
-        $Snapshot = @(Get-ChildItem -LiteralPath $Run.Root -Filter '.rda-stream-azcontext-*.json' -File -Force)
+        @(Get-ChildItem -LiteralPath $Run.Root -Filter '.rda-stream-azcontext-*.json' -File -Force).Count | Should -Be 0 -Because 'it is in the temporary folder'
+        $Named = [regex]::Match($Run.Console, 'could not remove Az context snapshot at (?<Path>.+?\.json): ').Groups['Path'].Value
+        $Snapshot = @(Get-Item -LiteralPath $Named -Force)
         $Snapshot.Count | Should -Be 1 -Because 'the removal failed, so the part of the file is still there'
+        Remove-Item -LiteralPath $Named -Force
         # The snapshot of each stream is removed at the end of the parallel run
         # (Remove-AzContextSnapshot), which names one it cannot remove.
         $Run.Console | Should -Match ([regex]::Escape(('WARNING: could not remove Az context snapshot at {0}: stand-in: the file is locked by another process' -f $Snapshot[0].FullName))) -Because $Run.Console

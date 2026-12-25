@@ -769,9 +769,9 @@ Describe 'The run lock file' {
         try
         {
             $Lock.Acquired | Should -BeTrue
-            $Keys = @('HeartbeatUtc', 'InvocationId', 'MachineName', 'ProcessId', 'ProcessStartTimeUtc', 'RunspaceId', 'RunStartTimeUtc')
+            $Keys = @('HeartbeatUtc', 'InvocationId', 'MachineName', 'ProcessId', 'ProcessStartTimeUtc', 'RunspaceId', 'RunStartTimeUtc', 'SnapshotFolder')
             # Linux also records which process it is in a form a clock step does not move.
-            if ($IsLinux) { $Keys = @('BootId', 'HeartbeatUtc', 'InvocationId', 'MachineName', 'ProcessId', 'ProcessStartTicks', 'ProcessStartTimeUtc', 'RunspaceId', 'RunStartTimeUtc') }
+            if ($IsLinux) { $Keys = @('BootId', 'HeartbeatUtc', 'InvocationId', 'MachineName', 'ProcessId', 'ProcessStartTicks', 'ProcessStartTimeUtc', 'RunspaceId', 'RunStartTimeUtc', 'SnapshotFolder') }
             @((script:Get-LockValues).Keys | Sort-Object) | Should -Be $Keys
             $Read = Read-RunLock -Path $script:LockPath
             $Read.Valid | Should -BeTrue
@@ -781,6 +781,7 @@ Describe 'The run lock file' {
                 $Read.BootId | Should -Be (script:Get-BootId)
                 $Read.ProcessStartTicks | Should -Be (script:Get-StartTicks -ProcessId $PID)
             }
+            $Read.SnapshotFolder | Should -Be (Get-AzContextSnapshotFolder -InventoryRoot $script:Root)
             $Read.ProcessId | Should -Be $PID
             [math]::Abs(($Read.ProcessStartTimeUtc - (Get-Process -Id $PID).StartTime.ToUniversalTime()).TotalSeconds) | Should -BeLessThan 1
             $Read.RunStartTimeUtc | Should -Be $RunStart.ToUniversalTime()
