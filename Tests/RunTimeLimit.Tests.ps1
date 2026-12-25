@@ -9,6 +9,8 @@
 #   - A limit that is not over before the last subscription starts changes nothing.
 #   - With -ResumeFailedOnly, -SubscriptionID and -PreflightOnly, and with a
 #     network loss in the same run.
+#   - With a call that never answers left behind in the process: it ends all the same.
+#   - The limit is in minutes, read from the script's own line.
 #
 # Each run is a pwsh process of its own from a copy of the tool, with stand-in Az
 # modules (Helpers/WrapperProcessHarness.ps1) and a stand-in ResourceInventory.ps1.
@@ -39,7 +41,7 @@ BeforeAll {
     Set-Content -LiteralPath $Inventory -Encoding utf8 -NoNewline -Value $InventoryText.Replace('$Stamp = (Get-Date -Format', "if (@(`$Scenario.FailIds) -contains `$SubscriptionID) { throw 'stand-in: the inventory failed' }`n`$Stamp = (Get-Date -Format")
 
     # The runs of one case, one after another in one home. Each run is { Args;
-    # FailIds; NetDownIds }; Args 'PRINTED' runs the command the run before it
+    # FailIds; NetDownIds; StuckIds }; Args 'PRINTED' runs the command the run before it
     # printed. Runs in a thread of its own, so it uses only what it is given.
     $script:OneCase = {
         param([hashtable]$Case, [object]$Tool, [string]$TestBase, [string]$Tenant, [string]$Harness)
@@ -52,7 +54,7 @@ BeforeAll {
         $Printed = @()
         foreach ($Run in $Case.Runs)
         {
-            @{ Tenant = $Tenant; Subscriptions = @($Case.Subs | ForEach-Object { @{ Id = $_; Name = ('Name ' + $_) } }); FailIds = @($Run['FailIds'] | Where-Object { $_ }); NetDownIds = @($Run['NetDownIds'] | Where-Object { $_ }) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Scenario -Encoding utf8
+            @{ Tenant = $Tenant; Subscriptions = @($Case.Subs | ForEach-Object { @{ Id = $_; Name = ('Name ' + $_) } }); FailIds = @($Run['FailIds'] | Where-Object { $_ }); NetDownIds = @($Run['NetDownIds'] | Where-Object { $_ }); StuckIds = @($Run['StuckIds'] | Where-Object { $_ }) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Scenario -Encoding utf8
             $Called = Join-Path $CaseHome 'called.txt'
             Remove-Item -LiteralPath $Called -Force -ErrorAction SilentlyContinue
             $Zips = @(Get-ChildItem -LiteralPath $Root -File -Filter 'AllSubscriptions_*.zip' | ForEach-Object { $_.FullName })
@@ -98,6 +100,7 @@ BeforeAll {
         @{ Name = 'one subscription'; Streams = 1; Subs = $script:SubOne, 'sub-b'; Runs = @(@{ Args = @('-SubscriptionID', $script:SubOne) + $Limit }) }
         @{ Name = 'checks only'; Streams = 1; Subs = 'sub-a', 'sub-b'; Runs = @(@{ Args = @('-PreflightOnly') + $Limit }) }
         @{ Name = 'network loss'; Streams = 1; Subs = 'sub-a', 'sub-b', 'sub-c'; Runs = @(@{ Args = $Limit; NetDownIds = @('sub-a') }) }
+        @{ Name = 'a call that never answers'; Streams = 1; Subs = 'sub-a', 'sub-b'; Runs = @(@{ Args = $Limit; StuckIds = @('sub-a') }, @{ Args = 'PRINTED' }) }
         @{ Name = 'a failure'; Streams = 1; Subs = 'sub-a', 'sub-b'; Runs = @(@{ Args = $Limit; FailIds = @('sub-a') }, @{ Args = 'PRINTED' }, @{ Args = 'PRINTED' }) }
         @{ Name = 'masked'; Streams = 1; Subs = 'sub-a', 'sub-b'; Runs = @(@{ Args = @('-Obfuscate') + $Limit }, @{ Args = 'PRINTED' }) }
     )
@@ -214,6 +217,15 @@ Describe 'A time limit with the other ways to run' -Skip:$IsWindows {
         $One.Called | Should -Be @('sub-a') -Because $One.Why
         $One.Text | Should -Not -Contain $script:LimitLine
         @($One.Text | Where-Object { $_ -like 'Not Collected:*' }).Count | Should -Be 1 -Because $One.Why
+    }
+
+    It 'a call that never answers: the run ends with exit code 2, and the printed command comes to the end' {
+        $One, $Two = $script:Results['a call that never answers']
+        $One.ExitCode | Should -Be 2 -Because $One.Why
+        $One.Called | Should -Be @('sub-a') -Because $One.Why
+        @($One.Text | Where-Object { $_.StartsWith($script:LimitReason) }).Count | Should -Be 1 -Because $One.Why
+        $Two.ExitCode | Should -Be 0 -Because $Two.Why
+        $Two.Reports | Should -Be @('sub-a', 'sub-b') -Because $Two.Why
     }
 
     It 'a limit under 1 is refused before anything is done' {

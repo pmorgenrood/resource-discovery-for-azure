@@ -14,6 +14,11 @@
 #   - The line is in the run's log once. In a masked run it passes the filter of
 #     the screen; when that fails or hangs, the line names no folder.
 #   - When the compiled part cannot be loaded, one line says so and the run goes on.
+#   - With an Azure call that never answers (a dead line) the process ends all the
+#     same, within seconds of its last clean-up, with that exit code: the lock,
+#     the stream processes and their sign-in copies are gone, and the next run is
+#     whole. A session stays open and works on; it closes within seconds, with
+#     its own exit code, when the person leaves it.
 #
 # InterruptedRun.Tests.ps1 has the stop while a subscription is collected in
 # every way a run can be started.
@@ -50,11 +55,18 @@ BeforeDiscovery {
         @{ Name = 'after the report'; Hold = 'Resume state cleared*'; Code = 130; Line = $Finished; Next = 'sub-a', 'sub-b' }
         @{ Name = 'on the last line of a clean run'; Hold = 'Exit code 0:*'; Code = 0; Line = $null; Next = 'sub-a', 'sub-b' }
         @{ Name = 'on the last line of a run with a failed subscription'; Hold = 'Exit code 2:*'; Fail = 'sub-b'; Code = 2; Line = $null; Next = @('sub-b') }
+        @{ Name = 'while a call before collecting never answers'; Hold = 'Subscriptions to process:*'; Stuck = $true; Code = 130; Line = $Start; Next = 'sub-a', 'sub-b' }
+        @{ Name = 'while a call before collecting never answers, pwsh -Command'; Hold = 'Subscriptions to process:*'; Stuck = $true; Launch = 'Command'; Code = 1; Line = $Start; Next = 'sub-a', 'sub-b' }
+        @{ Name = 'while a call of a subscription never answers'; HoldSub = 'sub-b'; Stuck = $true; Code = 130; Line = $Collecting; Next = @('sub-b') }
+        @{ Name = 'while a call of one of two streams never answers'; HoldSub = 'sub-b'; Streams = 2; Stuck = $true; Code = 130; Line = $Collecting; Next = @('sub-b') }
+        @{ Name = 'while a call of one of two streams never answers, in a terminal'; HoldSub = 'sub-b'; Streams = 2; Stuck = $true; Group = $true; Code = 130; Line = $Collecting; Next = @('sub-b') }
         @{ Name = 'in a run that stops by itself'; Hold = 'Run lock released by the exit*'; Extra = @('-Resume', '-Fresh'); HoldExit = $true; Code = 1; Line = $null }
     )
     $script:DirectMoments = @(
         @{ Name = 'before the report'; Hold = '*Checking Version'; Code = 130; Line = 'Interrupted (Ctrl+C) before the report was finished. A direct run keeps no state: run the same command again.' }
         @{ Name = 'before the report, started with pwsh -Command'; Hold = '*Checking Version'; Launch = 'Command'; Code = 1; Line = 'Interrupted (Ctrl+C) before the report was finished. A direct run keeps no state: run the same command again.' }
+        @{ Name = 'while a call never answers'; Hold = '*Checking Version'; Stuck = $true; Code = 130; Line = 'Interrupted (Ctrl+C) before the report was finished. A direct run keeps no state: run the same command again.' }
+        @{ Name = 'while a call never answers, started with pwsh -Command'; Hold = '*Checking Version'; Stuck = $true; Launch = 'Command'; Code = 1; Line = 'Interrupted (Ctrl+C) before the report was finished. A direct run keeps no state: run the same command again.' }
         @{ Name = 'before the report, 3 times'; Hold = '*Checking Version'; Signals = 3; Code = 130; Line = 'Interrupted (Ctrl+C) before the report was finished. A direct run keeps no state: run the same command again.' }
     )
 }
@@ -76,10 +88,10 @@ BeforeAll {
     Set-Content -LiteralPath (Join-Path (Split-Path -Parent $script:Tool.Wrapper) 'ResourceInventory.ps1') -Encoding utf8 -Value @'
 param([string]$TenantID, [string]$SubscriptionID, [switch]$RunAllSubs, [switch]$Obfuscate, [switch]$SkipMetrics, [switch]$SkipConsumption, [switch]$DeviceLogin, [switch]$UseBatchMetrics, [int]$ConcurrencyLimit)
 if (@($env:RDA_STANDIN_FAIL -split ',') -contains $SubscriptionID) { throw 'stand-in: the inventory failed' }
-# Held once the other stream has ended, and so has written its summary file.
+# Held, in a stream once the other stream has ended, and so has written its summary file.
 if ($env:RDA_STANDIN_HOLDSUB -eq $SubscriptionID)
 {
-    while (@(Get-ChildItem -LiteralPath (Join-Path $HOME 'InventoryReports') -Force -Filter '.rda-stream-*-summary.json').Count -eq 0) { [System.Threading.Thread]::Sleep(100) }
+    while ($StreamSummaryPath -and @(Get-ChildItem -LiteralPath (Join-Path $HOME 'InventoryReports') -Force -Filter '.rda-stream-*-summary.json').Count -eq 0) { [System.Threading.Thread]::Sleep(100) }
     Hold-StandIn
 }
 $Stamp = (Get-Date -Format 'yyyyMMddHHmmssfff') + $SubscriptionID
@@ -94,14 +106,17 @@ $Global:Resources = @(1)
 $Global:ResourceCount = 1
 '@
     # Loaded by both scripts before their first step. Hold-StandIn waits, one
-    # time in a home, until the process is stopped.
+    # time in a home, until the process is stopped, or (RDA_STANDIN_STUCK) for a
+    # call to Azure that never answers and takes no stop.
     $Holds = @'
 
 function Global:Hold-StandIn
 {
     $Mark = Join-Path $HOME 'holding'
     if (Test-Path -LiteralPath $Mark) { return }
+    if ($env:RDA_STANDIN_STUCK) { Import-Module Rda.StuckStandIn }
     [System.IO.File]::WriteAllText($Mark, [string]$PID)
+    if ($env:RDA_STANDIN_STUCK) { $null = Invoke-RdaBoundedCommand -CommandName 'Get-RdaStuckAnswer' -TimeoutSeconds 600 }
     for ($I = 0; $I -lt 600; $I++) { [System.Threading.Thread]::Sleep(100) }
 }
 function Global:Write-Host
@@ -159,22 +174,25 @@ if ($env:RDA_STANDIN_HOLDEXIT)
         param([hashtable]$Case, [object]$Tool, [string]$DirectScript, [string]$TestBase, [string]$Tenant, [string]$Pwsh)
         $CaseHome = Join-Path $TestBase ([guid]::NewGuid().ToString('N').Substring(0, 8))
         $Root = Join-Path $CaseHome 'InventoryReports'
-        $null = New-Item -ItemType Directory -Path $Root -Force
+        # The temporary folder of the run: a stream's copy of the sign-in is written there.
+        $Temp = Join-Path $CaseHome 'temp'
+        $null = New-Item -ItemType Directory -Path $Root, $Temp -Force
         $IsDirect = [bool]$Case['Direct']
         $Subs = if ($IsDirect) { @(@{ Id = $Tenant; Name = 'Sub A' }) } else { @(@{ Id = 'sub-a'; Name = 'Sub A' }, @{ Id = 'sub-b'; Name = 'Sub B' }) }
         $Scenario = Join-Path $CaseHome 'scenario.json'
         @{ Tenant = $Tenant; Subscriptions = $Subs } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Scenario -Encoding utf8
-        $Command = if ($Case['Launch'] -eq 'Command') { @('-Command', ("& '{0}' -TenantID '{1}' -SubscriptionID '{1}' -OutputDirectory '{2}' -Service 'VMDisk'" -f $DirectScript, $Tenant, $Root)) } elseif ($IsDirect) { @('-File', $DirectScript, '-TenantID', $Tenant, '-SubscriptionID', $Tenant, '-OutputDirectory', $Root, '-Service', 'VMDisk') } else { @('-File', $Tool.Wrapper, '-TenantID', $Tenant, '-ParallelStreams', [string]$(if ($Case['Streams']) { $Case['Streams'] } else { 1 }), '-SkipMetrics', '-SkipConsumption') }
+        $Command = if ($Case['Launch'] -eq 'Command' -and $IsDirect) { @('-Command', ("& '{0}' -TenantID '{1}' -SubscriptionID '{1}' -OutputDirectory '{2}' -Service 'VMDisk'" -f $DirectScript, $Tenant, $Root)) } elseif ($Case['Launch'] -eq 'Command') { @('-Command', ("& '{0}' -TenantID '{1}' -ParallelStreams 1 -SkipMetrics -SkipConsumption" -f $Tool.Wrapper, $Tenant)) } elseif ($IsDirect) { @('-File', $DirectScript, '-TenantID', $Tenant, '-SubscriptionID', $Tenant, '-OutputDirectory', $Root, '-Service', 'VMDisk') } else { @('-File', $Tool.Wrapper, '-TenantID', $Tenant, '-ParallelStreams', [string]$(if ($Case['Streams']) { $Case['Streams'] } else { 1 }), '-SkipMetrics', '-SkipConsumption') }
         $Run = {
             param([string[]]$Extra, [hashtable]$Set)
             # Through perl, which sets SIGINT back to its default: a test process started in the background ignores it.
             $Info = [System.Diagnostics.ProcessStartInfo]::new('/usr/bin/env')
-            foreach ($Arg in @('perl', '-e', '$SIG{INT} = "DEFAULT"; exec { $ARGV[0] } @ARGV or die "exec: $!"', $Pwsh, '-NoLogo', '-NoProfile', '-NonInteractive') + $Command + $Extra) { $Info.ArgumentList.Add($Arg) }
+            # setpgrp: a group of its own, which a terminal's Ctrl+C reaches as a whole.
+            foreach ($Arg in @('perl', '-e', '$SIG{INT} = "DEFAULT"; setpgrp(0, 0); exec { $ARGV[0] } @ARGV or die "exec: $!"', $Pwsh, '-NoLogo', '-NoProfile', '-NonInteractive') + $(if ($Case['Launch'] -eq 'Command') { $Command[0]; (@($Command[1]) + $Extra) -join ' ' } else { $Command + $Extra })) { $Info.ArgumentList.Add($Arg) }
             $Info.UseShellExecute = $false
             $Info.RedirectStandardInput = $true
             $Info.RedirectStandardOutput = $true
             $Info.RedirectStandardError = $true
-            $Values = @{ HOME = $CaseHome; PSModulePath = $Tool.Modules; PATH = $Tool.Bin + ':' + $env:PATH; RDA_STANDIN_AZURE = $Scenario; RDA_STANDIN_HOME = $CaseHome; NO_COLOR = '1'; POWERSHELL_TELEMETRY_OPTOUT = '1' } + $Set
+            $Values = @{ HOME = $CaseHome; PSModulePath = $Tool.Modules; PATH = $Tool.Bin + ':' + $env:PATH; RDA_STANDIN_AZURE = $Scenario; RDA_STANDIN_HOME = $CaseHome; TMPDIR = $Temp; NO_COLOR = '1'; POWERSHELL_TELEMETRY_OPTOUT = '1' } + $Set
             foreach ($Key in $Values.Keys) { $Info.Environment[$Key] = [string]$Values[$Key] }
             $Proc = [System.Diagnostics.Process]::Start($Info)
             $Proc.StandardInput.Close()
@@ -189,18 +207,24 @@ if ($env:RDA_STANDIN_HOLDEXIT)
                     Start-Sleep -Milliseconds 100
                     $Held = Get-Content -LiteralPath (Join-Path $CaseHome 'holding') -Raw -ErrorAction SilentlyContinue
                 }
+                # The mark is written just before the call that never answers starts.
+                if ($Held -and $Case['Stuck']) { Start-Sleep -Seconds 2 }
                 for ($I = 0; $Held -and $I -lt [int]$(if ($Case['Signals']) { $Case['Signals'] } else { 1 }); $I++)
                 {
                     if ($I -gt 0) { Start-Sleep -Milliseconds 300 }
-                    if (-not $Proc.HasExited) { & kill -s INT $Proc.Id 2>&1 | Out-Null }
+                    if (-not $Proc.HasExited) { & kill -s INT -- $(if ($Case['Group']) { '-' + $Proc.Id } else { $Proc.Id }) 2>&1 | Out-Null }
                 }
             }
-            if (-not $Proc.WaitForExit(120000)) { $Proc.Kill($true) }
+            $Ended = $Proc.WaitForExit($(if ($Case['Group']) { 180000 } elseif ($Case['Stuck'] -and $Held) { 60000 } else { 120000 }))
+            # The process that was held: this one, or one of its streams.
+            $HeldLeft = $Held -and $null -ne (Get-Process -Id ([int]$Held) -ErrorAction SilentlyContinue)
+            if (-not $Ended) { $Proc.Kill($true) }
             $Proc.WaitForExit()
-            [pscustomobject]@{ ExitCode = $Proc.ExitCode; Held = [bool]$Held; Text = @(([string]$Out.Result -replace "`e\[[0-9;?]*[A-Za-z]", '') -split "`r?`n"); Error = [string]$Err.Result }
+            [pscustomobject]@{ ExitCode = $Proc.ExitCode; Ended = $Ended; HeldLeft = $HeldLeft; Copies = @(Get-ChildItem -LiteralPath $Temp, $Root -Force -Filter '.rda-stream-azcontext-*' | ForEach-Object { $_.Name }); Held = [bool]$Held; Text = @(([string]$Out.Result -replace "`e\[[0-9;?]*[A-Za-z]", '') -split "`r?`n"); Error = [string]$Err.Result }
         }
         $Set = @{}
         if ($Case['HoldState']) { $Set['RDA_STANDIN_HOLDSTATE'] = $Case['HoldState'] } elseif ($Case['HoldSub']) { $Set['RDA_STANDIN_HOLDSUB'] = $Case['HoldSub'] } elseif ($Case['HoldExit']) { $Set['RDA_STANDIN_HOLDEXIT'] = '1' } elseif ($Case['Hold']) { $Set['RDA_STANDIN_HOLDLINE'] = $Case['Hold'] }
+        if ($Case['Stuck']) { $Set['RDA_STANDIN_STUCK'] = '1' }
         if ($Case['Fail']) { $Set['RDA_STANDIN_FAIL'] = $Case['Fail'] }
         if ($Case['Screen']) { $Set['RDA_STANDIN_SCREEN'] = $Case['Screen'] }
         $Extra = @($Case['Extra'] | Where-Object { $_ })
@@ -246,6 +270,9 @@ Describe 'A wrapper run stopped by Ctrl+C at any moment' -Skip:$IsWindows -ForEa
         $R = $script:Results[$Name]
         $Why = ($R.First.Text -join ' | ') + ' ' + $R.First.Error
         $R.First.Held | Should -BeTrue -Because $Why
+        $R.First.Ended | Should -BeTrue -Because $Why
+        $R.First.HeldLeft | Should -BeFalse -Because $Why
+        $R.First.Copies | Should -BeNullOrEmpty
         $R.First.ExitCode | Should -Be $Code -Because $Why
         $Expected = @(if ($Line) { $Line -f $(if ($Folder) { $Folder } else { $R.Root }) })
         script:Get-StopLine $R.First.Text | Should -Be $Expected -Because $Why
@@ -273,6 +300,7 @@ Describe 'A direct run stopped by Ctrl+C' -Skip:$IsWindows -ForEach @(@{ Cases =
         $R = $script:DirectResults[$Name]
         $Why = ($R.First.Text -join ' | ') + ' ' + $R.First.Error
         $R.First.Held | Should -BeTrue -Because $Why
+        $R.First.Ended | Should -BeTrue -Because $Why
         $R.First.ExitCode | Should -Be $Code -Because $Why
         script:Get-StopLine $R.First.Text | Should -Be @($Line) -Because $Why
     }
@@ -281,7 +309,8 @@ Describe 'A direct run stopped by Ctrl+C' -Skip:$IsWindows -ForEach @(@{ Cases =
 Describe 'A run stopped by Ctrl+C in a PowerShell session' -Skip:$IsWindows {
     BeforeAll {
         # An interactive pwsh in a pseudo-terminal. Each step is a line to type,
-        # HELD (wait until something is held), or CTRL+C (press it, then wait for the prompt).
+        # HELD (wait until something is held), CTRL+C (press it, then wait for the prompt),
+        # or, as the last step, LEAVE (type exit 7, then wait for the end of the process).
         $script:Driver = Join-Path $script:TestBase 'session-driver.py'
         Set-Content -LiteralPath $script:Driver -Encoding utf8 -Value @'
 import fcntl, json, os, pty, re, select, signal, struct, sys, termios, time
@@ -319,8 +348,24 @@ for i, step in enumerate(steps):
             os.remove(mark)
         else:
             sys.stdout.write('NOT HELD at step %d\n' % i)
-        pump(0.5, lambda: False)
+        pump(2, lambda: False)
         continue
+    if step == 'LEAVE':
+        os.write(fd, b'exit 7\r')
+        start, ended = time.time(), []
+        def over():
+            if not ended:
+                done, status = os.waitpid(pid, os.WNOHANG)
+                if done:
+                    ended.append(status >> 8 if status & 127 == 0 else 'signal %d' % (status & 127))
+            return bool(ended)
+        while time.time() - start < 40 and not over():
+            pump(0.2, lambda: False)
+        if not over():
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        sys.stdout.write(text() + '\nleft: %s\n' % (ended[0] if ended else 'still open'))
+        sys.exit(0)
     seen = text().count('READY> ')
     os.write(fd, b'\x03' if step == 'CTRL+C' else (step + '\r').encode())
     if i + 1 < len(steps) and steps[i + 1] == 'HELD':
@@ -332,7 +377,7 @@ sys.stdout.write(text())
 '@
         function script:Invoke-Session
         {
-            param([string]$HoldLine, [string]$Run)
+            param([string]$HoldLine, [string]$Run, [switch]$Stuck)
             $CaseHome = Join-Path $script:TestBase ([guid]::NewGuid().ToString('N').Substring(0, 8))
             New-Item -ItemType Directory -Path (Join-Path $CaseHome 'InventoryReports') -Force | Out-Null
             $Scenario = Join-Path $CaseHome 'scenario.json'
@@ -340,12 +385,14 @@ sys.stdout.write(text())
             $Own = '[System.IO.File]::WriteAllText("$HOME/holding", "x"); Start-Sleep -Seconds 60'
             # Two runs stopped; the session's own work stopped; a run that ends by itself with more work after it on its line, stopped in that work.
             $Steps = @($Run, 'HELD', 'CTRL+C', '"after: $LASTEXITCODE"', $Run, 'HELD', 'CTRL+C', '"after: $LASTEXITCODE"', $Own, 'HELD', 'CTRL+C', '"after: $LASTEXITCODE"', '$env:RDA_STANDIN_HOLDLINE = ""', ($Run + '; ' + $Own), 'HELD', 'CTRL+C', '"after: $LASTEXITCODE"')
+            # Two runs stopped while a call never answers; the session works on for longer than such a process gets to end, and is then left.
+            if ($Stuck) { $Steps = @($Run, 'HELD', 'CTRL+C', '"after: $LASTEXITCODE"', $Run, 'HELD', 'CTRL+C', 'Start-Sleep -Seconds 9; "after: $LASTEXITCODE"', 'LEAVE') }
             $Saved = @{}
-            $Set = @{ HOME = $CaseHome; PSModulePath = $script:Tool.Modules; PATH = $script:Tool.Bin + ':' + $env:PATH; RDA_STANDIN_AZURE = $Scenario; RDA_STANDIN_HOME = $CaseHome; NO_COLOR = '1'; RDA_STANDIN_HOLDLINE = $HoldLine }
+            $Set = @{ RDA_STANDIN_STUCK = $(if ($Stuck) { '1' } else { '' }); HOME = $CaseHome; PSModulePath = $script:Tool.Modules; PATH = $script:Tool.Bin + ':' + $env:PATH; RDA_STANDIN_AZURE = $Scenario; RDA_STANDIN_HOME = $CaseHome; NO_COLOR = '1'; RDA_STANDIN_HOLDLINE = $HoldLine }
             foreach ($Key in $Set.Keys) { $Saved[$Key] = [Environment]::GetEnvironmentVariable($Key); [Environment]::SetEnvironmentVariable($Key, $Set[$Key]) }
             try { $Text = @(& $script:Python.Source $script:Driver $CaseHome (Join-Path $PSHOME 'pwsh') (ConvertTo-Json -InputObject $Steps -Compress) 2>&1 | ForEach-Object { [string]$_ }) }
             finally { foreach ($Key in $Saved.Keys) { [Environment]::SetEnvironmentVariable($Key, $Saved[$Key]) } }
-            [pscustomobject]@{ Text = $Text; Stops = @($Text | Where-Object { $_ -like 'Interrupted (Ctrl+C)*' }); After = @($Text | Where-Object { $_ -match '^after: \S*$' } | ForEach-Object { $_ -replace '^after: ', '' }) }
+            [pscustomobject]@{ Text = $Text; Stops = @($Text | Where-Object { $_ -like 'Interrupted (Ctrl+C)*' }); After = @($Text | Where-Object { $_ -match '^after: \S*$' } | ForEach-Object { $_ -replace '^after: ', '' }); Left = @($Text | Where-Object { $_ -like 'left: *' }) }
         }
     }
     BeforeEach { if (-not $script:Python) { Set-ItResult -Skipped -Because 'the pseudo-terminal needs python3' } }
@@ -356,6 +403,15 @@ sys.stdout.write(text())
         $R.Stops | Should -Be @(@('Interrupted (Ctrl+C) before anything was collected. To go on, run the same command again.') * 2) -Because $Why
         $R.After | Should -Be @('130', '130', '130', '0') -Because $Why
         @($R.Text | Where-Object { $_ -like 'Exit code 0:*' }).Count | Should -Be 1 -Because $Why
+    }
+
+    It '<Name>, stopped while a call never answers: the session works on, and closes when it is left' -ForEach @(@{ Name = 'the wrapper' }, @{ Name = 'a direct run' }) {
+        $R = if ($Name -eq 'the wrapper') { script:Invoke-Session -Stuck -HoldLine 'Subscriptions to process:*' -Run ("& '{0}' -TenantID {1} -ParallelStreams 1 -SkipMetrics -SkipConsumption" -f $script:Tool.Wrapper, $script:Tenant) }
+        else { script:Invoke-Session -Stuck -HoldLine '*Checking Version' -Run ("& '{0}' -TenantID {1} -SubscriptionID {1} -OutputDirectory `"`$HOME/InventoryReports`" -Service 'VMDisk'" -f (Join-Path $script:Direct 'ResourceInventory.ps1'), $script:Tenant) }
+        $Why = $R.Text -join ' | '
+        $R.Stops.Count | Should -Be 2 -Because $Why
+        $R.After | Should -Be @('130', '130') -Because $Why
+        $R.Left | Should -Be @('left: 7') -Because $Why
     }
 
     It 'a direct run: 130 and one line for each stop, and nothing once the run is over' {

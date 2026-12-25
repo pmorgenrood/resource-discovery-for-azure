@@ -5208,6 +5208,11 @@ function Global:Get-RdaStuckCallCount
 # session that started the run, after the run, is left alone. In a run with
 # -Obfuscate the line passes the filter of the screen first (Screen); when that
 # fails or takes over a second, the line is printed without the folder it names.
+# A call to Azure that never answers keeps a thread PowerShell waits for, so a
+# stopped process, or a session the person leaves later, would never end. So a
+# stop gives the process 5 seconds from the moment its runspace is closed, which
+# is after every finally block, and then ends it with the exit code it came to
+# (EndWithRunspace). An open session closes its runspace only when it is left.
 function Global:Get-RdaStopNoticeSource
 {
     return @'
@@ -5273,6 +5278,7 @@ namespace RdaStopNotice
                 int code = ended == null ? 130 : Convert.ToInt32(ended, CultureInfo.InvariantCulture);
                 if (true.Equals(state["OwnsProcess"])) { host.SetShouldExit(code); }
                 exitCode.Value = code;
+                try { EndWithRunspace(runspace, host, 5000); } catch (Exception) { }
                 if (ended == null) { Print(runspace, host, state); }
             }
         }
