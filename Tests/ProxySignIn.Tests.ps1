@@ -199,6 +199,22 @@ Describe 'The wait for a proxy that asks for a sign-in, on a clock the test sets
         @($script:Lines | Where-Object { $_ -like 'Error:*' }) | Should -HaveCount 0
     }
 
+    It 'marks that a proxy ended the wait, and the start of a run clears the mark' {
+        Wait-RdaNetworkRecovery -Activity 'a test call' -Exception $script:Why | Should -BeFalse
+        $Global:RdaNetworkProxySignIn | Should -BeExactly $true
+        Reset-RdaNetworkState
+        $Global:RdaNetworkProxySignIn | Should -BeExactly $false
+    }
+
+    It 'leaves the mark off when <Name>' -ForEach @(
+        @{ Name = 'the network comes back'; Found = @('407', '407', 'ok'); Back = $true }
+        @{ Name = 'the last checks failed in another way'; Found = @('407', '407', 'dns'); Back = $false }
+    ) {
+        $script:Arm = $Found
+        Wait-RdaNetworkRecovery -Activity 'a test call' -Exception $script:Why | Should -Be $Back
+        $Global:RdaNetworkProxySignIn | Should -BeExactly $false
+    }
+
     It 'starts from zero in the next run' {
         Wait-RdaNetworkRecovery -Activity 'a test call' -Exception $script:Why | Should -BeFalse
         Reset-RdaNetworkState

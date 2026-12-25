@@ -5258,6 +5258,9 @@ function Global:Get-RdaCommandLineKind
 function Global:Reset-RdaNetworkState
 {
     $Global:RdaNetworkDown = $false
+    # Whether that mark was set because a proxy asked for a sign-in: the end lines
+    # of a run then name no time.
+    $Global:RdaNetworkProxySignIn = $false
     # The hosts that stayed silent for a whole wait while Azure Resource Manager
     # answered (Wait-RdaNetworkRecovery -HostUri).
     $Global:RdaSilentHosts = @{}
@@ -5833,6 +5836,7 @@ function Global:Wait-RdaNetworkRecovery
         return $true
     }
     $Global:RdaNetworkDown = $true
+    $Global:RdaNetworkProxySignIn = $ProxyChecks -ge 3
     # A wrapper or stream run names no switch: the command to go on depends on
     # where the run stopped (none is saved before collection) and on its own
     # switches (-Fresh with -Resume is refused), and the run prints it at its end.

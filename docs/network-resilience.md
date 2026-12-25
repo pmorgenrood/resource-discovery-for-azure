@@ -341,6 +341,8 @@ Once Azure can be reached, continue the run to collect them:
   ./Run-AllSubscriptions.ps1 -TenantID 12345678-1234-1234-1234-123456789012 -Resume -Obfuscate
 ```
 
+After a proxy asked for a sign-in, the line names no time.
+
 The printed command carries the run's own settings (`-Obfuscate`,
 `-SkipMetrics`, `-SkipConsumption`, `-IncludeDisabled`,
 `-IncludeNetworkResources`, `-DeviceLogin`, and `-SubscriptionID` for a run of
