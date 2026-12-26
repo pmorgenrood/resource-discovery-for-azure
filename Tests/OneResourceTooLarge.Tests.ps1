@@ -282,6 +282,58 @@ Describe 'A failures log that cannot be written' -Skip:([bool]$script:SkipReason
     }
 }
 
+# Each place where Run-AllSubscriptions.ps1 writes to its failures log, with the code of the script itself: the
+# runs above reach only the first one.
+Describe 'Each write to the failures log of Run-AllSubscriptions.ps1' {
+    BeforeAll {
+        $Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $script:RepoRoot 'Run-AllSubscriptions.ps1'), [ref]$null, [ref]$null)
+        # A try block that starts with a pipeline into Out-File for the failures log, whatever the lines pass through.
+        $script:LogWrites = @($Ast.FindAll({
+                    param($Node)
+                    if ($Node -isnot [System.Management.Automation.Language.TryStatementAst]) { return $false }
+                    $First = $Node.Body.Statements | Select-Object -First 1
+                    if ($First -isnot [System.Management.Automation.Language.PipelineAst]) { return $false }
+                    $Last = $First.PipelineElements[-1]
+                    $Last -is [System.Management.Automation.Language.CommandAst] -and $Last.GetCommandName() -eq 'Out-File' -and @($Last.CommandElements | Where-Object { $_.Extent.Text -ceq '$DiagFile' }).Count -eq 1
+                }, $true) | ForEach-Object { $_.Extent.Text })
+        # The functions these writes call.
+        foreach ($Name in 'Common', 'MaskedScreen', 'RunAllSubscriptions')
+        {
+            $File = Join-Path $script:RepoRoot ('Functions/{0}.Functions.ps1' -f $Name)
+            if (Test-Path -LiteralPath $File) { . $File }
+        }
+        # The console lines of one such write that fails, and whether the run has said it after that.
+        function Invoke-FailedLogWrite([string]$Text, [bool]$Said)
+        {
+            Set-Item -Path 'function:local:Out-File' -Value { throw [System.IO.IOException]::new('stand-in: no space left on device') }
+            $DiagFile = '/reports/RunAllSubscriptions_failures_x.log'
+            $DiagFileWarned = $Said
+            $DiagLines = $EmptyDiag = @('a line')
+            $S = [pscustomobject]@{ FailuresPath = $PSCommandPath }
+            $Lines = @(. ([scriptblock]::Create($Text)) 6>&1 | ForEach-Object { [string]$_ })
+            $null = $DiagFile, $DiagLines, $EmptyDiag, $S
+            [pscustomobject]@{ Lines = $Lines; Said = $DiagFileWarned }
+        }
+    }
+
+    It 'is found: the sequential loop, one stream left, the log of a stream, and the subscriptions with no resources' {
+        $script:LogWrites | Should -HaveCount 4
+        $script:LogWrites[0] | Should -BeLike '*$DiagLines | *'
+        $script:LogWrites[1] | Should -BeLike '*$DiagLines | *'
+        $script:LogWrites[2] | Should -BeLike '*Get-Content -LiteralPath $S.FailuresPath*'
+        $script:LogWrites[3] | Should -BeLike '*$EmptyDiag | *'
+    }
+
+    It 'warns with the file and the reason when the write for <Name> fails, and says nothing when the run has said it' -ForEach @(@{ At = 0; Name = 'the sequential loop' }, @{ At = 1; Name = 'one stream left' }, @{ At = 2; Name = 'the log of a stream' }, @{ At = 3; Name = 'the subscriptions with no resources' }) {
+        $First = Invoke-FailedLogWrite $script:LogWrites[$At] $false
+        $First.Lines | Should -Be @('WARNING: the log /reports/RunAllSubscriptions_failures_x.log could not be written in full (stand-in: no space left on device). The console names each failure too. This is said once.')
+        $First.Said | Should -BeTrue
+        $Second = Invoke-FailedLogWrite $script:LogWrites[$At] $true
+        $Second.Lines | Should -HaveCount 0
+        $Second.Said | Should -BeTrue
+    }
+}
+
 Describe 'A stream of two subscriptions: Sub A holds one resource too large for any page' -Skip:([bool]$script:SkipReason) {
     It 'asks for Sub A''s page with half the rows each time, down to one row, then stops' {
         @($script:Result.Pages | Where-Object { $_ -like ('sub={0} *' -f $script:SubA) }) | Should -Be @(1000, 500, 250, 125, 62, 31, 15, 7, 3, 1 | ForEach-Object { 'sub={0} first={1}' -f $script:SubA, $_ })

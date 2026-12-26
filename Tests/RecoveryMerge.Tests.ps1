@@ -613,6 +613,23 @@ Describe 'Merge-RecoveryData takes the files of its own report only' {
         $Said[1] | Should -BeLike ("*``[Metrics_{1}__0.json, Metrics_{1}__7.json``]. If one belongs to this report, name it 'Metrics_{0}__<number>.json'." -f $script:RecBase, $Other)
     }
 
+    It 'finds the files of a report whose name holds signs that mean more in a pattern, on both sides' {
+        $C = New-Case
+        $GapName = 'Acme (EU)+v1.0_20260101_000000'
+        $RecName = 'Acme (EU)+v1.0_20260102_000000'
+        New-Pair $C -GapBase $GapName -RecBase $RecName
+        # The same name with another character where the period is.
+        Add-OtherRun -Dir $C.Recovery -Base 'Acme (EU)+v1x0_20260102_000000'
+
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverMetrics -WarningAction SilentlyContinue
+
+        $Texts = Get-ZipText $Result.OutputZip
+        @($Texts.Keys | Where-Object { $_ -like 'Metrics_*' } | Sort-Object) | Should -Be @(('Metrics_{0}__0.json' -f $GapName), ('Metrics_{0}__12.json' -f $GapName))
+        $Texts['Metrics_{0}__12.json' -f $GapName].Trim() | Should -BeExactly '{"Metrics":["rec-12"]}'
+        $Texts['Consumption_{0}.csv' -f $GapName] | Should -Match 'GAP-METER'
+        ($Texts.Values -join "`n") | Should -Not -Match 'other-|OTHER-METER'
+    }
+
     It 'carries the metrics and the consumption of its own run from a gap folder that also holds another run' {
         $C = New-Case
         New-Pair $C
@@ -643,7 +660,7 @@ Describe 'Merge-RecoveryData takes the files of its own report only' {
         Test-Path -LiteralPath $C.Output | Should -BeFalse
     }
 
-    It 'uses the dictionary of its own run in a masked folder that also holds another masked run' {
+    It 'uses the dictionary of its own run in a masked <Side> folder that also holds another masked run' -ForEach @(@{ Side = 'gap'; Other = 'GapReport_20260101_000500' }, @{ Side = 'recovery'; Other = 'RecReport_20260102_000500' }) {
         $C = New-Case
         $Token = 'prod_11111111-1111-4111-8111-111111111111'
         $OtherToken = 'prod_22222222-2222-4222-8222-222222222222'
@@ -653,7 +670,7 @@ Describe 'Merge-RecoveryData takes the files of its own report only' {
         $OtherDict = [ordered]@{ GeneratedAt = '2026-01-01 00:00:00'; ResourceIdMap = [ordered]@{ $OtherToken = '/id/other' } }
         New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @($Record, $Record, $Record) }) -MetricsFiles @{ '__0' = '{"Metrics":["gap-0"]}' } -Dictionary $Dict
         New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @($Record) }) -MetricsFiles @{ '__0' = '{"Metrics":["rec-0"]}' } -Dictionary $Dict
-        Add-OtherRun -Dir $C.Gap -Base 'GapReport_20260101_000500' -Dictionary $OtherDict
+        Add-OtherRun -Dir $C.$Side -Base $Other -Dictionary $OtherDict
 
         $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverMetrics -WarningAction SilentlyContinue
 
