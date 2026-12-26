@@ -2478,7 +2478,7 @@ function Test-ConsumptionPullWhole
         Write-Log -Message ('Consumption for {0}: {1}. The reported days, read one by one, do not settle it: {2}.' -f $Name, $Doubt, $Reason) -Severity 'Info' -NoConsole -ToDebugLog
         return $false
     }
-    Write-Log -Message ('Consumption for {0}: {1}. The {2} reported days, read one by one, hold the same usage as the pull, so the pull is complete.' -f $Name, $Doubt, $Days.Days) -Severity 'Info' -NoConsole -ToDebugLog
+    Write-Log -Message ('Consumption for {0}: {1}. The {2} reported days, read one by one, hold the same usage as the pull.' -f $Name, $Doubt, $Days.Days) -Severity 'Info' -NoConsole -ToDebugLog
     return $true
 }
 

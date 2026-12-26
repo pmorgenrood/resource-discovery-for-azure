@@ -3500,12 +3500,6 @@ function ExecuteInventoryProcessing()
                     }
                 } while ($MorePages)
 
-                # The check of a full last page, or the reported days after a doubt, found the pull complete.
-                if ($null -ne $CheckFrom)
-                {
-                    Write-Log -Message ("Consumption for {0}: the last usage page was full and had no next-page marker; the check of the days from {1} to {2} ({3} page(s)) found no usage after {4}, the last usage day read, so the pull is complete." -f $sub.Name, $CheckFrom.ToString('yyyy-MM-dd', $InvariantCulture), $ReportedEndTime.ToString('yyyy-MM-dd', $InvariantCulture), $CheckPages, $LastDayText) -Severity 'Info' -NoConsole -ToDebugLog
-                }
-
                 $LastDayMissing = @(if ($null -ne $LastDayAwaited) { $LastDayAwaited.Wanted | Where-Object { -not $LastDayAwaited.Seen.Contains($LastDay.RowSum.Plain[$_]) } })
                 if ($LastDayMissing.Count -gt 0)
                 {
@@ -3531,6 +3525,12 @@ function ExecuteInventoryProcessing()
                         foreach ($Key in $LastDayMissing) { $RowsShort += $LastDay.RowSum.Rows[$Key] }
                         throw ('Azure ended the usage pages early: the newest usage is missing, {0} usage row(s) for {1} resource and meter pair(s), reported on {2}, the last day of the window{3}' -f $RowsShort, $LastDayMissing.Count, $LastReportedDay.ToString('yyyy-MM-dd', $InvariantCulture), $(if ($NotWhole) { '; Azure did not confirm it, as it gave no clear answer when asked for that day again' }))
                     }
+                }
+
+                # The check of a full last page, or the reported days after a doubt, found the pull complete.
+                if ($null -ne $CheckFrom)
+                {
+                    Write-Log -Message ("Consumption for {0}: the last usage page was full and had no next-page marker; the check of the days from {1} to {2} ({3} page(s)) found no usage after {4}, the last usage day read, so the pull is complete." -f $sub.Name, $CheckFrom.ToString('yyyy-MM-dd', $InvariantCulture), $ReportedEndTime.ToString('yyyy-MM-dd', $InvariantCulture), $CheckPages, $LastDayText) -Severity 'Info' -NoConsole -ToDebugLog
                 }
 
                 $HeldResult = Resolve-MarketplaceHeldRow -Matcher $MarketplaceMatcher -Held $MarketplaceHeld
