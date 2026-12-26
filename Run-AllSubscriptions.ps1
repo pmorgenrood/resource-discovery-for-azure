@@ -4429,11 +4429,7 @@ if ($ExpectedZipCount -gt 0)
             }
         }
         Write-Host ""
-        Write-Host "Likely causes:" -ForegroundColor Yellow
-        Write-Host "  - Antivirus or DLP product quarantined the per-sub zip after the inner script wrote it." -ForegroundColor Yellow
-        Write-Host "  - Cloud Shell ephemeral storage was evicted between worker exit and wrapper consolidation." -ForegroundColor Yellow
-        Write-Host "  - A parallel worker crashed after the inner script logged completion but before flushing the zip to disk." -ForegroundColor Yellow
-        Write-Host "  - Out-of-disk-space write that the inner script swallowed silently." -ForegroundColor Yellow
+        Write-Host ("This run did not find out why a zip is missing. Check the free disk space for {0}, and the log of any antivirus or DLP product." -f $InventoryRoot) -ForegroundColor Yellow
         Write-Host ""
         # A subscription completed this run whose zip this run wrote (its own
         # report records) and is gone since is taken off the completed list and

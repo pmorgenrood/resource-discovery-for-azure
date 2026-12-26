@@ -1447,7 +1447,7 @@ function ConvertFrom-RdaRunSummaryText
         'Failed subscriptions (detail):'                                                                                 = 'Health Failed subscriptions'
         'Retry limit reached (detail; to try them again, see Which flag to use above):'                                  = 'Retry limit reached'
         'Report missing, retry limit reached (detail; not in this zip; to try them again, see Which flag to use above):' = 'Report missing, retry limit reached'
-        '0-resource subscriptions with NO ACCESS (grant Reader, re-run -Resume):'                                       = '0 resources - no access'
+        '0-resource subscriptions with no access (detail):'                                                             = '0 resources - no access'
         'Collector failures (detail):'                                                                                   = 'Health Collector failures'
         'Metrics auth-skipped subscriptions (detail):'                                                                   = 'Health Metrics auth-skipped subs'
         'Metrics incomplete subscriptions (detail):'                                                                     = 'Health Metrics incomplete subs'
@@ -1462,6 +1462,7 @@ function ConvertFrom-RdaRunSummaryText
     $EarlierHeads = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
     $EarlierHeads['Retry limit reached (detail; to try them again, run the same command with -Resume -RetryLimitReached in place of -Fresh or -ResumeFailedOnly (it keeps what the unfinished run completed), or start a new run with -Fresh):'] = 'Retry limit reached (detail; to try them again, see Which flag to use above):'
     $EarlierHeads['Report missing, retry limit reached (detail; not in this zip; to try them again, run the same command with -Resume -RetryLimitReached in place of -Fresh or -ResumeFailedOnly (it keeps what the unfinished run completed), or start a new run with -Fresh):'] = 'Report missing, retry limit reached (detail; not in this zip; to try them again, see Which flag to use above):'
+    $EarlierHeads['0-resource subscriptions with NO ACCESS (grant Reader, re-run -Resume):'] = '0-resource subscriptions with no access (detail):'
     # The count line the same build wrote for those reports, read as the line this build writes (case for case)
     # when the Subscriptions section is compared below.
     $EarlierTally = '^(  Report missing, retry limit reached : \d+ )' + [regex]::Escape('(not in this zip; a run that continues this one does not collect these without -RetryLimitReached; to try them again, run the same command with -Resume -RetryLimitReached in place of -Fresh or -ResumeFailedOnly (it keeps what the unfinished run completed), or start a new run with -Fresh)') + '\z'

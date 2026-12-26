@@ -1079,6 +1079,21 @@ Describe 'ConvertFrom-RdaRunSummaryText detail lists' {
         { ConvertFrom-RdaRunSummaryText -Lines $Wrong } | Should -Not -Throw
     }
 
+    It 'names no cause and no command for a subscription with no access, and reads the head of that list in both formats' {
+        $Lines = script:Get-RoundTrip @(Get-RunSummaryLogContent @script:RsArgs -EmptyNoAccess @([pscustomobject]@{ Name = 'Sub C'; Id = $script:Guid }))
+        $Head = '0-resource subscriptions with no access (detail):'
+        $Lines | Should -Contain $Head
+        ($Lines -join "`n") | Should -Not -Match 'grant Reader'
+        # The head of the legacy format the mask still reads.
+        $Legacy = @($Lines | ForEach-Object { $_ -replace ('^' + [regex]::Escape($Head) + '\z'), '0-resource subscriptions with NO ACCESS (grant Reader, re-run -Resume):' })
+        $Legacy | Should -Not -Contain $Head
+        foreach ($Log in @($Lines, $Legacy))
+        {
+            @((ConvertFrom-RdaRunSummaryText -Lines $Log).Arguments.EmptyNoAccess).Count | Should -Be 1
+            { ConvertFrom-RdaRunSummaryText -Lines @($Log | Where-Object { $_ -notlike '  - Sub C*' }) } | Should -Throw '*detail list*'
+        }
+    }
+
     It 'reads messages and reasons that run over lines, and still counts each list' {
         $Coverage = @('3 subscription(s) in this run (3 visible to the tenant), 1 report(s) in this zip.', '2 subscription(s) without a report in this zip:', ("  - Sub B ($script:Guid): collection failed: Operation returned an invalid status code 'Forbidden'`nPlease provide below info when asking for support: x`n`n  more: not collected by this run"), "  - Sub C ($script:Guid): not collected by this run (for example an interrupted run; the next run collects it)")
         $Failures = @([pscustomobject]@{ Id = $script:Guid; Module = 'VMSS'; Message = "line one`nPlease provide below info when asking for support:`nHealth:" }, [pscustomobject]@{ Id = $script:Guid; Module = 'AKS'; Message = 'x' })

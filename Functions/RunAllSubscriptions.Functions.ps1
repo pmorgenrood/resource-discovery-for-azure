@@ -7553,7 +7553,7 @@ function Get-RunSummaryLogContent
         if ($NoAccess.Count -gt 0)
         {
             $Lines.Add('')
-            $Lines.Add('0-resource subscriptions with NO ACCESS (grant Reader, re-run -Resume):')
+            $Lines.Add('0-resource subscriptions with no access (detail):')
             foreach ($NoAccessSub in $NoAccess) { $Lines.Add(('  - {0} ({1})' -f [string]$NoAccessSub.Name, [string]$NoAccessSub.Id)) }
         }
         if ($Collector.Count -gt 0)

@@ -249,6 +249,8 @@ Describe 'A subscription whose report zip is missing' -Skip:$IsWindows {
         $R1.NewZips | Should -Be 0 -Because ($R1.Text -join "`n")
         script:Get-GapNames $R1 | Should -Be @(('  - {0} ({1}) [1 resources]' -f $MissingSub.Name, $MissingSub.Id))
         $R1.Text | Should -Contain 'Recover by either:'
+        @($R1.Text | Where-Object { $_ -like 'This run did not find out why a zip is missing. Check the free disk space for *, and the log of any antivirus or DLP product.' }) | Should -HaveCount 1
+        ($R1.Text -join "`n") | Should -Not -Match 'Likely causes|evicted|quarantined|worker crashed|swallowed' -Because 'the run has no proof of a cause'
         $R1.Text | Should -Contain 'Exit code 2: a report is missing (verification gap, see Per-subscription output verification failed); no consolidated zip was made.'
         $R1.Text | Should -Not -Contain 'Resume state cleared (clean run).'
         $R1.State | Should -Not -BeNullOrEmpty
