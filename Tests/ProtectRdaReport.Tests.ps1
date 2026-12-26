@@ -1074,9 +1074,19 @@ Describe 'ConvertFrom-RdaRunSummaryText detail lists' {
             $Back.EndTime | Should -Be $script:RsArgs.EndTime -Because "the log was written on a computer set to '$Writer'"
             @($Again | Where-Object { $_ -like 'Run started*' }) | Should -Be 'Run started     : 2026-11-13 08:00:00'
         }
-        # A computer with a wrong clock: no calendar gives a year of this century, and the log is still read.
-        $Wrong = @($Written -replace '^(Run (?:started |finished)    : )2026', '${1}1999')
-        { ConvertFrom-RdaRunSummaryText -Lines $Wrong } | Should -Not -Throw
+        # A computer with a wrong clock: no calendar gives a year of this century, and the log is read as the run writes it.
+        foreach ($Year in 1970, 1999, 2060, 2099)
+        {
+            $Wrong = @($Written -replace '^(Run (?:started |finished)    : )2026', ('${1}' + $Year))
+            try
+            {
+                [cultureinfo]::CurrentCulture = $Reader
+                $Back = (ConvertFrom-RdaRunSummaryText -Lines $Wrong).Arguments
+            }
+            finally { [cultureinfo]::CurrentCulture = $Saved }
+            $Back.StartTime | Should -Be ([datetime]::new($Year, 11, 13, 8, 0, 0)) -Because "the clock said $Year"
+            $Back.EndTime | Should -Be ([datetime]::new($Year, 11, 13, 9, 0, 0)) -Because "the clock said $Year"
+        }
     }
 
     It 'names no cause and no command for a subscription with no access, and reads the head of that list in both formats' {

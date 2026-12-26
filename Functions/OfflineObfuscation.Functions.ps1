@@ -1533,11 +1533,12 @@ function ConvertFrom-RdaRunSummaryText
         # (the writer takes it from the full times, printed cut to the second: within a second).
         # The year tells the calendar: read in the right one it is from 2000 to 2059. 2026 read as a Thai
         # year is 1483, and a Hijri year (1448) read as a Persian one is 43 years late (2069). A calendar
-        # that gives another year is taken only when none gives a year of that range.
+        # that gives another year is taken only when none gives a year of that range: the Gregorian one
+        # first, as the run writes it.
         $Read = $false
         foreach ($AnyYear in $false, $true)
         {
-            foreach ($Culture in $Calendars)
+            foreach ($Culture in @(if ($AnyYear) { [cultureinfo]::InvariantCulture }) + @($Calendars))
             {
                 $S = if ($null -ne $StartText) { & $ReadTime $StartText $Culture } else { $null }
                 $E = if ($null -ne $EndText) { & $ReadTime $EndText $Culture } else { $null }
