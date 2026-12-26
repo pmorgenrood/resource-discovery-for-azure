@@ -1743,8 +1743,9 @@ Describe 'The run id ties per-stream state files to the run that wrote them' -Sk
         # is left: a run that does not end clean names it, a clean run moves it
         # aside.
         $Name = '.resume-state-{0}-stream-5.json' -f ([System.Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes(([string]$script:Tenant).Trim().ToLowerInvariant()))).Substring(0, 12).ToLowerInvariant())
-        # Run 1: A completes, another run then writes its file, B fails.
-        script:Set-Scenario -Subs 'A', 'B' -Fail 'B' -OtherRunFileAfter 'A'
+        # Run 1: A completes, another run then writes its file, B fails. The file
+        # lists a subscription, and the one of run 2 lists none, so their bytes differ.
+        script:Set-Scenario -Subs 'A', 'B' -Fail 'B' -OtherRunFileAfter 'A' -OtherRunFileCompleted 'sub-other-run'
         $R1 = script:Invoke-Wrapper -Streams 1
         script:Get-Collected $R1 | Should -Be (script:Get-Ids 'A', 'B')
         script:Test-CleanLine $R1 | Should -BeFalse
