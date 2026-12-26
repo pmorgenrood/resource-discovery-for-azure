@@ -17,7 +17,8 @@
 # metrics files are taken only when they are named for the report that is merged
 # (the '<ReportName>_<stamp>' of its inventory); the others are left out and named.
 # A recovery file that holds no data, or that cannot be read, replaces nothing: it is
-# named with the reason and the gap bundle's data stays.
+# named with the reason and the gap bundle's data stays. The metric records of queries
+# that failed (MetricError) are no data: they do not take the place of more good ones.
 # Consumption/metrics default to being carried forward from the gap bundle
 # unchanged (byte-for-byte the prior behaviour) unless their switch is set.
 #
@@ -208,7 +209,8 @@ function Merge-RecoveryData
         # instead of carrying the gap bundle's forward. Use when the gap run's
         # metrics are missing/incomplete. The recovery bundle MUST contain at
         # least one Metrics_*.json or the function fails loud. One that holds no
-        # record or cannot be read is left out with a warning. Recovered metrics
+        # record or cannot be read is left out with a warning, and records of failed
+        # queries do not replace more good ones. Recovered metrics
         # files are rebased to the output bundle name so they stay consistent
         # with the rest of the rebuilt bundle.
         [switch]$RecoverMetrics
@@ -362,20 +364,21 @@ function Merge-RecoveryData
         $Other = @($Files | Where-Object { $Own -notcontains $_ } | ForEach-Object { $_.Name })
         if ($Other.Count -gt 0)
         {
-            $Whose = "{0} {1} file(s) in the {2} bundle '{3}' are not named for its report '{4}', so it cannot be told whose they are, and they were left out: [{5}]. If one belongs to this report, name it '{1}_{4}.{6}'." -f $Other.Count, $Kind, $Side, $Directory, $Base, ($Other -join ', '), $Extension
+            $Whose = "{0} {1} file(s) in the {2} bundle '{3}' are not named for its report '{4}', so it cannot be told whose they are, and they were left out: [{5}]. If one belongs to this report, name it '{1}_{4}{6}.{7}'." -f $Other.Count, $Kind, $Side, $Directory, $Base, ($Other -join ', '), $(if ($Kind -eq 'Metrics') { '__<number>' }), $Extension
             if ($Need -and $Own.Count -eq 0) { throw ('Merge-RecoveryData: {0} was requested, but {1} Nothing was written.' -f $Need, $Whose) }
             Add-MergeWarning $Whose
         }
         return $Own
     }
 
-    # -- How many records a metrics file holds, and why there is none to take from it
-    #    (Reason, empty when there is one). The file is read as a document, not turned
-    #    into objects, so a large one needs little more memory than its own size.
+    # -- How many records a metrics file holds (Good, and Failed: MetricError is true, the
+    #    query failed and the values are 0), and why there is none to take from it (Reason,
+    #    empty when there is one). The file is read as a document, not turned into objects,
+    #    so a large one needs little more memory than its own size.
     function Get-MetricsFileContent
     {
         param([System.IO.FileInfo]$File)
-        $Content = [pscustomobject]@{ Records = 0; Reason = '' }
+        $Content = [pscustomobject]@{ Good = 0; Failed = 0; Reason = '' }
         if ($File.Length -eq 0) { $Content.Reason = 'it is empty (0 bytes)'; return $Content }
         $Stream = $null
         $Document = $null
@@ -383,8 +386,14 @@ function Merge-RecoveryData
         {
             $Stream = [System.IO.File]::OpenRead($File.FullName)
             $Document = [System.Text.Json.JsonDocument]::Parse($Stream, [System.Text.Json.JsonDocumentOptions]::new())
-            $Content.Records = $Document.RootElement.GetProperty('Metrics').GetArrayLength()
-            if ($Content.Records -eq 0) { $Content.Reason = 'it holds no metric record' }
+            $Records = $Document.RootElement.GetProperty('Metrics')
+            if ($Records.GetArrayLength() -eq 0) { $Content.Reason = 'it holds no metric record' }
+            $Element = [System.Text.Json.JsonElement]::new()
+            foreach ($Record in $Records.EnumerateArray())
+            {
+                if ($Record.ValueKind -eq [System.Text.Json.JsonValueKind]::Object -and $Record.TryGetProperty('MetricError', [ref]$Element) -and $Element.ValueKind -eq [System.Text.Json.JsonValueKind]::True) { $Content.Failed++ }
+                else { $Content.Good++ }
+            }
         }
         catch { $Content.Reason = 'it cannot be read as a metrics file ({0})' -f $_.Exception.GetBaseException().Message }
         finally
@@ -739,26 +748,42 @@ function Merge-RecoveryData
         {
             throw ("Merge-RecoveryData: -RecoverMetrics was requested but the recovery bundle '{0}' has no Metrics_*.json. Re-run the recovery WITHOUT -SkipMetrics. Nothing was written." -f $RecoveryBundlePath)
         }
-        $GapRecords = [long]0
-        foreach ($MetricsFile in $GapMetricsFiles) { $GapRecords += (Get-MetricsFileContent -File $MetricsFile).Records }
-        $RecoveryRecords = [long]0
+        $GapGood = [long]0
+        $GapFailed = [long]0
+        foreach ($MetricsFile in $GapMetricsFiles)
+        {
+            $Content = Get-MetricsFileContent -File $MetricsFile
+            $GapGood += $Content.Good
+            $GapFailed += $Content.Failed
+        }
+        $RecoveryGood = [long]0
+        $RecoveryFailed = [long]0
         $AllCount = $RecoveryMetricsFiles.Count
         $RecoveryMetricsFiles = @(foreach ($MetricsFile in $RecoveryMetricsFiles)
             {
                 $Content = Get-MetricsFileContent -File $MetricsFile
-                $RecoveryRecords += $Content.Records
+                $RecoveryGood += $Content.Good
+                $RecoveryFailed += $Content.Failed
                 if ($Content.Reason) { Add-MergeWarning ("the recovery metrics file '{0}' was left out: {1}." -f $MetricsFile.Name, $Content.Reason) } else { $MetricsFile }
             })
-        if ($RecoveryRecords -lt $GapRecords)
+        # The good records decide. With none in the recovery there is nothing to take.
+        if ($RecoveryGood -eq 0) { $RecoveryMetricsFiles = @() }
+        elseif ($RecoveryGood -lt $GapGood)
         {
-            # Files left out and fewer records in the rest: the rest is a part of what the
-            # recovery run collected, and the gap bundle holds more. With every file read,
-            # fewer records can be what is there (resources deleted since), so that is said
-            # and the replace stays, as for the consumption CSV below.
-            if ($RecoveryMetricsFiles.Count -lt $AllCount) { $RecoveryMetricsFiles = @() }
-            else { Add-MergeWarning ("the recovery metrics hold FEWER records than the gap bundle's ({0} vs {1}). -RecoverMetrics whole-file-replaces, so the extra gap records will be dropped. Confirm the recovery run's metrics completed fully before shipping." -f $RecoveryRecords, $GapRecords) }
+            # Files left out or queries failed, and fewer good records in the rest: the rest is
+            # a part of what the recovery run asked for, and the gap bundle holds more. With
+            # every file read and no query failed, fewer records can be what is there (resources
+            # deleted since), so that is said and the replace stays, as for the consumption CSV
+            # below.
+            if ($RecoveryMetricsFiles.Count -lt $AllCount -or $RecoveryFailed -gt 0) { $RecoveryMetricsFiles = @() }
+            else { Add-MergeWarning ("the recovery metrics hold FEWER records than the gap bundle's ({0} vs {1}). -RecoverMetrics whole-file-replaces, so the extra gap records will be dropped. Confirm the recovery run's metrics completed fully before shipping." -f $RecoveryGood, ($GapGood + $GapFailed)) }
         }
-        if ($RecoveryMetricsFiles.Count -eq 0) { Add-MergeWarning ("no recovery metrics were taken: the files that can be read hold {0} record(s), the gap bundle's {1}. The merged report keeps the gap bundle's metrics." -f $RecoveryRecords, $GapRecords) }
+        if ($RecoveryMetricsFiles.Count -eq 0) { Add-MergeWarning ("no recovery metrics were taken: the files that can be read hold {0} good record(s) and {1} of failed queries, the gap bundle's {2} good. The merged report keeps the gap bundle's metrics." -f $RecoveryGood, $RecoveryFailed, $GapGood) }
+        elseif ($RecoveryFailed -gt 0)
+        {
+            $NotCarried = if ($GapGood -gt 0) { ' The gap bundle may hold good records for those queries; they are not carried over.' } else { '' }
+            Add-MergeWarning (("{0} of the {1} metric queries in the recovery metrics failed; their records are in the merged report with MetricError set." -f $RecoveryFailed, ($RecoveryGood + $RecoveryFailed)) + $NotCarried)
+        }
     }
     $SummaryScript = Join-Path (Split-Path -Path $PSScriptRoot -Parent) 'Extension/Summary.ps1'
     if (-not (Test-Path -LiteralPath $SummaryScript -PathType Leaf))

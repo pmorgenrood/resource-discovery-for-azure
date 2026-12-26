@@ -122,15 +122,19 @@ Behaviour:
 - **An empty recovery file replaces nothing.** A consumption CSV with no row, or a
   metrics file that is empty, holds no record or is no readable JSON, is left out,
   and a warning names it and the reason. The gap bundle's data then stays:
-  `ConsumptionSource` or `MetricsSource` is `gap`. When some of the recovery's
-  metrics files are left out, the others are taken only if they hold at least as
-  many records as the gap bundle's.
+  `ConsumptionSource` or `MetricsSource` is `gap`.
+- **Failed metric queries do not replace good ones.** A record with `MetricError`
+  true holds no value. When metric queries of the recovery failed, or some of its
+  metrics files are left out, its metrics are taken only if they hold at least as
+  many good records as the gap bundle's, and at least one. When they are taken, the
+  records of the failed queries go along, and a warning says how many there are.
 - **Only the report's own files are taken.** A folder can hold more than one run
   (`-OutputDirectory` used again). The consumption CSV and the metrics files are
   taken only when their name has the `<ReportName>_<stamp>` of the inventory that
-  is merged. Any other is left out and named in a warning, as it cannot be told
-  whose it is; when a switch asks for a file and only such ones are there, the
-  merge stops before it writes anything.
+  is merged (a metrics file has its batch number too: `__<number>`). Any other is
+  left out and named in a warning, as it cannot be told whose it is; when a switch
+  asks for a file and only such ones are there, the merge stops before it writes
+  anything.
 - The return object reports `MergedServiceKeys`, `ConsumptionSource`
   (`gap`/`recovery`), and `MetricsSource` (`gap`/`recovery`) for confirmation.
 - The obfuscation dictionaries are merged (local-only, never zipped).

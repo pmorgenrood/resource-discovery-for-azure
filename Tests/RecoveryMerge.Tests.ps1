@@ -610,7 +610,7 @@ Describe 'Merge-RecoveryData takes the files of its own report only' {
         $Said = @($Result.Warnings | Where-Object { $_ -like '*are not named for its report*' })
         $Said | Should -HaveCount 2 -Because ($Result.Warnings -join "`n")
         $Said[0] | Should -BeLike ("1 Consumption file(s) in the recovery bundle '*' are not named for its report '{0}', so it cannot be told whose they are, and they were left out: ``[Consumption_{1}.csv``]. If one belongs to this report, name it 'Consumption_{0}.csv'." -f $script:RecBase, $Other)
-        $Said[1] | Should -BeLike ('*`[Metrics_{0}__0.json, Metrics_{0}__7.json`]*' -f $Other)
+        $Said[1] | Should -BeLike ("*``[Metrics_{1}__0.json, Metrics_{1}__7.json``]. If one belongs to this report, name it 'Metrics_{0}__<number>.json'." -f $script:RecBase, $Other)
     }
 
     It 'carries the metrics and the consumption of its own run from a gap folder that also holds another run' {
@@ -677,6 +677,18 @@ Describe 'Merge-RecoveryData never replaces data with an empty or unreadable fil
                 foreach ($Suffix in $Side[2].Keys) { [System.IO.File]::WriteAllText((Join-Path $Side[0] ('Metrics_{0}{1}.json' -f $Side[1], $Suffix)), $Side[2][$Suffix]) }
             }
         }
+        # The text of each metrics file: per suffix the number of good records and of failed queries.
+        function Get-MetricText([string]$Mark, [hashtable]$Counts)
+        {
+            $Texts = @{}
+            foreach ($Suffix in $Counts.Keys)
+            {
+                $Good = @(for ($i = 0; $i -lt $Counts[$Suffix][0]; $i++) { [ordered]@{ ID = "$Mark$Suffix-$i"; MetricValue = 42.5; MetricError = $false; MetricSeries = @(42.5) } })
+                $Failed = @(for ($i = 0; $i -lt $Counts[$Suffix][1]; $i++) { [ordered]@{ ID = "$Mark$Suffix-failed-$i"; MetricValue = 0; MetricError = $true; MetricSeries = $null } })
+                $Texts[$Suffix] = ConvertTo-Json -InputObject @{ Metrics = @($Good + $Failed) } -Depth 5 -Compress
+            }
+            $Texts
+        }
         # The metrics files of the merged bundle and their text, as one line each.
         function Get-OutMetrics([string]$Folder)
         {
@@ -698,7 +710,7 @@ Describe 'Merge-RecoveryData never replaces data with an empty or unreadable fil
         $Result.MetricsSource | Should -Be 'gap'
         $Result.Warnings | Should -HaveCount 2 -Because ($Result.Warnings -join "`n")
         $Result.Warnings[0] | Should -BeLike ("the recovery metrics file 'Metrics_{0}__0.json' was left out: {1}." -f $script:RecBase, $Why)
-        $Result.Warnings[1] | Should -Be 'no recovery metrics were taken: the files that can be read hold 0 record(s), the gap bundle''s 2. The merged report keeps the gap bundle''s metrics.'
+        $Result.Warnings[1] | Should -Be 'no recovery metrics were taken: the files that can be read hold 0 good record(s) and 0 of failed queries, the gap bundle''s 2 good. The merged report keeps the gap bundle''s metrics.'
         $Result.MergedServiceKeys | Should -Be @('AppServices') -Because 'the inventory is still spliced'
     }
 
@@ -733,6 +745,57 @@ Describe 'Merge-RecoveryData never replaces data with an empty or unreadable fil
         $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverMetrics -WarningAction SilentlyContinue
         $Result.MetricsSource | Should -Be 'recovery'
         @($Result.Warnings | Where-Object { $_ -like 'the recovery metrics hold FEWER records than the gap bundle''s (1 vs 2)*' }) | Should -HaveCount 1
+    }
+
+    It 'keeps the gap metrics when <Case>, and says how many are good' -ForEach @(
+        @{ Case = 'every query of the recovery failed'; Gap = @{ '__0' = @(6, 0) }; Rec = @{ '__0' = @(0, 6) }; Counts = @(0, 6, 6) }
+        @{ Case = 'half of the recovery''s queries failed, in one file'; Gap = @{ '__0' = @(6, 0) }; Rec = @{ '__0' = @(3, 3) }; Counts = @(3, 3, 6) }
+        @{ Case = 'half of the recovery''s queries failed, in a file of their own'; Gap = @{ '__0' = @(6, 0) }; Rec = @{ '__0' = @(3, 0); '__1' = @(0, 3) }; Counts = @(3, 3, 6) }
+        @{ Case = 'the recovery has more records and fewer good ones'; Gap = @{ '__0' = @(4, 0); '__1' = @(2, 0) }; Rec = @{ '__0' = @(5, 9) }; Counts = @(5, 9, 6) }
+        @{ Case = 'the recovery has fewer good ones than a gap bundle with failed queries'; Gap = @{ '__0' = @(5, 1) }; Rec = @{ '__0' = @(4, 2) }; Counts = @(4, 2, 5) }
+        @{ Case = 'every query of both failed'; Gap = @{ '__0' = @(0, 6) }; Rec = @{ '__0' = @(0, 6) }; Counts = @(0, 6, 0) }
+    ) {
+        $C = New-Case
+        New-DataPair $C -GapMetrics (Get-MetricText 'gap' $Gap) -RecMetrics (Get-MetricText 'rec' $Rec)
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverMetrics -WarningAction SilentlyContinue
+        $Result.MetricsSource | Should -Be 'gap'
+        $Want = Get-MetricText 'gap' $Gap
+        Get-OutMetrics $C.Output | Should -Be @($Want.Keys | Sort-Object | ForEach-Object { $_ + '.json ' + $Want[$_] })
+        $Result.Warnings | Should -Be @(('no recovery metrics were taken: the files that can be read hold {0} good record(s) and {1} of failed queries, the gap bundle''s {2} good. The merged report keeps the gap bundle''s metrics.' -f $Counts))
+    }
+
+    It 'takes the recovery metrics when <Case>, its failed queries too, and says how many failed' -ForEach @(
+        @{ Case = 'every query of the gap run failed and none of the recovery'; Gap = @(0, 6); Rec = @{ '__0' = @(6, 0) }; Said = $null; NotCarried = $false }
+        @{ Case = 'every query of the gap run failed and most of the recovery'; Gap = @(0, 6); Rec = @{ '__0' = @(1, 5) }; Said = '5 of the 6'; NotCarried = $false }
+        @{ Case = 'the gap run has more failed queries'; Gap = @(3, 3); Rec = @{ '__0' = @(5, 1) }; Said = '1 of the 6'; NotCarried = $true }
+        @{ Case = 'both have as many good records and some failed'; Gap = @(3, 3); Rec = @{ '__0' = @(3, 3) }; Said = '3 of the 6'; NotCarried = $true }
+        @{ Case = 'both have as many good records and the failed ones are in a file of their own'; Gap = @(3, 0); Rec = @{ '__0' = @(3, 0); '__1' = @(0, 2) }; Said = '2 of the 5'; NotCarried = $true }
+        @{ Case = 'both have as many good records and none failed'; Gap = @(3, 0); Rec = @{ '__0' = @(3, 0) }; Said = $null; NotCarried = $false }
+    ) {
+        $C = New-Case
+        New-DataPair $C -GapMetrics (Get-MetricText 'gap' @{ '__0' = $Gap }) -RecMetrics (Get-MetricText 'rec' $Rec)
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverMetrics -WarningAction SilentlyContinue
+        $Result.MetricsSource | Should -Be 'recovery'
+        $Want = Get-MetricText 'rec' $Rec
+        Get-OutMetrics $C.Output | Should -Be @($Want.Keys | Sort-Object | ForEach-Object { $_ + '.json ' + $Want[$_] })
+        $Lines = @($Result.Warnings | Where-Object { $_ -like '*failed*' })
+        if ($null -eq $Said) { $Lines | Should -HaveCount 0 -Because ($Lines -join "`n") }
+        else
+        {
+            $Text = $Said + ' metric queries in the recovery metrics failed; their records are in the merged report with MetricError set.'
+            if ($NotCarried) { $Text += ' The gap bundle may hold good records for those queries; they are not carried over.' }
+            $Lines | Should -Be @($Text)
+        }
+        @($Result.Warnings | Where-Object { $_ -like '*FEWER*' }) | Should -HaveCount 0
+    }
+
+    It 'replaces with fewer good records and says so when no query of the recovery failed, the gap bundle''s failed ones counted' {
+        $C = New-Case
+        New-DataPair $C -GapMetrics (Get-MetricText 'gap' @{ '__0' = @(6, 2) }) -RecMetrics (Get-MetricText 'rec' @{ '__0' = @(4, 0) })
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverMetrics -WarningAction SilentlyContinue
+        $Result.MetricsSource | Should -Be 'recovery'
+        @($Result.Warnings | Where-Object { $_ -like 'the recovery metrics hold FEWER records than the gap bundle''s (4 vs 8)*' }) | Should -HaveCount 1
+        @($Result.Warnings | Where-Object { $_ -like '*failed*' }) | Should -HaveCount 0
     }
 
     It 'keeps the gap consumption when the recovery CSV <Case>, and says so' -ForEach @(
