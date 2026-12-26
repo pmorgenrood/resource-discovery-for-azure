@@ -488,7 +488,7 @@ Describe 'Merge-RecoveryData consumption handling' {
         New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) }) -ConsumptionCsv $script:CsvHeader
         $script:CsvHeader | Out-File -FilePath (Join-Path $C.Recovery 'Consumption_second.csv') -Encoding utf8
         $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverConsumption -WarningAction SilentlyContinue
-        @($Result.Warnings | Where-Object { $_ -match "files match 'Consumption_\*\.csv'" }).Count | Should -Be 1
+        @($Result.Warnings | Where-Object { $_ -like '*`[Consumption_second.csv`]*' }).Count | Should -Be 1
     }
 
     It 'writes a canonical header-only CSV when neither bundle has consumption' {
@@ -541,6 +541,126 @@ Describe 'Merge-RecoveryData metrics handling' {
         { Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverMetrics } |
             Should -Throw -ExpectedMessage '*has no Metrics_*'
         Test-Path -LiteralPath $C.Output | Should -BeFalse -Because 'nothing is written before the stop'
+    }
+}
+
+Describe 'Merge-RecoveryData takes the files of its own report only' {
+    BeforeAll {
+        # The files of another run in the same folder (-OutputDirectory used again), all newer than the
+        # report's own: a report of another subscription with the same report name, or another report name.
+        function Add-OtherRun
+        {
+            param([string]$Dir, [string]$Base, $Dictionary)
+            $Newer = (Get-Date).AddMinutes(5)
+            $Files = @{
+                ('Consumption_{0}.csv' -f $Base) = "$script:CsvHeader`n{},Compute,m9,OTHER-METER,eastus,vm,9,Hours,2026-01-01,2026-01-02,/id/other,eastus,,,"
+                ('Metrics_{0}__0.json' -f $Base) = '{"Metrics":["other-0","other-0b"]}'
+                ('Metrics_{0}__7.json' -f $Base) = '{"Metrics":["other-7"]}'
+            }
+            if ($null -ne $Dictionary) { $Files['ObfuscationDictionary_{0}.json' -f $Base] = $Dictionary | ConvertTo-Json -Depth 10 }
+            foreach ($Name in $Files.Keys)
+            {
+                $Path = Join-Path $Dir $Name
+                [System.IO.File]::WriteAllText($Path, $Files[$Name])
+                [System.IO.File]::SetLastWriteTime($Path, $Newer)
+            }
+        }
+        # Every text of the zip, one string an entry name.
+        function Get-ZipText([string]$ZipPath)
+        {
+            $Texts = @{}
+            $Zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+            try
+            {
+                foreach ($Entry in $Zip.Entries)
+                {
+                    $Reader = [System.IO.StreamReader]::new($Entry.Open())
+                    try { $Texts[$Entry.FullName] = $Reader.ReadToEnd() } finally { $Reader.Dispose() }
+                }
+            }
+            finally { $Zip.Dispose() }
+            return $Texts
+        }
+        function New-Pair
+        {
+            param($Case, [string]$GapBase = $script:GapBase, [string]$RecBase = $script:RecBase)
+            $GapCsv = "$script:CsvHeader`n{},Compute,m1,GAP-METER,eastus,vm,1,Hours,2026-01-01,2026-01-02,/id,eastus,,,"
+            $RecCsv = "$script:CsvHeader`n{},Compute,m1,REC-METER,eastus,vm,9,Hours,2026-01-01,2026-01-02,/id,eastus,,,"
+            New-Bundle -Dir $Case.Gap -Base $GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -ConsumptionCsv $GapCsv -MetricsFiles @{ '__0' = '{"Metrics":["gap-0"]}'; '__1' = '{"Metrics":["gap-1"]}' }
+            New-Bundle -Dir $Case.Recovery -Base $RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) }) -ConsumptionCsv $RecCsv -MetricsFiles @{ '__0' = '{"Metrics":["rec-0","rec-0b"]}'; '__12' = '{"Metrics":["rec-12"]}' }
+        }
+    }
+
+    It 'takes the metrics and the consumption of its own run from a recovery folder that also holds <Case>' -ForEach @(
+        @{ Case = 'a run of another subscription with the same report name'; Other = 'RecReport_20260102_000500' }
+        @{ Case = 'a run of another report name'; Other = 'Web_20260102_000000' }
+        @{ Case = 'a run whose name starts with this one''s'; Other = 'RecReport_20260102_000000_b' }
+    ) {
+        $C = New-Case
+        New-Pair $C
+        Add-OtherRun -Dir $C.Recovery -Base $Other
+
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverConsumption -RecoverMetrics -WarningAction SilentlyContinue
+
+        $Texts = Get-ZipText $Result.OutputZip
+        @($Texts.Keys | Where-Object { $_ -like 'Metrics_*' } | Sort-Object) | Should -Be @(('Metrics_{0}__0.json' -f $script:GapBase), ('Metrics_{0}__12.json' -f $script:GapBase))
+        $Texts['Metrics_{0}__0.json' -f $script:GapBase].Trim() | Should -BeExactly '{"Metrics":["rec-0","rec-0b"]}'
+        $Texts['Consumption_{0}.csv' -f $script:GapBase] | Should -Match 'REC-METER'
+        ($Texts.Values -join "`n") | Should -Not -Match 'other-|OTHER-METER'
+        $Said = @($Result.Warnings | Where-Object { $_ -like '*are not named for its report*' })
+        $Said | Should -HaveCount 2 -Because ($Result.Warnings -join "`n")
+        $Said[0] | Should -BeLike ("1 Consumption file(s) in the recovery bundle '*' are not named for its report '{0}', so it cannot be told whose they are, and they were left out: ``[Consumption_{1}.csv``]. If one belongs to this report, name it 'Consumption_{0}.csv'." -f $script:RecBase, $Other)
+        $Said[1] | Should -BeLike ('*`[Metrics_{0}__0.json, Metrics_{0}__7.json`]*' -f $Other)
+    }
+
+    It 'carries the metrics and the consumption of its own run from a gap folder that also holds another run' {
+        $C = New-Case
+        New-Pair $C
+        Add-OtherRun -Dir $C.Gap -Base 'GapReport_20260101_000500'
+
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -WarningAction SilentlyContinue
+
+        $Texts = Get-ZipText $Result.OutputZip
+        @($Texts.Keys | Where-Object { $_ -like 'Metrics_*' } | Sort-Object) | Should -Be @(('Metrics_{0}__0.json' -f $script:GapBase), ('Metrics_{0}__1.json' -f $script:GapBase))
+        $Texts['Consumption_{0}.csv' -f $script:GapBase] | Should -Match 'GAP-METER'
+        ($Texts.Values -join "`n") | Should -Not -Match 'other-|OTHER-METER'
+        @($Result.Warnings | Where-Object { $_ -like '*file(s) in the gap bundle*are not named for its report*' }) | Should -HaveCount 2
+    }
+
+    It 'stops before it writes anything when <Switch> finds only files of another run, and names them' -ForEach @(
+        @{ Switch = '-RecoverMetrics'; Kind = 'Metrics'; Filter = 'Metrics_*'; Names = '*`[Metrics_Web_20260102_000000__0.json, Metrics_Web_20260102_000000__7.json`]*' }
+        @{ Switch = '-RecoverConsumption'; Kind = 'Consumption'; Filter = 'Consumption_*'; Names = '*`[Consumption_Web_20260102_000000.csv`]*' }
+    ) {
+        $C = New-Case
+        New-Pair $C
+        Get-ChildItem -LiteralPath $C.Recovery -Filter $Filter | Remove-Item
+        Add-OtherRun -Dir $C.Recovery -Base 'Web_20260102_000000'
+        $Ask = @{ $Switch.TrimStart('-') = $true }
+        $Stop = try { $null = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output @Ask -WarningAction SilentlyContinue; '' } catch { $_.Exception.Message }
+        $Stop | Should -BeLike ('Merge-RecoveryData: {0} was requested, but *' -f $Switch)
+        $Stop | Should -BeLike $Names
+        $Stop | Should -BeLike '*Nothing was written.'
+        Test-Path -LiteralPath $C.Output | Should -BeFalse
+    }
+
+    It 'uses the dictionary of its own run in a masked folder that also holds another masked run' {
+        $C = New-Case
+        $Token = 'prod_11111111-1111-4111-8111-111111111111'
+        $OtherToken = 'prod_22222222-2222-4222-8222-222222222222'
+        $Real = '/subscriptions/{0}/resourcegroups/rg-app/providers/microsoft.compute/virtualmachines/vm01' -f $script:DocsGuid
+        $Record = New-MaskedRecord $Token -MaskedPath
+        $Dict = [ordered]@{ GeneratedAt = '2026-01-01 00:00:00'; ResourceIdMap = [ordered]@{ [string]$Record.ID = $Real }; NameMap = [ordered]@{ $Token = 'vm01' } }
+        $OtherDict = [ordered]@{ GeneratedAt = '2026-01-01 00:00:00'; ResourceIdMap = [ordered]@{ $OtherToken = '/id/other' } }
+        New-Bundle -Dir $C.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @($Record, $Record, $Record) }) -MetricsFiles @{ '__0' = '{"Metrics":["gap-0"]}' } -Dictionary $Dict
+        New-Bundle -Dir $C.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @($Record) }) -MetricsFiles @{ '__0' = '{"Metrics":["rec-0"]}' } -Dictionary $Dict
+        Add-OtherRun -Dir $C.Gap -Base 'GapReport_20260101_000500' -Dictionary $OtherDict
+
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverMetrics -WarningAction SilentlyContinue
+
+        $Merged = Get-Content -LiteralPath $Result.OutputDictionary -Raw
+        $Merged | Should -Match ([regex]::Escape($Token))
+        $Merged | Should -Not -Match ([regex]::Escape($OtherToken))
+        ((Get-ZipText $Result.OutputZip).Values -join "`n") | Should -Not -Match 'other-'
     }
 }
 

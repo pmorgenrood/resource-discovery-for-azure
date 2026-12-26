@@ -13,6 +13,9 @@
 #                                  missing/incomplete/truncated).
 #   - Metrics file(s)            : opt-in via -RecoverMetrics (whole-file replace,
 #                                  rebased to the output bundle name).
+# A folder can hold the files of more than one run. The consumption CSV and the
+# metrics files are taken only when they are named for the report that is merged
+# (the '<ReportName>_<stamp>' of its inventory); the others are left out and named.
 # Consumption/metrics default to being carried forward from the gap bundle
 # unchanged (byte-for-byte the prior behaviour) unless their switch is set.
 #
@@ -314,11 +317,14 @@ function Merge-RecoveryData
     }
 
     # -- Locate the newest file matching a filter in a bundle folder ----------
+    #    A file named $OwnName is taken before any newer one.
     function Get-BundleFile
     {
-        param([string]$Directory, [string]$Filter, [switch]$Optional)
+        param([string]$Directory, [string]$Filter, [string]$OwnName, [switch]$Optional)
         $MatchingFiles = @(Get-ChildItem -LiteralPath $Directory -Filter $Filter -File -ErrorAction SilentlyContinue |
                 Sort-Object LastWriteTime -Descending)
+        $OwnFile = $MatchingFiles | Where-Object { $_.Name -ceq $OwnName } | Select-Object -First 1
+        if ($null -ne $OwnFile) { return $OwnFile }
         if (@($MatchingFiles).Count -gt 1)
         {
             # More than one match means the folder is probably NOT a single
@@ -333,6 +339,30 @@ function Merge-RecoveryData
             throw ("Merge-RecoveryData: required file '{0}' not found in '{1}'." -f $Filter, $Directory)
         }
         return $Found
+    }
+
+    # -- The consumption CSV or the metrics files of one report in a bundle folder.
+    #    A folder holds the files of more than one run when -OutputDirectory was used
+    #    again, and only the name of such a file says whose it is: a run gives all its
+    #    files one '<ReportName>_<stamp>' base ($Base, from the inventory's name), and
+    #    the metrics phase adds '__<number>' for each batch. A file with another name is
+    #    left out with a warning; when that leaves none and -Need names the switch that
+    #    asked for one, the merge stops.
+    function Get-ReportFile
+    {
+        param([string]$Directory, [string]$Side, [string]$Base, [ValidateSet('Consumption', 'Metrics')][string]$Kind, [string]$Need)
+        $Extension = if ($Kind -eq 'Metrics') { 'json' } else { 'csv' }
+        $OwnName = '{0}_{1}{2}\.{3}' -f $Kind, [regex]::Escape($Base), $(if ($Kind -eq 'Metrics') { '(?:__[0-9]+)?' }), $Extension
+        $Files = @(Get-ChildItem -LiteralPath $Directory -Filter ('{0}_*.{1}' -f $Kind, $Extension) -File -ErrorAction SilentlyContinue | Sort-Object Name)
+        $Own = @($Files | Where-Object { $_.Name -cmatch ('\A' + $OwnName + '\z') })
+        $Other = @($Files | Where-Object { $Own -notcontains $_ } | ForEach-Object { $_.Name })
+        if ($Other.Count -gt 0)
+        {
+            $Whose = "{0} {1} file(s) in the {2} bundle '{3}' are not named for its report '{4}', so it cannot be told whose they are, and they were left out: [{5}]. If one belongs to this report, name it '{1}_{4}.{6}'." -f $Other.Count, $Kind, $Side, $Directory, $Base, ($Other -join ', '), $Extension
+            if ($Need -and $Own.Count -eq 0) { throw ('Merge-RecoveryData: {0} was requested, but {1} Nothing was written.' -f $Need, $Whose) }
+            Add-MergeWarning $Whose
+        }
+        return $Own
     }
 
     if (-not (Test-Path -LiteralPath $GapBundlePath -PathType Container)) { throw ("Merge-RecoveryData: GapBundlePath not found: {0}" -f $GapBundlePath) }
@@ -389,9 +419,12 @@ function Merge-RecoveryData
 
     $GapInventoryFile = Get-BundleFile -Directory $GapBundlePath      -Filter 'Inventory_*.json'
     $RecoveryInventoryFile = Get-BundleFile -Directory $RecoveryBundlePath -Filter 'Inventory_*.json'
-    $GapConsumptionFile = Get-BundleFile -Directory $GapBundlePath      -Filter 'Consumption_*.csv'  -Optional
-    $GapDictionaryFile = Get-BundleFile -Directory $GapBundlePath      -Filter 'ObfuscationDictionary_*.json' -Optional
-    $RecoveryDictionaryFile = Get-BundleFile -Directory $RecoveryBundlePath -Filter 'ObfuscationDictionary_*.json' -Optional
+    # "Inventory_<ReportName>_<stamp>.json": the base every file of that run has in its name.
+    # The rebuilt bundle keeps the gap run's.
+    $BundleBase = $GapInventoryFile.BaseName -replace '^Inventory_', ''
+    $RecoveryBase = $RecoveryInventoryFile.BaseName -replace '^Inventory_', ''
+    $GapDictionaryFile = Get-BundleFile -Directory $GapBundlePath      -Filter 'ObfuscationDictionary_*.json' -OwnName ('ObfuscationDictionary_{0}.json' -f $BundleBase) -Optional
+    $RecoveryDictionaryFile = Get-BundleFile -Directory $RecoveryBundlePath -Filter 'ObfuscationDictionary_*.json' -OwnName ('ObfuscationDictionary_{0}.json' -f $RecoveryBase) -Optional
 
     # Some paths reach a source folder in ways the path text does not show
     # (bind mounts, mapped or substituted drives, short names). So when the
@@ -635,18 +668,15 @@ function Merge-RecoveryData
         $GapInventory | Add-Member -NotePropertyName $Key -NotePropertyValue $RecoveryInventory.$Key -Force
     }
 
-    # -- Compute output naming (mirror ResourceInventory.ps1's bundle names) ---
-    # Gap inventory file is "Inventory_<ReportName>_<stamp>.json"; reuse that
-    # "<ReportName>_<stamp>" base so the rebuilt bundle keeps the run's identity.
-    $BundleBase = $GapInventoryFile.BaseName -replace '^Inventory_', ''
-
     # -- Every requested recovery source is checked before anything is
     #    written, so a stop never leaves a partial output folder.
     #    Each is looked up once here and used below.
+    $GapConsumptionFile = Get-ReportFile -Directory $GapBundlePath -Side 'gap' -Base $BundleBase -Kind 'Consumption' | Select-Object -First 1
+    $GapMetricsFiles = @(Get-ReportFile -Directory $GapBundlePath -Side 'gap' -Base $BundleBase -Kind 'Metrics')
     $RecoveryConsumptionFile = $null
     if ($RecoverConsumption)
     {
-        $RecoveryConsumptionFile = Get-BundleFile -Directory $RecoveryBundlePath -Filter 'Consumption_*.csv' -Optional
+        $RecoveryConsumptionFile = Get-ReportFile -Directory $RecoveryBundlePath -Side 'recovery' -Base $RecoveryBase -Kind 'Consumption' -Need '-RecoverConsumption' | Select-Object -First 1
         if (-not $RecoveryConsumptionFile)
         {
             throw ("Merge-RecoveryData: -RecoverConsumption was requested but the recovery bundle '{0}' has no Consumption_*.csv. Re-run the recovery WITHOUT -SkipConsumption. Nothing was written." -f $RecoveryBundlePath)
@@ -655,7 +685,7 @@ function Merge-RecoveryData
     $RecoveryMetricsFiles = @()
     if ($RecoverMetrics)
     {
-        $RecoveryMetricsFiles = @(Get-ChildItem -LiteralPath $RecoveryBundlePath -Filter 'Metrics_*.json' -File -ErrorAction SilentlyContinue)
+        $RecoveryMetricsFiles = @(Get-ReportFile -Directory $RecoveryBundlePath -Side 'recovery' -Base $RecoveryBase -Kind 'Metrics' -Need '-RecoverMetrics')
         if ($RecoveryMetricsFiles.Count -eq 0)
         {
             throw ("Merge-RecoveryData: -RecoverMetrics was requested but the recovery bundle '{0}' has no Metrics_*.json. Re-run the recovery WITHOUT -SkipMetrics. Nothing was written." -f $RecoveryBundlePath)
@@ -787,7 +817,7 @@ function Merge-RecoveryData
     {
         "InstanceData,MeterCategory,MeterId,MeterName,MeterRegion,MeterSubCategory,Quantity,Unit,UsageStartTime,UsageEndTime,ResourceId,ResourceLocation,ConsumptionMeter,ReservationId,ReservationOrderId,Tags,DeploymentSku" | Out-File -LiteralPath $OutConsumptionFile -Encoding utf8
     }
-    # -- Metrics source. By default carry ALL gap Metrics_*.json forward verbatim.
+    # -- Metrics source. By default carry ALL the gap report's Metrics_*.json forward verbatim.
     #    The metrics phase writes one file per batch (Metrics_<base>__<idx>.json),
     #    so picking only the newest would silently drop batches; the gap files
     #    already carry this rebuilt bundle's <ReportName>_<stamp> base. With
@@ -801,7 +831,6 @@ function Merge-RecoveryData
     if ($RecoverMetrics)
     {
         # Recovery metrics carry the recovery run's base; rebase to $BundleBase.
-        $RecoveryBase = $RecoveryInventoryFile.BaseName -replace '^Inventory_', ''
         foreach ($MetricsFile in $RecoveryMetricsFiles)
         {
             $Suffix = $MetricsFile.BaseName -replace ('^Metrics_' + [regex]::Escape($RecoveryBase)), ''
@@ -819,7 +848,6 @@ function Merge-RecoveryData
     }
     else
     {
-        $GapMetricsFiles = @(Get-ChildItem -LiteralPath $GapBundlePath -Filter 'Metrics_*.json' -File -ErrorAction SilentlyContinue)
         if ($GapMetricsFiles.Count -gt 0)
         {
             foreach ($MetricsFile in $GapMetricsFiles)

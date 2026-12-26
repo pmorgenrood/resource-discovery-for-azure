@@ -119,6 +119,12 @@ Behaviour:
   name, batch suffixes preserved). Each fails loud if the recovery bundle lacks
   the file. Without the switch, the gap bundle's copy is carried forward
   byte-for-byte (the default, unchanged behaviour).
+- **Only the report's own files are taken.** A folder can hold more than one run
+  (`-OutputDirectory` used again). The consumption CSV and the metrics files are
+  taken only when their name has the `<ReportName>_<stamp>` of the inventory that
+  is merged. Any other is left out and named in a warning, as it cannot be told
+  whose it is; when a switch asks for a file and only such ones are there, the
+  merge stops before it writes anything.
 - The return object reports `MergedServiceKeys`, `ConsumptionSource`
   (`gap`/`recovery`), and `MetricsSource` (`gap`/`recovery`) for confirmation.
 - The obfuscation dictionaries are merged (local-only, never zipped).
