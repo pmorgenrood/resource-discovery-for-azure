@@ -3780,6 +3780,15 @@ function Get-RetryLimitedAttempts
     return @(@($FailedAttempts) | Where-Object { $null -ne $_ -and (Get-FailedAttemptCount -Entry $_) -ge $RetryLimit })
 }
 
+# Says once in a run that its failures log cannot be written: $true as the answer, which
+# the caller keeps and gives back as -Said, so later writes that fail say nothing more.
+function Write-FailuresLogWarning
+{
+    param([string]$Path, [string]$Reason, [bool]$Said)
+    if (-not $Said) { Write-Host ('WARNING: the log {0} could not be written in full ({1}). The console names each failure too. This is said once.' -f $Path, $Reason) -ForegroundColor Yellow }
+    return $true
+}
+
 # The printed command that continues the unfinished run and also collects the
 # subscriptions past the retry limit (-RetryLimitReached): -Resume, so it
 # continues the run even past -ResumeMaxAgeDays, and the run's settings.

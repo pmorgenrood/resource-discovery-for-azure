@@ -22,6 +22,8 @@
 #     sequential loop) for Sub A and Sub B;
 #   - the REAL ResourceInventory.ps1 with -SubscriptionID Sub A, and without
 #     -SubscriptionID (Sub A and Sub B in one query).
+#   - the wrapper and the stream worker again, with both subscriptions too
+#     large and a failures log that cannot be written.
 # The stream worker and the wrapper call the REAL ResourceInventory.ps1 for
 # each subscription. Sub A holds one resource whose page is too large at every
 # page size; Sub B holds a public IP. Metrics and consumption are skipped
@@ -66,9 +68,25 @@ BeforeAll {
     # -Mode: Stream (the stream worker), Wrapper (Run-AllSubscriptions.ps1
     # -ParallelStreams 1), DirectSub (ResourceInventory.ps1 -SubscriptionID
     # Sub A) or DirectAll (ResourceInventory.ps1 without -SubscriptionID).
+    # -NoLog: Sub B is too large too, and a failures log cannot be written.
     $script:Harness = Join-Path $script:WorkDir 'run.ps1'
     @'
-param([string]$Tree, [string]$Mode, [string]$Modules)
+param([string]$Tree, [string]$Mode, [string]$Modules, [switch]$NoLog)
+$Global:HTooLarge = @('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa') + @(if ($NoLog) { 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb' })
+if ($NoLog)
+{
+    function global:Out-File
+    {
+        [CmdletBinding()] param([Parameter(ValueFromPipeline = $true)]$InputObject, [Parameter(Position = 0)][string]$FilePath, [string]$LiteralPath, [switch]$Append, [string]$Encoding, [switch]$Force, [switch]$NoClobber, [switch]$NoNewline, [int]$Width)
+        begin
+        {
+            if ($LiteralPath -like '*failures*') { throw [System.IO.IOException]::new('stand-in: no space left on device') }
+            $Items = [System.Collections.Generic.List[object]]::new()
+        }
+        process { $Items.Add($InputObject) }
+        end { $null = $PSBoundParameters.Remove('InputObject'); $Items | Microsoft.PowerShell.Utility\Out-File @PSBoundParameters }
+    }
+}
 $PSStyle.OutputRendering = 'PlainText'
 $ErrorActionPreference = 'Continue'
 $Global:RdaSessionInitialized = $true
@@ -106,7 +124,7 @@ function global:Invoke-StandInGraph
         # Sub A's one resource is too large for an answer at any page size.
         # The stand-in writes its error with Write-Error; -ErrorAction
         # Continue writes it to the error stream whatever the error preference.
-        if ($Subs -contains 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa')
+        if (@($Subs | Where-Object { $_ -in $Global:HTooLarge }).Count -gt 0)
         {
             $global:LASTEXITCODE = 1
             Write-Error 'ERROR: (ResponsePayloadTooLarge) Response payload size is 17000000, and has exceeded the limit of 16777216.' -ErrorAction Continue
@@ -215,15 +233,16 @@ $State = @(Get-ChildItem -LiteralPath $Root -File -Force -Filter '.resume-state-
 '@ | Set-Content -Path $script:Harness -Encoding utf8
 
     # One run of the harness in its own HOME; its result.
-    function script:Invoke-TooLargeRun([string]$Mode)
+    function script:Invoke-TooLargeRun([string]$Mode, [switch]$NoLog)
     {
-        $CaseHome = Join-Path $script:WorkDir ('home-' + $Mode)
+        $CaseHome = Join-Path $script:WorkDir ('home-' + $Mode + $NoLog)
+        $More = @(if ($NoLog) { '-NoLog' })
         New-Item -ItemType Directory -Path $CaseHome -Force | Out-Null
         $SavedHome = $env:HOME
         try
         {
             $env:HOME = $CaseHome
-            $Console = @(& pwsh -NoProfile -NonInteractive -File $script:Harness -Tree $script:Tree -Mode $Mode -Modules $script:Modules 2>&1 | ForEach-Object { [string]$_ }) -join "`n"
+            $Console = @(& pwsh -NoProfile -NonInteractive -File $script:Harness -Tree $script:Tree -Mode $Mode -Modules $script:Modules @More 2>&1 | ForEach-Object { [string]$_ }) -join "`n"
         }
         finally
         {
@@ -240,6 +259,8 @@ $State = @(Get-ChildItem -LiteralPath $Root -File -Force -Filter '.resume-state-
         $script:Seq = script:Invoke-TooLargeRun 'Wrapper'
         $script:DirectSub = script:Invoke-TooLargeRun 'DirectSub'
         $script:DirectAll = script:Invoke-TooLargeRun 'DirectAll'
+        $script:SeqNoLog = script:Invoke-TooLargeRun 'Wrapper' -NoLog
+        $script:StreamNoLog = script:Invoke-TooLargeRun 'Stream' -NoLog
     }
 }
 
@@ -247,6 +268,17 @@ AfterAll {
     if ($script:WorkDir -and (Test-Path -LiteralPath $script:WorkDir))
     {
         Remove-Item -LiteralPath $script:WorkDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Describe 'A failures log that cannot be written' -Skip:([bool]$script:SkipReason) {
+    It 'is said once by the <Name>, as a warning with the file and the reason, and every subscription is still tried' -ForEach @(@{ Name = 'sequential loop'; Var = 'SeqNoLog' }, @{ Name = 'stream worker'; Var = 'StreamNoLog' }) {
+        $Run = Get-Variable -Scope Script -Name $Var -ValueOnly
+        @([regex]::Matches($Run.Console, 'ERROR processing (?:subscription )?Sub [AB]: ')).Count | Should -Be 2 -Because $Run.Console
+        $Run.Failures | Should -BeNullOrEmpty
+        $Said = @($Run.Console -split "`n" | Where-Object { $_ -match 'could not be written' })
+        $Said | Should -HaveCount 1 -Because $Run.Console
+        $Said[0] | Should -Match 'WARNING: the log \S+failures\S*\.log could not be written in full \(stand-in: no space left on device\)\. The console names each failure too\. This is said once\.'
     }
 }
 

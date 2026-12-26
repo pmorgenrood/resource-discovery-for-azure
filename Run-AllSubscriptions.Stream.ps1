@@ -395,6 +395,7 @@ $ResourceCounts = @()
 # overload resolution against an empty PowerShell array argument.
 $Completed = @($CompletedIds)
 $FailedSubs = @()
+$StreamFailuresWarned = $false
 # Subs this stream skipped on -Resume as completed (its own file of this run
 # lists them). None today: the parent's pre-filter gives a stream only subs not
 # done, and this file is new each run. A sub skipped here would count as done
@@ -698,7 +699,11 @@ for ($i = 0; $i -lt $PairCount; $i++)
         $DiagLines += ""
 
         try { $DiagLines | ForEach-Object { Hide-RdaProxySignIn -Text ([string]$_) } | Out-File -LiteralPath $StreamFailuresPath -Append -Encoding utf8 }
-        catch { Write-Stream ("could not write to stream failures log {0}: {1}" -f $StreamFailuresPath, $_.Exception.Message) 'Yellow' }
+        catch
+        {
+            if (-not $StreamFailuresWarned) { Write-Stream ('WARNING: the log {0} could not be written in full ({1}). The console names each failure too. This is said once.' -f $StreamFailuresPath, $_.Exception.Message) 'Yellow' }
+            $StreamFailuresWarned = $true
+        }
 
         # Stopped because Azure could not be reached for the whole network wait:
         # named as not collected, as the rest of the slice is, so the parent does

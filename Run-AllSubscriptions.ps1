@@ -2529,6 +2529,8 @@ $SkippedCount = 0
 # consolidated zip (see Get-ResumeCarriedReports below).
 $SkippedSubscriptions = @()
 $DiagFile = $null
+# Whether the run has said that this log cannot be written (Write-FailuresLogWarning).
+$DiagFileWarned = $false
 # The report zips the output check finds after the collection; the
 # consolidated zip build reads them, also when that check does not run.
 $ActualSubZips = @()
@@ -2921,7 +2923,7 @@ if ($ParallelStreams -le 1)
                 $DiagFile = Join-Path $InventoryRoot ("RunAllSubscriptions_failures_{0}_{1}.log" -f (Get-Date).ToString('yyyy-MM-dd_HH-mm-ss-fff', [cultureinfo]::InvariantCulture), [guid]::NewGuid().ToString().Substring(0, 4))
             }
             try { $DiagLines | ForEach-Object { Hide-RdaProxySignIn -Text ([string]$_) } | Out-File -LiteralPath $DiagFile -Append -Encoding utf8 }
-            catch { Write-Verbose ("DiagFile write failed at {0}: {1}" -f $DiagFile, $_.Exception.Message) }
+            catch { $DiagFileWarned = Write-FailuresLogWarning -Path $DiagFile -Reason $_.Exception.Message -Said $DiagFileWarned }
 
             # A sign-in that ran out and cannot be renewed without a person: a
             # token check made here is refused for that (Get-RdaSignInLoss, which
@@ -3210,7 +3212,7 @@ else
                     $DiagFile = Join-Path $InventoryRoot ("RunAllSubscriptions_failures_{0}_{1}.log" -f (Get-Date).ToString('yyyy-MM-dd_HH-mm-ss-fff', [cultureinfo]::InvariantCulture), [guid]::NewGuid().ToString().Substring(0, 4))
                 }
                 try { $DiagLines | ForEach-Object { Hide-RdaProxySignIn -Text ([string]$_) } | Out-File -LiteralPath $DiagFile -Append -Encoding utf8 }
-                catch { Write-Verbose ("DiagFile write failed at {0}: {1}" -f $DiagFile, $_.Exception.Message) }
+                catch { $DiagFileWarned = Write-FailuresLogWarning -Path $DiagFile -Reason $_.Exception.Message -Said $DiagFileWarned }
                 # As in the sequential branch: a sign-in that ran out is said once,
                 # adds its reason to the sub's own error, names the sub under
                 # Sign-In Ran Out and takes its write-ahead count back; a Ctrl+C
@@ -3750,7 +3752,7 @@ else
                         }
                         catch
                         {
-                            Write-Verbose ("Failed to merge stream failures log {0}: {1}" -f $S.FailuresPath, $_.Exception.Message)
+                            $DiagFileWarned = Write-FailuresLogWarning -Path $DiagFile -Reason $_.Exception.Message -Said $DiagFileWarned
                         }
                     }
                 }
@@ -5009,7 +5011,7 @@ if ($EmptySubs.Count -gt 0)
     }
     catch
     {
-        Write-Verbose ("Diagnostic log write failed at {0}: {1}" -f $DiagFile, $_.Exception.Message)
+        $DiagFileWarned = Write-FailuresLogWarning -Path $DiagFile -Reason $_.Exception.Message -Said $DiagFileWarned
     }
     Write-Host ""
 }
