@@ -383,6 +383,15 @@ Describe 'The names file' {
         }
     }
 
+    It 'holds the computer of another run, whose name stays a plain word in every other line' {
+        $Path = (Open-RdaPrivateName -InventoryRoot $script:Root -RunId $script:RunId).Path
+        $Token = $Global:RdaMaskedScreen.Machine('web')
+        $Token | Should -Match ('^host_' + $script:Guid + '$')
+        $Global:RdaMaskedScreen.Machine('WEB') | Should -BeExactly $Token
+        @(Import-Csv -LiteralPath $Path | Where-Object { $_.Token -ceq $Token -and $_.Kind -eq 'Host' -and $_.Name -ceq 'web' }).Count | Should -Be 1
+        Protect-RdaText -Text "the web app is busy on $Token" | Should -BeExactly "the web app is busy on $Token"
+    }
+
     It 'waits a second for a file in use once, not for each new token' {
         $Path = (Open-RdaPrivateName -InventoryRoot $script:Root -RunId $script:RunId).Path
         $Held = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)

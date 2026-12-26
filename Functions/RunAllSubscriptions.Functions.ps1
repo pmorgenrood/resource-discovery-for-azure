@@ -5266,6 +5266,16 @@ function Get-RunLockHostName
     return $Name
 }
 
+# A computer's name for a line of the run: in a -Obfuscate run a token, with its row in
+# the names file (Functions/MaskedScreen.Functions.ps1), else the name as it is.
+function Get-RunLockShownHost
+{
+    param([AllowNull()][AllowEmptyString()][string]$Name)
+    $Screen = Get-Variable -Name 'RdaMaskedScreen' -ValueOnly -ErrorAction Ignore
+    if ($null -eq $Screen -or [string]::IsNullOrEmpty($Name)) { return $Name }
+    return $Screen.Machine($Name)
+}
+
 function Test-RunLockThisMachine
 {
     param([string]$Name)
@@ -6127,9 +6137,10 @@ function Write-RunLockHeldMessage
         return
     }
     $Started = Format-RunLockTime -Value $Held.ProcessStartTimeUtc
+    $Machine = Get-RunLockShownHost -Name $Held.MachineName
     Write-Host ('ERROR: Another run for tenant {0} holds the lock on this inventory folder, {1}' -f $Tenant, $Stopped) -ForegroundColor Red
     Write-Host ('  Lock file:    {0}' -f $Request.Path) -ForegroundColor Red
-    Write-Host ('  Held by:      process {0} on {1}, started {2}; its run started {3}' -f $Held.ProcessId, $Held.MachineName, $Started, (Format-RunLockTime -Value $Held.RunStartTimeUtc)) -ForegroundColor Red
+    Write-Host ('  Held by:      process {0} on {1}, started {2}; its run started {3}' -f $Held.ProcessId, $Machine, $Started, (Format-RunLockTime -Value $Held.RunStartTimeUtc)) -ForegroundColor Red
     # The run key the holder printed when it took the lock ('Run lock: ...').
     $HeldKey = Get-RunLockRunKey -InvocationId ([string]$Held.InvocationId)
     if (-not [string]::IsNullOrEmpty($HeldKey)) { Write-Host ('  Run key:      {0}' -f $HeldKey) -ForegroundColor Red }
@@ -6172,10 +6183,10 @@ function Write-RunLockHeldMessage
         }
         default
         {
-            if ($Holder.Why -eq 'OtherBoot') { Write-Host ('  The lock names this host name, {0}, but another start of the machine, and it was refreshed after this machine started: it is from another machine with the same name, so whether that run is still going cannot be checked from here.' -f $Held.MachineName) -ForegroundColor Yellow }
-            else { Write-Host ('  The lock is from another machine, {0}, so whether that run is still going cannot be checked from here.' -f $Held.MachineName) -ForegroundColor Yellow }
-            Write-Host ('  To check, on {0}: {1}' -f $Held.MachineName, $Check) -ForegroundColor Yellow
-            Write-Host ('  Once you know that no run is using this folder (no process {0} that started at {1} is running on {2}), remove the lock, then run this command again:' -f $Held.ProcessId, $Started, $Held.MachineName) -ForegroundColor Yellow
+            if ($Holder.Why -eq 'OtherBoot') { Write-Host ('  The lock names this host name, {0}, but another start of the machine, and it was refreshed after this machine started: it is from another machine with the same name, so whether that run is still going cannot be checked from here.' -f $Machine) -ForegroundColor Yellow }
+            else { Write-Host ('  The lock is from another machine, {0}, so whether that run is still going cannot be checked from here.' -f $Machine) -ForegroundColor Yellow }
+            Write-Host ('  To check, on {0}: {1}' -f $Machine, $Check) -ForegroundColor Yellow
+            Write-Host ('  Once you know that no run is using this folder (no process {0} that started at {1} is running on {2}), remove the lock, then run this command again:' -f $Held.ProcessId, $Started, $Machine) -ForegroundColor Yellow
             Write-Host $Remove -ForegroundColor Yellow
         }
     }

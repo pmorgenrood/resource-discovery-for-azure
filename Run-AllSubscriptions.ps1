@@ -1276,7 +1276,7 @@ foreach ($Folder in @(Get-AzContextSnapshotFolders -InventoryRoot $InventoryRoot
     }
     foreach ($Kept in $OrphanedSnapshots.Unknown)
     {
-        $Why = if ($Kept.Reason -eq 'OtherMachine') { "it was written by a run on another machine ($($Kept.MachineName))" } else { 'its name does not say which run wrote it' }
+        $Why = if ($Kept.Reason -eq 'OtherMachine') { "it was written by a run on another machine ($(Get-RunLockShownHost -Name $Kept.MachineName))" } else { 'its name does not say which run wrote it' }
         Write-Host ("Kept the Az context snapshot {0}: {1}, so this run cannot tell whether it is still in use. It holds an Azure token cache; if no run is using it, remove it with: {2}" -f $Kept.Path, $Why, (Get-RemoveFileCommand -Path $Kept.Path)) -ForegroundColor Yellow
     }
 }

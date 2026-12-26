@@ -820,6 +820,17 @@ namespace RdaMaskedScreen
             }
         }
 
+        // The token of another run's computer, for the lines that name it. The name is known in no
+        // other line: a computer can be called 'web' or 'data'.
+        public string Machine(string name)
+        {
+            lock (gate)
+            {
+                try { return Other(name, "host", "Host"); }
+                catch (Exception) { Failed++; return LeftOut; }
+            }
+        }
+
         // For a line the caller could not even turn into text.
         public string Fault() { lock (gate) { Failed++; return LeftOut; } }
 

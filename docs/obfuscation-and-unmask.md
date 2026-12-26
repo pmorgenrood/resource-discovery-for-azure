@@ -307,6 +307,10 @@ id: on the screen, in the wrapper's and the per-subscription transcripts, in
 - Azure's region names and IP addresses stay as they are, and so do the values you
   type that are part of a path the run prints: `-ReportName`, `-OutputDirectory`
   and the folder of `-ObfuscationDictionary`. Give them names you can share.
+- The lines about the lock or the sign-in copy of a run on another computer show a
+  token for that computer. The path of the sign-in copy
+  (`.rda-stream-azcontext-<computer>-*.json`) holds its name and stays as it is, so
+  the command that removes the file works as printed.
 
 The run writes the real values to `InventoryReports/PrivateNames_<run key>.csv`,
 with the columns `Token`, `Kind`, `Name` and `Id`. To see which subscription a

@@ -118,6 +118,32 @@ Describe 'What a -Obfuscate run of the wrapper prints and logs' -Skip:$IsWindows
         $Shown[$From..($From + $Kept.Count - 1)] | Should -Be $Kept
     }
 
+    It 'names the computer of another run by one token, in the lines about its lock and its sign-in copy' {
+        . (Join-Path $script:RepoRoot 'Functions/RunAllSubscriptions.Functions.ps1')
+        $Machine = 'zofia-laptop'
+        $Root = Join-Path $script:TestBase 'other-machine/InventoryReports'
+        New-Item -ItemType Directory -Path $Root -Force | Out-Null
+        $Time = [datetime]::UtcNow.AddHours(-1).ToString('o')
+        [ordered]@{ MachineName = $Machine; ProcessId = 4242; ProcessStartTimeUtc = $Time; RunStartTimeUtc = $Time; HeartbeatUtc = $Time } | ConvertTo-Json | Set-Content -LiteralPath (Get-RunLockPath -InventoryRoot $Root -Tenant $script:Tenant)
+        $Copy = '.rda-stream-azcontext-{0}-4242-{1}-{2}.json' -f $Machine, [datetime]::UtcNow.AddHours(-1).ToString("yyyyMMdd'T'HHmmssfff'Z'"), [guid]::NewGuid().ToString('N')
+        Set-Content -LiteralPath (Join-Path $Root $Copy) -Value '{}'
+        $Run = script:Invoke-Case -Case 'other-machine' -Arguments @('-Obfuscate')
+        $Run.ExitCode | Should -Be 1 -Because $Run.Why
+        script:Get-RealText -Run $Run | Should -BeNullOrEmpty
+        $Row = @(Import-Csv -LiteralPath $Run.Names[0].FullName | Where-Object Name -CEQ $Machine)
+        $Row.Count | Should -Be 1 -Because $Run.Why
+        $Row[0].Kind | Should -Be 'Host'
+        foreach ($Lines in @(, [string[]]$Run.Text) + @($Run.Files | Where-Object Name -Like 'RunAllSubscriptions_transcript_*.txt' | ForEach-Object { , [string[]]@(Get-Content -LiteralPath $_.FullName) }))
+        {
+            # The path of the sign-in copy, in the command that removes it, holds the name.
+            @($Lines | Where-Object { $_.Replace($Copy, '').Contains($Machine) }) | Should -BeNullOrEmpty
+            foreach ($Words in 'Held by:      process 4242 on {0}, started', 'The lock is from another machine, {0}, so', 'To check, on {0}: Get-Process', 'is running on {0}), remove', 'by a run on another machine ({0}), so')
+            {
+                @($Lines | Where-Object { $_.Contains($Words -f $Row[0].Token) }).Count | Should -Be 1 -Because (($Words -f $Row[0].Token) + "`n" + $Run.Why)
+            }
+        }
+    }
+
     It 'keeps each warning of a stream in the transcript, once, with tokens' {
         $Run = script:Invoke-Case -Case 'warned' -Streams 2 -Arguments @('-Obfuscate') -WarnIds $script:Retail, $script:Payroll
         $Run.ExitCode | Should -Be 0 -Because $Run.Why
