@@ -736,7 +736,8 @@ function Get-RoleAssignmentScopeKind
     if (-not $Trimmed.StartsWith($SubScope + '/', [System.StringComparison]::OrdinalIgnoreCase)) { return 'other' }
     if ($Trimmed -match '^/subscriptions/[^/]+/resourceGroups/([^/]+)$')
     {
-        if (-not [string]::IsNullOrEmpty($ResourceGroup) -and $Matches[1] -ieq $ResourceGroup) { return 'target resource group' }
+        # By the characters, not -ieq: that takes some different letters for the same (the sharp s for 'ss').
+        if (-not [string]::IsNullOrEmpty($ResourceGroup) -and [string]::Equals($Matches[1], $ResourceGroup, [System.StringComparison]::OrdinalIgnoreCase)) { return 'target resource group' }
         return 'resource group'
     }
     return 'resource'
@@ -1975,7 +1976,7 @@ function Get-SubscriptionResourceCounts
     {
         # Same pattern ResourceInventory.ps1 validates -ResourceGroup with; it
         # also keeps the name safe inside the query's quotes.
-        if ($ResourceGroup -notmatch '^[A-Za-z0-9._()-]{1,90}$')
+        if ($ResourceGroup -notmatch '^[\p{L}\p{Nd}_.()-]{1,90}(?<!\.)\z')
         {
             Write-Verbose 'Resource count query skipped: the resource group name is not valid.'
             return $Counts
@@ -1990,7 +1991,7 @@ function Get-SubscriptionResourceCounts
             subscriptions = $Batch
             query         = $Query
             options       = @{ resultFormat = 'objectArray'; '$top' = 1000 }
-        } | ConvertTo-Json -Depth 4 -Compress
+        } | ConvertTo-Json -Depth 4 -Compress -EscapeHandling EscapeNonAscii
         $Call = Invoke-ConsumptionCallWithRetry -Argument $Payload -Operation {
             param($Body)
             $Response = Invoke-RdaBoundedCommand -CommandName 'Invoke-AzRestMethod' -Parameters @{ Method = 'POST'; Path = '/providers/Microsoft.ResourceGraph/resources?api-version=2021-03-01'; Payload = $Body } -TimeoutSeconds (Get-RdaCallTimeoutSeconds -Kind Graph)
@@ -2019,7 +2020,8 @@ function Get-SubscriptionResourceCounts
 # Pure: does a usage row's resource URI belong to resource group
 # $ResourceGroup? The URI must start with
 # '/subscriptions/<id>/resourceGroups/<name>' and <name> must equal
-# $ResourceGroup, compared without case. A resource or provider name equal to
+# $ResourceGroup, compared without case and by the characters (-ieq takes some
+# different letters for the same). A resource or provider name equal to
 # the resource group's name elsewhere in the URI does not count. The
 # consumption phase (GetResorceConsumption in ResourceInventory.ps1) keeps a
 # row for a -ResourceGroup run by this same test, and the consumption data
@@ -2028,7 +2030,7 @@ function Test-ConsumptionResourceUriInResourceGroup
 {
     param([string]$ResourceUri, [string]$ResourceGroup)
     if ([string]::IsNullOrEmpty($ResourceUri) -or [string]::IsNullOrEmpty($ResourceGroup)) { return $false }
-    if ($ResourceUri -match '^/subscriptions/[^/]+/resourceGroups/([^/]+)(/|$)') { return $Matches[1] -ieq $ResourceGroup }
+    if ($ResourceUri -match '^/subscriptions/[^/]+/resourceGroups/([^/]+)(/|$)') { return [string]::Equals($Matches[1], $ResourceGroup, [System.StringComparison]::OrdinalIgnoreCase) }
     return $false
 }
 

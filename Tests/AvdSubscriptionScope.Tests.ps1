@@ -62,7 +62,7 @@ function global:Get-StandInHosts
     # In a -ResourceGroup run the run's session host keeps the portal casing of
     # its group, as tables other than resources may: the run must still read it.
     # The Turkish-culture run's group is named in capitals, with an I.
-    $RunGroup = if ($Global:StandInScope -eq 'ResourceGroupA') { 'RG-Avd' } elseif ($Global:StandInScope -eq 'ResourceGroupTurkish') { 'INVENTORY' } else { 'rg-avd' }
+    $RunGroup = if ($Global:StandInScope -eq 'ResourceGroupA') { 'RG-Avd' } elseif ($Global:StandInScope -eq 'ResourceGroupTurkish') { 'INVENTORY' } elseif ($Global:StandInScope -eq 'ResourceGroupLetters') { "GR`u{00DC}N-`u{8D44}`u{6E90}.1(x)" } else { 'rg-avd' }
     foreach ($P in @(@{ Sub = $SubA; Pool = 'hp-a'; Host = 'sh-a.demo.local'; Group = $RunGroup }, @{ Sub = $SubB; Pool = 'hp-b'; Host = 'sh-b.demo.local'; Group = 'rg-avd' }))
     {
         @{ id = ('{0}/sessionhosts/{1}' -f (Get-StandInPoolId $P.Sub $P.Pool), $P.Host); name = ('{0}/{1}' -f $P.Pool, $P.Host); type = 'microsoft.desktopvirtualization/hostpools/sessionhosts'; location = 'eastus'; subscriptionId = $P.Sub; resourceGroup = $P.Group; properties = @{ agentVersion = '1.0.0'; allowNewSession = $true; status = 'Available'; updateState = 'Succeeded' } }
@@ -130,6 +130,7 @@ function global:Invoke-AzRestMethod
 . $env:RDA_AZPS_STANDINS
 $Params = @{ SkipMetrics = $true; SkipConsumption = $true; OutputDirectory = $Out; Service = @('AVD'); Obfuscate = $true }
 if ($Scope -eq 'SubscriptionA') { $Params.SubscriptionID = $SubA }
+if ($Scope -eq 'ResourceGroupLetters') { $Params.SubscriptionID = $SubA; $Params.ResourceGroup = "Gr`u{00FC}n-`u{8D44}`u{6E90}.1(x)" }
 if ($Scope -eq 'ResourceGroupA') { $Params.SubscriptionID = $SubA; $Params.ResourceGroup = 'rg-avd' }
 # The same, on a Turkish-culture host, where lower-casing with the current
 # culture turns I into a dotless i (U+0131).
@@ -222,6 +223,13 @@ Describe 'AVD session hosts follow the run''s subscription scope' {
         # ASCII; a dotless i would match no group.
         @($Run.Calls | Where-Object { $_ -like 'avdgroup *' }).Count | Should -Be 2 -Because ($Run.Calls -join '; ')
         @($Run.Calls | Where-Object { $_ -like 'avdgroup *' -and $_ -cne 'avdgroup inventory' }) | Should -BeNullOrEmpty -Because ($Run.Calls -join '; ')
+        $Run.Console | Should -Match 'AVD Resources Output: 1 AVD Resources Identified' -Because $Run.Console
+    }
+
+    It 'a -ResourceGroup run takes a name with letters of other languages and reads the session host of that group' {
+        $Run = Invoke-AvdScopeRun -Scope 'ResourceGroupLetters'
+        $Run.ProcessExit | Should -Be 0 -Because $Run.Console
+        @($Run.Calls | Where-Object { $_ -ceq "avdgroup gr`u{00FC}n-`u{8D44}`u{6E90}.1(x)" }).Count | Should -Be 2 -Because ($Run.Calls -join '; ')
         $Run.Console | Should -Match 'AVD Resources Output: 1 AVD Resources Identified' -Because $Run.Console
     }
 

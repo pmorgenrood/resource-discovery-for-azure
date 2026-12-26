@@ -672,7 +672,7 @@ Get-ChildItem -File -Path ./* -Include *.html, Consumption_*.csv, Inventory_*.js
 | `ReportName` | String | **Required.** Company/customer name for file naming | `-ReportName "AcmeCorp"` |
 | `TenantID` | String | Target specific Azure tenant | `-TenantID "12345678-1234-1234-1234-123456789012"` |
 | `SubscriptionID` | String | Scan single subscription only | `-SubscriptionID "12345678-1234-1234-1234-123456789012"` |
-| `ResourceGroup` | String | Scan specific resource group only | `-ResourceGroup "Production-RG"` |
+| `ResourceGroup` | String | Scan specific resource group only. Takes every name Azure allows, letters of other languages too | `-ResourceGroup "Production-RG"` |
 | `OutputDirectory` | String | Full path to write reports to. Defaults to `~/InventoryReports` (or `C:\InventoryReports` on Windows). Must be the full path. | `-OutputDirectory "/data/rda-out"` |
 
 ### Performance Parameters

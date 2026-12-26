@@ -7,7 +7,10 @@ param ($TenantID,
     [ValidatePattern('^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$', ErrorMessage = 'Invalid SubscriptionID; must be a GUID')]
     [string]$SubscriptionID,
     [securestring]$Secret,
-    [ValidatePattern('^[A-Za-z0-9._()-]{1,90}$', ErrorMessage = 'Invalid resource group name; must match ^[A-Za-z0-9._()-]{1,90}$')]
+    # The names Azure allows (https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/resource-name-rules):
+    # \p{L} and \p{Nd} are the letters and digits of Char.IsLetterOrDigit. The same pattern is in
+    # Get-SubscriptionResourceCounts (Functions/Common.Functions.ps1). \z, not $: $ also matches before a last line break.
+    [ValidatePattern('^[\p{L}\p{Nd}_.()-]{1,90}(?<!\.)\z', ErrorMessage = 'Invalid resource group name; Azure allows 1 to 90 letters (of any language), digits, underscores, hyphens, periods and parentheses, with no period at the end')]
     [string]$ResourceGroup,
     [string[]]$Service,
     [string]$ObfuscationDictionary,
