@@ -255,6 +255,12 @@ Describe 'Direct run stopped by the collector circuit breaker' {
         $script:Breaker.Zip.Count | Should -Be 0
     }
 
+    It 'says that the inventory goes on after each failure but the one that stops it' {
+        $Going = @($script:Breaker.Lines | Where-Object { $_ -match "The rest of the inventory will continue, but the '(\w+)' resource type is MISSING" } | ForEach-Object { $Matches[1] })
+        $Going | Should -Be @('StandInBreak1', 'StandInBreak2', 'StandInBreak3', 'StandInBreak4')
+        $script:Breaker.Console | Should -Match 'Collector FAILED: StandInBreak5'
+    }
+
     It 'ends with a red line saying no report was written, not with the missing zip' {
         $script:Breaker.LastLine | Should -Match 'No report was written: .*ResourcesReport_.*\.zip was not created'
         $script:Breaker.Console | Should -Not -Match 'Reporting Data File: '
