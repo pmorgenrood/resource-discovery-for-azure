@@ -327,6 +327,10 @@ namespace RdaMaskedScreen
         private static readonly Regex Host = Make(@"(?<![\w.@\-/\\" + Done + @"])(?!(?i:system|microsoft|az)\.)[\w" + Done + @"][\w\-" + Done + @"]*(?:\.[\w\-" + Done + @"]+)*\.(?:com|net|org|io|cn|us|de|eu|uk|fr|nl|ch|biz|info|cloud|local|internal|corp|lan|example)(?![\w\-" + Done + @"]|\.[\w" + Done + @"])");
         private static readonly Regex UrlHost = Make(@"(?i)(?<=\b(?:https?|sb|amqps)://)[\w\-" + Done + @"]+(?:\.[\w\-" + Done + @"]+)+");
         private static readonly Regex Quoted = Make(@"(?i)\b(?:group|resource|account|server|vault|database|workspace|disk|pool|cluster|machine|registry|namespace|plan|site|policy|assignment|user|named|name)(?: |""\s{0,20}:\s{0,20})(['""])([^'""\r\n]{1,260})\1");
+        // Entra puts the display name of a tenant in quotes after one of these two words. The name can hold a quote mark (O'Neil).
+        // https://learn.microsoft.com/en-us/entra/identity-platform/reference-error-codes
+        private static readonly Regex TenantName = Make(@"(?i)\b(?:tenant|directory)(?: |""\s{0,20}:\s{0,20})(['""])((?:(?!\1)[^\r\n]|\1(?=[\p{L}\p{N}])){1,260})\1");
+        private static readonly Regex NoTenantName = Make(@"(?i)^(?:[/\\~.$<{*]|[a-z]:[/\\]|(?:common|organizations|consumers|\((?:none given|managed identity)\))$)");
         private static readonly Regex OwnFile = Make(@"(?i)\.(?:ps1|psd1|psm1|json|csv|log|txt|zip|html|md)$");
         private static readonly Regex IdAfter = Make(@"\G \((?:" + TokenStart + ")?(" + Guid36 + ")");
         private static readonly Regex SubscriptionBefore = Make(@"(?i)\bsubscriptions?:? $");
@@ -892,6 +896,14 @@ namespace RdaMaskedScreen
             PlainNames(work);
             if (text.IndexOf('\'') >= 0 || text.IndexOf('"') >= 0)
             {
+                foreach (Match m in TenantName.Matches(work.View))
+                {
+                    int start = m.Groups[2].Index, end = start + m.Groups[2].Length;
+                    string value = text.Substring(start, end - start);
+                    // An id and a domain name are done already.
+                    if (work.Exact(start, end) != null || BareId.IsMatch(value) || Token.IsMatch(value) || NoTenantName.IsMatch(value) || value == LeftOut) { continue; }
+                    work.Cover(start, end, Other(value, "name", "Name"));
+                }
                 // A name in quotes right after what it is, which no list holds.
                 foreach (Match m in Quoted.Matches(work.View))
                 {

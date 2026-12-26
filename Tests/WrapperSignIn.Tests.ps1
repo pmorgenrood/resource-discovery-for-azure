@@ -249,7 +249,25 @@ $Global:PlatformOS = 'PowerShell Unix'
 function Write-RdaGateCall { param([string]$Name) Add-Content -LiteralPath $env:RDA_GATE_CALLS -Value $Name }
 function Get-AzContext { [CmdletBinding()] param([switch]$ListAvailable) }
 function Get-AzAccessToken { [CmdletBinding()] param($TenantId, $ResourceUrl, [switch]$AsSecureString) throw 'stand-in: no token' }
-function Connect-AzAccount { [CmdletBinding()] param($Tenant, [switch]$UseDeviceAuthentication) Write-RdaGateCall 'Connect-AzAccount'; throw 'stand-in: sign-in was cancelled' }
+function Get-AzConfig { [CmdletBinding()] param([switch]$LoginExperienceV2, $Scope) }
+function Update-AzConfig { [CmdletBinding()] param($LoginExperienceV2, $Scope) $Global:RdaGateList = $LoginExperienceV2 }
+function Clear-AzConfig { [CmdletBinding()] param([switch]$LoginExperienceV2, $Scope) $Global:RdaGateList = $null }
+function Connect-AzAccount
+{
+    [CmdletBinding()] param($Tenant, [switch]$UseDeviceAuthentication)
+    Write-RdaGateCall 'Connect-AzAccount'
+    if ($env:RDA_GATE_SHOWN)
+    {
+        # The list of subscriptions, which the real cmdlet shows unless that is turned off.
+        if ($Global:RdaGateList -ne 'Off') { $PSCmdlet.WriteInformation('[1] Zephyr Retail 11111111-aaaa-bbbb-cccc-111111111111', [string[]]@('PSHOST')) }
+        # As the real cmdlet does: warnings of its own, then the wait for the person. The test makes the file once the code is on the screen.
+        $PSCmdlet.WriteWarning("Unable to acquire token for tenant '$Tenant'.")
+        $PSCmdlet.WriteWarning('To sign in, use a web browser to open the page https://microsoft.com/devicelogin and enter the code FKQ7XWPL3 to authenticate.')
+        for ($I = 0; $I -lt 200 -and -not (Test-Path -LiteralPath $env:RDA_GATE_SHOWN); $I++) { [System.Threading.Thread]::Sleep(100) }
+        Write-RdaGateCall $(if (Test-Path -LiteralPath $env:RDA_GATE_SHOWN) { 'code shown before the sign-in ended' } else { 'code not shown in time' })
+    }
+    throw 'stand-in: sign-in was cancelled'
+}
 function Disable-AzContextAutosave { [CmdletBinding()] param($Scope) }
 function Get-AzContextAutosaveSetting { [CmdletBinding()] param($Scope) [pscustomobject]@{ Mode = 'Process'; ContextFile = 'None'; CacheFile = 'None' } }
 function Get-AzSubscription { [CmdletBinding()] param($TenantId, $SubscriptionId, $SubscriptionName) Write-RdaGateCall 'Get-AzSubscription' }
@@ -304,6 +322,53 @@ function Invoke-AzRestMethod { [CmdletBinding()] param($Method, $Path, $Payload,
         $Logged | Should -Not -Contain 'inventory' -Because 'no inventory run starts'
         @($Logged | Where-Object { $_ -eq 'Connect-AzAccount' }).Count | Should -Be 1 -Because 'one sign-in, no second prompt'
         $Proc.ExitCode | Should -Be 1 -Because $Console
+    }
+
+    It 'shows the device code at once and whole, on the screen and in the log, with the tenant as a token under -Obfuscate only (<Case>)' -ForEach @(
+        @{ Case = 'plain'; Extra = @() }
+        @{ Case = 'masked'; Extra = @('-Obfuscate') }
+    ) {
+        $CaseHome = Join-Path $script:GateDir ('home-' + $Case)
+        New-Item -ItemType Directory -Path $CaseHome -Force | Out-Null
+        $Calls = Join-Path $script:GateDir ('calls-{0}.log' -f $Case)
+        $Shown = Join-Path $CaseHome 'shown'
+        $Info = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh'))
+        foreach ($Arg in @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', (Join-Path $script:GateTool 'Run-AllSubscriptions.ps1'), '-TenantID', $script:Tenant, '-DeviceLogin', '-SkipMetrics', '-SkipConsumption', '-ParallelStreams', '1') + $Extra) { $Info.ArgumentList.Add($Arg) }
+        $Info.UseShellExecute = $false
+        $Info.RedirectStandardInput = $true
+        $Info.RedirectStandardOutput = $true
+        $Info.WorkingDirectory = $script:GateTool
+        $Values = @{ HOME = $CaseHome; PSModulePath = $script:GateModules; RDA_GATE_CALLS = $Calls; RDA_GATE_SHOWN = $Shown; NO_COLOR = '1'; POWERSHELL_TELEMETRY_OPTOUT = '1' }
+        foreach ($Key in $Values.Keys) { $Info.Environment[$Key] = $Values[$Key] }
+        $Proc = [System.Diagnostics.Process]::Start($Info)
+        $Proc.StandardInput.Close()
+        $Lines = [System.Collections.Generic.List[string]]::new()
+        $Until = (Get-Date).AddSeconds(120)
+        while ($true)
+        {
+            $Next = $Proc.StandardOutput.ReadLineAsync()
+            if (-not $Next.Wait([int][math]::Max(1, ($Until - (Get-Date)).TotalMilliseconds))) { $Proc.Kill($true); throw 'The wrapper run did not end within 120 seconds.' }
+            if ($null -eq $Next.Result) { break }
+            $Lines.Add($Next.Result)
+            if ($Next.Result -like '*FKQ7XWPL3*') { [System.IO.File]::WriteAllText($Shown, 'x') }
+        }
+        $Proc.WaitForExit()
+        $Why = $Lines -join ' | '
+        $CodeLine = 'WARNING: To sign in, use a web browser to open the page https://microsoft.com/devicelogin and enter the code FKQ7XWPL3 to authenticate.'
+        $Log = @(Get-ChildItem -LiteralPath (Join-Path $CaseHome 'InventoryReports') -File -Filter 'RunAllSubscriptions_transcript_*' | Get-Content)
+
+        Get-Content -LiteralPath $Calls | Should -Contain 'code shown before the sign-in ended' -Because $Why
+        @($Lines | Where-Object { $_ -eq $CodeLine }).Count | Should -Be 1 -Because $Why
+        @($Log | Where-Object { $_ -eq $CodeLine }).Count | Should -Be 1 -Because ($Log -join ' | ')
+        @($Lines | Where-Object { $_ -like "WARNING: Unable to acquire token for tenant '*'." }).Count | Should -Be 1 -Because $Why
+        # The real names of the list are in a plain run only.
+        @(@($Lines) + $Log | Where-Object { $_ -match 'Zephyr|11111111-aaaa' }).Count | Should -Be $(if ($Case -eq 'plain') { 2 } else { 0 }) -Because $Why
+        # The person's sign-in that fails stops the run as before, with the same words.
+        @($Lines | Where-Object { $_ -match '^ERROR: Az PowerShell: sign-in to tenant \S+ failed: stand-in: sign-in was cancelled\. Sign in yourself' }).Count | Should -Be 1 -Because $Why
+        $Proc.ExitCode | Should -Be 1 -Because $Why
+        $WithId = @(@($Lines) + $Log | Where-Object { $_.Contains($script:Tenant) })
+        if ($Case -eq 'plain') { @($WithId | Where-Object { $_ -eq "WARNING: Unable to acquire token for tenant '$script:Tenant'." }).Count | Should -Be 2 -Because $Why }
+        else { $WithId | Should -BeNullOrEmpty -Because $Why }
     }
 
     It 'signs in through Connect-RdaWrapperSession and stops with exit 1 when it throws' {

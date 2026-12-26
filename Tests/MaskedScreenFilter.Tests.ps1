@@ -823,6 +823,99 @@ Describe 'The print commands of a masked run' {
         Get-RdaMaskTotal | Should -BeNullOrEmpty
     }
 
+    It 'shows the warnings of a person''s sign-in with tokens, the device code among them, no list of subscriptions, and passes its error on' {
+        $script:Settings = [System.Collections.Generic.List[string]]::new()
+        $script:Session = $null
+        $script:NoSetting = $false
+        function Get-AzConfig { [CmdletBinding()] param([switch]$LoginExperienceV2, [string]$Scope) $null = $LoginExperienceV2, $Scope; if ($script:NoSetting) { throw 'stand-in: no such setting' }; if ($script:Session) { [pscustomobject]@{ Value = $script:Session } } }
+        function Update-AzConfig { [CmdletBinding()] param([string]$LoginExperienceV2, [string]$Scope) $Scope | Should -Be 'Process'; $script:Session = $LoginExperienceV2; $script:Settings.Add($LoginExperienceV2); [pscustomobject]@{ Value = $LoginExperienceV2 } }
+        function Clear-AzConfig { [CmdletBinding()] param([switch]$LoginExperienceV2, [string]$Scope) $null = $LoginExperienceV2; $Scope | Should -Be 'Process'; $script:Session = $null; $script:Settings.Add('cleared') }
+        function Connect-AzAccount
+        {
+            [CmdletBinding()] param($Tenant, [switch]$UseDeviceAuthentication)
+            # The list of subscriptions, which the setting turns off, and a line with no address.
+            if ($script:Session -ne 'Off') { $PSCmdlet.WriteInformation('[1] contoso-finance Contoso Retail', [string[]]@('PSHOST')) }
+            $PSCmdlet.WriteInformation('Retrieving the subscriptions of Fabrikam Holding...', [string[]]@('PSHOST'))
+            # As a cmdlet does: not through a Write-Warning of this session.
+            $PSCmdlet.WriteWarning("open https://microsoft.com/devicelogin and enter the code FKQ7XWPL3 for $Tenant contoso-finance")
+            if (-not $UseDeviceAuthentication) { throw [System.InvalidOperationException]::new('the sign-in was cancelled') }
+            [pscustomobject]@{ Account = 'kept back' }
+        }
+        $script:RdaMaskedScreen = script:New-Screen
+        try
+        {
+            Enable-RdaMaskedCommand
+            $Out = @(Invoke-RdaPersonSignIn -Parameters @{ Tenant = 'T'; UseDeviceAuthentication = $true } 3>&1 6>&1 | ForEach-Object { [string]$_ })
+            $Out | Should -Be @("open https://microsoft.com/devicelogin and enter the code FKQ7XWPL3 for T $($script:FinanceToken)")
+            # The setting of the caller's session: not set, then set.
+            $script:Settings | Should -Be @('Off', 'cleared')
+            $script:Session = 'On'
+            $null = Invoke-RdaPersonSignIn -Parameters @{ Tenant = 'T'; UseDeviceAuthentication = $true } 3>&1 6>&1
+            $script:Settings | Should -Be @('Off', 'cleared', 'Off', 'On')
+            # An Az.Accounts without that setting has no list.
+            $script:NoSetting = $true
+            @(Invoke-RdaPersonSignIn -Parameters @{ Tenant = 'T'; UseDeviceAuthentication = $true } 3>&1 6>&1).Count | Should -Be 1
+            $script:NoSetting = $false
+            $Caught = try { Invoke-RdaPersonSignIn -Parameters @{ Tenant = 'T' } 3>$null; $null } catch { $_.Exception }
+            $Caught | Should -BeOfType [System.InvalidOperationException]
+        }
+        finally
+        {
+            foreach ($Name in 'Write-Host', 'Write-Warning', 'Write-Verbose', 'Write-Debug', 'Write-Error', 'Write-Progress', 'Read-Host', 'Get-Error', 'Start-Transcript', 'Stop-Transcript') { Remove-Item -LiteralPath ('Function:' + $Name) -ErrorAction SilentlyContinue }
+            $script:RdaMaskedScreen = $null
+        }
+        # Without -Obfuscate every line is Az's own, as it is, and no setting is touched.
+        $script:Settings.Clear()
+        $script:Session = $null
+        @(Invoke-RdaPersonSignIn -Parameters @{ Tenant = 'T'; UseDeviceAuthentication = $true } 3>&1 6>&1 | ForEach-Object { [string]$_ }) | Should -Be @('[1] contoso-finance Contoso Retail', 'Retrieving the subscriptions of Fabrikam Holding...', 'open https://microsoft.com/devicelogin and enter the code FKQ7XWPL3 for T contoso-finance')
+        $script:Settings.Count | Should -Be 0
+    }
+
+    It 'shows the device code when Az gives it as an information record, whole and in its colours' {
+        $Code = "$([char]27)[1;36m[Login to Azure]$([char]27)[0m To sign in, use a web browser to open the page $([char]27)[4mhttps://microsoft.com/devicelogin$([char]27)[0m and enter the code FKQ7XWPL3 to authenticate."
+        function Get-AzConfig { throw 'stand-in: no such setting' }
+        function Connect-AzAccount { [CmdletBinding()] param() $PSCmdlet.WriteInformation($Code, [string[]]@('PSHOST')); $PSCmdlet.WriteInformation('[2] contoso-finance', [string[]]@('PSHOST')) }
+        $script:RdaMaskedScreen = script:New-Screen
+        try
+        {
+            Enable-RdaMaskedCommand
+            @(Invoke-RdaPersonSignIn -Parameters @{} 6>&1 | ForEach-Object { [string]$_ }) | Should -Be @($Code)
+        }
+        finally
+        {
+            foreach ($Name in 'Write-Host', 'Write-Warning', 'Write-Verbose', 'Write-Debug', 'Write-Error', 'Write-Progress', 'Read-Host', 'Get-Error', 'Start-Transcript', 'Stop-Transcript') { Remove-Item -LiteralPath ('Function:' + $Name) -ErrorAction SilentlyContinue }
+            $script:RdaMaskedScreen = $null
+        }
+    }
+
+    It 'puts a token in place of the name of a tenant that Entra gives in an error: <Text>' -ForEach @(
+        @{ Text = "AADSTS50020: User account '{EmailHidden}' from identity provider 'https://sts.windows.net/' does not exist in tenant 'Zephyr Holding' and cannot access the application."; Name = 'Zephyr Holding' }
+        @{ Text = "AADSTS700016: Application with identifier 'x' was not found in the directory 'Orchard & O'Neil A/S'. This can happen if the application has not been installed."; Name = "Orchard & O'Neil A/S" }
+        @{ Text = '{"error":"invalid","tenant":"Zephyr Holding","code":1}'; Name = 'Zephyr Holding' }
+    ) {
+        $script:RdaMaskedScreen = script:New-Screen
+        try
+        {
+            $Shown = Protect-RdaText -Text $Text
+            $Shown | Should -Match '(?:tenant|directory)[^\w]{2,4}name_[0-9a-f-]{36}[\x27"]'
+            foreach ($Word in $Name -split "[ &'/]+" | Where-Object { $_.Length -gt 1 }) { $Shown | Should -Not -Match ('(?-i)' + $Word) }
+            # The rest of the line is the same.
+            (($Shown -replace 'name_[0-9a-f-]{36}', $Name) -replace 'host_[0-9a-f-]{36}', 'sts.windows.net') | Should -BeExactly $Text
+        }
+        finally { $script:RdaMaskedScreen = $null }
+    }
+
+    It 'leaves a line of the tool whole that names no tenant after these words: <_>' -ForEach @(
+        "Could not read the directory '~/InventoryReports/out': access denied"
+        "No usable sign-in for tenant '(none given)'. Run 'Connect-AzAccount' yourself."
+        "Get-AzSubscription -TenantId <tenant>: use 'Connect-AzAccount -Tenant <tenant>' for a tenant 'common' cannot reach"
+        "the tenant's key names this tenant's files in the inventory folder"
+    ) {
+        $script:RdaMaskedScreen = script:New-Screen
+        try { Protect-RdaText -Text $_ | Should -BeExactly $_ }
+        finally { $script:RdaMaskedScreen = $null }
+    }
+
     It 'relays the output of a stream and the warnings of a cmdlet through the same commands' {
         $script:RdaMaskedScreen = script:New-Screen
         try

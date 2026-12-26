@@ -3327,6 +3327,48 @@ function Get-RdaUnattendedSignInSeconds
     return 600
 }
 
+# A person's sign-in ($Parameters for Connect-AzAccount): a browser, the Windows
+# sign-in window or a device code. It has no time limit. In a run with -Obfuscate the Az module asks for no
+# subscription, since its list shows real names and ids next to each other; that
+# setting is changed for this process only and put back after the sign-in. Of its
+# other lines the run shows the warnings, with tokens, and the ones that hold a web
+# address, which is where the device code stands. Each is shown as it comes: the
+# person needs the code while the sign-in waits.
+# Throws what the sign-in throws.
+# https://learn.microsoft.com/en-us/powershell/azure/authenticate-interactive
+# https://learn.microsoft.com/en-us/powershell/module/az.accounts/update-azconfig
+function Invoke-RdaPersonSignIn
+{
+    param([Parameter(Mandatory = $true)][hashtable]$Parameters)
+    if ($null -eq (Get-RdaMaskedScreen)) { Connect-AzAccount @Parameters -ErrorAction Stop | Out-Null; return }
+    $ListOff = $false
+    try
+    {
+        $Before = Get-AzConfig -LoginExperienceV2 -Scope Process -ErrorAction Stop | Select-Object -First 1
+        $null = Update-AzConfig -LoginExperienceV2 Off -Scope Process -WarningAction SilentlyContinue -ErrorAction Stop
+        $ListOff = $true
+    }
+    catch { Write-Verbose ('This version of Az.Accounts has no list to turn off: {0}' -f $_.Exception.Message) }
+    try
+    {
+        Connect-AzAccount @Parameters -ErrorAction Stop 3>&1 6>&1 |
+            Where-Object { $_ -isnot [System.Management.Automation.InformationRecord] -or [string]$_.MessageData -match 'https?://' } |
+            Write-RdaRelayed -PassThru | Out-Null
+    }
+    finally
+    {
+        if ($ListOff)
+        {
+            try
+            {
+                if ($null -ne $Before) { $null = Update-AzConfig -LoginExperienceV2 $Before.Value -Scope Process -WarningAction SilentlyContinue -ErrorAction Stop }
+                else { $null = Clear-AzConfig -LoginExperienceV2 -Scope Process -WarningAction SilentlyContinue -ErrorAction Stop }
+            }
+            catch { Write-Verbose ('The sign-in setting of this session was not put back: {0}' -f $_.Exception.Message) }
+        }
+    }
+}
+
 # A sign-in or reconnect that needs no person ($Parameters for Connect-AzAccount
 # with ServicePrincipal or Identity), with its time limit
 # (Get-RdaUnattendedSignInSeconds) and the network wait. It sets this process's
@@ -3595,8 +3637,9 @@ function Connect-RdaWrapperSession
     # did not carry (Test-RdaNetworkFailure) says to check the network instead.
     try
     {
-        if ($DeviceLogin) { Connect-AzAccount -Tenant $TenantID -UseDeviceAuthentication -ErrorAction Stop | Out-Null }
-        else { Connect-AzAccount -Tenant $TenantID -ErrorAction Stop | Out-Null }
+        $SignInArgs = @{ Tenant = $TenantID }
+        if ($DeviceLogin) { $SignInArgs.UseDeviceAuthentication = $true }
+        Invoke-RdaPersonSignIn -Parameters $SignInArgs
     }
     catch
     {

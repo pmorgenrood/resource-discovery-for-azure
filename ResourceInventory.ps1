@@ -1282,7 +1282,7 @@ Function RunInventorySetup()
                 try
                 {
                     if ($SignInArgs.ContainsKey('ServicePrincipal') -or $SignInArgs.ContainsKey('Identity')) { Invoke-RdaUnattendedSignIn -Parameters $SignInArgs -Activity ('the ' + $What) }
-                    else { Connect-AzAccount @SignInArgs -ErrorAction Stop | Out-Null }
+                    else { Invoke-RdaPersonSignIn -Parameters $SignInArgs }
                 }
                 catch
                 {
@@ -1530,6 +1530,12 @@ Function RunInventorySetup()
                 {
                     Write-Log -Message ('You have privileges only in One Tenant') -Severity 'Success'
                     $TargetTenant = $Tenants[0]
+                }
+                elseif ($null -ne (Get-RdaMaskedScreen) -and (Test-RdaInteractiveSession))
+                {
+                    # The list would show tokens made just now, which say nothing to a person who has to choose.
+                    Write-Log -Message ('This sign-in reaches {0} tenants. A run with -Obfuscate does not show their ids, so it cannot ask which one to collect, and nothing was collected. Run the same command again with -TenantID: Get-AzSubscription in this session lists the tenants (TenantId).' -f $Tenants.Count) -Severity 'Error'
+                    Exit-RdaProcess -Code 1 -OwnsProcess ([bool]$DirectRunOwnsProcess)
                 }
                 else
                 {
@@ -2519,7 +2525,7 @@ function ExecuteInventoryProcessing()
                     $SignInArgs.UseDeviceAuthentication = $true
                 }
                 else { Write-Log -Message ("{0}: reconnecting: a sign-in window opens (on Windows the Windows sign-in window, or the browser when Web Account Manager is turned off; elsewhere the browser); sign in there." -f $Phase) -Severity 'Info' }
-                Connect-AzAccount @SignInArgs -ErrorAction Stop | Out-Null
+                Invoke-RdaPersonSignIn -Parameters $SignInArgs
             }
         }
         catch

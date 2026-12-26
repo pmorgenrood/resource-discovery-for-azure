@@ -345,10 +345,16 @@ Import-Csv -LiteralPath './InventoryReports/PrivateNames_<run key>.csv' |
   fixed text in its place; the run goes on and gives the number of such lines at
   its end. It also says there when real names could not be written to the
   `PrivateNames` file.
-- What the run cannot mask: the sign-in dialogue of the Az module, the lines of
-  `-Debug` that Azure's own modules print, a transcript you started yourself
-  before the run, and an error that ends a run started inside your own PowerShell
-  session, which that session shows after the script has ended.
+- When a run signs you in, the Az module does not ask which subscription to use:
+  that list shows real names. Its warnings are shown with tokens, and of its other
+  lines only the one with the web address and the code. A direct
+  `ResourceInventory.ps1` run whose sign-in reaches more than one tenant stops with
+  exit code `1` and asks for `-TenantID`, since it does not show the tenants' ids.
+- What the run cannot mask: Azure's own sign-in window or page, a subscription name
+  in a warning of the Az module that comes before the run has read the subscriptions,
+  the lines of `-Debug` that Azure's own modules print, a transcript you started
+  yourself before the run, and an error that ends a run started inside your own
+  PowerShell session, which that session shows after the script has ended.
 
 ---
 

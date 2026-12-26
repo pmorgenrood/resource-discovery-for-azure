@@ -510,10 +510,16 @@ Describe 'LoginSession when a sign-in does not give a usable token' {
     BeforeAll {
         $script:Harness = Join-Path $TestDrive 'login-harness.ps1'
         @'
-param([string]$Root, [string]$CallLog, [string]$Scenario, [string]$Tenant)
+param([string]$Root, [string]$CallLog, [string]$Scenario, [string]$Tenant, [string]$OtherTenant, [switch]$Masked)
 $ErrorActionPreference = 'SilentlyContinue'
 . (Join-Path $Root 'Functions/Common.Functions.ps1')
-# Nothing is masked here (Functions/MaskedScreen.Functions.ps1 is not loaded).
+# Nothing is masked without -Masked (Functions/MaskedScreen.Functions.ps1 is then not loaded).
+$script:RdaMaskedScreen = $null
+if ($Masked)
+{
+    . (Join-Path $Root 'Functions/MaskedScreen.Functions.ps1')
+    Start-RdaMaskedScreen -ToolFolder $Root -KeepPath $Root
+}
 function Add-RdaMaskedTenant { }
 function Add-RdaMaskedSubscription { }
 function Write-RdaTypedTokenLine { }
@@ -534,6 +540,8 @@ $Global:Sim = switch ($Scenario)
     'fresh-login-fails' { @{ PsTenant = $null; PsToken = $false; LoginFails = $true } }
     # Nothing signed in and no -TenantID: the sign-in succeeds, no token follows.
     'fresh-token-fails' { @{ PsTenant = $null; PsToken = $false } }
+    # Nothing signed in and no -TenantID: the sign-in gives a token, for one or two tenants.
+    'fresh' { @{ PsTenant = $null; PsToken = $true } }
     # Service principal sign-in succeeds, no token follows.
     'sp-token-fails' { @{ PsTenant = $null; PsToken = $false } }
     # -Appid without -Secret while a user is signed in to the tenant.
@@ -556,12 +564,14 @@ function global:Connect-AzAccount
     $Global:Sim.AccountId = if ($ServicePrincipal) { $Credential.UserName } else { 'signed-in' }
 }
 function global:Disconnect-AzAccount { Add-Content -Path $CallLog -Value 'Disconnect-AzAccount' }
-function global:Get-AzSubscription { [CmdletBinding()] param([string]$TenantId) Add-Content -Path $CallLog -Value ('Get-AzSubscription ' + $TenantId); [pscustomobject]@{ Id = 'sub-1'; TenantId = $Global:HarnessTenant; HomeTenantId = $Global:HarnessTenant; State = 'Enabled' } }
+function global:Get-AzSubscription { [CmdletBinding()] param([string]$TenantId) Add-Content -Path $CallLog -Value ('Get-AzSubscription ' + $TenantId); foreach ($T in @($Global:HarnessTenant, $Global:HarnessOther) | Where-Object { $_ -and (-not $TenantId -or $TenantId -eq $_) }) { [pscustomobject]@{ Id = 'sub-1'; TenantId = $T; HomeTenantId = $T; State = 'Enabled' } } }
+function global:Read-Host { param($Prompt) Add-Content -Path $CallLog -Value ('Read-Host ' + $Prompt); '1' }
 function global:Set-AzContext { [CmdletBinding()] param([string]$Tenant, [string]$Scope) if ($Tenant) { $Global:Sim.PsTenant = $Tenant } }
 
 $Global:Sim.AccountType = 'User'; $Global:Sim.AccountId = 'cached-user'
 $Global:RdaSessionInitialized = $true
 $Global:HarnessTenant = $Tenant
+$Global:HarnessOther = $OtherTenant
 $TenantID = if ($Scenario -in 'ps-token-fails', 'mi-token-fails', 'sp-token-fails', 'sp-missing-secret') { $Tenant } else { $null }
 $UseManagedIdentity = [switch]($Scenario -eq 'mi-token-fails')
 $Appid = if ($Scenario -like 'sp-*') { [guid]::NewGuid().ToString() } else { $null }
@@ -574,9 +584,9 @@ exit 0
 
         function Invoke-LoginHarness
         {
-            param([string]$Scenario)
+            param([string]$Scenario, [string[]]$More = @())
             $CallLog = Join-Path $TestDrive ('calls-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.log')
-            $Output = & (Join-Path $PSHOME 'pwsh') -NoProfile -NonInteractive -File $script:Harness -Root $script:RepoRoot -CallLog $CallLog -Scenario $Scenario -Tenant $script:TenantA 2>&1 | Out-String
+            $Output = & (Join-Path $PSHOME 'pwsh') -NoProfile -NonInteractive -File $script:Harness -Root $script:RepoRoot -CallLog $CallLog -Scenario $Scenario -Tenant $script:TenantA @More 2>&1 | Out-String
             $Code = $LASTEXITCODE
             $Calls = if (Test-Path -LiteralPath $CallLog) { @(Get-Content -LiteralPath $CallLog) } else { @() }
             [pscustomobject]@{
@@ -589,6 +599,31 @@ exit 0
                 Listed   = @($Calls | Where-Object { $_ -like 'Get-AzSubscription*' })
             }
         }
+    }
+
+    It 'stops with exit 1 and asks for -TenantID in a masked run whose sign-in reaches two tenants, with no id and no question' {
+        $R = Invoke-LoginHarness -Scenario 'fresh' -More '-OtherTenant', $script:TenantB, '-Masked'
+
+        $R.ExitCode | Should -Be 1 -Because $R.Output
+        $R.Calls | Should -Not -Contain 'returned'
+        @($R.Calls | Where-Object { $_ -like 'Read-Host*' }) | Should -BeNullOrEmpty
+        $R.Connects.Count | Should -Be 1 -Because 'the sign-in itself is made'
+        $R.Listed | Should -Be @('Get-AzSubscription ') -Because 'no tenant is chosen'
+        @($R.Output -split '\r?\n' | Where-Object { $_ -like 'Error: *' }) | Should -Be @('Error: This sign-in reaches 2 tenants. A run with -Obfuscate does not show their ids, so it cannot ask which one to collect, and nothing was collected. Run the same command again with -TenantID: Get-AzSubscription in this session lists the tenants (TenantId).')
+        $R.Output | Should -Not -Match ('{0}|{1}|Select the Azure Tenant' -f $script:TenantA, $script:TenantB)
+    }
+
+    It 'goes on <Case>' -ForEach @(
+        @{ Case = 'in a masked run whose sign-in reaches one tenant'; More = @('-Masked'); Asked = 0 }
+        @{ Case = 'with a question in a plain run whose sign-in reaches two'; More = @(); Asked = 1 }
+    ) {
+        $R = Invoke-LoginHarness -Scenario 'fresh' -More @($More + @(if ($Asked) { '-OtherTenant', $script:TenantB }))
+
+        $R.ExitCode | Should -Be 0 -Because $R.Output
+        $R.Calls | Should -Contain 'returned'
+        @($R.Calls | Where-Object { $_ -like 'Read-Host*' }).Count | Should -Be $Asked
+        $R.Connects.Count | Should -Be 1
+        if ($Asked) { $R.Output | Should -Match 'Select the Azure Tenant ID that you want to connect' }
     }
 
     It 'signs in once and stops with exit 1 when the token probe still fails' {
