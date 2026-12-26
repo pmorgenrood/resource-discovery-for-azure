@@ -396,6 +396,40 @@ Describe 'Reveal of two folders whose reports have one zip name' {
         }
     }
 
+    It 'names a report folder that has the name of a staging folder and says to rename it, <Where>' -ForEach @(
+        @{ Where = 'alone'; Beside = $false; Exit = 1; Skips = 1 }
+        @{ Where = 'beside another report'; Beside = $true; Exit = 0; Skips = 1 }
+    ) {
+        $Root = Join-Path $TestDrive "staging_name_$Beside"
+        Write-ReportFolder -Folder (Join-Path $Root 'RevealedStaging_Contoso') -Word 'first'
+        # The staging folder of an earlier reveal holds a zip and no dictionary: no word on it.
+        $Earlier = Join-Path $Root 'RevealedStaging_2026-11-21_12-00-00'
+        New-Item -ItemType Directory -Path $Earlier -Force | Out-Null
+        Write-RevealZip -Path (Join-Path $Earlier 'ResourcesReport_Test.zip') -Marker 'earlier'
+        if ($Beside) { Write-ReportFolder -Folder (Join-Path $Root 'sub-b') -Word 'second' }
+        $Out = Join-Path $TestDrive "staging_name_$Beside.zip"
+        $R = Invoke-RevealChild @('-InventoryRoot', $Root, '-All', '-OutputZip', $Out)
+        $R.ExitCode | Should -Be $Exit -Because $R.Output
+        @([regex]::Matches($R.Output, 'SKIP: ')).Count | Should -Be $Skips -Because $R.Output
+        $R.Output | Should -Match 'SKIP: RevealedStaging_Contoso - its name is that of a staging folder .*Its report was not revealed: rename the folder'
+        Test-Path -LiteralPath $Out | Should -Be $Beside
+        if ($Beside) { @((Get-OuterZipContent -Path $Out).Values | ForEach-Object { [regex]::Match($_['Inventory_Test.json'], 'rg-(first|second)').Value }) | Should -Be @('rg-second') }
+
+        # With another name it is revealed, and nothing is left out.
+        Rename-Item -LiteralPath (Join-Path $Root 'RevealedStaging_Contoso') -NewName 'Contoso'
+        $R = Invoke-RevealChild @('-InventoryRoot', $Root, '-All', '-OutputZip', $Out)
+        $R.ExitCode | Should -Be 0 -Because $R.Output
+        $R.Output | Should -Not -Match 'SKIP:'
+        @((Get-OuterZipContent -Path $Out).Keys).Count | Should -Be ([int]$Beside + 1)
+    }
+
+    It 'names such a folder when -Resume takes it for the staging folder too' {
+        $Root = Join-Path $TestDrive 'staging_name_resume'
+        Write-ReportFolder -Folder (Join-Path $Root 'RevealedStaging_Contoso') -Word 'first'
+        $R = Invoke-RevealChild @('-InventoryRoot', $Root, '-All', '-Resume', '-OutputZip', (Join-Path $TestDrive 'staging_name_resume.zip'))
+        $R.Output | Should -Match 'SKIP: RevealedStaging_Contoso - .*Its report was not revealed'
+    }
+
     It 'keeps the name of each copy when the first folder gets its dictionary only before -Resume' {
         $Root = Join-Path $TestDrive 'one_name_late'
         foreach ($Word in 'first', 'second') { Write-ReportFolder -Folder (Join-Path $Root ("sub-$Word")) -Word $Word }

@@ -301,6 +301,15 @@ $ResumedCount = 0
 $SkippedItems = @()
 $FailedItems = @()
 
+# A reveal writes no dictionary into its staging folder: a folder of that name with one holds a report.
+foreach ($Folder in @(Get-ChildItem -LiteralPath $InventoryRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'RevealedStaging_*' }))
+{
+    if (@(Get-ChildItem -LiteralPath $Folder.FullName -Filter 'ObfuscationDictionary_*.json' -File -ErrorAction SilentlyContinue).Count -gt 0)
+    {
+        $SkippedItems += [pscustomobject]@{ Folder = $Folder.Name; Reason = 'its name is that of a staging folder (RevealedStaging_*), but it holds an obfuscation dictionary. Its report was not revealed: rename the folder, then reveal it' }
+    }
+}
+
 # Hard cap on how long a single folder's reveal may run. A pathological report
 # (e.g. an unusually large or malformed zip) can make Expand-Archive /
 # Compress-Archive run effectively forever; without a cap one bad folder stalls
