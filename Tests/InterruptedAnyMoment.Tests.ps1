@@ -8,7 +8,9 @@
 #   - A stop while the consolidated zip or the resume state file is written
 #     leaves no half file the next run takes for a whole one: -Resume ends with
 #     exit code 0 and one zip with both reports.
-#   - A direct run of ResourceInventory.ps1 does the same, with its own line.
+#   - A direct run of ResourceInventory.ps1 does the same, with its own line, from
+#     the first line it prints on, plain and masked. One that stops by itself
+#     before it starts ends with exit code 1 and without that line.
 #   - In a PowerShell session $LASTEXITCODE reads 130 after each stop, and a
 #     Ctrl+C after the run, in the session's own work, prints nothing of the run.
 #   - The line is in the run's log once, also in a masked run before anything is
@@ -69,6 +71,10 @@ BeforeDiscovery {
         @{ Name = 'in a run that stops by itself'; Hold = 'Run lock released by the exit*'; Extra = @('-Resume', '-Fresh'); HoldExit = $true; Code = 1; Line = $null }
     )
     $script:DirectMoments = @(
+        @{ Name = 'at its first line'; Hold = '*'; Code = 130; Line = 'Interrupted (Ctrl+C) before the report was finished. A direct run keeps no state: run the same command again.' }
+        @{ Name = 'at its first line, masked'; Hold = '*'; Extra = @('-Obfuscate'); First = 'Masked run (-Obfuscate): *'; Code = 130; Line = 'Interrupted (Ctrl+C) before the report was finished. A direct run keeps no state: run the same command again.' }
+        @{ Name = 'at its first line, masked, started with pwsh -Command'; Hold = '*'; Extra = @('-Obfuscate'); First = 'Masked run (-Obfuscate): *'; Launch = 'Command'; Code = 1; Line = 'Interrupted (Ctrl+C) before the report was finished. A direct run keeps no state: run the same command again.' }
+        @{ Name = 'before the report, masked'; Hold = '*Checking Version'; Extra = @('-Obfuscate'); First = 'Masked run (-Obfuscate): *'; Code = 130; Line = 'Interrupted (Ctrl+C) before the report was finished. A direct run keeps no state: run the same command again.' }
         @{ Name = 'before the report'; Hold = '*Checking Version'; Code = 130; Line = 'Interrupted (Ctrl+C) before the report was finished. A direct run keeps no state: run the same command again.' }
         @{ Name = 'before the report, started with pwsh -Command'; Hold = '*Checking Version'; Launch = 'Command'; Code = 1; Line = 'Interrupted (Ctrl+C) before the report was finished. A direct run keeps no state: run the same command again.' }
         @{ Name = 'while a call never answers'; Hold = '*Checking Version'; Stuck = $true; Code = 130; Line = 'Interrupted (Ctrl+C) before the report was finished. A direct run keeps no state: run the same command again.' }
@@ -168,11 +174,14 @@ if ($env:RDA_STANDIN_HOLDEXIT)
 '@
     foreach ($Root in (Split-Path -Parent $script:Tool.Wrapper), $script:Direct) { Add-Content -LiteralPath (Join-Path $Root 'Functions/Common.Functions.ps1') -Value $Holds -Encoding utf8 }
     # A masked run prints through a command of its own, so the hold at a line is added there.
-    $MaskedPrint = Join-Path (Split-Path -Parent $script:Tool.Wrapper) 'Functions/MaskedScreen.Functions.ps1'
-    $PrintLine = 'Microsoft.PowerShell.Utility\Write-Host @PSBoundParameters'
-    $MaskedText = Get-Content -LiteralPath $MaskedPrint -Raw
-    if (-not $MaskedText.Contains($PrintLine)) { throw 'The print command of a masked run has another form.' }
-    Set-Content -LiteralPath $MaskedPrint -Encoding utf8 -NoNewline -Value $MaskedText.Replace($PrintLine, $PrintLine + '; if ($env:RDA_STANDIN_HOLDLINE -and [string]$Object -like $env:RDA_STANDIN_HOLDLINE) { Hold-StandIn }')
+    foreach ($Root in (Split-Path -Parent $script:Tool.Wrapper), $script:Direct)
+    {
+        $MaskedPrint = Join-Path $Root 'Functions/MaskedScreen.Functions.ps1'
+        $PrintLine = 'Microsoft.PowerShell.Utility\Write-Host @PSBoundParameters'
+        $MaskedText = Get-Content -LiteralPath $MaskedPrint -Raw
+        if (-not $MaskedText.Contains($PrintLine)) { throw 'The print command of a masked run has another form.' }
+        Set-Content -LiteralPath $MaskedPrint -Encoding utf8 -NoNewline -Value $MaskedText.Replace($PrintLine, $PrintLine + '; if ($env:RDA_STANDIN_HOLDLINE -and [string]$Object -like $env:RDA_STANDIN_HOLDLINE) { Hold-StandIn }')
+    }
 
     # One run held at its moment and stopped, then (for the wrapper) the same
     # command with -Resume. Runs in a thread of its own, so it uses only what it is given.
@@ -309,6 +318,43 @@ Describe 'A direct run stopped by Ctrl+C' -Skip:$IsWindows -ForEach @(@{ Cases =
         $R.First.Ended | Should -BeTrue -Because $Why
         $R.First.ExitCode | Should -Be $Code -Because $Why
         script:Get-StopLine $R.First.Text | Should -Be @($Line) -Because $Why
+        # Held at the first line: nothing else came before the line of the stop.
+        if ($Hold -eq '*') { @($R.First.Text | Where-Object { $_ }).Count | Should -Be 2 -Because $Why }
+        if ($First) { @($R.First.Text | Where-Object { $_ })[0] | Should -BeLike ([WildcardPattern]::Escape($First.TrimEnd('*')) + '*') }
+    }
+}
+
+Describe 'A direct run that stops by itself before it starts' -Skip:$IsWindows {
+    BeforeAll {
+        # Two more copies: one without a file the script needs, one whose masked screen does not start.
+        foreach ($Copy in 'direct-nofile', 'direct-noscreen') { Copy-Item -LiteralPath $script:Direct -Destination (Join-Path $script:TestBase $Copy) -Recurse -Force }
+        Remove-Item -LiteralPath (Join-Path $script:TestBase 'direct-nofile/Functions/AzModules.Functions.ps1') -Force
+        Add-Content -LiteralPath (Join-Path $script:TestBase 'direct-noscreen/Functions/MaskedScreen.Functions.ps1') -Encoding utf8 -Value "`nfunction Start-RdaMaskedScreen { throw 'stand-in: it does not load' }"
+    }
+
+    It '<Name>: exit code 1, its error and no line of a stop, started with <Launch>' -ForEach @(
+        foreach ($Launch in '-File', '-Command', '-Command with more after it')
+        {
+            @{ Name = 'a typed token that no names file holds'; Copy = 'direct'; Extra = '-SubscriptionID prod_11111111-2222-3333-4444-555555555555'; Expect = "ERROR: -SubscriptionID '*' cannot be used: it is a token of a masked run*"; Launch = $Launch }
+            @{ Name = 'a typed token that no names file holds, masked'; Copy = 'direct'; Extra = '-SubscriptionID prod_11111111-2222-3333-4444-555555555555 -Obfuscate'; Expect = "ERROR: -SubscriptionID '*' cannot be used: it is a token of a masked run*"; Launch = $Launch }
+            @{ Name = 'a masked screen that does not load'; Copy = 'direct-noscreen'; Extra = '-Obfuscate'; Expect = 'ERROR: -Obfuscate cannot be used: *stand-in: it does not load*'; Launch = $Launch }
+            @{ Name = 'a file of the tool that is not there'; Copy = 'direct-nofile'; Extra = ''; Expect = 'ERROR: Required functions file not found: *AzModules.Functions.ps1'; Launch = $Launch }
+        }
+    ) {
+        $CaseHome = Join-Path $script:TestBase ([guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory -Path $CaseHome -Force | Out-Null
+        $Script = Join-Path $script:TestBase "$Copy/ResourceInventory.ps1"
+        $Words = @('-TenantID', $script:Tenant, '-OutputDirectory', (Join-Path $CaseHome 'InventoryReports')) + @($Extra -split ' ' | Where-Object { $_ })
+        $Arguments = if ($Launch -eq '-File') { @('-File', $Script) + $Words } else { @('-Command', ("& '{0}' {1}{2}" -f $Script, ($Words -join ' '), $(if ($Launch -ne '-Command') { '; "after: $LASTEXITCODE"' }))) }
+        $Saved = @{}
+        $Set = @{ HOME = $CaseHome; PSModulePath = $script:Tool.Modules; NO_COLOR = '1' }
+        foreach ($Key in $Set.Keys) { $Saved[$Key] = [Environment]::GetEnvironmentVariable($Key); [Environment]::SetEnvironmentVariable($Key, $Set[$Key]) }
+        try { $Text = @(& (Join-Path $PSHOME 'pwsh') -NoLogo -NoProfile -NonInteractive @Arguments 2>&1 | ForEach-Object { [string]$_ }); $Code = $LASTEXITCODE }
+        finally { foreach ($Key in $Saved.Keys) { [Environment]::SetEnvironmentVariable($Key, $Saved[$Key]) } }
+        $Why = $Text -join ' | '
+        @($Text | Where-Object { $_ -like $Expect }).Count | Should -Be 1 -Because $Why
+        script:Get-StopLine $Text | Should -BeNullOrEmpty -Because $Why
+        if ($Launch -eq '-Command with more after it') { $Text[-1] | Should -Be 'after: 1' -Because $Why } else { $Code | Should -Be 1 -Because $Why }
     }
 }
 
@@ -383,7 +429,7 @@ sys.stdout.write(text())
 '@
         function script:Invoke-Session
         {
-            param([string]$HoldLine, [string]$Run, [switch]$Stuck)
+            param([string]$HoldLine, [string]$Run, [switch]$Stuck, [string]$Refused)
             $CaseHome = Join-Path $script:TestBase ([guid]::NewGuid().ToString('N').Substring(0, 8))
             New-Item -ItemType Directory -Path (Join-Path $CaseHome 'InventoryReports') -Force | Out-Null
             $Scenario = Join-Path $CaseHome 'scenario.json'
@@ -393,6 +439,8 @@ sys.stdout.write(text())
             $Steps = @($Run, 'HELD', 'CTRL+C', '"after: $LASTEXITCODE"', $Run, 'HELD', 'CTRL+C', '"after: $LASTEXITCODE"', $Own, 'HELD', 'CTRL+C', '"after: $LASTEXITCODE"', '$env:RDA_STANDIN_HOLDLINE = ""', ($Run + '; ' + $Own), 'HELD', 'CTRL+C', '"after: $LASTEXITCODE"')
             # Two runs stopped while a call never answers; the session works on for longer than such a process gets to end, and is then left.
             if ($Stuck) { $Steps = @($Run, 'HELD', 'CTRL+C', '"after: $LASTEXITCODE"', $Run, 'HELD', 'CTRL+C', 'Start-Sleep -Seconds 9; "after: $LASTEXITCODE"', 'LEAVE') }
+            # A run that is refused and one that is stopped, in turn; then the session's own work is stopped.
+            if ($Refused) { $Steps = @($Refused, '"after: $LASTEXITCODE"', $Run, 'HELD', 'CTRL+C', '"after: $LASTEXITCODE"', $Refused, '"after: $LASTEXITCODE"', $Own, 'HELD', 'CTRL+C', '"after: $LASTEXITCODE"') }
             $Saved = @{}
             $Set = @{ RDA_STANDIN_STUCK = $(if ($Stuck) { '1' } else { '' }); HOME = $CaseHome; PSModulePath = $script:Tool.Modules; PATH = $script:Tool.Bin + ':' + $env:PATH; RDA_STANDIN_AZURE = $Scenario; RDA_STANDIN_HOME = $CaseHome; NO_COLOR = '1'; RDA_STANDIN_HOLDLINE = $HoldLine }
             foreach ($Key in $Set.Keys) { $Saved[$Key] = [Environment]::GetEnvironmentVariable($Key); [Environment]::SetEnvironmentVariable($Key, $Set[$Key]) }
@@ -409,6 +457,14 @@ sys.stdout.write(text())
         $R.Stops | Should -Be @(@('Interrupted (Ctrl+C) before anything was collected. To go on, run the same command again.') * 2) -Because $Why
         $R.After | Should -Be @('130', '130', '130', '0') -Because $Why
         @($R.Text | Where-Object { $_ -like 'Exit code 0:*' }).Count | Should -Be 1 -Because $Why
+    }
+
+    It 'a masked direct run: 130 and one line for a stop at its first line, 1 and no line when it is refused' {
+        $Command = "& '{0}' -TenantID {1} -OutputDirectory `"`$HOME/InventoryReports`" -Service 'VMDisk' -Obfuscate" -f (Join-Path $script:Direct 'ResourceInventory.ps1'), $script:Tenant
+        $R = script:Invoke-Session -HoldLine 'Masked run (-Obfuscate)*' -Run ($Command + ' -SubscriptionID ' + $script:Tenant) -Refused ($Command + ' -SubscriptionID prod_11111111-2222-3333-4444-555555555555')
+        $Why = $R.Text -join ' | '
+        $R.Stops | Should -Be @('Interrupted (Ctrl+C) before the report was finished. A direct run keeps no state: run the same command again.') -Because $Why
+        $R.After | Should -Be @('1', '130', '1', '1') -Because $Why
     }
 
     It '<Name>, stopped while a call never answers: the session works on, and closes when it is left' -ForEach @(@{ Name = 'the wrapper' }, @{ Name = 'a direct run' }) {

@@ -113,6 +113,24 @@ if (-not (Test-Path -LiteralPath $MaskedScreenFunctionsFile -PathType Leaf))
     exit 1
 }
 . $MaskedScreenFunctionsFile
+# Whether a direct run may end its pwsh process when a given-up Azure call
+# would keep it open (Exit-RdaProcess): only as the process's startup script
+# without -NoExit (Test-RdaOwnsProcessExit, the wrapper's own test); in a
+# session it goes back to the prompt. Read here, at the top of the call stack.
+$DirectRunOwnsProcess = Test-RdaOwnsProcessExit -IsStartupScript (@(Get-PSCallStack).Count -eq 1) -ScriptPath $PSCommandPath -ProcessArguments ([Environment]::GetCommandLineArgs())
+# The line and the exit code of a run stopped by Ctrl+C. Here, before the first
+# line a run prints, and before the next step on purpose: a stopped
+# `pwsh -Command` keeps PowerShell's own exit code, 1, as a run of
+# Run-AllSubscriptions.ps1 does.
+$StoppedLine = 'Interrupted (Ctrl+C) before the report was finished. A direct run keeps no state: run the same command again.'
+if (-not $RunAllSubs)
+{
+    $script:RdaMaskedScreen = $null
+    Start-RdaStopNotice -ScriptPath $PSCommandPath -OwnsProcess $DirectRunOwnsProcess -Line $StoppedLine
+}
+# A `pwsh -Command` that runs only this script ends its process right after it,
+# so the run may end that process too (Get-RdaCommandLineKind).
+if (-not $DirectRunOwnsProcess) { $DirectRunOwnsProcess = (Get-RdaCommandLineKind -ScriptPath $PSCommandPath -ProcessArguments ([Environment]::GetCommandLineArgs())) -eq 'ScriptOnly' }
 # A direct run starts its own masked screen. Under -RunAllSubs the script that runs
 # this one has started it, and the print commands and the state are found there.
 # $TypedTenant and the ones below: a direct run takes the token of an earlier
@@ -124,7 +142,6 @@ $TypedApp = $null
 $NamesFolder = $null
 if (-not $RunAllSubs.IsPresent)
 {
-    $script:RdaMaskedScreen = $null
     $NamesFolder = if ($OutputDirectory) { [string]$OutputDirectory } elseif ($PSVersionTable.Platform -eq 'Unix') { "$HOME/InventoryReports" } else { 'C:\InventoryReports' }
     $TypedTenant = Resolve-RdaTypedToken -Value $TenantID -InventoryRoot $NamesFolder -Kind 'Tenant', 'Host', 'Other id'
     $TypedSubscription = Resolve-RdaTypedToken -Value $SubscriptionID -InventoryRoot $NamesFolder
@@ -150,6 +167,8 @@ if (-not $RunAllSubs.IsPresent)
             Write-Host ("ERROR: -Obfuscate cannot be used: the part that masks the screen and the logs did not load on PowerShell {0}: {1}. The run stopped before creating or writing any file (exit 1)." -f $PSVersionTable.PSVersion, $_.Exception.Message) -ForegroundColor Red
             exit 1
         }
+        # A Ctrl+C from here on passes the filter of the masked screen too.
+        Set-RdaStopNotice -Line $StoppedLine
         Add-RdaMaskedTenant -TenantID ([string]$TenantID) -InventoryRoot $NamesFolder
         if ($TypedSubscription.IsToken -and $TypedSubscription.Name) { Add-RdaMaskedSubscription -Subscriptions ([pscustomobject]@{ Id = $TypedSubscription.Value; Name = $TypedSubscription.Name }) -Typed $TypedSubscription }
         elseif (-not [string]::IsNullOrEmpty($SubscriptionID)) { $script:RdaMaskedScreen.AddId($SubscriptionID) }
@@ -178,18 +197,6 @@ if (-not (Test-Path -LiteralPath $InventoryJsonFunctionsFile -PathType Leaf))
 if (-not [string]::IsNullOrEmpty($MetricsProgressFolder)) { . (Join-Path $PSScriptRoot 'Functions/MetricsProgress.Functions.ps1') }
 # -Debug:$false is bound too, so read the value, not only whether it was passed.
 $DebugMode = $PSBoundParameters.ContainsKey('Debug') -and [bool]$PSBoundParameters['Debug']
-# Whether a direct run may end its pwsh process when a given-up Azure call
-# would keep it open (Exit-RdaProcess): only as the process's startup script
-# without -NoExit (Test-RdaOwnsProcessExit, the wrapper's own test); in a
-# session it goes back to the prompt. Read here, at the top of the call stack.
-$DirectRunOwnsProcess = Test-RdaOwnsProcessExit -IsStartupScript (@(Get-PSCallStack).Count -eq 1) -ScriptPath $PSCommandPath -ProcessArguments ([Environment]::GetCommandLineArgs())
-# The line and the exit code of a run stopped by Ctrl+C. Before the next step on
-# purpose: a stopped `pwsh -Command` keeps PowerShell's own exit code, 1, as a
-# run of Run-AllSubscriptions.ps1 does.
-if (-not $RunAllSubs) { Start-RdaStopNotice -ScriptPath $PSCommandPath -OwnsProcess $DirectRunOwnsProcess -Line 'Interrupted (Ctrl+C) before the report was finished. A direct run keeps no state: run the same command again.' }
-# A `pwsh -Command` that runs only this script ends its process right after it,
-# so the run may end that process too (Get-RdaCommandLineKind).
-if (-not $DirectRunOwnsProcess) { $DirectRunOwnsProcess = (Get-RdaCommandLineKind -ScriptPath $PSCommandPath -ProcessArguments ([Environment]::GetCommandLineArgs())) -eq 'ScriptOnly' }
 
 if ($DebugMode) { $DebugPreference = 'Continue' }
 
