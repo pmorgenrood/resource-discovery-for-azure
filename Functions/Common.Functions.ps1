@@ -5532,6 +5532,15 @@ namespace RdaStopNotice
 '@
 }
 
+# The filter a stop's line passes in a -Obfuscate run, which also adds the line to
+# the run's transcript; $null in any other run.
+function Global:Get-RdaStopNoticeScreen
+{
+    $Screen = if (Get-Command -Name 'Get-RdaMaskedScreen' -ErrorAction SilentlyContinue) { Get-RdaMaskedScreen } else { $null }
+    if ($null -eq $Screen) { return $null }
+    return [System.Delegate]::CreateDelegate([System.Func[string, string]], $Screen, 'Line')
+}
+
 # Starts the above for the script $ScriptPath, with the line a stop prints until
 # the first Set-RdaStopNotice. $OwnsProcess: the exit code of this pwsh process
 # is the run's (Test-RdaOwnsProcessExit). When it cannot be set up, one line
@@ -5545,7 +5554,7 @@ function Global:Start-RdaStopNotice
         if (-not ('RdaStopNotice.WatchV1' -as [type])) { Add-Type -TypeDefinition $Source -ErrorAction Stop }
         $ExitCode = Get-Variable -Name 'LASTEXITCODE' -Scope Global -ErrorAction SilentlyContinue
         if ($null -eq $ExitCode) { $ExitCode = Set-Variable -Name 'LASTEXITCODE' -Value 0 -Scope Global -PassThru }
-        $State = [hashtable]::Synchronized(@{ ScriptPath = $ScriptPath; OwnsProcess = $OwnsProcess; Line = $Line; Folder = ''; Screen = $null; Code = $null; Seen = $false })
+        $State = [hashtable]::Synchronized(@{ ScriptPath = $ScriptPath; OwnsProcess = $OwnsProcess; Line = $Line; Folder = ''; Screen = (Get-RdaStopNoticeScreen); Code = $null; Seen = $false })
         if (-not ('RdaStopNotice.WatchV1' -as [type])::Start([System.Management.Automation.Runspaces.Runspace]::DefaultRunspace, $Host, $ExitCode, $State)) { throw 'PowerShell does not say which command it runs' }
         $Global:RdaStopNotice = $State
     }
@@ -5565,8 +5574,7 @@ function Global:Set-RdaStopNotice
     if ($null -eq $Notice -or ($PSBoundParameters.ContainsKey('ScriptPath') -and $ScriptPath -ne $Notice['ScriptPath'])) { return }
     if ($PSBoundParameters.ContainsKey('Line'))
     {
-        $Screen = if (Get-Command -Name 'Get-RdaMaskedScreen' -ErrorAction SilentlyContinue) { Get-RdaMaskedScreen } else { $null }
-        $Notice['Screen'] = if ($null -ne $Screen) { [System.Delegate]::CreateDelegate([System.Func[string, string]], $Screen, 'Line') } else { $null }
+        $Notice['Screen'] = Get-RdaStopNoticeScreen
         $Notice['Folder'] = $Folder
         $Notice['Line'] = $Line
     }

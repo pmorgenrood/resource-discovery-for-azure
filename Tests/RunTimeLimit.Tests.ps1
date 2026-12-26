@@ -161,7 +161,9 @@ Describe 'A run whose time limit is over' -Skip:$IsWindows {
     It 'in a masked run: the command keeps -Obfuscate and the log of the zip names no subscription' {
         $One, $Two = $script:Results['masked']
         $One.ExitCode | Should -Be 2 -Because $One.Why
-        $One.Command | Should -Be ('./Run-AllSubscriptions.ps1 -TenantID {0} -Resume -Obfuscate -TimeLimitMinutes 1' -f $script:Tenant)
+        # The tenant by its token, which the next run takes.
+        $One.Command | Should -Match '^\./Run-AllSubscriptions\.ps1 -TenantID [0-9a-f-]{36} -Resume -Obfuscate -TimeLimitMinutes 1$'
+        $One.Command | Should -Not -Match $script:Tenant
         $One.Log | Should -BeLike '*the time limit (-TimeLimitMinutes) was over before every subscription was collected*'
         $One.Log | Should -Not -Match 'Name sub-'
         $One.Log | Should -Not -Match '-Resume -Obfuscate -TimeLimitMinutes'

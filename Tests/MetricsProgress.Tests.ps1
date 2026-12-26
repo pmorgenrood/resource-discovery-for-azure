@@ -358,6 +358,22 @@ Describe 'A run whose time limit is over while it collects the metrics of a subs
         script:Get-KeptFolder | Should -BeNullOrEmpty
     }
 
+    It 'masked: the lines name the subscription by its token only, and the printed command comes to the end' {
+        $One = script:Invoke-Run -Arguments '-Obfuscate', '-TimeLimitMinutes', '1'
+        $One.ExitCode | Should -Be 2 -Because $One.Tail
+        $One.Calls.Count | Should -Be 63 -Because $One.Tail
+        $Named = @($One.Text | ForEach-Object { if ($_ -match "^Time limit: 1 minute\(s\) \(-TimeLimitMinutes\) are over while '([^']+)' is collected: ") { $Matches[1] } })
+        $Named.Count | Should -Be 1 -Because $One.Tail
+        $One.Text | Should -Contain ($script:NotCollectedText -f 1, $Named[0]) -Because $One.Tail
+        ($One.Text -join "`n") | Should -Not -Match ('Sub A|{0}|{1}' -f $script:SubA, $script:Tenant)
+        $Two = script:Invoke-Run -Arguments (script:Get-PrintedArgument $One)
+        $Two.ExitCode | Should -Be 2 -Because $Two.Tail
+        $Three = script:Invoke-Run -Arguments (script:Get-PrintedArgument $Two)
+        $Three.ExitCode | Should -Be 0 -Because $Three.Tail
+        $Three.Calls.Count | Should -Be 4 -Because $Three.Tail
+        (@($Two.Text) + @($Three.Text) -join "`n") | Should -Not -Match ('Sub A|{0}|{1}' -f $script:SubA, $script:Tenant)
+    }
+
     It 'two streams: each ends after the batch it saved, and the printed command comes to the end' {
         $One = script:Invoke-Run -Twins -Arguments '-TimeLimitMinutes', '1'
         $One.ExitCode | Should -Be 2 -Because $One.Tail

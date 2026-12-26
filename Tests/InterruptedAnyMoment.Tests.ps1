@@ -11,8 +11,9 @@
 #   - A direct run of ResourceInventory.ps1 does the same, with its own line.
 #   - In a PowerShell session $LASTEXITCODE reads 130 after each stop, and a
 #     Ctrl+C after the run, in the session's own work, prints nothing of the run.
-#   - The line is in the run's log once. In a masked run it passes the filter of
-#     the screen; when that fails or hangs, the line names no folder.
+#   - The line is in the run's log once, also in a masked run before anything is
+#     collected. There it passes the filter of the screen, which writes the log;
+#     when that fails or hangs, the line is on the screen only and names no folder.
 #   - When the compiled part cannot be loaded, one line says so and the run goes on.
 #   - In a terminal Ctrl+C reaches the stream processes too: the run ends at once
 #     all the same, not after the minute PowerShell waits for a job whose process
@@ -46,9 +47,10 @@ BeforeDiscovery {
         @{ Name = 'before collecting, 3 times'; Hold = 'Subscriptions to process:*'; Signals = 3; Code = 130; Line = $Start; Next = 'sub-a', 'sub-b' }
         @{ Name = 'while a failed subscription is recorded'; Hold = 'ERROR processing subscription*'; Fail = 'sub-b'; Code = 130; Line = $Collecting; Next = @('sub-b') }
         @{ Name = 'between two subscriptions'; Hold = 'Processing subscriptions: Sub B*'; Code = 130; Line = $Collecting; Next = @('sub-b') }
-        @{ Name = 'between two subscriptions, masked'; Hold = 'Processing subscriptions: Sub B*'; Extra = @('-Obfuscate'); Screen = 'works'; Code = 130; Line = $Collecting; Folder = '~/InventoryReports'; Next = @('sub-b') }
-        @{ Name = 'between two subscriptions, masked, and the filter fails'; Hold = 'Processing subscriptions: Sub B*'; Extra = @('-Obfuscate'); Screen = 'fails'; Code = 130; Line = $Collecting; Folder = 'the inventory folder'; Next = @('sub-b') }
-        @{ Name = 'between two subscriptions, masked, and the filter hangs'; Hold = 'Processing subscriptions: Sub B*'; Extra = @('-Obfuscate'); Screen = 'hangs'; Code = 130; Line = $Collecting; Folder = 'the inventory folder'; Next = @('sub-b') }
+        @{ Name = 'before collecting, masked'; Hold = 'Subscriptions to process:*'; Extra = @('-Obfuscate'); Code = 130; Line = $Start; Next = 'sub-a', 'sub-b' }
+        @{ Name = 'while the second subscription collects, masked'; HoldSub = 'sub-b'; Extra = @('-Obfuscate'); Code = 130; Line = $Collecting; Folder = '~/InventoryReports'; Next = @('sub-b') }
+        @{ Name = 'while the second subscription collects, masked, and the filter fails'; HoldSub = 'sub-b'; Extra = @('-Obfuscate'); Screen = 'fails'; Code = 130; Line = $Collecting; Folder = 'the inventory folder'; Next = @('sub-b') }
+        @{ Name = 'while the second subscription collects, masked, and the filter hangs'; HoldSub = 'sub-b'; Extra = @('-Obfuscate'); Screen = 'hangs'; Code = 130; Line = $Collecting; Folder = 'the inventory folder'; Next = @('sub-b') }
         @{ Name = 'as the streams start, 3 times'; Hold = 'All streams launched*'; Streams = 2; Signals = 3; Code = 130; Line = $Collecting }
         @{ Name = 'while one of two streams still collects'; HoldSub = 'sub-b'; Streams = 2; Code = 130; Line = $Collecting; Next = @('sub-b') }
         @{ Name = 'while one of two streams still collects, in a terminal'; HoldSub = 'sub-b'; Streams = 2; Group = $true; Code = 130; Line = $Collecting; Next = @('sub-b') }
@@ -155,9 +157,9 @@ if ($env:RDA_STANDIN_NOCOMPILE)
 }
 if ($env:RDA_STANDIN_SCREEN)
 {
-    # The filter of a masked run's screen: works, fails or hangs.
-    if (-not ('RdaStandInScreen' -as [type])) { Add-Type -TypeDefinition 'public sealed class RdaStandInScreen { public string Mode; public string Home; public string Line(string text) { if (Mode == "fails") { throw new System.InvalidOperationException("stand-in"); } if (Mode == "hangs") { System.Threading.Thread.Sleep(20000); } return text.Replace(Home, "~"); } }' }
-    function Global:Get-RdaMaskedScreen { [RdaStandInScreen]@{ Mode = $env:RDA_STANDIN_SCREEN; Home = $HOME } }
+    # The filter the line of a stop passes in a masked run: fails or hangs.
+    if (-not ('RdaStandInScreen' -as [type])) { Add-Type -TypeDefinition 'public static class RdaStandInScreen { public static string Fails(string text) { throw new System.InvalidOperationException("stand-in"); } public static string Hangs(string text) { System.Threading.Thread.Sleep(20000); return text; } }' }
+    function Global:Get-RdaStopNoticeScreen { [System.Delegate]::CreateDelegate([System.Func[string, string]], [RdaStandInScreen], $env:RDA_STANDIN_SCREEN, $true) }
 }
 if ($env:RDA_STANDIN_HOLDEXIT)
 {
@@ -165,6 +167,12 @@ if ($env:RDA_STANDIN_HOLDEXIT)
 }
 '@
     foreach ($Root in (Split-Path -Parent $script:Tool.Wrapper), $script:Direct) { Add-Content -LiteralPath (Join-Path $Root 'Functions/Common.Functions.ps1') -Value $Holds -Encoding utf8 }
+    # A masked run prints through a command of its own, so the hold at a line is added there.
+    $MaskedPrint = Join-Path (Split-Path -Parent $script:Tool.Wrapper) 'Functions/MaskedScreen.Functions.ps1'
+    $PrintLine = 'Microsoft.PowerShell.Utility\Write-Host @PSBoundParameters'
+    $MaskedText = Get-Content -LiteralPath $MaskedPrint -Raw
+    if (-not $MaskedText.Contains($PrintLine)) { throw 'The print command of a masked run has another form.' }
+    Set-Content -LiteralPath $MaskedPrint -Encoding utf8 -NoNewline -Value $MaskedText.Replace($PrintLine, $PrintLine + '; if ($env:RDA_STANDIN_HOLDLINE -and [string]$Object -like $env:RDA_STANDIN_HOLDLINE) { Hold-StandIn }')
 
     # One run held at its moment and stopped, then (for the wrapper) the same
     # command with -Resume. Runs in a thread of its own, so it uses only what it is given.
@@ -274,7 +282,7 @@ Describe 'A wrapper run stopped by Ctrl+C at any moment' -Skip:$IsWindows -ForEa
         $R.First.ExitCode | Should -Be $Code -Because $Why
         $Expected = @(if ($Line) { $Line -f $(if ($Folder) { $Folder } else { $R.Root }) })
         script:Get-StopLine $R.First.Text | Should -Be $Expected -Because $Why
-        script:Get-StopLine $R.Log | Should -Be $Expected -Because ($R.Log -join ' | ')
+        script:Get-StopLine $R.Log | Should -Be @(if (-not $Screen) { $Expected }) -Because ($R.Log -join ' | ')
         @($R.Left | Where-Object { $_ -like '.run-lock-*' -or $_ -like '.rda-stream-*' }) | Should -BeNullOrEmpty
         @($R.Left | Where-Object { $_ -like 'AllSubscriptions_*.zip' }).Count | Should -Be $(if ($Hold -like 'Resume state cleared*' -or $Hold -like 'Exit code *') { 1 } else { 0 })
     }

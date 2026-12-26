@@ -1178,6 +1178,8 @@ if ($Obfuscate)
         Write-Host ("ERROR: -Obfuscate cannot be used: the part that masks the screen and the logs did not load on PowerShell {0}: {1}. The run stopped before creating or writing any file (exit 1)." -f $PSVersionTable.PSVersion, $_.Exception.Message) -ForegroundColor Red
         Exit-Wrapper -Code 1
     }
+    # A Ctrl+C from here on is in the transcript of the masked run too.
+    Set-RdaStopNotice -Line (Get-WrapperStoppedLine -Stage Start)
     # The token the person typed is this run's token too, from the first line that names it.
     if ($TypedSubscription.IsToken -and $TypedSubscription.Name) { Add-RdaMaskedSubscription -Subscriptions ([pscustomobject]@{ Id = $TypedSubscription.Value; Name = $TypedSubscription.Name }) -Typed $TypedSubscription }
 }
