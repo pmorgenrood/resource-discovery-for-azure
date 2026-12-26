@@ -16,6 +16,8 @@
 # A folder can hold the files of more than one run. The consumption CSV and the
 # metrics files are taken only when they are named for the report that is merged
 # (the '<ReportName>_<stamp>' of its inventory); the others are left out and named.
+# A recovery file that holds no data, or that cannot be read, replaces nothing: it is
+# named with the reason and the gap bundle's data stays.
 # Consumption/metrics default to being carried forward from the gap bundle
 # unchanged (byte-for-byte the prior behaviour) unless their switch is set.
 #
@@ -198,13 +200,15 @@ function Merge-RecoveryData
         # consumption is missing/incomplete (e.g. truncated by a transient
         # "copying content to a stream" error). Consumption is a per-subscription
         # whole file, so this is a clean replace, not a row-merge. The recovery
-        # bundle MUST contain a Consumption_*.csv or the function fails loud.
+        # bundle MUST contain a Consumption_*.csv or the function fails loud. One
+        # with no row, or that cannot be read, is left out with a warning.
         [switch]$RecoverConsumption,
 
         # Whole-file replace the METRICS file(s) with the recovery bundle's copy
         # instead of carrying the gap bundle's forward. Use when the gap run's
         # metrics are missing/incomplete. The recovery bundle MUST contain at
-        # least one Metrics_*.json or the function fails loud. Recovered metrics
+        # least one Metrics_*.json or the function fails loud. One that holds no
+        # record or cannot be read is left out with a warning. Recovered metrics
         # files are rebased to the output bundle name so they stay consistent
         # with the rest of the rebuilt bundle.
         [switch]$RecoverMetrics
@@ -363,6 +367,32 @@ function Merge-RecoveryData
             Add-MergeWarning $Whose
         }
         return $Own
+    }
+
+    # -- How many records a metrics file holds, and why there is none to take from it
+    #    (Reason, empty when there is one). The file is read as a document, not turned
+    #    into objects, so a large one needs little more memory than its own size.
+    function Get-MetricsFileContent
+    {
+        param([System.IO.FileInfo]$File)
+        $Content = [pscustomobject]@{ Records = 0; Reason = '' }
+        if ($File.Length -eq 0) { $Content.Reason = 'it is empty (0 bytes)'; return $Content }
+        $Stream = $null
+        $Document = $null
+        try
+        {
+            $Stream = [System.IO.File]::OpenRead($File.FullName)
+            $Document = [System.Text.Json.JsonDocument]::Parse($Stream, [System.Text.Json.JsonDocumentOptions]::new())
+            $Content.Records = $Document.RootElement.GetProperty('Metrics').GetArrayLength()
+            if ($Content.Records -eq 0) { $Content.Reason = 'it holds no metric record' }
+        }
+        catch { $Content.Reason = 'it cannot be read as a metrics file ({0})' -f $_.Exception.GetBaseException().Message }
+        finally
+        {
+            if ($null -ne $Document) { $Document.Dispose() }
+            if ($null -ne $Stream) { $Stream.Dispose() }
+        }
+        return $Content
     }
 
     if (-not (Test-Path -LiteralPath $GapBundlePath -PathType Container)) { throw ("Merge-RecoveryData: GapBundlePath not found: {0}" -f $GapBundlePath) }
@@ -681,6 +711,25 @@ function Merge-RecoveryData
         {
             throw ("Merge-RecoveryData: -RecoverConsumption was requested but the recovery bundle '{0}' has no Consumption_*.csv. Re-run the recovery WITHOUT -SkipConsumption. Nothing was written." -f $RecoveryBundlePath)
         }
+        # A CSV with no row (a pull that failed at its start writes the header alone), or
+        # one that cannot be read, holds nothing the gap bundle's could be replaced with. A
+        # header alone is taken when the gap bundle has no row to lose either.
+        $LeftOut = ''
+        $GapConsumptionStats = $null
+        $GapReadError = $null
+        if ($null -ne $GapConsumptionFile) { try { $GapConsumptionStats = Get-RdaConsumptionCsvSummary -Path $GapConsumptionFile.FullName } catch { $GapReadError = $_ } }
+        $GapHasNoRow = $null -eq $GapConsumptionFile -or ($null -ne $GapConsumptionStats -and $GapConsumptionStats.RowCount -eq 0)
+        try
+        {
+            $RecoveryConsumptionStats = Get-RdaConsumptionCsvSummary -Path $RecoveryConsumptionFile.FullName
+            if ($RecoveryConsumptionStats.RowCount -eq 0 -and (-not $GapHasNoRow -or $RecoveryConsumptionFile.Length -eq 0)) { $LeftOut = 'it holds no usage row' }
+        }
+        catch { $LeftOut = 'it cannot be read ({0})' -f $_.Exception.Message }
+        if ($LeftOut)
+        {
+            Add-MergeWarning ("the recovery consumption CSV '{0}' was left out: {1}. The merged report keeps the gap bundle's consumption." -f $RecoveryConsumptionFile.Name, $LeftOut)
+            $RecoveryConsumptionFile = $null
+        }
     }
     $RecoveryMetricsFiles = @()
     if ($RecoverMetrics)
@@ -690,6 +739,26 @@ function Merge-RecoveryData
         {
             throw ("Merge-RecoveryData: -RecoverMetrics was requested but the recovery bundle '{0}' has no Metrics_*.json. Re-run the recovery WITHOUT -SkipMetrics. Nothing was written." -f $RecoveryBundlePath)
         }
+        $GapRecords = [long]0
+        foreach ($MetricsFile in $GapMetricsFiles) { $GapRecords += (Get-MetricsFileContent -File $MetricsFile).Records }
+        $RecoveryRecords = [long]0
+        $AllCount = $RecoveryMetricsFiles.Count
+        $RecoveryMetricsFiles = @(foreach ($MetricsFile in $RecoveryMetricsFiles)
+            {
+                $Content = Get-MetricsFileContent -File $MetricsFile
+                $RecoveryRecords += $Content.Records
+                if ($Content.Reason) { Add-MergeWarning ("the recovery metrics file '{0}' was left out: {1}." -f $MetricsFile.Name, $Content.Reason) } else { $MetricsFile }
+            })
+        if ($RecoveryRecords -lt $GapRecords)
+        {
+            # Files left out and fewer records in the rest: the rest is a part of what the
+            # recovery run collected, and the gap bundle holds more. With every file read,
+            # fewer records can be what is there (resources deleted since), so that is said
+            # and the replace stays, as for the consumption CSV below.
+            if ($RecoveryMetricsFiles.Count -lt $AllCount) { $RecoveryMetricsFiles = @() }
+            else { Add-MergeWarning ("the recovery metrics hold FEWER records than the gap bundle's ({0} vs {1}). -RecoverMetrics whole-file-replaces, so the extra gap records will be dropped. Confirm the recovery run's metrics completed fully before shipping." -f $RecoveryRecords, $GapRecords) }
+        }
+        if ($RecoveryMetricsFiles.Count -eq 0) { Add-MergeWarning ("no recovery metrics were taken: the files that can be read hold {0} record(s), the gap bundle's {1}. The merged report keeps the gap bundle's metrics." -f $RecoveryRecords, $GapRecords) }
     }
     $SummaryScript = Join-Path (Split-Path -Path $PSScriptRoot -Parent) 'Extension/Summary.ps1'
     if (-not (Test-Path -LiteralPath $SummaryScript -PathType Leaf))
@@ -735,7 +804,7 @@ function Merge-RecoveryData
     #    structurally complete. --------------------------------------------------
     $ConsumptionSource = 'gap'
     $ConsumptionSourceFile = $GapConsumptionFile
-    if ($RecoverConsumption)
+    if ($RecoveryConsumptionFile)
     {
         $ConsumptionSource = 'recovery'
         $ConsumptionSourceFile = $RecoveryConsumptionFile
@@ -750,8 +819,7 @@ function Merge-RecoveryData
         {
             try
             {
-                $GapConsumptionStats = Get-RdaConsumptionCsvSummary -Path $GapConsumptionFile.FullName
-                $RecoveryConsumptionStats = Get-RdaConsumptionCsvSummary -Path $RecoveryConsumptionFile.FullName
+                if ($null -ne $GapReadError) { throw $GapReadError }
                 if ($GapConsumptionStats.RowCount -gt 0 -and $RecoveryConsumptionStats.RowCount -lt $GapConsumptionStats.RowCount)
                 {
                     Add-MergeWarning ('the recovery consumption CSV has FEWER rows than the gap CSV ({0} vs {1}). -RecoverConsumption whole-file-replaces, so the extra gap rows will be dropped. Confirm the recovery consumption pull completed fully before shipping.' -f $RecoveryConsumptionStats.RowCount, $GapConsumptionStats.RowCount)
@@ -828,7 +896,7 @@ function Merge-RecoveryData
     #    dictionary yields metrics tokens that match the merged inventory. Write a
     #    canonical empty file only if the chosen source has none.
     $OutMetricsFiles = [System.Collections.Generic.List[string]]::new()
-    if ($RecoverMetrics)
+    if ($RecoveryMetricsFiles.Count -gt 0)
     {
         # Recovery metrics carry the recovery run's base; rebase to $BundleBase.
         foreach ($MetricsFile in $RecoveryMetricsFiles)

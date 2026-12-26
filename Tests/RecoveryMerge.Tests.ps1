@@ -664,6 +664,118 @@ Describe 'Merge-RecoveryData takes the files of its own report only' {
     }
 }
 
+Describe 'Merge-RecoveryData never replaces data with an empty or unreadable file' {
+    BeforeAll {
+        $script:Rows = { param([string]$Meter, [int]$Count) @($script:CsvHeader; 1..$Count | ForEach-Object { "{},Compute,m$_,$Meter,eastus,vm,1,Hours,2026-01-01,2026-01-02,/id$_,eastus,,," }) -join "`n" }
+        function New-DataPair
+        {
+            param($Case, [hashtable]$GapMetrics = @{ '__0' = '{"Metrics":["gap-0","gap-1"]}' }, [hashtable]$RecMetrics = @{ '__0' = '{"Metrics":["rec-0","rec-1"]}' }, [string]$GapCsv = (& $script:Rows 'GAP-METER' 2), [string]$RecCsv = (& $script:Rows 'REC-METER' 2))
+            New-Bundle -Dir $Case.Gap -Base $script:GapBase -Inventory ([ordered]@{ Version = '3.2.3'; VirtualMachines = @((New-Record 'vm01')) }) -ConsumptionCsv $GapCsv
+            New-Bundle -Dir $Case.Recovery -Base $script:RecBase -Inventory ([ordered]@{ Version = '3.2.3'; AppServices = @((New-Record 'app01')) }) -ConsumptionCsv $RecCsv
+            foreach ($Side in @($Case.Gap, $script:GapBase, $GapMetrics), @($Case.Recovery, $script:RecBase, $RecMetrics))
+            {
+                foreach ($Suffix in $Side[2].Keys) { [System.IO.File]::WriteAllText((Join-Path $Side[0] ('Metrics_{0}{1}.json' -f $Side[1], $Suffix)), $Side[2][$Suffix]) }
+            }
+        }
+        # The metrics files of the merged bundle and their text, as one line each.
+        function Get-OutMetrics([string]$Folder)
+        {
+            @(Get-ChildItem -LiteralPath $Folder -Filter 'Metrics_*.json' | Sort-Object Name | ForEach-Object { $_.Name.Replace(('Metrics_{0}' -f $script:GapBase), '') + ' ' + [System.IO.File]::ReadAllText($_.FullName) })
+        }
+    }
+
+    It 'keeps the gap metrics when the recovery metrics file <Case>, and says so' -ForEach @(
+        @{ Case = 'has no byte'; Text = ''; Why = 'it is empty (0 bytes)' }
+        @{ Case = 'holds no record'; Text = '{"Metrics":[]}'; Why = 'it holds no metric record' }
+        @{ Case = 'is cut off'; Text = '{"Metrics":["rec-0","re'; Why = 'it cannot be read as a metrics file (*)' }
+        @{ Case = 'is other JSON'; Text = '{"error":"x"}'; Why = 'it cannot be read as a metrics file (*)' }
+        @{ Case = 'has Metrics with no value'; Text = '{"Metrics":null}'; Why = 'it cannot be read as a metrics file (*)' }
+    ) {
+        $C = New-Case
+        New-DataPair $C -RecMetrics @{ '__0' = $Text }
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverMetrics -WarningAction SilentlyContinue
+        Get-OutMetrics $C.Output | Should -Be @('__0.json {"Metrics":["gap-0","gap-1"]}')
+        $Result.MetricsSource | Should -Be 'gap'
+        $Result.Warnings | Should -HaveCount 2 -Because ($Result.Warnings -join "`n")
+        $Result.Warnings[0] | Should -BeLike ("the recovery metrics file 'Metrics_{0}__0.json' was left out: {1}." -f $script:RecBase, $Why)
+        $Result.Warnings[1] | Should -Be 'no recovery metrics were taken: the files that can be read hold 0 record(s), the gap bundle''s 2. The merged report keeps the gap bundle''s metrics.'
+        $Result.MergedServiceKeys | Should -Be @('AppServices') -Because 'the inventory is still spliced'
+    }
+
+    It 'leaves a file with no data out of the recovery metrics, and <Case>' -ForEach @(
+        @{ Case = 'takes the others when they hold as much as the gap bundle'; Rec = @{ '__0' = ''; '__1' = '{"Metrics":["rec-0","rec-1"]}' }; Source = 'recovery'; Out = @('__1.json {"Metrics":["rec-0","rec-1"]}') }
+        @{ Case = 'keeps the gap bundle''s when the others hold less'; Rec = @{ '__0' = '{"Metrics":["rec-0"'; '__1' = '{"Metrics":["rec-1"]}' }; Source = 'gap'; Out = @('__0.json {"Metrics":["gap-0","gap-1"]}') }
+    ) {
+        $C = New-Case
+        New-DataPair $C -RecMetrics $Rec
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverMetrics -WarningAction SilentlyContinue
+        Get-OutMetrics $C.Output | Should -Be $Out
+        $Result.MetricsSource | Should -Be $Source
+        $Result.Warnings[0] | Should -BeLike "the recovery metrics file '*__0.json' was left out: *"
+    }
+
+    It 'takes the recovery metrics when the gap bundle <Case>' -ForEach @(
+        @{ Case = 'has none'; Gap = @{} }
+        @{ Case = 'has an empty file'; Gap = @{ '__0' = '' } }
+        @{ Case = 'has a file that is cut off'; Gap = @{ '__0' = '{"Metrics":["gap-0"' } }
+    ) {
+        $C = New-Case
+        New-DataPair $C -GapMetrics $Gap -RecMetrics @{ '__0' = '{"Metrics":["rec-0"]}' }
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverMetrics -WarningAction SilentlyContinue
+        Get-OutMetrics $C.Output | Should -Be @('__0.json {"Metrics":["rec-0"]}')
+        $Result.MetricsSource | Should -Be 'recovery'
+        @($Result.Warnings | Where-Object { $_ -like '*left out*' -or $_ -like '*FEWER*' }) | Should -HaveCount 0
+    }
+
+    It 'says that the recovery metrics hold fewer records than the gap bundle''s when it replaces them' {
+        $C = New-Case
+        New-DataPair $C -RecMetrics @{ '__0' = '{"Metrics":["rec-0"]}' }
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverMetrics -WarningAction SilentlyContinue
+        $Result.MetricsSource | Should -Be 'recovery'
+        @($Result.Warnings | Where-Object { $_ -like 'the recovery metrics hold FEWER records than the gap bundle''s (1 vs 2)*' }) | Should -HaveCount 1
+    }
+
+    It 'keeps the gap consumption when the recovery CSV <Case>, and says so' -ForEach @(
+        @{ Case = 'holds only the header'; Text = $null; Why = 'it holds no usage row' }
+        @{ Case = 'has no byte'; Text = ''; Why = 'it holds no usage row' }
+        @{ Case = 'cannot be read as a CSV'; Text = "A,A`n1,2"; Why = 'it cannot be read (*)' }
+    ) {
+        $C = New-Case
+        New-DataPair $C
+        $Name = 'Consumption_{0}.csv' -f $script:RecBase
+        [System.IO.File]::WriteAllText((Join-Path $C.Recovery $Name), $(if ($null -eq $Text) { $script:CsvHeader } else { $Text }))
+        $Before = [System.IO.File]::ReadAllText((Join-Path $C.Gap ('Consumption_{0}.csv' -f $script:GapBase)))
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverConsumption -WarningAction SilentlyContinue
+        [System.IO.File]::ReadAllText((Join-Path $C.Output ('Consumption_{0}.csv' -f $script:GapBase))) | Should -BeExactly $Before
+        $Result.ConsumptionSource | Should -Be 'gap'
+        $Result.Warnings | Should -HaveCount 1 -Because ($Result.Warnings -join "`n")
+        $Result.Warnings[0] | Should -BeLike ("the recovery consumption CSV '{0}' was left out: {1}. The merged report keeps the gap bundle's consumption." -f $Name, $Why)
+    }
+
+    It 'takes the recovery consumption when the gap bundle has <Case>' -ForEach @(@{ Case = 'none'; Has = $false }, @{ Case = 'a CSV with no row'; Has = $true }) {
+        $C = New-Case
+        New-DataPair $C -GapCsv $script:CsvHeader
+        if (-not $Has) { Remove-Item -LiteralPath (Join-Path $C.Gap ('Consumption_{0}.csv' -f $script:GapBase)) }
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverConsumption -WarningAction SilentlyContinue
+        $Result.ConsumptionSource | Should -Be 'recovery'
+        [System.IO.File]::ReadAllText((Join-Path $C.Output ('Consumption_{0}.csv' -f $script:GapBase))) | Should -Match 'REC-METER'
+        $Result.Warnings | Should -HaveCount 0
+    }
+
+    It 'writes the header alone when neither side has a usage row, and the recovery CSV <Case>' -ForEach @(
+        @{ Case = 'holds only the header'; Empty = $false; Source = 'recovery'; Said = 0 }
+        @{ Case = 'has no byte'; Empty = $true; Source = 'gap'; Said = 1 }
+    ) {
+        $C = New-Case
+        New-DataPair $C -GapCsv $script:CsvHeader -RecCsv $script:CsvHeader
+        if ($Empty) { [System.IO.File]::WriteAllText((Join-Path $C.Recovery ('Consumption_{0}.csv' -f $script:RecBase)), '') }
+        $Result = Merge-RecoveryData -GapBundlePath $C.Gap -RecoveryBundlePath $C.Recovery -OutputPath $C.Output -RecoverConsumption -WarningAction SilentlyContinue
+        [System.IO.File]::ReadAllText((Join-Path $C.Output ('Consumption_{0}.csv' -f $script:GapBase))).Trim() | Should -BeExactly $script:CsvHeader
+        $Result.ConsumptionSource | Should -Be $Source
+        @($Result.Warnings | Where-Object { $_ -like '*left out*' }) | Should -HaveCount $Said
+    }
+}
+
 Describe 'Merge-RecoveryData masking guards (stop before anything is written)' {
 
     It 'stops when the recovery dictionary shares no ResourceIdMap token with the gap (unseeded recovery)' {

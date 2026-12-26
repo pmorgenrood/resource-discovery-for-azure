@@ -442,7 +442,8 @@ are carried over from the original run unchanged unless the merge has
 `-RecoverMetrics` (step 1 then without `-SkipMetrics`). The HTML report is
 regenerated, and a fresh ZIP is written. `Merge-RecoveryData` returns
 `ConsumptionSource = recovery` and `MergedServiceKeys` so you can confirm what
-was replaced.
+was replaced. `ConsumptionSource = gap` means the recovery run's CSV was left out
+(a warning names it and says why, for example that it holds no usage row).
 
 > Note: the recovery run is seeded with the original run's
 > `ObfuscationDictionary_*.json`, and consumption is masked with the same run

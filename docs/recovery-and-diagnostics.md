@@ -119,6 +119,12 @@ Behaviour:
   name, batch suffixes preserved). Each fails loud if the recovery bundle lacks
   the file. Without the switch, the gap bundle's copy is carried forward
   byte-for-byte (the default, unchanged behaviour).
+- **An empty recovery file replaces nothing.** A consumption CSV with no row, or a
+  metrics file that is empty, holds no record or is no readable JSON, is left out,
+  and a warning names it and the reason. The gap bundle's data then stays:
+  `ConsumptionSource` or `MetricsSource` is `gap`. When some of the recovery's
+  metrics files are left out, the others are taken only if they hold at least as
+  many records as the gap bundle's.
 - **Only the report's own files are taken.** A folder can hold more than one run
   (`-OutputDirectory` used again). The consumption CSV and the metrics files are
   taken only when their name has the `<ReportName>_<stamp>` of the inventory that
