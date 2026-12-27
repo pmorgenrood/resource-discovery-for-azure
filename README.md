@@ -121,10 +121,18 @@ The script runs in either Azure Cloud Shell or a local PowerShell 7 install. Pic
 - [PowerShell 7.2 or later](https://learn.microsoft.com/en-us/powershell/scripting/install/installing-powershell). The Az modules do not load on PowerShell 7.0 or 7.1. On an older PowerShell, `Run-AllSubscriptions.ps1` and `ResourceInventory.ps1` stop with exit code `1` before they load any module, and print the version found and the command that upgrades PowerShell on that system.
 - **Az PowerShell module** — only four submodules are needed: `Az.Accounts` **5.5.4 or newer**, `Az.Compute`, `Az.Monitor` and `Az.Billing` (install before running — see below). The Azure CLI is not needed, and neither is `Az.ResourceGraph`: Resource Graph is queried through `Invoke-AzRestMethod` from `Az.Accounts`.
 
-> **On Windows with only Windows PowerShell 5.1?** The tool requires PowerShell 7.2 or later. If you launch `Run-AllSubscriptions.ps1` from Windows PowerShell 5.1, it detects the old version and automatically re-launches itself under PowerShell 7, forwarding your arguments. If PowerShell 7 isn't installed, it offers to install it first (official Microsoft MSI) when run interactively. Nothing extra to do — just run the same command:
+> **On Windows with only Windows PowerShell 5.1?** The tool requires PowerShell 7.2 or later. Open PowerShell 7 from the Start menu (or type `pwsh`) and run the tool there. If PowerShell 7 is missing, install it on Windows 10 or 11 with this command, then open PowerShell 7 (on Windows Server, use the install link above):
 > ```powershell
-> .\Run-AllSubscriptions.ps1 -TenantID "contoso.onmicrosoft.com" 
+> winget install --id Microsoft.PowerShell --source winget
 > ```
+>
+> Windows PowerShell 5.1 on Windows 10 and 11 runs no script by default. It says "running scripts is disabled on this system" before the tool can start. To allow the tool for one start only, type:
+> ```powershell
+> powershell.exe -ExecutionPolicy RemoteSigned -File .\Run-AllSubscriptions.ps1 -TenantID "contoso.onmicrosoft.com"
+> ```
+> If you downloaded the ZIP file, first unblock the files with `Get-ChildItem -Path . -Recurse | Unblock-File`; files from `git clone` need no such step.
+>
+> The tool then looks for PowerShell 7 and starts itself there with your arguments. If it finds none, it offers to install it (official Microsoft MSI) when run interactively. A policy set by your company (Group Policy) still applies and can block this start.
 
 ##### Installing the required PowerShell modules
 
@@ -173,7 +181,7 @@ Install-Module -Name Az.Accounts,Az.Compute,Az.Monitor,Az.Billing -Repository PS
 
 ### Step 2: Get the Script
 
-**Recommended — Git clone.** This is the smoothest path and sidesteps Windows' security friction entirely. Files created by `git clone` are written locally, so Windows does **not** tag them with the "Mark of the Web," and the scripts run under the default execution policy with **no unblocking and no execution-policy changes**.
+**Recommended — Git clone.** This is the smoothest path and sidesteps Windows' security friction entirely. Files created by `git clone` are written locally, so Windows does **not** tag them with the "Mark of the Web," and PowerShell 7 runs the scripts under its default execution policy with **no unblocking and no execution-policy changes**. Windows PowerShell 5.1 on Windows 10 and 11 runs no script by default: see [Option 2: Local Environment](#option-2-local-environment).
 
 ```bash
 git clone https://github.com/pmorgenrood/resource-discovery-for-azure.git
@@ -187,7 +195,7 @@ git clone https://github.com/pmorgenrood/resource-discovery-for-azure.git
 > # Reopen PowerShell so Git is on PATH, then run the git clone above.
 > ```
 
-**Alternative — Download ZIP.** Works, but every file inside a GitHub ZIP is flagged by Windows as downloaded-from-the-internet (Mark of the Web), so PowerShell refuses to run the scripts until you unblock them or relax the execution policy — an extra step on each new machine.
+**Alternative — Download ZIP.** Works, but every file inside a GitHub ZIP is flagged by Windows as downloaded-from-the-internet (Mark of the Web), so PowerShell refuses to run the scripts until you unblock them — an extra step on each new machine.
 
 1. Click the green **Code** button on this repository
 2. Select **Download ZIP**
@@ -195,7 +203,6 @@ git clone https://github.com/pmorgenrood/resource-discovery-for-azure.git
 4. Unblock the files before running:
    ```powershell
    Get-ChildItem -Path . -Recurse | Unblock-File
-   # or, session-only: Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
    ```
 
 ![Zip](./docs/zip_download.png)
