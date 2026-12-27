@@ -1389,8 +1389,11 @@ Describe 'New-RdaAllSubHtmlSummaryFromZip with a report folder that compares cas
         $Out = Join-Path $Root 'out'
         $Dir = Join-Path $Out ('ResourcesReport_' + $Stamp)
         New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+        # Windows keeps letter case apart only in a folder marked for it, while the folder is empty.
+        if ($IsWindows) { $null = & fsutil.exe file setCaseSensitiveInfo $Dir enable 2>&1 }
         Set-Content -LiteralPath (Join-Path $Dir 'A.html') -Value 'earlier A' -NoNewline
         Set-Content -LiteralPath (Join-Path $Dir 'a.html') -Value 'earlier a' -NoNewline
+        if (@(Get-ChildItem -LiteralPath $Dir -File).Count -lt 2) { Set-ItResult -Skipped -Because 'this folder cannot hold A.html beside a.html (Windows allows it on NTFS, when an administrator marks the folder)'; return }
         # A folder where the inventory goes, so the swap fails after both html.
         New-Item -ItemType Directory -Path (Join-Path $Dir $InvName) -Force | Out-Null
         # -OutputDirectory ignores case; the report folder keeps it apart.
