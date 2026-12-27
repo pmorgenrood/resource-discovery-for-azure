@@ -170,8 +170,9 @@ function Get-TimeLimitSubscriptionLine
 # 0 when unknown) runs: one per 2 CPUs, at most 6, and no more than the memory
 # holds. 2 GB is left to the operating system. A stream needs up to about
 # 2.3 GB: that is what a subscription with 48,000 resources takes at its peak
-# when memory is short (it takes more while memory is free); one with 1,000
-# resources peaks at about 1.6 GB. The README's stream table shows these counts.
+# when memory is short. A stream takes more while memory is free: a run of one
+# with 629 resources took up to 3.7 GB, and up to 1.9 GB when it was limited to
+# 2.3 GB. The README's stream table shows these counts.
 function Get-RdaPlannedStreamCount
 {
     param(
