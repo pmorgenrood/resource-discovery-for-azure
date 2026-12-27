@@ -523,7 +523,8 @@ Describe 'New-RdaSupportBundle.ps1' {
         }
 
         It 'takes paths literally: brackets, spaces and wildcard characters' {
-            $Base = Join-Path $script:TestRoot 'reports [1] *'
+            # A Windows name cannot hold '*'; the brackets are a wildcard there too.
+            $Base = Join-Path $script:TestRoot $(if ($IsWindows) { 'reports [1]' } else { 'reports [1] *' })
             $Root = New-StoppedRunRoot $Base
             New-TestFile (Join-Path $Root 'Report [a] b20261202220000000aaaa/Diagnostics_Report [a] b_20261202220000000aaaa.log') 'bracket log'
             New-TestFile (Join-Path $Root 'Report a b20261202220000000aaaa/Diagnostics_Report a b_20261202220000000aaaa.log') 'sibling log'
