@@ -315,15 +315,51 @@ if ($PSVersionTable.PSVersion.Major -lt 7)
 
     Write-Host ("Detected Windows PowerShell {0}. This tool requires PowerShell 7.2 or later." -f $PSVersionTable.PSVersion) -ForegroundColor Yellow
 
-    $PwshPath = $null
-    $PwshCommand = Get-Command pwsh -ErrorAction SilentlyContinue
+    # The path of a found 'pwsh' when its major version is 7 or more, else nothing.
     # Require major >= 7: a lingering PowerShell 6 'pwsh' on PATH would also fail
     # the version guard above and could re-exec into itself in a loop.
-    if ($PwshCommand -and $PwshCommand.Version -and $PwshCommand.Version.Major -ge 7)
+    # A PowerShell that came as an MSIX package (winget, Microsoft Store) is found
+    # as a link with no file version (0.0.0.0). That one is asked: 'pwsh -Version'
+    # prints 'PowerShell 7.6.0' and ends
+    # (https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_pwsh).
+    # One that does not start, prints something else or gives no answer within
+    # 15 seconds counts as not found.
+    function Get-FoundPowerShell7
     {
-        $PwshPath = $PwshCommand.Source
+        param($Command)
+        if (-not $Command -or $Command.CommandType -ne 'Application') { return }
+        $Major = 0
+        if ($Command.Version) { $Major = $Command.Version.Major }
+        if ($Major -eq 0)
+        {
+            $Asked = $null
+            try
+            {
+                $StartInfo = New-Object System.Diagnostics.ProcessStartInfo
+                $StartInfo.FileName = $Command.Source
+                $StartInfo.Arguments = '-Version'
+                $StartInfo.UseShellExecute = $false
+                $StartInfo.CreateNoWindow = $true
+                $StartInfo.RedirectStandardOutput = $true
+                $Asked = [System.Diagnostics.Process]::Start($StartInfo)
+                $Answer = $Asked.StandardOutput.ReadToEndAsync()
+                if ($Answer.Wait(15000) -and $Answer.Result -match '^\s*PowerShell (\d{1,4})\.\d+\.\d+') { $Major = [int]$Matches[1] }
+            }
+            catch { $Major = 0 }
+            finally
+            {
+                if ($Asked)
+                {
+                    try { if (-not $Asked.WaitForExit(1000)) { $Asked.Kill() } } catch { $null = $_ }
+                    $Asked.Dispose()
+                }
+            }
+        }
+        if ($Major -ge 7) { $Command.Source }
     }
-    else
+
+    $PwshPath = Get-FoundPowerShell7 (Get-Command pwsh -ErrorAction SilentlyContinue)
+    if (-not $PwshPath)
     {
         $PwshCandidates = @()
         if ($env:ProgramFiles)
@@ -381,12 +417,8 @@ if ($PSVersionTable.PSVersion.Major -lt 7)
             exit 1
         }
 
-        $PwshCommand = Get-Command pwsh -ErrorAction SilentlyContinue
-        if ($PwshCommand -and $PwshCommand.Version -and $PwshCommand.Version.Major -ge 7)
-        {
-            $PwshPath = $PwshCommand.Source
-        }
-        elseif ($env:ProgramFiles -and (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe')))
+        $PwshPath = Get-FoundPowerShell7 (Get-Command pwsh -ErrorAction SilentlyContinue)
+        if (-not $PwshPath -and $env:ProgramFiles -and (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe')))
         {
             $PwshPath = (Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe')
         }
