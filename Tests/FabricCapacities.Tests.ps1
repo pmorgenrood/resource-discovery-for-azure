@@ -748,6 +748,7 @@ Describe 'FabricCapacities collector' {
     It 'takes the UTC window, not the host local date, on a host at <Zone>' -TestCases @(
         @{ Zone = 'Pacific/Pago_Pago'; Offset = -11 }, @{ Zone = 'Pacific/Kiritimati'; Offset = 14 }
     ) {
+        if ($IsWindows) { Set-ItResult -Skipped -Because 'Windows has one time zone for the whole computer, so no process can be given another one for a test'; return }
         $Parts = (Invoke-CollectorInZone $Zone) -split '\|'
         $Parts.Count | Should -Be 5 -Because 'the child pwsh prints WindowStart|WindowEnd|before|after|offset'
         [double]$Parts[4] | Should -Be $Offset -Because 'the child must really run in that zone, or the test proves nothing'
