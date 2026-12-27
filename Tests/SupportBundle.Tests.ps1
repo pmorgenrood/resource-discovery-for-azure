@@ -481,7 +481,10 @@ Describe 'New-RdaSupportBundle.ps1' {
             $Drive = [System.IO.Path]::GetPathRoot($Root)
             $Link = Join-Path $script:TestRoot ('rootrel-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
             # mklink /D <link> \<path>: Windows keeps the target as written and resolves it on the link's drive.
-            & cmd /c mklink /D $Link ($Root.Substring($Drive.Length - 1)) | Out-Null
+            $Said = & cmd /c mklink /D $Link ($Root.Substring($Drive.Length - 1)) 2>&1 | Out-String
+            $Admin = [System.Security.Principal.WindowsPrincipal]::new([System.Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+            if (-not $Admin -and -not (Test-Path -LiteralPath $Link)) { Set-ItResult -Skipped -Because 'Windows lets this account make no symbolic link (by default only an administrator may)'; return }
+            Test-Path -LiteralPath $Link | Should -BeTrue -Because $Said
             $Before = Get-TreeState $Root
             Invoke-Bundle -InventoryRoot $Root -OutputPath $Link 3>$null | Should -BeNullOrEmpty
             Get-TreeState $Root | Should -Be $Before
