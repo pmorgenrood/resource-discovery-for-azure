@@ -25,9 +25,9 @@ if ($Task -eq 'Processing')
         $DebugPreference = 'SilentlyContinue'
         # Bounded, waits out a network loss, and read once per subscription and region
         # for both size collectors (Get-RdaVmSizeSkus); unread sizes are left blank,
-        # and the subscription is marked incomplete. A caller that has not
-        # loaded Common.Functions.ps1 (a collector test) asks directly, and asks
-        # nothing once the network is marked down.
+        # and the subscription is marked incomplete. A caller without that function
+        # (a collector test) asks directly, and asks nothing once the network is
+        # marked down; it still needs ConvertTo-RdaDecimal for the memory.
         if (Get-Command -Name 'Get-RdaVmSizeSkus' -ErrorAction SilentlyContinue) { $Skus = @(Get-RdaVmSizeSkus -Location $Location -SubscriptionId ([string]$LookupRow.subscriptionId)) }
         elseif ($Global:RdaNetworkDown) { $Skus = @() }
         else { $Skus = Get-AzComputeResourceSku -Location $Location | Where-Object { $_.ResourceType -eq 'virtualMachines' } }
@@ -41,7 +41,7 @@ if ($Task -eq 'Processing')
             {
                 $Vmsizemap[$vmsize.Name] = @{
                     CPU = [int]$CpuCap
-                    RAM = [math]::Max([decimal]$MemCap, 0)
+                    RAM = [math]::Max((ConvertTo-RdaDecimal $MemCap), 0)
                 }
             }
         }

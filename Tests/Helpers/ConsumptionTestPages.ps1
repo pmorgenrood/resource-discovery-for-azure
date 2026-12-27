@@ -59,6 +59,8 @@ function New-ConsumptionTestRows
                 $Text = $QuantityText[($i + $PieceIndex) % $QuantityText.Count]
                 [pscustomobject]@{ Day = [math]::Min($FirstDay + $PieceIndex, $Days - 1); Quantity = [double]::Parse($Text, $Inv) }
             })
+        # The sum is made a [decimal] through its text of 15 digits: the cast of a [double]
+        # gives more digits from .NET 11 (PowerShell 7.7) on, and the rows are the same everywhere.
         $Sum = [double]0
         foreach ($Piece in $Pieces) { $Sum += $Piece.Quantity }
         $UsageDay = $WindowStart.AddDays([math]::Max(0, $FirstDay - 1))
@@ -69,7 +71,7 @@ function New-ConsumptionTestRows
                 MeterName        = ('D2s v3, "name" {0}' -f [char]0xFC)
                 MeterRegion      = $(switch ($i % 5) { 0 { $null } 1 { '' } default { 'EU West' } })
                 MeterSubCategory = 'Sub'
-                Quantity         = [decimal]$Sum
+                Quantity         = [decimal]::Parse($Sum.ToString('G15', $Inv), [System.Globalization.NumberStyles]::Float, $Inv)
                 Unit             = '1 Hour'
                 UsageStartTime   = $UsageDay
                 UsageEndTime     = $UsageDay.AddDays(1)

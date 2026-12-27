@@ -1682,6 +1682,33 @@ function ConvertFrom-ConsumptionWindowArgument
     return [pscustomobject]@{ Start = $Dates[0]; End = $Dates[1] }
 }
 
+# $Value as a [decimal] with the digits Azure sent, the same on every PowerShell version.
+# A number with a fraction is read from JSON as a [double]. Up to .NET 10 the cast of a
+# [double] to [decimal] kept 15 digits, so 342.012 stayed 342.012. From .NET 11
+# (PowerShell 7.7) it keeps the exact binary value, 342.01200000000000045474735089
+# (https://learn.microsoft.com/en-us/dotnet/core/compatibility/core-libraries/11/decimal-biginteger-floating-point-conversions).
+# Such a value is rounded to 15 digits here, with the steps of .NET 8: multiplied to a whole
+# number of 15 digits, rounded and divided. The format "G15" that page names gives another
+# last digit for about 1 in 20 numbers with 16 or 17 digits.
+# $Value can also be text, which PowerShell casts through a [double], or a [decimal] that a
+# library made from a [double]. A whole number, and a [decimal] that did not come from a
+# [double], are returned with every digit they have.
+# shortcut: a number of 1E15 or more keeps more than 15 digits, and below 1E-12 the last
+# digit can differ from .NET 8. Read the text of the JSON when such a number matters.
+function ConvertTo-RdaDecimal
+{
+    param($Value)
+    $Number = [decimal]$Value
+    $Double = [double]$Number
+    if ($Number -eq [decimal]::Truncate($Number) -or "$Number" -cne "$([decimal]$Double)") { return $Number }
+    # 19728 / 65536 (16 bits) is log10(2); a [decimal] has at most 28 digits after the point.
+    $Power = [math]::Min(28, [math]::Max(0, 14 - ((([math]::ILogB($Double) + 1) * 19728) -shr 16)))
+    $Scaled = $Double * [double]"1E$Power"
+    if ([math]::Abs($Scaled) -lt 1E14 -and $Power -lt 28) { $Scaled *= 10; $Power++ }
+    # The power is written as digits: PowerShell reads "1E24" through a [double].
+    return [decimal][math]::Round($Scaled) / [decimal]('1' + '0' * $Power)
+}
+
 # Pure: $true when at least one row carries a Quantity that is a number > 0.
 # Strings are parsed with the invariant culture; anything non-numeric is ignored.
 function Test-ConsumptionRowsHavePositiveQuantity

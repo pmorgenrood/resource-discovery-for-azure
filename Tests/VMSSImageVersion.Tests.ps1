@@ -12,15 +12,15 @@
 
 BeforeAll {
     $script:Collector = Join-Path -Path $PSScriptRoot -ChildPath '..' -AdditionalChildPath 'Services', 'Containers', 'VMSS.ps1' | Resolve-Path | Select-Object -ExpandProperty Path
+    . (Join-Path $PSScriptRoot '../Functions/Common.Functions.ps1')
 
     # The canonical Azure documentation placeholder, not a real identifier.
     $script:DocGuid = '12345678-1234-1234-1234-123456789012'
     $script:Subs = @([pscustomobject]@{ id = $script:DocGuid; Name = 'sub-placeholder' })
 
     function Get-AzComputeResourceSku { }
-    # The size lookup (Get-RdaVmSizeSkus), when a test file that ran earlier in the session has loaded it, reads the
-    # Azure context before it asks for sizes. No sign-in is needed here, so a made-up context answers; the command that
-    # was there is put back in AfterAll.
+    # The size lookup (Get-RdaVmSizeSkus) reads the Azure context before it asks for sizes. No sign-in is needed here,
+    # so a made-up context answers; the command that was there is put back in AfterAll.
     $script:GetAzContextAtStart = $null
     $Found = Get-Command -Name Get-AzContext -CommandType Function -ErrorAction SilentlyContinue
     if ($null -ne $Found) { $script:GetAzContextAtStart = $Found.ScriptBlock }

@@ -25,7 +25,7 @@ if ($Task -eq 'Processing')
                 'Location'          = $1.LOCATION;
                 'SKU'               = $Data.sku.name;
                 'RetentionDays'     = $Data.retentionInDays;
-                'DailyQuotaGB'      = [decimal]$Data.workspaceCapping.dailyQuotaGb;
+                'DailyQuotaGB'      = ConvertTo-RdaDecimal $Data.workspaceCapping.dailyQuotaGb;
                 'CreatedTime'       = $Timecreated;
             }
 

@@ -121,7 +121,7 @@ BeforeAll {
         $Problems = [System.Collections.Generic.List[string]]::new()
         $IsCount = { param($V, [switch]$Nullable) if ($null -eq $V) { return [bool]$Nullable } ($V -is [long] -or $V -is [int]) -and $V -ge 0 }
         # Run hours: null, or a JSON number of 0 or more with at most two decimals.
-        $IsHours = { param($V) if ($null -eq $V) { return $true } ($V -is [long] -or $V -is [int] -or $V -is [double] -or $V -is [decimal]) -and $V -ge 0 -and [decimal]$V -eq [math]::Round([decimal]$V, 2) }
+        $IsHours = { param($V) if ($null -eq $V) { return $true } ($V -is [long] -or $V -is [int] -or $V -is [double] -or $V -is [decimal]) -and $V -ge 0 -and (ConvertTo-RdaDecimal $V) -eq [math]::Round((ConvertTo-RdaDecimal $V), 2) }
         foreach ($Row in @($Rows))
         {
             if ($Row.ID -isnot [string]) { $Problems.Add('ID not a string') }
@@ -836,16 +836,18 @@ Describe 'FabricCapacities collector' {
         @{ Shown = 'a run of 1 hour 1 minute'; Runs = @(3660); Hours = 1.02 },
         @{ Shown = 'a 522-second run (0.145 hours, rounded away from zero)'; Runs = @(522); Hours = 0.15 },
         @{ Shown = 'a 3618-second run (1.005 hours, rounded away from zero)'; Runs = @(3618); Hours = 1.01 },
-        @{ Shown = 'a run of 1 hour 30 minutes and half a second (JSON 1.5)'; Runs = @(5400.5); Hours = 1.5 }
+        @{ Shown = 'a run of 1 hour 30 minutes and half a second (JSON 1.5)'; Runs = @(5400.5); Hours = 1.5 },
+        @{ Shown = 'three runs whose sum is an exact half (260.975 hours, rounded away from zero)'; Runs = @(306975.502, 250526.229, 382008.269); Hours = 260.98 }
     ) {
         $Start = Get-TestWindowStart
         $Events = [System.Collections.Generic.List[object]]::new()
         $At = $Start.AddHours(10)
         foreach ($Run in $Runs)
         {
+            $End = $At.AddMilliseconds([math]::Round($Run * 1000))
             $Events.Add(@{ eventTimestamp = $At.ToString('o'); operationName = @{ value = 'Microsoft.Fabric/capacities/resume/action' }; status = @{ value = 'Succeeded' } })
-            $Events.Add(@{ eventTimestamp = $At.AddSeconds($Run).ToString('o'); operationName = @{ value = 'Microsoft.Fabric/capacities/suspend/action' }; status = @{ value = 'Succeeded' } })
-            $At = $At.AddHours(2)
+            $Events.Add(@{ eventTimestamp = $End.ToString('o'); operationName = @{ value = 'Microsoft.Fabric/capacities/suspend/action' }; status = @{ value = 'Succeeded' } })
+            $At = $End.AddHours(2)
         }
         $Routes = Get-TestDefaultRoute
         $Routes['eventtypes/management/values'] = Get-TestResponse 200 @{ value = @($Events) }

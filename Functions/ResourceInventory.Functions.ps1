@@ -2111,7 +2111,7 @@ function Get-MarketplaceUsageOverText
     foreach ($Row in $Rows)
     {
         $Key = Get-MarketplaceUsageKey -ResourceId $Row.RawResourceId -MeterId $Row.MeterId -Day $Row.UsageDay
-        $Held[$Key] = [decimal]$Held[$Key] + [decimal]($Row.Quantity -as [decimal])
+        $Held[$Key] = [decimal]$Held[$Key] + (ConvertTo-RdaDecimal ($Row.Quantity -as [decimal]))
         $Meters[$Key] = [string]$Row.MeterId
     }
     $Pairs = 0
@@ -2231,6 +2231,11 @@ function Read-ConsumptionUsagePage
             # Thrown and caught in this function, so the rules below are the same for both forms.
             if ($null -ne $Failed -and $null -ne $Failed['Error']) { throw $Failed['Error'] }
             if ($null -eq $Page) { throw 'Azure gave back nothing' }
+            # The library reads a quantity as a [double] and gives it as a [decimal].
+            foreach ($Row in $Page.UsageAggregations.Properties)
+            {
+                if ($null -ne $Row -and $Row.Quantity -is [decimal]) { $Row.Quantity = ConvertTo-RdaDecimal $Row.Quantity }
+            }
             return $Page
         }
         catch

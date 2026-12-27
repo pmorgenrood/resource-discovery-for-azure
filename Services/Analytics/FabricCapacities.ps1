@@ -283,7 +283,7 @@ if ($Task -eq 'Processing')
                         # The hours are divided and rounded as a decimal, so an exact half rounds away from zero
                         # (522 seconds are 0.145 hours and give 0.15); as a double, 0.145 is 0.14499... and gives
                         # 0.14. The result is a double again, so the JSON number keeps its short form (1.5, not 1.50).
-                        $ActiveHours = [double][math]::Round([decimal]$Seconds / 3600, 2, [System.MidpointRounding]::AwayFromZero)
+                        $ActiveHours = [double][math]::Round((ConvertTo-RdaDecimal $Seconds) / 3600, 2, [System.MidpointRounding]::AwayFromZero)
                         if ($Seconds -gt 0 -and $ActiveHours -eq 0) { $ActiveHours = 0.01 }
                         $ActiveHoursSource = 'ActivityLog'
                     }

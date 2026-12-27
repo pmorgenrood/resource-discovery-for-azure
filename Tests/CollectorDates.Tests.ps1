@@ -31,6 +31,7 @@
 BeforeAll {
     $script:Root = Split-Path $PSScriptRoot -Parent
     $script:DocGuid = '12345678-1234-1234-1234-123456789012'
+    . (Join-Path $script:Root 'Functions/Common.Functions.ps1')
 
     # The same instant in the four forms a value can take: Z, +00:00, another
     # offset, and no zone (taken as UTC).
@@ -70,6 +71,9 @@ if (`$Culture) { [cultureinfo]::CurrentCulture = `$Culture }
 # The VM size lookup asks Azure; it asks nothing once the network is marked down.
 `$Global:RdaNetworkDown = `$true
 `$Root = '$($script:Root.Replace("'", "''"))'
+. (Join-Path `$Root 'Functions/Common.Functions.ps1')
+# Without the shared size lookup the two size collectors look at the mark above only.
+Remove-Item Function:\Get-RdaVmSizeSkus
 `$Guid = '$($script:DocGuid)'
 `$Cases = '$CasesJson' | ConvertFrom-Json
 `$Forms = '$FormsJson' | ConvertFrom-Json
