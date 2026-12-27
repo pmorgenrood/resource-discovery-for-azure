@@ -2017,10 +2017,12 @@ $Move = @(Move-OtherRunStreamStateFiles -Files @([System.IO.FileInfo]::new((Join
         finally { if ($null -eq $OldZone) { Remove-Item -Path Env:TZ -ErrorAction SilentlyContinue } else { $env:TZ = $OldZone } }
         $Code | Should -Be 0 -Because (@($Out) -join ' ')
         $Got = @($Out)[-1] | ConvertFrom-Json
-        [math]::Abs([double]$Got.OffsetHours) | Should -BeGreaterThan 11 -Because 'the child ran with a clock far from UTC'
+        # Windows has one time zone for the whole computer and does not read TZ: there the child runs in the computer's own.
+        if (-not $IsWindows) { [math]::Abs([double]$Got.OffsetHours) | Should -BeGreaterThan 11 -Because 'the child ran with a clock far from UTC' }
         $Stamp = ([string]$Got.MovedTo) -replace '^.*\.other-run-', ''
         $Stamp | Should -Match '^\d{8}-\d{6}$'
         ([string]::CompareOrdinal($Stamp, [string]$Got.Before) -ge 0 -and [string]::CompareOrdinal($Stamp, [string]$Got.After) -le 0) | Should -BeTrue -Because ('the name holds {0}; UTC was {1} to {2}' -f $Stamp, $Got.Before, $Got.After)
+        if ($IsWindows -and [double]$Got.OffsetHours -eq 0) { Set-ItResult -Skipped -Because 'local time on this computer is UTC now, so the two cannot be told apart, and Windows gives no process a time zone of its own' }
     }
 
     It 'Test-StreamStateRunId: <Case>' -ForEach @(
