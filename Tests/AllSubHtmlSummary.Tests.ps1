@@ -334,6 +334,16 @@ Describe 'New-RdaAllSubHtmlSummary aggregate report' {
         ([regex]::Matches((Get-Content $OutDetailed -Raw), '<svg')).Count | Should -Be 2 -Because 'donut + bar'
     }
 
+    It 'shows 3 of 2,000 resources as 0.2% in the donut, on every PowerShell version' {
+        $Svg = New-DonutChart -Data @([pscustomobject]@{ Label = 'StorageAcc'; Value = 1997 }, [pscustomobject]@{ Label = 'AKS'; Value = 3 })
+        $Svg | Should -Match ([regex]::Escape('<title>AKS: 3 (0.2%)</title>'))
+    }
+
+    It 'shows 1 of 2,000 resources as 0% in the donut: an exact half goes to the even digit' {
+        $Svg = New-DonutChart -Data @([pscustomobject]@{ Label = 'StorageAcc'; Value = 1999 }, [pscustomobject]@{ Label = 'AKS'; Value = 1 })
+        $Svg | Should -Match ([regex]::Escape('<title>AKS: 1 (0%)</title>'))
+    }
+
     It 'is fail-soft: an unreadable inventory does not abort the summary' {
         $Run = New-Run
         New-SubFolder -Root $Run -Services @{ VirtualMachines = 4 } -SubName 'Good Sub' | Out-Null

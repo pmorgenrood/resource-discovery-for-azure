@@ -236,7 +236,10 @@ if (-not [string]::IsNullOrWhiteSpace($ConsumptionFile) -and (Test-Path -Literal
         $Gap = $RunningVmCount - $BilledVmCount
         if ($Gap -gt $VmBillingGapThreshold)
         {
-            $GapPct = [math]::Round((100.0 * $Gap / $RunningVmCount), 1)
+            # Times 10, rounded, divided by 10: [math]::Round with a digit count gives another
+            # digit from .NET 11 (PowerShell 7.7) on for a share such as 1 of 2,000
+            # (https://learn.microsoft.com/en-us/dotnet/core/compatibility/core-libraries/11/math-round-digits).
+            $GapPct = [math]::Round((100.0 * $Gap / $RunningVmCount) * 10) / 10
             $VmBilling = [pscustomobject]@{
                 Running = $RunningVmCount
                 Billed  = $BilledVmCount

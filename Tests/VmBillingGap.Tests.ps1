@@ -128,6 +128,23 @@ Describe 'VM billing-coverage banner' {
         $Html | Should -Match '60%'
     }
 
+    It 'shows 3 of 2,000 VMs as 0.2%, on every PowerShell version' {
+        $Inv = New-TestInventory -RunningVms 2000 -DeallocatedVms 0
+        $Csv = Join-Path $script:WorkDir 'con_half.csv'
+        New-TestConsumptionCsv -Path $Csv -BilledVms 1997
+        $Html = Invoke-Summary -Inventory $Inv -ConsumptionFile $Csv
+        $Html | Should -Match '3 running VMs'
+        $Html | Should -Match ([regex]::Escape('(0.2%)'))
+    }
+
+    It 'shows 1 of 2,000 VMs as 0%: an exact half goes to the even digit' {
+        $Inv = New-TestInventory -RunningVms 2000 -DeallocatedVms 0
+        $Csv = Join-Path $script:WorkDir 'con_even.csv'
+        New-TestConsumptionCsv -Path $Csv -BilledVms 1999
+        $Html = Invoke-Summary -Inventory $Inv -ConsumptionFile $Csv
+        $Html | Should -Match ([regex]::Escape('1 running VMs (0%)'))
+    }
+
     It 'does NOT render the banner when billed matches running' {
         $Inv = New-TestInventory -RunningVms 5 -DeallocatedVms 3
         $Csv = Join-Path $script:WorkDir 'con_match.csv'

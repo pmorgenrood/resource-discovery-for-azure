@@ -108,7 +108,10 @@ function New-DonutChart
 
         $Color = $Palette[$i % $Palette.Count]
         $Label = ConvertTo-HtmlSafe $item.Label
-        $Pct = [math]::Round(($Value / $Total) * 100, 1)
+        # Times 10, rounded, divided by 10: [math]::Round with a digit count gives another
+        # digit from .NET 11 (PowerShell 7.7) on for a share such as 1 of 2,000
+        # (https://learn.microsoft.com/en-us/dotnet/core/compatibility/core-libraries/11/math-round-digits).
+        $Pct = [math]::Round(($Value / $Total) * 100 * 10) / 10
         $TitleText = "$Label`: $Value ($Pct%)"
 
         $Path = "M $Cx $Cy L $X1 $Y1 A $Radius $Radius 0 $LargeArc 1 $X2 $Y2 Z"
