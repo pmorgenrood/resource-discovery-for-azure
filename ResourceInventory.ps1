@@ -5,13 +5,15 @@
 param ($TenantID,
     $Appid,
     # A GUID, or a token of an earlier -Obfuscate run ('prod_<GUID>'), looked up below.
-    [ValidatePattern('^(?:[a-z]+_)*[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$', ErrorMessage = 'Invalid SubscriptionID; must be a GUID')]
+    # Not ValidatePattern with ErrorMessage: Windows PowerShell 5.1 has no ErrorMessage there and would
+    # end this script before the version check below. ValidateScript gives the same words in both.
+    [ValidateScript({ if ($_ -match '^(?:[a-z]+_)*[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { $true } else { throw 'Invalid SubscriptionID; must be a GUID' } })]
     [string]$SubscriptionID,
     [securestring]$Secret,
     # The names Azure allows (https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/resource-name-rules):
     # \p{L} and \p{Nd} are the letters and digits of Char.IsLetterOrDigit. The same pattern is in
     # Get-SubscriptionResourceCounts (Functions/Common.Functions.ps1). \z, not $: $ also matches before a last line break.
-    [ValidatePattern('^[\p{L}\p{Nd}_.()-]{1,90}(?<!\.)\z', ErrorMessage = 'Invalid resource group name; Azure allows 1 to 90 letters (of any language), digits, underscores, hyphens, periods and parentheses, with no period at the end')]
+    [ValidateScript({ if ($_ -match '^[\p{L}\p{Nd}_.()-]{1,90}(?<!\.)\z') { $true } else { throw 'Invalid resource group name; Azure allows 1 to 90 letters (of any language), digits, underscores, hyphens, periods and parentheses, with no period at the end' } })]
     [string]$ResourceGroup,
     [string[]]$Service,
     [string]$ObfuscationDictionary,

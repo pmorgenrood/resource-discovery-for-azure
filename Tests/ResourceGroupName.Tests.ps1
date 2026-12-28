@@ -70,6 +70,8 @@ BeforeAll {
     $Ast = [System.Management.Automation.Language.Parser]::ParseFile($script:Main, [ref]$null, [ref]$null)
     $Declared = @($Ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'ResourceGroup' })
     $Declared | Should -HaveCount 1
+    $script:Pattern = $Declared[0].Find({ param($Node) $Node -is [System.Management.Automation.Language.BinaryExpressionAst] -and $Node.Operator -eq 'Imatch' }, $true).Right.Value
+    $script:Pattern | Should -Not -BeNullOrEmpty
     . ([scriptblock]::Create('function Get-GivenResourceGroup { param({0}) $ResourceGroup }'.Replace('{0}', $Declared[0].Extent.Text)))
 
     # Not mocked by name alone: the bounded call runs the command it is given in this session.
@@ -91,8 +93,7 @@ Describe 'The names -ResourceGroup takes' {
 
     It 'takes a character when Char.IsLetterOrDigit does, or it is one of the four signs, and no other' {
         $Wrong = [System.Collections.Generic.List[string]]::new()
-        $Pattern = @($Declared[0].Attributes | Where-Object { $_.TypeName.Name -eq 'ValidatePattern' })[0].PositionalArguments[0].Value
-        $Rule = [regex]::new($Pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        $Rule = [regex]::new($script:Pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
         for ($i = 0; $i -le 0xFFFF; $i++)
         {
             $Char = [char]$i
@@ -103,8 +104,7 @@ Describe 'The names -ResourceGroup takes' {
     }
 
     It 'has one pattern for the parameter and for the count query' {
-        $Pattern = @($Declared[0].Attributes | Where-Object { $_.TypeName.Name -eq 'ValidatePattern' })[0].PositionalArguments[0].Value
-        (Get-Command Get-SubscriptionResourceCounts).Definition.Contains("-notmatch '$Pattern'") | Should -BeTrue
+        (Get-Command Get-SubscriptionResourceCounts).Definition.Contains("-notmatch '$script:Pattern'") | Should -BeTrue
     }
 }
 

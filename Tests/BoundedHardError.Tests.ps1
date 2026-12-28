@@ -1335,6 +1335,8 @@ Describe 'The ends of the wrapper, the stream script and the tool run directly, 
             }
             $Ends = foreach ($Node in $Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.ThrowStatementAst] -or $N -is [System.Management.Automation.Language.ExitStatementAst] -or (& $GivenStop $N) }, $true))
             {
+                # The script's own param block: a check there refuses a value before the first line runs, so no call was given up yet.
+                if ($null -ne $Ast.ParamBlock -and $Node.Extent.EndOffset -le $Ast.ParamBlock.Extent.EndOffset) { continue }
                 $Functions = [System.Collections.Generic.List[string]]::new()
                 $InTry = $false
                 for ($Parent = $Node.Parent; $null -ne $Parent; $Parent = $Parent.Parent)
