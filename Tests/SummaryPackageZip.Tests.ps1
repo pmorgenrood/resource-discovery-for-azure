@@ -1303,7 +1303,9 @@ Describe 'New-RdaAllSubHtmlSummaryFromZip render swap on a stop, and the budget 
         [System.IO.Compression.ZipFile]::CreateFromDirectory($Stage, $Outer)
         $Out = Join-Path $Root 'out'
         { New-RdaAllSubHtmlSummaryFromZip -InputZip $Outer -OutputDirectory $Out -KeepOriginalReports 6>$null } | Should -Not -Throw
-        @(Get-ChildItem -LiteralPath $Out -Recurse -File).Count | Should -Be 1001
+        # The rebuild lock stays in the folder on purpose. Windows lists it, Linux hides a name that starts with a dot: with
+        # -Force both list every file, and only that one name is left out.
+        @(Get-ChildItem -LiteralPath $Out -Recurse -File -Force | Where-Object { $_.Name -cne '.rda-rebuild.lock' }).Count | Should -Be 1001
     }
 }
 

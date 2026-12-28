@@ -1614,6 +1614,7 @@ Describe 'Microsoft.Insights is never registered without -UseBatchMetrics and a 
     }
 
     It 'keeps the position of every earlier parameter of the scripts it adds parameters to' {
+        if ($null -eq (Get-Command -Name 'git' -CommandType Application -ErrorAction SilentlyContinue)) { Set-ItResult -Skipped -Because 'git is not installed' ; return }
         $Base = 'd90882f5f871b7c8e0c119de5260afa0059d41ba'
         $HasBase = $null -ne (git -C $script:RepoRoot cat-file -t $Base 2>$null)
         if (-not $HasBase) { Set-ItResult -Skipped -Because 'the base commit is not in this clone' ; return }
