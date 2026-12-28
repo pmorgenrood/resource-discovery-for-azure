@@ -185,7 +185,8 @@ function Test-RdaTreeNeedsAzCli
     $Pattern = '^\s*(\$[\w:]+\s*=\s*)?(@\(\s*)?([^#|]*\|\s*)?az\s+(login|account|graph|extension)\b'
     foreach ($F in $Files)
     {
-        foreach ($Line in [IO.File]::ReadLines($F))
+        # Not ReadLines: the return below would leave its file open, and Windows then refuses to write or remove it.
+        foreach ($Line in [IO.File]::ReadAllLines($F))
         {
             if ($Line -match $Pattern) { return $true }
         }

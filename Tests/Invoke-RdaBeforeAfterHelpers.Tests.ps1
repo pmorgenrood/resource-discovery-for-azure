@@ -94,6 +94,18 @@ Describe 'Invoke-RdaBeforeAfter helpers' {
         Test-RdaTreeNeedsAzCli -TreePath $T | Should -BeTrue
     }
 
+    It 'leaves no script open after it found an Azure CLI call' -Skip:(-not $IsLinux) {
+        # Windows refuses to write or remove an open file. Linux allows both, so the open files of this process are read.
+        $T = Join-Path $TestDrive 'tree-open'; New-Item -ItemType Directory $T | Out-Null
+        $File = Join-Path $T 'ResourceInventory.ps1'
+        Set-Content -LiteralPath $File "az account show`nWrite-Host 'more'"
+        $Open = { @([IO.Directory]::GetFiles('/proc/self/fd') | ForEach-Object { try { [IO.File]::ResolveLinkTarget($_, $false).FullName } catch { $null = $_ } } | Where-Object { $_ -ceq $File }).Count }
+        $Held = [IO.File]::OpenRead($File)
+        try { & $Open | Should -Be 1 -Because 'an open file is seen' } finally { $Held.Dispose() }
+        Test-RdaTreeNeedsAzCli -TreePath $T | Should -BeTrue
+        & $Open | Should -Be 0
+    }
+
     It 'reads the commit id from a zip comment, and empty when there is none' {
         $P = Join-Path $TestDrive 'c.zip'
         $Fs = [IO.File]::Create($P); $z = [IO.Compression.ZipArchive]::new($Fs, [IO.Compression.ZipArchiveMode]::Create); $null = $z.CreateEntry('x'); $z.Dispose(); $Fs.Dispose()
