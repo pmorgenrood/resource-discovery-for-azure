@@ -50,7 +50,7 @@ BeforeAll {
         'pslistmodifier', 'psmoduleinfo', 'psnoteproperty', 'psobject', 'psprimitivedictionary', 'psscriptmethod', 'psscriptproperty', 'psvariable', 'psvariableproperty', 'ref', 'regex', 'runspace', 'runspacefactory', 'sbyte'
         'scriptblock', 'securestring', 'single', 'string', 'switch', 'timespan', 'type', 'uint16', 'uint32', 'uint64', 'uri', 'version', 'void', 'WildcardPattern', 'wmi', 'wmiclass', 'wmisearcher', 'X500DistinguishedName', 'X509Certificate', 'xml'
         # .NET Framework types by their own name.
-        'Nullable', 'Environment', 'Console', 'Collections.IDictionary', 'Diagnostics.Process', 'Management.Automation.SwitchParameter'
+        'Nullable', 'Environment', 'Console', 'Collections.IDictionary', 'Diagnostics.Process', 'Management.Automation.SwitchParameter', 'Security.Principal.WindowsIdentity', 'Security.Principal.WindowsBuiltInRole'
     )
     $script:NewSigns = @('QuestionMark', 'QuestionQuestion', 'QuestionQuestionEquals', 'QuestionDot', 'QuestionLBracket', 'AndAnd', 'OrOr', 'Clean')
 

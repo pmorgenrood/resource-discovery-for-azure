@@ -358,28 +358,27 @@ if ($PSVersionTable.PSVersion.Major -lt 7)
         if ($Major -ge 7) { $Command.Source }
     }
 
-    $PwshPath = Get-FoundPowerShell7 (Get-Command pwsh -ErrorAction SilentlyContinue)
-    if (-not $PwshPath)
+    # The path of PowerShell 7, looked for on the PATH and in its usual folders, else nothing.
+    function Find-PowerShell7
     {
-        $PwshCandidates = @()
-        if ($env:ProgramFiles)
+        $OnPath = Get-FoundPowerShell7 (Get-Command pwsh -ErrorAction SilentlyContinue)
+        if ($OnPath) { return $OnPath }
+        foreach ($ProgramFolder in @($env:ProgramFiles, [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')))
         {
-            $PwshCandidates += (Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe')
-        }
-        $ProgramFilesX86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
-        if ($ProgramFilesX86)
-        {
-            $PwshCandidates += (Join-Path $ProgramFilesX86 'PowerShell\7\pwsh.exe')
-        }
-        foreach ($PwshCandidate in $PwshCandidates)
-        {
-            if (Test-Path -LiteralPath $PwshCandidate)
-            {
-                $PwshPath = $PwshCandidate
-                break
-            }
+            if (-not $ProgramFolder) { continue }
+            $PwshCandidate = Join-Path $ProgramFolder 'PowerShell\7\pwsh.exe'
+            if (Test-Path -LiteralPath $PwshCandidate) { return $PwshCandidate }
         }
     }
+
+    # True when this window runs with administrator rights.
+    function Test-ElevatedWindow
+    {
+        $Principal = New-Object System.Security.Principal.WindowsPrincipal([System.Security.Principal.WindowsIdentity]::GetCurrent())
+        $Principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+    }
+
+    $PwshPath = Find-PowerShell7
 
     if (-not $PwshPath)
     {
@@ -403,30 +402,92 @@ if ($PSVersionTable.PSVersion.Major -lt 7)
             exit 1
         }
 
-        Write-Host "Installing PowerShell 7 via the official Microsoft installer (this may prompt for elevation)..." -ForegroundColor Cyan
-        try
+        # winget first: it installs PowerShell 7 from a window without
+        # administrator rights. It asks the person itself when it needs a yes to
+        # any terms, so its text goes straight to the screen.
+        $WingetCode = $null
+        $Winget = Get-Command winget -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($Winget)
         {
-            $InstallScript = Invoke-RestMethod -Uri 'https://aka.ms/install-powershell.ps1'
-            $InstallBlock = [ScriptBlock]::Create($InstallScript)
-            & $InstallBlock -UseMSI -Quiet
+            Write-Host "Installing PowerShell 7 with winget. If winget asks a question, answer it here." -ForegroundColor Cyan
+            try
+            {
+                & $Winget.Source install --id Microsoft.PowerShell --source winget
+                $WingetCode = $LASTEXITCODE
+            }
+            catch
+            {
+                Write-Host ("winget did not start: {0}" -f $_.Exception.Message) -ForegroundColor Yellow
+            }
+            $PwshPath = Find-PowerShell7
         }
-        catch
+
+        # winget's codes after which no other installer starts
+        # (https://github.com/microsoft/winget-cli/blob/HEAD/doc/windows/package-manager/winget/returnCodes.md).
+        # A no of the person or of a company policy, or winget was stopped. The
+        # last three are not on that page: cancelled inside winget, a no to
+        # Windows' question for administrator rights, Ctrl+C.
+        $WingetRefused = @(0x8A150005, 0x8A15003A, 0x8A150041, 0x8A150042, 0x8A150046, 0x8A15006A, 0x8A150077, 0x8A15010C, 0x8A15010F, 0x8A15C00B, 0x80004004, 0x800704C7, 0xC000013A)
+        if (-not $PwshPath -and $WingetRefused -contains $WingetCode)
         {
-            Write-Host ("Automatic install failed: {0}" -f $_.Exception.Message) -ForegroundColor Red
-            Write-Host "Install PowerShell 7 manually from https://aka.ms/powershell-release then re-run." -ForegroundColor Yellow
+            Write-Host "winget was cancelled, blocked by a policy or not given a yes, so nothing was installed." -ForegroundColor Yellow
+            Write-Host "Install PowerShell 7 by hand, then run the same command again:" -ForegroundColor Yellow
+            Write-Host $ManualInstallHint -ForegroundColor Yellow
             exit 1
         }
 
-        $PwshPath = Get-FoundPowerShell7 (Get-Command pwsh -ErrorAction SilentlyContinue)
-        if (-not $PwshPath -and $env:ProgramFiles -and (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe')))
+        # Windows must restart to finish the install or before it can start.
+        $WingetRestart = @(0x8A150109, 0x8A15010A, 0x8A15010B)
+        if (-not $PwshPath -and $WingetRestart -contains $WingetCode)
         {
-            $PwshPath = (Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe')
+            Write-Host "winget says that Windows must restart. Restart Windows, then run the same command again." -ForegroundColor Yellow
+            exit 1
+        }
+
+        # Success (0), or a PowerShell that is installed already: no update
+        # applies, not newer, version unknown, already installed, pinned, another
+        # install type, another or a higher version, no upgrade supported.
+        $WingetInstalled = @(0, 0x8A15002B, 0x8A15004F, 0x8A150050, 0x8A150061, 0x8A150068, 0x8A15008E, 0x8A15010D, 0x8A15010E, 0x8A150114)
+
+        # Without winget, or when it failed, Microsoft's own install script.
+        if (-not $PwshPath -and $WingetInstalled -notcontains $WingetCode)
+        {
+            if ($null -ne $WingetCode) { Write-Host ("winget ended with code 0x{0:X8}." -f $WingetCode) -ForegroundColor Yellow }
+
+            # A quiet install needs a window with administrator rights. In any
+            # other window the setup window opens, and Windows asks for them.
+            $InstallOptions = @{ UseMSI = $true }
+            if (Test-ElevatedWindow)
+            {
+                $InstallOptions.Quiet = $true
+                Write-Host "Installing PowerShell 7 with the official Microsoft installer. No setup window opens..." -ForegroundColor Cyan
+            }
+            else
+            {
+                Write-Host "Installing PowerShell 7 with the official Microsoft installer. Its setup window opens after the download: follow its steps." -ForegroundColor Cyan
+                Write-Host "Windows then asks whether the installer may make changes: answer Yes." -ForegroundColor Cyan
+            }
+            try
+            {
+                $InstallScript = Invoke-RestMethod -Uri 'https://aka.ms/install-powershell.ps1'
+                $InstallBlock = [ScriptBlock]::Create($InstallScript)
+                & $InstallBlock @InstallOptions
+            }
+            catch
+            {
+                Write-Host ("Automatic install failed: {0}" -f $_.Exception.Message) -ForegroundColor Red
+                Write-Host "Install PowerShell 7 manually from https://aka.ms/powershell-release then re-run." -ForegroundColor Yellow
+                exit 1
+            }
+            $PwshPath = Find-PowerShell7
         }
 
         if (-not $PwshPath)
         {
-            Write-Host "PowerShell 7 was installed but is not visible in this session yet." -ForegroundColor Yellow
-            Write-Host "Close this window, open a new PowerShell 7 (pwsh) prompt, then re-run the same command." -ForegroundColor Yellow
+            Write-Host "PowerShell 7 is still not found." -ForegroundColor Yellow
+            Write-Host "If the installer finished: close this window, open PowerShell 7 (pwsh) and run the same command again." -ForegroundColor Yellow
+            Write-Host "If it was refused or failed: install PowerShell 7 by hand, then run the same command again:" -ForegroundColor Yellow
+            Write-Host $ManualInstallHint -ForegroundColor Yellow
             exit 1
         }
     }

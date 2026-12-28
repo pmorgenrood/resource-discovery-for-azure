@@ -45,11 +45,23 @@ BeforeAll {
         return $Bin
     }
 
+    # A stand-in 'winget' in $Bin. It keeps its arguments, does what $Does says and ends with $Code.
+    function Add-Winget
+    {
+        param([string]$Bin, [string]$Does = ':', [int]$Code)
+        $File = Join-Path $Bin 'winget'
+        [System.IO.File]::WriteAllText($File, "#!/bin/sh`necho `"`$*`" >> '$Bin/winget-ran'; echo 'winget speaks'; cd '$Bin'; $Does; exit $Code`n")
+        & /bin/chmod +x $File
+    }
+
     # The block as Windows PowerShell 5.1 would run it, with only $Bin on the PATH.
-    # -Install: a person at the screen says yes, and the installer puts the stand-in 'later' in place as pwsh.
+    # -Install: a person at the screen gives $Answer. Microsoft's script is a stand-in that
+    # keeps how it was started and puts 'later', when it is there, in place as pwsh. As the
+    # real one does, it fails when it is quiet in a window without administrator rights.
+    # -WingetCode: the code winget ended with. A program on Linux cannot end with such a number.
     function Invoke-Start
     {
-        param([string]$Bin, [switch]$Install, [string]$Block = $script:Block)
+        param([string]$Bin, [switch]$Install, [string]$Answer = 'y', [switch]$Elevated, [int]$WingetCode, [string]$Block = $script:Block)
         $Text = $Block.Replace('$PSVersionTable.PSVersion', '$StandInVersion')
         $Lines = @('param([string]$TenantID, [string]$SubscriptionID, [switch]$SkipMetrics)', '$StandInVersion = [version]''5.1.19041.1''', ('$env:PATH = ''{0}''' -f $Bin))
         if ($Install)
@@ -57,15 +69,24 @@ BeforeAll {
             $Asks = '[Environment]::UserInteractive -and -not [Console]::IsInputRedirected'
             $Text.Contains($Asks) | Should -BeTrue
             $Text = $Text.Replace($Asks, '$true')
-            $Lines += 'function Read-Host { ''y'' }'
-            $Lines += ('function Invoke-RestMethod {{ ''param([switch]$UseMSI, [switch]$Quiet) Move-Item -LiteralPath "{0}/later" -Destination "{0}/pwsh"'' }}' -f $Bin)
+            $Lines += ('function Read-Host {{ ''{0}'' }}' -f $Answer)
+            $Lines += ('function Invoke-RestMethod {{ ''param([switch]$UseMSI, [switch]$Quiet) "MSI RUNS"; Add-Content -LiteralPath "{0}/msi-ran" -Value "UseMSI=$UseMSI Quiet=$Quiet"; if ($Quiet -and -not ${1}) {{ throw "Quiet install failed" }}; if (Test-Path -LiteralPath "{0}/later") {{ Move-Item -LiteralPath "{0}/later" -Destination "{0}/pwsh" }}'' }}' -f $Bin, [bool]$Elevated)
+            # Linux has no administrator rights to ask for.
+            $AsksRights = [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$null, [ref]$null).Find({ param($N) $N -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $N.Name -eq 'Test-ElevatedWindow' }, $true)
+            if ($AsksRights) { $Text = $Text.Replace($AsksRights.Extent.Text, ('function Test-ElevatedWindow {{ ${0} }}' -f [bool]$Elevated)) }
+        }
+        if ($PSBoundParameters.ContainsKey('WingetCode'))
+        {
+            $Text.Contains('$WingetCode = $LASTEXITCODE') | Should -BeTrue
+            $Text = $Text.Replace('$WingetCode = $LASTEXITCODE', ('$WingetCode = {0}' -f $WingetCode))
         }
         $File = Join-Path $Bin 'start.ps1'
         Set-Content -LiteralPath $File -Value ($Lines + $Text) -Encoding utf8
         $Console = @('' | & $script:Pwsh -NoProfile -NonInteractive -File $File -TenantID 'contoso.onmicrosoft.com' -SkipMetrics 2>&1 | ForEach-Object { [string]$_ })
         $Code = $LASTEXITCODE
         $Asked = if (Test-Path -LiteralPath (Join-Path $Bin 'asked')) { @(Get-Content -LiteralPath (Join-Path $Bin 'asked')).Count } else { 0 }
-        return [pscustomobject]@{ Exit = $Code; Text = $Console -join "`n"; Asked = $Asked; File = $File }
+        $Ran = foreach ($Name in 'winget-ran', 'msi-ran') { if (Test-Path -LiteralPath (Join-Path $Bin $Name)) { @(Get-Content -LiteralPath (Join-Path $Bin $Name)) -join '; ' } else { '' } }
+        return [pscustomobject]@{ Exit = $Code; Text = $Console -join "`n"; Asked = $Asked; File = $File; Winget = $Ran[0]; Msi = $Ran[1] }
     }
 }
 
@@ -154,7 +175,156 @@ Describe 'A start from Windows PowerShell 5.1' -Skip:$IsWindows {
     It 'says to open a new window when the pwsh after the install is not version 7' {
         $Run = Invoke-Start -Install -Bin (New-StandIn -Name 'later' -Answer "echo 'PowerShell 6.2.7'")
         $Run.Text | Should -Not -BeLike '*STARTED*'
-        $Run.Text | Should -BeLike '*installed but is not visible in this session yet*'
+        $Run.Text | Should -BeLike '*PowerShell 7 is still not found.*close this window, open PowerShell 7 (pwsh)*'
+        $Run.Exit | Should -Be 1
+    }
+}
+
+Describe 'The offer to install PowerShell 7' -Skip:$IsWindows {
+    BeforeAll {
+        $script:WingetArguments = 'install --id Microsoft.PowerShell --source winget'
+        # 'later' is the PowerShell 7 that an installer brings.
+        function New-Computer { New-StandIn -Name 'later' -Answer "echo 'PowerShell 7.7.1'" }
+
+        function Assert-StillNotFound
+        {
+            param($Run)
+            $Run.Exit | Should -Be 1
+            $Run.Text | Should -Not -BeLike '*STARTED*'
+            $Run.Text | Should -Not -BeLike '*was installed*'
+            $Said = @($Run.Text -split "`n" | Select-Object -Last 4)
+            $Said[0] | Should -BeExactly 'PowerShell 7 is still not found.'
+            $Said[1] | Should -BeExactly 'If the installer finished: close this window, open PowerShell 7 (pwsh) and run the same command again.'
+            $Said[2] | Should -BeExactly 'If it was refused or failed: install PowerShell 7 by hand, then run the same command again:'
+            $Said[3] | Should -BeLike '*https://aka.ms/install-powershell.ps1*-UseMSI*'
+        }
+    }
+
+    It 'uses winget when it is there, and goes on in the PowerShell 7 it brings' {
+        $Bin = New-Computer
+        Add-Winget -Bin $Bin -Does '/bin/mv later pwsh'
+        $Run = Invoke-Start -Install -Bin $Bin
+        $Run.Winget | Should -BeExactly $script:WingetArguments -Because 'it is started once, and no switch says yes for the person'
+        $Run.Msi | Should -BeExactly ''
+        $Run.Text | Should -BeLike '*Installing PowerShell 7 with winget.*winget speaks*STARTED -NoLogo -NoProfile -File *'
+        $Run.Text | Should -Not -BeLike '*ended with code*'
+        $Run.Exit | Should -Be 7
+    }
+
+    It 'opens the setup window when winget <Case>' -ForEach @(
+        @{ Case = 'fails'; Code = 1; Says = 'winget ended with code 0x00000001.' }
+        @{ Case = 'has no network'; Code = 0x8A150107; Says = 'winget ended with code 0x8A150107.' }
+        @{ Case = 'does not start'; Code = $null; Says = 'winget did not start: ' }
+    ) {
+        $Bin = New-Computer
+        Add-Winget -Bin $Bin -Code 1
+        $Set = @{}
+        if ($null -eq $Code) { [System.IO.File]::WriteAllText((Join-Path $Bin 'winget'), "#!/no/such/program`n") }
+        elseif ($Code -ne 1) { $Set.WingetCode = $Code }
+        $Run = Invoke-Start -Install -Bin $Bin @Set
+        $Run.Msi | Should -BeExactly 'UseMSI=True Quiet=False'
+        $Run.Text | Should -BeLike "*$Says*Its setup window opens*MSI RUNS*STARTED *"
+        $Run.Exit | Should -Be 7
+    }
+
+    It 'opens the setup window without winget, and says so first' {
+        $Run = Invoke-Start -Install -Bin (New-Computer)
+        $Run.Msi | Should -BeExactly 'UseMSI=True Quiet=False'
+        $Run.Text | Should -BeLike '*Its setup window opens*answer Yes*MSI RUNS*STARTED *'
+        $Run.Text | Should -Not -BeLike '*winget*'
+        $Run.Exit | Should -Be 7
+    }
+
+    It 'installs quietly without winget in a window with administrator rights' {
+        $Run = Invoke-Start -Install -Elevated -Bin (New-Computer)
+        $Run.Msi | Should -BeExactly 'UseMSI=True Quiet=True'
+        $Run.Text | Should -BeLike '*No setup window opens*MSI RUNS*STARTED *'
+        $Run.Exit | Should -Be 7
+    }
+
+    It 'takes code <Hex> of winget as installed already' -ForEach @('0x8A15002B', '0x8A15004F', '0x8A150050', '0x8A150061', '0x8A150068', '0x8A15008E', '0x8A15010D', '0x8A15010E', '0x8A150114' | ForEach-Object { @{ Hex = $_ } }) {
+        $Bin = New-Computer
+        Add-Winget -Bin $Bin
+        $Run = Invoke-Start -Install -Bin $Bin -WingetCode ([Convert]::ToInt32($Hex, 16))
+        $Run.Msi | Should -BeExactly '' -Because 'there is nothing to install'
+        $Run.Text | Should -Not -BeLike '*ended with code*'
+        Assert-StillNotFound $Run
+    }
+
+    # The last three are not on Microsoft's page: cancelled inside winget, a no to Windows'
+    # question for rights, and Ctrl+C.
+    It 'takes code <Hex> of winget as a no: nothing more is installed, with or without administrator rights' -ForEach @(
+        '0x8A150005', '0x8A15003A', '0x8A150041', '0x8A150042', '0x8A150046', '0x8A15006A', '0x8A150077', '0x8A15010C', '0x8A15010F', '0x8A15C00B', '0x80004004', '0x800704C7', '0xC000013A' | ForEach-Object { @{ Hex = $_ } }
+    ) {
+        foreach ($Rights in $false, $true)
+        {
+            $Bin = New-Computer
+            Add-Winget -Bin $Bin
+            $Run = Invoke-Start -Install -Elevated:$Rights -Bin $Bin -WingetCode ([Convert]::ToInt32($Hex, 16))
+            $Run.Msi | Should -BeExactly '' -Because 'the person or a policy said no'
+            $Run.Text | Should -Not -BeLike '*STARTED*'
+            $Said = @($Run.Text -split "`n" | Select-Object -Last 4)
+            $Said[0] | Should -BeExactly 'winget speaks'
+            $Said[1] | Should -BeExactly 'winget was cancelled, blocked by a policy or not given a yes, so nothing was installed.'
+            $Said[2] | Should -BeExactly 'Install PowerShell 7 by hand, then run the same command again:'
+            $Said[3] | Should -BeLike '*https://aka.ms/install-powershell.ps1*-UseMSI*'
+            $Run.Exit | Should -Be 1
+        }
+    }
+
+    It 'says to restart Windows after code <Hex> of winget, and installs nothing more, with or without administrator rights' -ForEach @('0x8A150109', '0x8A15010A', '0x8A15010B' | ForEach-Object { @{ Hex = $_ } }) {
+        foreach ($Rights in $false, $true)
+        {
+            $Bin = New-Computer
+            Add-Winget -Bin $Bin
+            $Run = Invoke-Start -Install -Elevated:$Rights -Bin $Bin -WingetCode ([Convert]::ToInt32($Hex, 16))
+            $Run.Msi | Should -BeExactly ''
+            $Run.Text | Should -Not -BeLike '*STARTED*'
+            $Said = @($Run.Text -split "`n" | Select-Object -Last 2)
+            $Said[0] | Should -BeExactly 'winget speaks'
+            $Said[1] | Should -BeExactly 'winget says that Windows must restart. Restart Windows, then run the same command again.'
+            $Run.Exit | Should -Be 1
+        }
+    }
+
+    It 'goes on in the PowerShell 7 that is found after winget ended with code <Hex>' -ForEach @('0x00000001', '0x8A15010C', '0x8A150109' | ForEach-Object { @{ Hex = $_ } }) {
+        $Bin = New-Computer
+        Add-Winget -Bin $Bin -Does '/bin/mv later pwsh'
+        $Run = Invoke-Start -Install -Bin $Bin -WingetCode ([Convert]::ToInt32($Hex, 16))
+        $Run.Msi | Should -BeExactly ''
+        $Run.Text | Should -BeLike '*STARTED *'
+        $Run.Exit | Should -Be 7
+    }
+
+    It 'says what to do when winget is done and PowerShell 7 is not found' {
+        $Bin = New-Computer
+        Add-Winget -Bin $Bin
+        $Run = Invoke-Start -Install -Bin $Bin
+        $Run.Msi | Should -BeExactly ''
+        Assert-StillNotFound $Run
+    }
+
+    It 'says what to do when the setup window was closed or refused' {
+        $Run = Invoke-Start -Install -Bin (New-StandIn -Name 'other' -Answer 'exit 1')
+        $Run.Msi | Should -BeExactly 'UseMSI=True Quiet=False'
+        Assert-StillNotFound $Run
+    }
+
+    It 'installs nothing after the answer "<_>"' -ForEach 'n', '', 'later' {
+        $Bin = New-Computer
+        Add-Winget -Bin $Bin
+        $Run = Invoke-Start -Install -Answer $_ -Bin $Bin
+        $Run.Winget + $Run.Msi | Should -BeExactly ''
+        $Run.Text | Should -BeLike '*Not installing. Install PowerShell 7 manually and re-run:*'
+        $Run.Exit | Should -Be 1
+    }
+
+    It 'installs nothing when no person is there' {
+        $Bin = New-Computer
+        Add-Winget -Bin $Bin
+        $Run = Invoke-Start -Bin $Bin
+        $Run.Winget + $Run.Msi | Should -BeExactly ''
+        $Run.Text | Should -BeLike '*PowerShell 7 (pwsh) was not found, and this is a non-interactive session*'
         $Run.Exit | Should -Be 1
     }
 }

@@ -132,7 +132,7 @@ The script runs in either Azure Cloud Shell or a local PowerShell 7 install. Pic
 > ```
 > If you downloaded the ZIP file, first unblock the files with `Get-ChildItem -Path . -Recurse | Unblock-File`; files from `git clone` need no such step.
 >
-> The tool then looks for PowerShell 7 and starts itself there with your arguments. If it finds none, it offers to install it (official Microsoft MSI) when run interactively. A policy set by your company (Group Policy) still applies and can block this start.
+> The tool then looks for PowerShell 7 and starts itself there with your arguments. If it finds none, it offers to install it when run interactively: with `winget`, or with the official Microsoft MSI when `winget` is missing or fails. A policy set by your company (Group Policy) still applies and can block this start.
 
 ##### Installing the required PowerShell modules
 

@@ -230,10 +230,12 @@ Run-AllSubscriptions.ps1	Stop-WrongShapeStateNotMoved -Files $StreamStateNotMove
 Run-AllSubscriptions.ps1	Stop-WrongShapeStateNotMoved -Files $StreamStateNotMoved -AfterCollection -NoExit -ResumeFailedOnly:$ResumeFailedOnly -FreshCommand $(if ($ContinueUnsafe) { $FreshCommand } else { '' }) -Reason $(if ($ContinueUnsafe) { Get-FreshOnlyReason } else { '' })
 Run-AllSubscriptions.ps1	Write-Host "  - Re-running with -Resume to re-collect any unprocessed/missing subscription." -ForegroundColor Yellow
 Run-AllSubscriptions.ps1	Write-Host "  Next: run the same command without -ResumeFailedOnly, with -Resume. It collects every subscription the remaining state does not list as completed." -ForegroundColor Yellow
-Run-AllSubscriptions.ps1	Write-Host "Close this window, open a new PowerShell 7 (pwsh) prompt, then re-run the same command." -ForegroundColor Yellow
+Run-AllSubscriptions.ps1	Write-Host "If the installer finished: close this window, open PowerShell 7 (pwsh) and run the same command again." -ForegroundColor Yellow
+Run-AllSubscriptions.ps1	Write-Host "If it was refused or failed: install PowerShell 7 by hand, then run the same command again:" -ForegroundColor Yellow
 Run-AllSubscriptions.ps1	Write-Host "Fix the cause (for example, free up disk space), then run again." -ForegroundColor Red
 Run-AllSubscriptions.ps1	Write-Host ("Fix the cause (for example, free up disk space), then run the same command without -Fresh or -ResumeFailedOnly, with -Resume: it puts these reports into a new consolidated zip without collecting them again. A run with none of -Resume, -ResumeFailedOnly or -Fresh does that only within {0} day(s) of when the unfinished run first started (-ResumeMaxAgeDays); after that it starts a new run, which collects everything this run covers again." -f $ResumeMaxAgeDays) -ForegroundColor Red
 Run-AllSubscriptions.ps1	Write-Host "Install PowerShell 7 and re-run. For example:" -ForegroundColor Yellow
+Run-AllSubscriptions.ps1	Write-Host "Install PowerShell 7 by hand, then run the same command again:" -ForegroundColor Yellow
 Run-AllSubscriptions.ps1	Write-Host "Install PowerShell 7 manually from https://aka.ms/powershell-release then re-run." -ForegroundColor Yellow
 Run-AllSubscriptions.ps1	Write-Host "Install them and re-run:" -ForegroundColor Yellow
 Run-AllSubscriptions.ps1	Write-Host "Install them manually then re-run:" -ForegroundColor Yellow
@@ -248,6 +250,7 @@ Run-AllSubscriptions.ps1	Write-Host "Re-run with -ParallelStreams 1 to use the s
 Run-AllSubscriptions.ps1	Write-Host "Repair it, then re-run:" -ForegroundColor Yellow
 Run-AllSubscriptions.ps1	Write-Host "This run could read it as its own stream's summary. Remove it by hand, then run again." -ForegroundColor Yellow
 Run-AllSubscriptions.ps1	Write-Host "Try re-running with -DeviceLogin, or sign out and sign back in to the requested tenant." -ForegroundColor Yellow
+Run-AllSubscriptions.ps1	Write-Host "winget says that Windows must restart. Restart Windows, then run the same command again." -ForegroundColor Yellow
 Run-AllSubscriptions.ps1	Write-Host '  A -ResumeFailedOnly run would stop there (exit 1): its retry list is not complete. Run the same command without -ResumeFailedOnly, with -Resume.' -ForegroundColor Red
 Run-AllSubscriptions.ps1	Write-Host '  Then open the new PowerShell (pwsh) and run the same command again.' -ForegroundColor Yellow
 Run-AllSubscriptions.ps1	$NetworkStopReason = 'not collected: Azure could not be reached, so the run stopped; to go on, run the command this run prints at its end'
